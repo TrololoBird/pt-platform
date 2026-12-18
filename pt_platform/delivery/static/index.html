@@ -1,182 +1,408 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Prizrak Trade Platform — Analytical Terminal</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <title>Prizrak Trade Platform — Terminal v3</title>
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <div class="app-shell">
-    <header class="topbar">
-      <div class="brand">PRIZRAK TRADE</div>
-      <div class="search-wrap">
-        <input id="symbol-search" class="search-input" type="text" placeholder="Поиск пары (BTC, ETH, SOL...)" autocomplete="off" />
-        <label class="layer-check" title="Показывать только пары BingX">
-          <input id="bingx-only" type="checkbox" /> BingX
-        </label>
-        <div id="symbol-dropdown" class="symbol-dropdown"></div>
+    <!-- 1. Top Status Bar -->
+    <header class="status-bar">
+      <div class="brand-wrap">
+        <span class="brand-dot"></span>
+        <span class="brand">PRIZRAK TRADE</span>
       </div>
 
-      <div class="tf-group">
+      <div class="status-metrics">
+        <span id="collector-pill" class="status-chip">
+          <span class="dot dot-muted"></span> Сборщик: загрузка...
+        </span>
+        <span id="executor-pill" class="status-chip">
+          <span class="dot dot-muted"></span> VST: загрузка...
+        </span>
+      </div>
+
+      <div class="status-actions">
+        <button id="theme-toggle" class="icon-btn" title="Переключить тему (Dark Navy / Light)" aria-label="Тема">☾</button>
+        <div class="settings-wrap">
+          <button id="settings-btn" class="icon-btn" title="Настройки и пресеты" aria-label="Настройки">⚙</button>
+          <div id="settings-popover" class="settings-popover">
+            <div class="popover-title">Настройки терминала</div>
+            <div class="popover-section">
+              <div class="popover-label">Быстрые пресеты слоёв</div>
+              <div class="preset-row">
+                <button class="preset-btn" data-preset="structure">Структура</button>
+                <button class="preset-btn" data-preset="exhaustion">Истощение</button>
+                <button class="preset-btn" data-preset="bottom1d">Дно 1D</button>
+              </div>
+            </div>
+            <div class="popover-section">
+              <label class="popover-check">
+                <input id="opt-volume-pane" type="checkbox" checked />
+                <span>Показывать объём (подвал)</span>
+              </label>
+              <label class="popover-check">
+                <input id="opt-decision-bar" type="checkbox" checked />
+                <span>Панель «Что увидел бот»</span>
+              </label>
+            </div>
+            <div class="popover-section popover-footer">
+              <button id="reset-layout-btn" class="ghost-btn">Сбросить ширину панели</button>
+              <div class="kbd-hint">Горячие клавиши: <code>/</code> поиск · <code>A</code> авто · <code>↑↓</code> список</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 2. Toolbar (no redundant "Открыть" button) -->
+    <div class="toolbar">
+      <div class="search-wrap">
+        <span class="search-icon">⌕</span>
+        <input id="symbol-search" class="search-input" type="text" placeholder="Поиск пары (BTC, ETH, SOL...)" autocomplete="off" />
+        <label class="bingx-toggle" title="Только пары BingX">
+          <input id="bingx-only" type="checkbox" />
+          <span>BingX</span>
+        </label>
+        <div id="symbol-dropdown" class="symbol-dropdown" role="listbox"></div>
+      </div>
+
+      <div class="segmented" role="group" aria-label="Рынок">
+        <button class="seg-btn active" data-market="futures">Futures</button>
+        <button class="seg-btn" data-market="spot1d">Spot 1D</button>
+      </div>
+
+      <div class="tf-group" role="group" aria-label="Таймфрейм">
         <button class="tf-btn" data-tf="5m">5m</button>
         <button class="tf-btn" data-tf="15m">15m</button>
         <button class="tf-btn" data-tf="30m">30m</button>
         <button class="tf-btn active" data-tf="1h">1h</button>
         <button class="tf-btn" data-tf="4h">4h</button>
-        <button class="tf-btn" data-tf="1d">1d</button>
+        <button class="tf-btn" data-tf="1d">1D</button>
       </div>
 
-      <button id="autoscale-btn" class="theme-btn" title="Автомасштаб цены и последних 150 баров (клавиша A)">Auto</button>
-      <button id="refresh-btn" class="theme-btn" title="Принудительно обновить данные">↻</button>
-      <button id="theme-toggle" class="theme-btn" title="Переключить тему графика">☀ Light</button>
-      <div id="health-pill" class="health-pill">Loading...</div>
-    </header>
-
-    <div class="layers-bar">
-      <label class="layer-check"><input id="layer-liquidity" type="checkbox" checked /> PT Liquidity Detector</label>
-      <label class="layer-check"><input id="layer-heatmap" type="checkbox" checked /> PT Heatmap</label>
-      <label class="layer-check"><input id="layer-neon" type="checkbox" /> PT Neon Channel</label>
-      <label class="layer-check"><input id="layer-disbalance" type="checkbox" checked /> PT Disbalance Zones</label>
-      <label class="layer-check"><input id="layer-peak_dump" type="checkbox" /> PT Peak &amp; Dump</label>
-      <label class="layer-check"><input id="layer-reversal" type="checkbox" /> PT Зоны разворота</label>
-      <label class="layer-check"><input id="layer-divergences" type="checkbox" checked /> Дивергенции</label>
+      <div class="toolbar-right">
+        <button id="osc-toggle-btn" class="tool-btn" title="Скрыть/показать нижние осцилляторы">Осц.</button>
+        <button id="autoscale-btn" class="tool-btn" title="Автомасштаб цены и последних 150 баров (A)">Авто</button>
+        <button id="fullscreen-btn" class="tool-btn" title="График на весь экран (F)">⛶</button>
+        <button id="refresh-btn" class="tool-btn" title="Обновить данные">↻</button>
+        <button id="sidebar-toggle" class="tool-btn" title="Свернуть/развернуть аналитическую панель">◨</button>
+      </div>
     </div>
 
-    <main class="workspace">
-      <section class="chart-wrap">
-        <div id="chart-hud" class="chart-hud">Initializing...</div>
-        <div id="chart-legend" class="chart-legend"></div>
-        <div id="chart-container"></div>
-      </section>
+    <div id="api-compat-banner" class="api-compat-banner" style="display:none;"></div>
 
-      <section class="bottom-panel">
-        <div class="tabs-header">
-          <button class="tab-btn active" data-tab="signals">Лента сигналов</button>
-          <button class="tab-btn" data-tab="divergences">Монитор дивергенций</button>
-          <button class="tab-btn" data-tab="peakdump">Сканер Peak &amp; Dump</button>
-          <button class="tab-btn" data-tab="reversal">Зоны разворота (1D)</button>
-          <button class="tab-btn" data-tab="zones">Зоны ликвидности</button>
-          <button class="tab-btn" data-tab="trades">Журнал BingX VST</button>
-          <button id="panel-toggle" class="theme-btn panel-toggle-btn" title="Свернуть/развернуть панель">▼</button>
+    <!-- 3. Main Content: Center (Chart + Bottom Scanners) + Right Analytical Sidebar -->
+    <div class="main-layout">
+      <div class="center-column">
+        <!-- Chart Header + Crosshair HUD -->
+        <div class="chart-header">
+          <div class="chart-title-row">
+            <div class="chart-symbol-group">
+              <span id="chart-title" class="chart-title">BTCUSDT · 1h · BINANCE</span>
+              <span id="chart-bingx-badge" class="badge-bingx" style="display:none;">BingX</span>
+              <span id="chart-live-badge" class="live-badge"><span class="dot dot-live"></span> LIVE</span>
+              <span id="chart-age" class="chart-age tnum">0s</span>
+            </div>
+            <div class="chart-price-group tnum">
+              <span id="chart-live-price" class="live-price">—</span>
+              <span id="chart-change-24h" class="live-change">—</span>
+            </div>
+          </div>
+          <div id="crosshair-hud" class="crosshair-hud tnum">Загрузка данных...</div>
         </div>
 
-        <div class="tab-body">
-          <div id="tab-signals" class="tab-pane">
-            <table>
-              <thead>
-                <tr>
-                  <th>Монета</th>
-                  <th>ТФ</th>
-                  <th>Стратегия</th>
-                  <th>Сторона</th>
-                  <th>Вход</th>
-                  <th>SL (Стоп %)</th>
-                  <th>TP</th>
-                  <th>Статус / TTL</th>
-                  <th>Причина</th>
-                  <th>Время (UTC)</th>
-                </tr>
-              </thead>
-              <tbody id="signals-tbody"></tbody>
-            </table>
+        <!-- Explainability Panel: Compact 2-line default + expandable 6-module breakdown -->
+        <section id="decision-bar" class="decision-bar compact">
+          <div id="decision-hist-banner" class="decision-hist-banner" style="display:none;">
+            <span id="decision-hist-title">Анализ выбранного сигнала</span>
+            <button id="decision-back-latest" class="ghost-btn-sm" type="button">Вернуться к текущей свече</button>
+          </div>
+          <button id="decision-mobile-toggle" class="decision-mobile-header" type="button">
+            <span>Что увидел бот · Решение по свече</span>
+            <span id="decision-mobile-verdict" class="verdict-badge verdict-watch">Загрузка…</span>
+          </button>
+          <div class="decision-grid">
+            <div class="decision-col">
+              <div class="decision-col-head">
+                <span class="decision-col-title">ЧТО УВИДЕЛ БОТ</span>
+                <span id="decision-bar-ts" class="decision-meta tnum">—</span>
+              </div>
+              <div id="decision-facts" class="facts-list">
+                <span class="fact-chip">Загрузка анализа свечи…</span>
+              </div>
+            </div>
+            <div class="decision-col decision-col-verdict">
+              <div class="decision-col-head">
+                <span class="decision-col-title">РЕШЕНИЕ ПО СВЕЧЕ</span>
+                <div class="decision-head-right">
+                  <span id="decision-verdict" class="verdict-badge verdict-watch">Загрузка…</span>
+                  <button id="decision-expand-btn" class="expand-btn" type="button" title="Раскрыть подробности">Подробнее ▾</button>
+                </div>
+              </div>
+              <div id="decision-reasons" class="reasons-list">
+                <div class="reason-row">Загрузка вердикта коллектора…</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Main Lightweight Charts v5 Container -->
+        <section class="chart-wrap">
+          <div id="chart-container"></div>
+        </section>
+
+        <!-- Bottom Panel Height Resizer -->
+        <div id="bottom-resizer" class="bottom-resizer" title="Изменить высоту нижней панели"></div>
+
+        <!-- Mobile-only Accordion Mirror Slot (CSS moves sidebar here on <= 900px via order) -->
+        <!-- Bottom Scanner Panel -->
+        <section id="bottom-panel" class="bottom-panel">
+          <div class="tabs-header">
+            <div class="tabs-list">
+              <button class="tab-btn active" data-tab="signals">Сигналы <span id="cnt-signals" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="divergences">Дивергенции <span id="cnt-divergences" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="peakdump">Peak &amp; Dump <span id="cnt-peakdump" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="reversal">Зоны разворота (1D) <span id="cnt-reversal" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="zones">Зоны ликвидности <span id="cnt-zones" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="trades">Журнал VST <span id="cnt-trades" class="tab-cnt">0</span></button>
+            </div>
+            <button id="panel-toggle" class="icon-btn panel-toggle-btn" title="Свернуть/развернуть панель">▼</button>
           </div>
 
-          <div id="tab-divergences" class="tab-pane" style="display: none;">
-            <table>
-              <thead>
-                <tr>
-                  <th>Монета</th>
-                  <th>ТФ</th>
-                  <th>Тип</th>
-                  <th>Метрика</th>
-                  <th>Пивоты (Цена)</th>
-                  <th>Сила</th>
-                  <th>Подтверждено (UTC)</th>
-                </tr>
-              </thead>
-              <tbody id="div-tbody"></tbody>
-            </table>
+          <div id="scanner-filters" class="scanner-filters">
+            <label class="filter-check" data-for="signals,zones">
+              <input id="flt-active" type="checkbox" /> <span>Только активные</span>
+            </label>
+            <select id="flt-side" class="filter-select" data-for="signals,divergences,peakdump,zones,trades" aria-label="Сторона">
+              <option value="ALL">Сторона: Все</option>
+              <option value="LONG">LONG / BULL</option>
+              <option value="SHORT">SHORT / BEAR</option>
+            </select>
+            <select id="flt-strategy" class="filter-select" data-for="signals" aria-label="Стратегия">
+              <option value="ALL">Стратегия: Все</option>
+              <option value="profile_strategy">Profile</option>
+              <option value="peak_dump_strategy">Peak &amp; Dump</option>
+            </select>
+            <select id="flt-grade" class="filter-select" data-for="peakdump" aria-label="Грейд">
+              <option value="ALL">Грейд: Все</option>
+              <option value="SNIPER">SNIPER</option>
+              <option value="GOLDEN">GOLDEN</option>
+              <option value="DIAMOND">DIAMOND</option>
+            </select>
+            <label class="filter-check" data-for="signals,divergences,peakdump,reversal">
+              <input id="flt-vst" type="checkbox" /> <span>Только VST</span>
+            </label>
+            <span id="scanner-meta" class="scanner-meta tnum"></span>
           </div>
 
-          <div id="tab-peakdump" class="tab-pane" style="display: none;">
-            <table>
-              <thead>
-                <tr>
-                  <th>Монета</th>
-                  <th>ТФ</th>
-                  <th>Сигнал</th>
-                  <th>Грейд</th>
-                  <th>Z-dev</th>
-                  <th>RSI(7)</th>
-                  <th>V-spike</th>
-                  <th>Время (UTC)</th>
-                </tr>
-              </thead>
-              <tbody id="pd-tbody"></tbody>
-            </table>
-          </div>
+          <div class="tab-body">
+            <!-- Tab: Signals -->
+            <div id="tab-signals" class="tab-pane">
+              <div class="table-wrap">
+                <table class="data-table tnum">
+                  <thead>
+                    <tr>
+                      <th data-sort="symbol">Монета</th>
+                      <th data-sort="tf">ТФ</th>
+                      <th data-sort="strategy">Стратегия</th>
+                      <th data-sort="direction">Сторона</th>
+                      <th data-sort="entry_price">Вход</th>
+                      <th data-sort="stop_pct">SL (Стоп %)</th>
+                      <th data-sort="tp_price">TP</th>
+                      <th data-sort="expires_at_ms">TTL</th>
+                      <th>Причина</th>
+                      <th data-sort="created_at_ms">Время (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="signals-tbody"></tbody>
+                </table>
+              </div>
+              <div id="signals-cards" class="mobile-cards tnum"></div>
+            </div>
 
-          <div id="tab-reversal" class="tab-pane" style="display: none;">
-            <table>
-              <thead>
-                <tr>
-                  <th>Монета</th>
-                  <th>Цена</th>
-                  <th>Macro Floor</th>
-                  <th>Просадка %</th>
-                  <th>Капитуляция</th>
-                  <th>Статус</th>
-                </tr>
-              </thead>
-              <tbody id="rev-tbody"></tbody>
-            </table>
-          </div>
+            <!-- Tab: Divergences -->
+            <div id="tab-divergences" class="tab-pane" style="display:none;">
+              <div class="table-wrap">
+                <table class="data-table tnum">
+                  <thead>
+                    <tr>
+                      <th data-sort="symbol">Монета</th>
+                      <th data-sort="tf">ТФ</th>
+                      <th data-sort="kind">Тип</th>
+                      <th data-sort="metric">Метрика</th>
+                      <th>Пивоты (Цена)</th>
+                      <th data-sort="strength">Сила</th>
+                      <th data-sort="confirmed_time">Подтверждено (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="div-tbody"></tbody>
+                </table>
+              </div>
+              <div id="div-cards" class="mobile-cards tnum"></div>
+            </div>
 
-          <div id="tab-zones" class="tab-pane" style="display: none;">
-            <table>
-              <thead>
-                <tr>
-                  <th>Тип</th>
-                  <th>Конструкция</th>
-                  <th>Направление</th>
-                  <th>Статус</th>
-                  <th>Границы</th>
-                  <th>POC</th>
-                  <th>Касаний</th>
-                  <th>Подтверждено (UTC)</th>
-                </tr>
-              </thead>
-              <tbody id="zones-tbody"></tbody>
-            </table>
-          </div>
+            <!-- Tab: Peak & Dump -->
+            <div id="tab-peakdump" class="tab-pane" style="display:none;">
+              <div class="table-wrap">
+                <table class="data-table tnum">
+                  <thead>
+                    <tr>
+                      <th data-sort="symbol">Монета</th>
+                      <th data-sort="tf">ТФ</th>
+                      <th data-sort="side">Сигнал</th>
+                      <th data-sort="grade">Грейд</th>
+                      <th data-sort="z_dev">Z-dev</th>
+                      <th data-sort="rsi7">RSI(7)</th>
+                      <th data-sort="v_spike">V-spike</th>
+                      <th data-sort="time">Время (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pd-tbody"></tbody>
+                </table>
+              </div>
+              <div id="pd-cards" class="mobile-cards tnum"></div>
+            </div>
 
-          <div id="tab-trades" class="tab-pane" style="display: none;">
-            <div id="trades-kpis" class="kpi-grid"></div>
-            <p id="trades-summary" class="trades-summary"></p>
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Монета</th>
-                  <th>Сторона</th>
-                  <th>Вход</th>
-                  <th>Выход</th>
-                  <th>Объём</th>
-                  <th>Net PnL (VST)</th>
-                  <th>Закрыта (UTC)</th>
-                </tr>
-              </thead>
-              <tbody id="trades-tbody"></tbody>
-            </table>
+            <!-- Tab: Reversal Zones 1D -->
+            <div id="tab-reversal" class="tab-pane" style="display:none;">
+              <div class="table-wrap">
+                <table class="data-table tnum">
+                  <thead>
+                    <tr>
+                      <th data-sort="symbol">Монета</th>
+                      <th data-sort="close">Цена</th>
+                      <th data-sort="macro_floor">Macro Floor</th>
+                      <th data-sort="drawdown_pct">Просадка %</th>
+                      <th data-sort="capitulation">Капитуляция</th>
+                      <th data-sort="status">Статус</th>
+                    </tr>
+                  </thead>
+                  <tbody id="rev-tbody"></tbody>
+                </table>
+              </div>
+              <div id="rev-cards" class="mobile-cards tnum"></div>
+            </div>
+
+            <!-- Tab: Liquidity Zones -->
+            <div id="tab-zones" class="tab-pane" style="display:none;">
+              <div class="table-wrap">
+                <table class="data-table tnum">
+                  <thead>
+                    <tr>
+                      <th data-sort="kind">Тип</th>
+                      <th data-sort="structure">Конструкция</th>
+                      <th data-sort="direction">Сторона</th>
+                      <th data-sort="state">Статус</th>
+                      <th>Границы</th>
+                      <th data-sort="poc">POC</th>
+                      <th data-sort="touches">Касаний</th>
+                      <th data-sort="confirmed_time">Подтверждено (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="zones-tbody"></tbody>
+                </table>
+              </div>
+              <div id="zones-cards" class="mobile-cards tnum"></div>
+            </div>
+
+            <!-- Tab: VST Trade Journal -->
+            <div id="tab-trades" class="tab-pane" style="display:none;">
+              <div id="trades-kpis" class="kpi-grid tnum"></div>
+              <p id="trades-summary" class="trades-summary"></p>
+              <div class="table-wrap">
+                <table class="data-table tnum">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th data-sort="symbol">Монета</th>
+                      <th data-sort="side">Сторона</th>
+                      <th data-sort="entry_price">Вход</th>
+                      <th data-sort="exit_price">Выход</th>
+                      <th data-sort="amount">Объём</th>
+                      <th data-sort="net_pnl">Net PnL (VST)</th>
+                      <th data-sort="closed_at_ms">Закрыта (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="trades-tbody"></tbody>
+                </table>
+              </div>
+              <div id="trades-cards" class="mobile-cards tnum"></div>
+            </div>
           </div>
-        </div>
-      </section>
-    </main>
+        </section>
+      </div>
+
+      <!-- Resize Handle -->
+      <div id="sidebar-resizer" class="sidebar-resizer" title="Изменить ширину панели"></div>
+
+      <!-- 4. Right Analytical Sidebar (collapsible & resizable; accordion on mobile) -->
+      <aside id="right-sidebar" class="right-sidebar">
+        <!-- Card 1: Chart Layers -->
+        <details class="side-card" open>
+          <summary class="side-card-head">
+            <span>СЛОИ ГРАФИКА</span>
+            <span class="side-chevron">▾</span>
+          </summary>
+          <div class="side-card-body">
+            <div class="preset-row">
+              <button class="preset-btn" data-preset="structure">Структура</button>
+              <button class="preset-btn" data-preset="exhaustion">Истощение</button>
+              <button class="preset-btn" data-preset="bottom1d">Дно 1D</button>
+            </div>
+            <div class="layer-list">
+              <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
+              <label class="layer-item"><input id="layer-heatmap" type="checkbox" checked /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
+              <label class="layer-item"><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
+              <label class="layer-item"><input id="layer-disbalance" type="checkbox" checked /><span class="swatch sw-amber"></span><span>PT Disbalance Zones</span></label>
+              <label class="layer-item"><input id="layer-peak_dump" type="checkbox" /><span class="swatch sw-gold"></span><span>PT Peak &amp; Dump</span></label>
+              <label class="layer-item"><input id="layer-reversal" type="checkbox" /><span class="swatch sw-cyan"></span><span>PT Зоны разворота</span></label>
+              <label class="layer-item"><input id="layer-divergences" type="checkbox" checked /><span class="swatch sw-sky"></span><span>Дивергенции</span></label>
+            </div>
+          </div>
+        </details>
+
+        <!-- Card 2: Nearest Zones -->
+        <details class="side-card" open>
+          <summary class="side-card-head">
+            <span>БЛИЖАЙШИЕ ЗОНЫ</span>
+            <span id="nearest-zones-cnt" class="side-badge tnum">0</span>
+          </summary>
+          <div id="nearest-zones-list" class="side-card-body zones-list tnum">
+            <div class="empty-muted">Загрузка зон...</div>
+          </div>
+        </details>
+
+        <!-- Card 3: Market State -->
+        <details class="side-card" open>
+          <summary class="side-card-head">
+            <span>СОСТОЯНИЕ РЫНКА</span>
+            <span class="side-chevron">▾</span>
+          </summary>
+          <div id="market-state-body" class="side-card-body market-state-grid tnum">
+            <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">—</span></div>
+            <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">—</span></div>
+            <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">—</span></div>
+            <div class="ms-row"><span class="ms-k">Допуск SHORT</span><span class="ms-v">—</span></div>
+            <div class="ms-row"><span class="ms-k">BingX VST</span><span class="ms-v">—</span></div>
+          </div>
+        </details>
+      </aside>
+    </div>
   </div>
 
+  <!-- Sticky Mobile Bottom Navigation (visible <= 640px) -->
+  <nav id="mobile-nav" class="mobile-nav" aria-label="Мобильная навигация">
+    <button class="mnav-btn active" data-mnav="chart" type="button">График</button>
+    <button class="mnav-btn" data-mnav="signals" type="button">Сигналы</button>
+    <button class="mnav-btn" data-mnav="scanners" type="button">Сканеры</button>
+    <button class="mnav-btn" data-mnav="trades" type="button">Журнал</button>
+  </nav>
+
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=5"></script>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/primitives.js?v=7"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

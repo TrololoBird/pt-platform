@@ -1,4 +1,4 @@
-/* Lightweight Charts v5.4.0 ISeriesPrimitive overlays for PT Platform */
+/* Lightweight Charts v5.4.0 ISeriesPrimitive overlays for Prizrak Trade UI v3 */
 
 function toX(chart, series, timeSec, fallbackWidth) {
   const ts = chart.timeScale();
@@ -18,6 +18,66 @@ function toX(chart, series, timeSec, fallbackWidth) {
   return null;
 }
 
+function estimateBarStepSec(series) {
+  const data = series && series.data ? series.data() : [];
+  if (!data || data.length < 2) return 3600;
+  const dt = Number(data[data.length - 1].time) - Number(data[data.length - 2].time);
+  return dt > 0 ? dt : 3600;
+}
+
+/**
+ * Bidirectional anti-collision vertical layout.
+ * Takes items with `rawY`, returns sorted items with non-overlapping `y` clamped to [minY, maxY].
+ */
+function spreadLabels(items, minGap, minY, maxY) {
+  if (!items || items.length === 0) return [];
+  const sorted = items
+    .map((it) => ({ ...it, y: Math.max(minY, Math.min(maxY, it.rawY)) }))
+    .sort((a, b) => a.y - b.y);
+
+  // Forward pass: push down overlaps
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].y - sorted[i - 1].y < minGap) {
+      sorted[i].y = sorted[i - 1].y + minGap;
+    }
+  }
+  // Clamp bottom and backward pass: push up overlaps
+  const last = sorted[sorted.length - 1];
+  if (last.y > maxY) {
+    last.y = maxY;
+    for (let i = sorted.length - 2; i >= 0; i--) {
+      if (sorted[i + 1].y - sorted[i].y < minGap) {
+        sorted[i].y = sorted[i + 1].y - minGap;
+      }
+    }
+  }
+  // Final top clamp
+  if (sorted[0].y < minY) {
+    sorted[0].y = minY;
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].y - sorted[i - 1].y < minGap) {
+        sorted[i].y = sorted[i - 1].y + minGap;
+      }
+    }
+  }
+  return sorted;
+}
+
+function drawRoundedPill(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, h * 0.5, w * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
 class LiquidityDetectorPrimitive {
   constructor() {
     this._chart = null;
@@ -35,11 +95,7 @@ class LiquidityDetectorPrimitive {
     this._series = param.series;
     this._requestUpdate = param.requestUpdate;
   }
-  detached() {
-    this._chart = null;
-    this._series = null;
-    this._requestUpdate = null;
-  }
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(zones, visible) {
     this._zones = Array.isArray(zones) ? zones : [];
     this._visible = Boolean(visible);
@@ -56,8 +112,11 @@ class LiquidityDetectorPrimitive {
       const vpr = scope.verticalPixelRatio;
       const widthCss = scope.mediaSize.width;
       const rightPx = scope.bitmapSize.width;
+      const hPx = scope.bitmapSize.height;
 
       ctx.save();
+      const pendingTags = [];
+
       for (const z of this._zones) {
         const yTop = this._series.priceToCoordinate(z.top);
         const yBot = this._series.priceToCoordinate(z.bottom);
@@ -82,17 +141,16 @@ class LiquidityDetectorPrimitive {
         const isPP = z.kind === "PP";
         const isBull = z.direction === "BULL";
 
-        let stroke = isBull ? "rgba(20, 140, 88, 0.92)" : "rgba(196, 48, 66, 0.92)";
-        let fill = isBull ? "rgba(20, 140, 88, 0.24)" : "rgba(196, 48, 66, 0.24)";
+        let stroke = isBull ? "rgba(13, 148, 136, 0.90)" : "rgba(209, 59, 76, 0.90)";
+        let fill = isBull ? "rgba(13, 148, 136, 0.18)" : "rgba(209, 59, 76, 0.18)";
         if (isMicro) {
-          stroke = "rgba(95, 102, 112, 0.9)";
-          fill = "rgba(120, 128, 140, 0.22)";
+          stroke = "rgba(120, 136, 160, 0.85)";
+          fill = "rgba(120, 136, 160, 0.15)";
         } else if (isRange) {
-          stroke = "rgba(71, 85, 105, 0.85)";
-          fill = "rgba(100, 116, 139, 0.16)";
+          stroke = "rgba(96, 116, 148, 0.80)";
+          fill = "rgba(96, 116, 148, 0.12)";
         }
 
-        // Draw structural box if visible on screen
         if (x2Px >= 0 && x1Px <= rightPx) {
           ctx.lineWidth = Math.max(1, hpr);
           if (z.state === "TRAP") ctx.setLineDash([4 * hpr, 3 * hpr]);
@@ -102,7 +160,6 @@ class LiquidityDetectorPrimitive {
           ctx.strokeRect(x1Px, topPx, Math.max(x2Px - x1Px, 3 * hpr), boxH);
         }
 
-        // Extend semi-transparent colored band to right edge for ALL unmitigated zones
         if (z.state !== "MITIGATED") {
           const bandStartPx = Math.max(x2Px, 0);
           if (rightPx > bandStartPx) {
@@ -129,14 +186,34 @@ class LiquidityDetectorPrimitive {
           else if (z.structure === "BASE_ON_BASE") tag = "БнБ";
           else if (z.structure === "BASE_PLUS_BASE") tag = "Б+Б";
 
-          if (tag) {
-            ctx.setLineDash([]);
-            ctx.font = `600 ${Math.round(10 * vpr)}px sans-serif`;
-            ctx.fillStyle = stroke;
-            ctx.fillText(tag, bandStartPx + 4 * hpr, topPx + 11 * vpr);
+          if (tag && topPx >= 0 && topPx <= hPx) {
+            pendingTags.push({
+              rawY: topPx + boxH * 0.5,
+              x: Math.min(bandStartPx + 5 * hpr, rightPx - 68 * hpr),
+              tag,
+              stroke,
+            });
           }
         }
       }
+
+      // Anti-collision pass for zone tags
+      const placed = spreadLabels(pendingTags.slice(-10), 16 * vpr, 14 * vpr, hPx - 14 * vpr);
+      ctx.setLineDash([]);
+      ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
+      for (const t of placed) {
+        const tw = ctx.measureText(t.tag).width + 8 * hpr;
+        const bh = 14 * vpr;
+        drawRoundedPill(ctx, t.x, t.y - bh * 0.5, tw, bh, 3 * vpr);
+        ctx.fillStyle = "rgba(11, 18, 32, 0.80)";
+        ctx.fill();
+        ctx.strokeStyle = t.stroke;
+        ctx.lineWidth = 0.8 * hpr;
+        ctx.stroke();
+        ctx.fillStyle = "#e6edf7";
+        ctx.fillText(t.tag, t.x + 4 * hpr, t.y + 3 * vpr);
+      }
+
       ctx.restore();
     });
   }
@@ -154,11 +231,7 @@ class HeatmapPrimitive {
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-  attached(param) {
-    this._chart = param.chart;
-    this._series = param.series;
-    this._requestUpdate = param.requestUpdate;
-  }
+  attached(param) { this._chart = param.chart; this._series = param.series; this._requestUpdate = param.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(bands, visible) {
     this._bands = Array.isArray(bands) ? bands : [];
@@ -178,11 +251,14 @@ class HeatmapPrimitive {
 
       ctx.save();
       const activeBands = this._bands.filter((b) => b.state === "ACTIVE");
-      const sweptBands = this._bands.filter((b) => b.state === "SWEPT").slice(-10);
+      const sweptBands = this._bands.filter((b) => b.state === "SWEPT").slice(-8);
       const visibleBands = [
         ...activeBands.sort((a, b) => b.intensity - a.intensity).slice(0, 12),
         ...sweptBands,
       ];
+
+      const bars = this._series.data ? this._series.data() : [];
+      const refPrice = bars && bars.length > 0 ? Number(bars[bars.length - 1].close || 0) : 0;
 
       for (const b of visibleBands) {
         const yTop = this._series.priceToCoordinate(b.price_high);
@@ -203,12 +279,17 @@ class HeatmapPrimitive {
 
         const topPx = Math.min(yTop, yBot) * vpr;
         const rawH = Math.abs(yBot - yTop) * vpr;
-        const bandH = Math.max(Math.min(rawH, 5 * vpr), 2.5 * vpr);
+        const bandH = Math.max(Math.min(rawH, 4.5 * vpr), 2.2 * vpr);
         const centerY = topPx + rawH * 0.5 - bandH * 0.5;
 
+        // Dim distant heatmap pools (>5% from last close) and swept pools to keep chart clean
+        const distPct = refPrice > 0 ? Math.abs(b.price - refPrice) / refPrice : 0;
+        const isFar = distPct > 0.05;
+        const isSwept = b.state === "SWEPT";
+        const alpha = isSwept ? 0.22 : (isFar ? (b.tier === "HIGH" ? 0.30 : 0.20) : (b.tier === "HIGH" ? 0.66 : 0.44));
         ctx.fillStyle = b.tier === "HIGH"
-          ? "rgba(239, 35, 35, 0.72)"
-          : "rgba(164, 72, 176, 0.52)";
+          ? `rgba(239, 68, 68, ${alpha})`
+          : `rgba(168, 85, 247, ${alpha})`;
         ctx.fillRect(x1Px, centerY, x2Px - x1Px, bandH);
       }
       ctx.restore();
@@ -228,11 +309,7 @@ class DivergenceRayPrimitive {
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-  attached(param) {
-    this._chart = param.chart;
-    this._series = param.series;
-    this._requestUpdate = param.requestUpdate;
-  }
+  attached(param) { this._chart = param.chart; this._series = param.series; this._requestUpdate = param.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(signals, visible) {
     this._signals = Array.isArray(signals) ? signals : [];
@@ -249,9 +326,12 @@ class DivergenceRayPrimitive {
       const hpr = scope.horizontalPixelRatio;
       const vpr = scope.verticalPixelRatio;
       const widthCss = scope.mediaSize.width;
+      const hPx = scope.bitmapSize.height;
 
       ctx.save();
       const recentSigs = this._signals.slice(-6);
+      const labelItems = [];
+
       for (const s of recentSigs) {
         const x1 = toX(this._chart, this._series, s.pivot1_time, widthCss);
         const x2 = toX(this._chart, this._series, s.pivot2_time, widthCss);
@@ -264,7 +344,7 @@ class DivergenceRayPrimitive {
         const color = isBull ? "#38bdf8" : "#fb7185";
 
         ctx.strokeStyle = color;
-        ctx.lineWidth = 2 * hpr;
+        ctx.lineWidth = 1.8 * hpr;
         ctx.setLineDash(isHidden ? [4 * hpr, 3 * hpr] : []);
         ctx.beginPath();
         ctx.moveTo(x1 * hpr, y1 * vpr);
@@ -274,18 +354,27 @@ class DivergenceRayPrimitive {
         ctx.setLineDash([]);
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(x2 * hpr, y2 * vpr, 3.2 * hpr, 0, Math.PI * 2);
+        ctx.arc(x2 * hpr, y2 * vpr, 3 * hpr, 0, Math.PI * 2);
         ctx.fill();
 
-        const label = `${isHidden ? "H-" : ""}${s.metric}`;
-        ctx.font = `700 ${Math.round(9.5 * vpr)}px sans-serif`;
-        const tw = ctx.measureText(label).width + 6 * hpr;
-        const bx = x2 * hpr + 5 * hpr;
-        const by = (isBull ? y2 + 6 : y2 - 16) * vpr;
-        ctx.fillStyle = "rgba(15, 19, 26, 0.82)";
-        ctx.fillRect(bx, by, tw, 13 * vpr);
-        ctx.fillStyle = color;
-        ctx.fillText(label, bx + 3 * hpr, by + 10 * vpr);
+        labelItems.push({
+          rawY: (isBull ? y2 + 12 : y2 - 12) * vpr,
+          x: x2 * hpr + 5 * hpr,
+          label: `${isHidden ? "H-" : ""}${s.metric}`,
+          color,
+        });
+      }
+
+      const placed = spreadLabels(labelItems, 16 * vpr, 14 * vpr, hPx - 14 * vpr);
+      ctx.font = `700 ${Math.round(9.5 * vpr)}px sans-serif`;
+      for (const it of placed) {
+        const tw = ctx.measureText(it.label).width + 8 * hpr;
+        const bh = 14 * vpr;
+        drawRoundedPill(ctx, it.x, it.y - bh * 0.5, tw, bh, 3 * vpr);
+        ctx.fillStyle = "rgba(11, 18, 32, 0.88)";
+        ctx.fill();
+        ctx.fillStyle = it.color;
+        ctx.fillText(it.label, it.x + 4 * hpr, it.y + 3 * vpr);
       }
       ctx.restore();
     });
@@ -356,11 +445,11 @@ class NeonChannelPrimitive {
       ctx.save();
       fillBand("yui", "yuo", "rgba(139, 92, 246, 0.16)");
       fillBand("yli", "ylo", "rgba(20, 184, 166, 0.16)");
-      strokeLine("ym", "rgba(100, 116, 139, 0.7)", 1.0, [4 * hpr, 4 * hpr]);
+      strokeLine("ym", "rgba(128, 144, 168, 0.65)", 1.0, [4 * hpr, 4 * hpr]);
       strokeLine("yui", "rgba(139, 92, 246, 0.85)", 1.3);
       strokeLine("yuo", "rgba(139, 92, 246, 0.45)", 1.0);
-      strokeLine("yli", "rgba(13, 148, 136, 0.85)", 1.3);
-      strokeLine("ylo", "rgba(13, 148, 136, 0.45)", 1.0);
+      strokeLine("yli", "rgba(20, 184, 166, 0.85)", 1.3);
+      strokeLine("ylo", "rgba(20, 184, 166, 0.45)", 1.0);
       ctx.restore();
     });
   }
@@ -387,6 +476,7 @@ class PeakDumpPrimitive {
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
+
   _draw(target) {
     if (!this._visible || !this._chart || !this._series || !this._data) return;
     target.useBitmapCoordinateSpace((scope) => {
@@ -398,7 +488,35 @@ class PeakDumpPrimitive {
       const wPx = scope.bitmapSize.width;
       ctx.save();
 
-      for (const ev of this._data.events || []) {
+      // 1. Merge adjacent events of the same episode (same side within <= 3 bars) into a single soft block
+      const stepSec = estimateBarStepSec(this._series);
+      const maxGapSec = stepSec * 3;
+      const events = (this._data.events || []).slice().sort((a, b) => a.time - b.time);
+      const episodes = [];
+      for (const ev of events) {
+        const x = toX(this._chart, this._series, ev.time, wCss);
+        if (x === null) continue;
+        const prev = episodes[episodes.length - 1];
+        if (prev && prev.side === ev.side && (ev.time - prev.endTime) <= maxGapSec) {
+          prev.endTime = ev.time;
+          prev.x2 = x;
+          prev.count += 1;
+        } else {
+          episodes.push({ side: ev.side, startTime: ev.time, endTime: ev.time, x1: x, x2: x, count: 1 });
+        }
+      }
+
+      for (const ep of episodes) {
+        const isDump = ep.side === "DUMP";
+        const pad = 4 * hpr;
+        const leftPx = Math.min(ep.x1, ep.x2) * hpr - pad;
+        const widthPx = Math.max(Math.abs(ep.x2 - ep.x1) * hpr + pad * 2, 7 * hpr);
+        ctx.fillStyle = isDump ? "rgba(13, 148, 136, 0.13)" : "rgba(209, 59, 76, 0.13)";
+        ctx.fillRect(leftPx, 0, widthPx, hPx);
+      }
+
+      // 2. Draw crisp diamond markers for each event
+      for (const ev of events) {
         const x = toX(this._chart, this._series, ev.time, wCss);
         const y = this._series.priceToCoordinate(ev.price);
         if (x === null || y === null) continue;
@@ -406,11 +524,8 @@ class PeakDumpPrimitive {
         const yPx = y * vpr;
         const isDump = ev.side === "DUMP";
 
-        ctx.fillStyle = isDump ? "rgba(59, 130, 246, 0.18)" : "rgba(239, 68, 68, 0.18)";
-        ctx.fillRect(xPx - 1.5 * hpr, 0, 3 * hpr, hPx);
-
         const r = (ev.grade === "SNIPER" ? 6 : ev.grade === "GOLDEN" ? 5 : 4) * hpr;
-        ctx.fillStyle = ev.grade === "SNIPER" ? "#f59e0b" : ev.grade === "GOLDEN" ? "#eab308" : (isDump ? "#22c55e" : "#ef4444");
+        ctx.fillStyle = ev.grade === "SNIPER" ? "#f59e0b" : ev.grade === "GOLDEN" ? "#eab308" : (isDump ? "#2dd4bf" : "#fb7185");
         ctx.beginPath();
         ctx.moveTo(xPx, yPx - r);
         ctx.lineTo(xPx + r, yPx);
@@ -419,38 +534,56 @@ class PeakDumpPrimitive {
         ctx.closePath();
         ctx.fill();
         if (ev.grade === "SNIPER") {
-          ctx.strokeStyle = "#111827";
+          ctx.strokeStyle = "#0b1220";
           ctx.lineWidth = 1.5 * hpr;
           ctx.stroke();
         }
       }
 
-      // De-overlapped right-edge badges: Порог ★ / Зона перегрева / Зона интереса
-      const labels = [
-        { p: this._data.threshold_star_high, txt: "Порог ★", bg: "#1f2937", fg: "#fbbf24" },
-        { p: this._data.overheat_zone, txt: "Зона перегрева", bg: "#7f1d1d", fg: "#fecaca" },
-        { p: this._data.interest_zone, txt: "Зона интереса", bg: "#134e4a", fg: "#99f6e4" },
+      // 3. Anti-collision right-edge labels: Порог ★ / Золотой / Зона перегрева / Зона интереса
+      const rawLabels = [
+        { p: this._data.threshold_star_high, txt: "Порог ★", bg: "#17233b", border: "#f59e0b", fg: "#fbbf24" },
+        { p: this._data.overheat_zone, txt: "Зона перегрева", bg: "#4c1421", border: "#d13b4c", fg: "#fecdd3" },
+        { p: this._data.interest_zone, txt: "Зона интереса", bg: "#0d3835", border: "#14b8a6", fg: "#99f6e4" },
+        { p: this._data.threshold_star_low, txt: "Золотой", bg: "#3b2f0b", border: "#eab308", fg: "#fef08a" },
       ];
-      ctx.font = `600 ${Math.round(10 * vpr)}px sans-serif`;
-      const badgeH = 16 * vpr;
-      const minGap = 20 * vpr;
-      const placedY = [];
-      for (const item of labels) {
+      const candidates = [];
+      for (const item of rawLabels) {
+        if (!item.p || !Number.isFinite(item.p)) continue;
         const y = this._series.priceToCoordinate(item.p);
         if (y === null) continue;
-        let yPx = Math.max(badgeH, Math.min(hPx - badgeH, y * vpr));
-        for (const prevY of placedY) {
-          if (Math.abs(yPx - prevY) < minGap) {
-            yPx = prevY + minGap;
-          }
-        }
-        placedY.push(yPx);
-        const tw = ctx.measureText(item.txt).width + 10 * hpr;
-        ctx.fillStyle = item.bg;
-        ctx.fillRect(wPx - tw - 8 * hpr, yPx - badgeH * 0.5, tw, badgeH);
-        ctx.fillStyle = item.fg;
-        ctx.fillText(item.txt, wPx - tw - 3 * hpr, yPx + 3.5 * vpr);
+        candidates.push({ ...item, rawY: y * vpr });
       }
+
+      const badgeH = 16 * vpr;
+      const placed = spreadLabels(candidates, 20 * vpr, 16 * vpr, hPx - 16 * vpr);
+      ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
+
+      for (const item of placed) {
+        const tw = ctx.measureText(item.txt).width + 12 * hpr;
+        const bx = wPx - tw - 8 * hpr;
+        const by = item.y - badgeH * 0.5;
+
+        // Subtle dashed level tick on right margin (never crosses candles)
+        ctx.setLineDash([2 * hpr, 3 * hpr]);
+        ctx.strokeStyle = item.border;
+        ctx.lineWidth = 0.9 * hpr;
+        ctx.beginPath();
+        ctx.moveTo(bx - 16 * hpr, item.rawY);
+        ctx.lineTo(bx, item.y);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        drawRoundedPill(ctx, bx, by, tw, badgeH, 4 * vpr);
+        ctx.fillStyle = item.bg;
+        ctx.fill();
+        ctx.strokeStyle = item.border;
+        ctx.lineWidth = 1 * hpr;
+        ctx.stroke();
+        ctx.fillStyle = item.fg;
+        ctx.fillText(item.txt, bx + 6 * hpr, item.y + 3.2 * vpr);
+      }
+
       ctx.restore();
     });
   }
@@ -487,7 +620,7 @@ class ReversalOverlayPrimitive {
       ctx.save();
 
       ctx.beginPath();
-      ctx.strokeStyle = "#0d9488";
+      ctx.strokeStyle = "#14b8a6";
       ctx.lineWidth = 1.6 * hpr;
       let started = false;
       for (const pt of this._points) {
@@ -507,11 +640,11 @@ class ReversalOverlayPrimitive {
         const xPx = x * hpr;
         const yPx = y * vpr;
         if (pt.accumulation) {
-          ctx.fillStyle = "rgba(22, 163, 74, 0.85)";
-          ctx.fillRect(xPx - 1.5 * hpr, yPx, 3 * hpr, 28 * vpr);
+          ctx.fillStyle = "rgba(16, 185, 129, 0.85)";
+          ctx.fillRect(xPx - 1.5 * hpr, yPx, 3 * hpr, 24 * vpr);
         }
         if (pt.touch) {
-          ctx.fillStyle = "#dc2626";
+          ctx.fillStyle = "#f43f5e";
           ctx.beginPath();
           ctx.arc(xPx, yPx - 4 * vpr, 3 * hpr, 0, Math.PI * 2);
           ctx.fill();
@@ -558,17 +691,17 @@ class DisbalanceMarkerPrimitive {
         const xPx = x * hpr;
         const isBull = m.signal > 0;
         const yPx = (y + (isBull ? 12 : -12)) * vpr;
-        const r = 7 * hpr;
+        const r = 6.5 * hpr;
         ctx.beginPath();
         ctx.arc(xPx, yPx, r, 0, Math.PI * 2);
-        ctx.fillStyle = isBull ? "#0f766e" : "#9f1239";
+        ctx.fillStyle = isBull ? "#0d8374" : "#d13b4c";
         ctx.fill();
-        ctx.lineWidth = 1.5 * hpr;
+        ctx.lineWidth = 1.4 * hpr;
         ctx.strokeStyle = "#f59e0b";
         ctx.stroke();
 
         ctx.fillStyle = "#ffffff";
-        ctx.font = `700 ${Math.round(9 * vpr)}px sans-serif`;
+        ctx.font = `700 ${Math.round(8.5 * vpr)}px sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(isBull ? "▲" : "▼", xPx, yPx + 0.5 * vpr);
