@@ -1,0 +1,40 @@
+[project]
+name = "pt-platform"
+version = "0.1.0"
+description = "Prizrak Trade Platform: analytical terminal, Telegram radar, and autonomous BingX VST executor"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "ccxt @ https://github.com/ccxt/ccxt/archive/88567eda42d16eeb9a9d8a92575afb6d94d39367.tar.gz#sha256=d572f11fb950d23b331ca4584c57bf2ff21c17577428970a783a83653124bbd9",
+    "uvloop==0.22.1",
+    "picows==2.3.1",
+    "numpy==2.5.4",
+    "aiohttp==3.14.5",
+    "meteorjson==3.13.0",
+    "fastapi==0.168.1",
+    "uvicorn[standard]==0.58.0",
+    "pydantic==2.14.4",
+    "matplotlib==3.11.2",
+    "Pillow>=13.0,<14",
+    "yarl>=1.25,<2",
+]
+
+[dependency-groups]
+dev = [
+    "pyright==1.1.414",
+    "ruff==0.17.7",
+    "pytest==9.2.0",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+exclude = [".venv", "pt_platform/delivery/static/vendor", "docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

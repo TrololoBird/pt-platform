@@ -1,0 +1,210 @@
+"""Shared pure-NumPy causal technical primitives for indicators.
+
+Strict invariants:
+- Pure vectorized NumPy only (zero pandas, polars, numba, network, or disk I/O).
+- Strictly causal: value at bar t depends ONLY on bars [:t+1].
+- Pivots with right shoulder R are marked at confirmation bar t = p + R, never back-dated.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.typing import NDArray
+
+FloatArr = NDArray[np.float64]
+IntArr = NDArray[np.int64]
+BoolArr = NDArray[np.bool_]
+
+
+@dataclass(frozen=True, slots=True)
+class OHLCVArrays:
+    """Contiguous float64/int64 market bar arrays for vectorized causal computation."""
+
+    open_ts: IntArr
+    open: FloatArr
+    high: FloatArr
+    low: FloatArr
+    close: FloatArr
+    volume: FloatArr
+    quote_volume: FloatArr
+    taker_buy_quote_volume: FloatArr
+    open_interest: FloatArr | None = None
+
+    def __len__(self) -> int:
+        return int(self.close.shape[0])
+
+    def slice_prefix(self, end: int) -> OHLCVArrays:
+        """Return causal prefix [:end] for Zero-Repainting tests."""
+        return OHLCVArrays(
+            open_ts=self.open_ts[:end],
+            open=self.open[:end],
+            high=self.high[:end],
+            low=self.low[:end],
+            close=self.close[:end],
+            volume=self.volume[:end],
+            quote_volume=self.quote_volume[:end],
+            taker_buy_quote_volume=self.taker_buy_quote_volume[:end],
+            open_interest=self.open_interest[:end] if self.open_interest is not None else None,
+        )
+
+
+def ema(series: FloatArr, period: int) -> FloatArr:
+    """Compute causal Exponential Moving Average."""
+    n = series.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    out = np.empty(n, dtype=np.float64)
+    alpha = 2.0 / float(period + 1)
+    out[0] = float(series[0])
+    for i in range(1, n):
+        out[i] = out[i - 1] + alpha * (float(series[i]) - out[i - 1])
+    return out
+
+
+def rolling_mean(arr: FloatArr, window: int) -> FloatArr:
+    """Compute causal simple moving average over up to *window* past bars."""
+    n = arr.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    csum = np.cumsum(arr, dtype=np.float64)
+    idx = np.arange(n, dtype=np.int64)
+    starts = np.maximum(0, idx - window + 1)
+    prev = np.where(starts > 0, csum[np.maximum(starts - 1, 0)], 0.0)
+    counts = (idx - starts + 1).astype(np.float64)
+    return (csum - prev) / counts
+
+
+def true_range(high: FloatArr, low: FloatArr, close: FloatArr) -> FloatArr:
+    """Compute causal True Range."""
+    n = high.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    tr = high - low
+    if n > 1:
+        prev_c = close[:-1]
+        tr[1:] = np.maximum(
+            tr[1:],
+            np.maximum(np.abs(high[1:] - prev_c), np.abs(low[1:] - prev_c)),
+        )
+    return tr
+
+
+def atr_wilder(high: FloatArr, low: FloatArr, close: FloatArr, period: int = 14) -> FloatArr:
+    """Compute causal Wilder ATR with period *period*."""
+    n = close.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    tr = true_range(high, low, close)
+    out = np.empty(n, dtype=np.float64)
+    alpha = 1.0 / float(period)
+    out[0] = tr[0]
+    for i in range(1, n):
+        if i < period:
+            out[i] = float(np.mean(tr[: i + 1]))
+        else:
+            out[i] = out[i - 1] + alpha * (tr[i] - out[i - 1])
+    return out
+
+
+def rsi_wilder(close: FloatArr, period: int = 14) -> FloatArr:
+    """Compute causal Wilder RSI in [0, 100]."""
+    n = close.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    out = np.full(n, 50.0, dtype=np.float64)
+    if n <= 1:
+        return out
+    diff = np.diff(close)
+    gains = np.maximum(diff, 0.0)
+    losses = np.maximum(-diff, 0.0)
+    avg_g = 0.0
+    avg_l = 0.0
+    for i in range(1, n):
+        g = float(gains[i - 1])
+        lo = float(losses[i - 1])
+        if i <= period:
+            avg_g = float(np.mean(gains[:i]))
+            avg_l = float(np.mean(losses[:i]))
+        else:
+            avg_g = (avg_g * (period - 1) + g) / period
+            avg_l = (avg_l * (period - 1) + lo) / period
+        if avg_l <= 1e-12:
+            out[i] = 100.0 if avg_g > 1e-12 else 50.0
+        else:
+            rs = avg_g / avg_l
+            out[i] = 100.0 - (100.0 / (1.0 + rs))
+    return out
+
+
+def cumulative_delta(quote_volume: FloatArr, taker_buy_quote_volume: FloatArr) -> FloatArr:
+    """Compute causal CVD from native candle taker_buy_quote_volume."""
+    if quote_volume.shape[0] == 0:
+        return np.empty(0, dtype=np.float64)
+    bar_delta = 2.0 * taker_buy_quote_volume - quote_volume
+    return np.cumsum(bar_delta, dtype=np.float64)
+
+
+def causal_pivot_confirmations(
+    high: FloatArr,
+    low: FloatArr,
+    *,
+    left: int = 3,
+    right: int = 3,
+) -> tuple[IntArr, IntArr]:
+    """Find swing highs/lows and return arrays indexed by confirmation bar t = p + right.
+
+    Returns `(confirm_high_idx, confirm_low_idx)` where each value is the pivot bar index `p`
+    confirmed at bar `t`, or `-1` if no pivot is confirmed at bar `t`.
+    Strictly causal: bar `t` uses only window `[p - left, p + right] == [t - left - right, t]`.
+    """
+    n = high.shape[0]
+    confirm_high = np.full(n, -1, dtype=np.int64)
+    confirm_low = np.full(n, -1, dtype=np.int64)
+    if n < left + right + 1:
+        return confirm_high, confirm_low
+
+    # Vectorized sliding window checks over all valid pivot centers p in [left, n - 1 - right]
+    win_len = left + right + 1
+    h_windows = np.lib.stride_tricks.sliding_window_view(high, win_len)
+    l_windows = np.lib.stride_tricks.sliding_window_view(low, win_len)
+
+    center_h = h_windows[:, left : left + 1]
+    center_l = l_windows[:, left : left + 1]
+
+    # Strict extremum against left & right neighbors (or tie-break: strictly higher than right)
+    left_h_ok = np.all(h_windows[:, :left] <= center_h, axis=1)
+    right_h_ok = np.all(h_windows[:, left + 1 :] < center_h, axis=1)
+    is_hi = left_h_ok & right_h_ok
+
+    left_l_ok = np.all(l_windows[:, :left] >= center_l, axis=1)
+    right_l_ok = np.all(l_windows[:, left + 1 :] > center_l, axis=1)
+    is_lo = left_l_ok & right_l_ok
+
+    p_indices = np.arange(left, n - right, dtype=np.int64)
+    t_indices = p_indices + right
+    confirm_high[t_indices[is_hi]] = p_indices[is_hi]
+    confirm_low[t_indices[is_lo]] = p_indices[is_lo]
+    return confirm_high, confirm_low
+
+
+def is_ray_clean(
+    series: FloatArr,
+    p1: int,
+    p2: int,
+    *,
+    is_upper: bool,
+    tol: float = 1e-9,
+) -> bool:
+    """Verify no intermediate bar in (p1, p2) crosses the linear ray connecting p1 and p2."""
+    if p2 - p1 <= 1:
+        return True
+    v1 = float(series[p1])
+    v2 = float(series[p2])
+    steps = np.arange(1, p2 - p1, dtype=np.float64)
+    ray = v1 + (v2 - v1) * (steps / float(p2 - p1))
+    mid = series[p1 + 1 : p2]
+    if is_upper:
+        return bool(np.all(mid <= ray + tol))
+    return bool(np.all(mid >= ray - tol))

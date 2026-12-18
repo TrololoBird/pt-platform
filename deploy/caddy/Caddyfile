@@ -1,0 +1,20 @@
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+167-148-156-30.sslip.io {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	import /etc/caddy/pt-auth.caddy*
+
+	reverse_proxy 127.0.0.1:8765
+}

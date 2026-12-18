@@ -1,0 +1,271 @@
+"""Configuration loader for Prizrak Trade Platform."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pt_platform.core.types import COLLECTOR_TFS, Timeframe
+
+DEFAULT_ENV_PATH = Path("/etc/pt-platform.env")
+DEFAULT_LOCAL_TOML = Path("config.local.toml")
+
+DEFAULT_BAR_LIMITS: dict[Timeframe, int] = {
+    "1m": 300,
+    "5m": 400,
+    "15m": 500,
+    "30m": 400,
+    "1h": 600,
+    "4h": 500,
+    "1d": 500,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DatabasePaths:
+    """Paths to the three isolated single-writer SQLite WAL databases."""
+
+    market_db: Path
+    execution_db: Path
+    delivery_db: Path
+
+
+@dataclass(frozen=True, slots=True)
+class CollectorConfig:
+    """Layer A market collector transport, sharding, and rate-budget settings."""
+
+    ws_market_url: str = "wss://fstream.binance.com/market/stream"
+    ws_public_url: str = "wss://fstream.binance.com/public/stream"
+    ws_max_streams_per_shard: int = 180
+    ws_connect_timeout_s: float = 15.0
+    ws_auto_ping_idle_s: float = 20.0
+    ws_auto_ping_reply_s: float = 15.0
+    ws_reconnect_min_s: float = 1.0
+    ws_reconnect_max_s: float = 30.0
+    timeframes: tuple[Timeframe, ...] = COLLECTOR_TFS
+    backfill_concurrency: int = 8
+    oi_poll_interval_s: float = 300.0
+    funding_poll_interval_s: float = 300.0
+    oi_requests_per_sec: float = 4.0
+    oi_batch_max_symbols: int = 250
+    context_flush_interval_s: float = 60.0
+    candle_flush_interval_s: float = 1.0
+    prune_interval_s: float = 300.0
+    health_log_interval_s: float = 30.0
+    sqlite_busy_timeout_ms: int = 5_000
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryConfig:
+    """Web terminal and delivery service settings."""
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+    default_symbol: str = "BTC/USDT:USDT"
+    default_tf: Timeframe = "1h"
+    divergence_scan_limit: int = 120
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionConfig:
+    """BingX VST / Futures OMS and Pre-Trade Risk configuration."""
+
+    api_key: str = ""
+    api_secret: str = ""
+    vst_sandbox: bool = True
+    hedged: bool = False
+    risk_usdt: float = 25.0
+    risk_pct: float = 0.01
+    max_open_positions: int = 5
+    max_exposure_usdt: float = 1500.0
+    max_stop_pct: float = 0.07
+    min_short_volume_24h_usdt: float = 25_000_000.0
+    strategy_cooldown_ms: int = 3_600_000
+    plan_poll_interval_s: float = 0.35
+    kill_switch: bool = False
+    listen_key_refresh_ms: int = 1_500_000
+    ws_keep_alive_ms: int = 25_000
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformConfig:
+    """Top-level platform configuration."""
+
+    base_dir: Path
+    dbs: DatabasePaths
+    bar_limits: dict[Timeframe, int] = field(default_factory=lambda: dict(DEFAULT_BAR_LIMITS))
+    collector: CollectorConfig = field(default_factory=CollectorConfig)
+    delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
+    log_level: str = "INFO"
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE lines from an optional env file without mutating os.environ."""
+    if not path.is_file():
+        return {}
+    result: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            result[key] = value
+    return result
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def _get_setting(
+    key: str,
+    env_map: dict[str, str],
+    default: str,
+) -> str:
+    return os.environ.get(key) or env_map.get(key) or default
+
+
+def load_config(
+    *,
+    base_dir: Path | None = None,
+    env_path: Path | None = DEFAULT_ENV_PATH,
+    toml_path: Path | None = None,
+) -> PlatformConfig:
+    """Load configuration from defaults, optional TOML, optional env file, and os.environ."""
+    root = (base_dir or Path("/opt/pt-platform")).resolve()
+    env_map = _parse_env_file(env_path) if env_path is not None else {}
+
+    local_toml = toml_path if toml_path is not None else root / DEFAULT_LOCAL_TOML
+    toml_data = _load_toml(local_toml)
+
+    data_dir = Path(_get_setting("PT_DATA_DIR", env_map, str(root / "data")))
+    dbs = DatabasePaths(
+        market_db=Path(_get_setting("PT_MARKET_DB", env_map, str(data_dir / "market.db"))),
+        execution_db=Path(_get_setting("PT_EXECUTION_DB", env_map, str(data_dir / "execution.db"))),
+        delivery_db=Path(_get_setting("PT_DELIVERY_DB", env_map, str(data_dir / "delivery.db"))),
+    )
+
+    bar_limits = dict(DEFAULT_BAR_LIMITS)
+    toml_limits = toml_data.get("bar_limits")
+    if isinstance(toml_limits, dict):
+        for tf_key, limit_val in toml_limits.items():
+            if tf_key in bar_limits and isinstance(limit_val, int) and limit_val > 0:
+                bar_limits[tf_key] = limit_val
+
+    col_toml = toml_data.get("collector")
+    col_cfg = col_toml if isinstance(col_toml, dict) else {}
+
+    ws_max_streams = int(
+        _get_setting(
+            "PT_WS_MAX_STREAMS_PER_SHARD",
+            env_map,
+            str(col_cfg.get("ws_max_streams_per_shard", 180)),
+        )
+    )
+    if not (1 <= ws_max_streams <= 200):
+        raise ValueError(f"ws_max_streams_per_shard must be in [1, 200], got {ws_max_streams}")
+
+    collector = CollectorConfig(
+        ws_market_url=str(
+            col_cfg.get("ws_market_url", "wss://fstream.binance.com/market/stream")
+        ),
+        ws_public_url=str(
+            col_cfg.get("ws_public_url", "wss://fstream.binance.com/public/stream")
+        ),
+        ws_max_streams_per_shard=ws_max_streams,
+        backfill_concurrency=int(
+            _get_setting(
+                "PT_BACKFILL_CONCURRENCY",
+                env_map,
+                str(col_cfg.get("backfill_concurrency", 8)),
+            )
+        ),
+        oi_poll_interval_s=float(
+            _get_setting(
+                "PT_OI_POLL_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("oi_poll_interval_s", 300.0)),
+            )
+        ),
+        funding_poll_interval_s=float(
+            _get_setting(
+                "PT_FUNDING_POLL_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("funding_poll_interval_s", 300.0)),
+            )
+        ),
+        oi_requests_per_sec=float(
+            _get_setting(
+                "PT_OI_REQUESTS_PER_SEC",
+                env_map,
+                str(col_cfg.get("oi_requests_per_sec", 4.0)),
+            )
+        ),
+        oi_batch_max_symbols=int(
+            _get_setting(
+                "PT_OI_BATCH_MAX_SYMBOLS",
+                env_map,
+                str(col_cfg.get("oi_batch_max_symbols", 250)),
+            )
+        ),
+        health_log_interval_s=float(
+            _get_setting(
+                "PT_HEALTH_LOG_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("health_log_interval_s", 30.0)),
+            )
+        ),
+    )
+
+    log_level = _get_setting("PT_LOG_LEVEL", env_map, str(toml_data.get("log_level", "INFO")))
+    del_toml = toml_data.get("delivery")
+    del_cfg = del_toml if isinstance(del_toml, dict) else {}
+    delivery = DeliveryConfig(
+        host=_get_setting("PT_WEB_HOST", env_map, str(del_cfg.get("host", "127.0.0.1"))),
+        port=int(_get_setting("PT_WEB_PORT", env_map, str(del_cfg.get("port", 8765)))),
+        default_symbol=str(del_cfg.get("default_symbol", "BTC/USDT:USDT")),
+        divergence_scan_limit=int(del_cfg.get("divergence_scan_limit", 120)),
+    )
+    ex_toml = toml_data.get("execution")
+    ex_cfg = ex_toml if isinstance(ex_toml, dict) else {}
+    api_key = _get_setting("BINGX_VST_API_KEY", env_map, "") or _get_setting(
+        "BINGX_API_KEY", env_map, ""
+    )
+    api_secret = _get_setting("BINGX_VST_API_SECRET", env_map, "") or _get_setting(
+        "BINGX_API_SECRET", env_map, ""
+    )
+    vst_raw = _get_setting("PT_BINGX_VST", env_map, str(ex_cfg.get("vst_sandbox", True)))
+    kill_raw = _get_setting("PT_KILL_SWITCH", env_map, str(ex_cfg.get("kill_switch", False)))
+    execution = ExecutionConfig(
+        api_key=api_key,
+        api_secret=api_secret,
+        vst_sandbox=vst_raw.strip().lower() not in ("0", "false", "no"),
+        hedged=bool(ex_cfg.get("hedged", False)),
+        risk_usdt=float(_get_setting("PT_RISK_USDT", env_map, str(ex_cfg.get("risk_usdt", 25.0)))),
+        risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
+        max_open_positions=int(ex_cfg.get("max_open_positions", 5)),
+        max_exposure_usdt=float(ex_cfg.get("max_exposure_usdt", 1500.0)),
+        max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.07)),
+        min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
+        strategy_cooldown_ms=int(ex_cfg.get("strategy_cooldown_ms", 3_600_000)),
+        kill_switch=kill_raw.strip().lower() in ("1", "true", "yes"),
+    )
+    return PlatformConfig(
+        base_dir=root,
+        dbs=dbs,
+        bar_limits=bar_limits,
+        collector=collector,
+        delivery=delivery,
+        execution=execution,
+        log_level=log_level.upper(),
+    )

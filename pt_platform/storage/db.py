@@ -1,0 +1,197 @@
+"""Single-writer SQLite WAL wrapper and strict read-only connection pool."""
+
+from __future__ import annotations
+
+import queue
+import sqlite3
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from pt_platform.config import DatabasePaths
+from pt_platform.storage.schemas import (
+    DELIVERY_SCHEMA_SQL,
+    EXECUTION_SCHEMA_SQL,
+    MARKET_SCHEMA_SQL,
+)
+
+
+class DBWriter:
+    """Single-writer SQLite WAL connection using BEGIN IMMEDIATE transactions."""
+
+    def __init__(self, path: Path, *, busy_timeout_ms: int = 5_000) -> None:
+        self._path = path
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(
+            str(self._path),
+            isolation_level=None,
+            timeout=busy_timeout_ms / 1000.0,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL;")
+        self._conn.execute("PRAGMA synchronous = NORMAL;")
+        self._conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+        self._conn.execute("PRAGMA temp_store = MEMORY;")
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def init_schema(self, schema_sql: str) -> None:
+        """Apply idempotent DDL statements inside an immediate transaction."""
+        with self.transaction() as conn:
+            for stmt in _split_sql(schema_sql):
+                conn.execute(stmt)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Execute statements atomically inside a BEGIN IMMEDIATE transaction."""
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield self._conn
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT;")
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        return self._conn.execute(sql, params)
+
+    def executemany(
+        self,
+        sql: str,
+        seq_of_params: Iterable[Sequence[Any]],
+    ) -> sqlite3.Cursor:
+        return self._conn.executemany(sql, seq_of_params)
+
+    def fetchone(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
+        return self._conn.execute(sql, params).fetchone()
+
+    def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        return self._conn.execute(sql, params).fetchall()
+
+    def try_consume_plan(
+        self,
+        *,
+        plan_id: str,
+        status: str,
+        ts_ms: int,
+        reason: str = "",
+    ) -> bool:
+        """Atomically record a plan_id in execution.db consumed_plans.
+
+        Returns True if this call claimed the plan_id, False if already consumed.
+        """
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO consumed_plans (plan_id, status, reason, ts_ms)
+                VALUES (?, ?, ?, ?)
+                """,
+                (plan_id, status, reason, ts_ms),
+            )
+            return cur.rowcount == 1
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> DBWriter:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class ReadOnlyPool:
+    """Strict read-only SQLite connection pool (`mode=ro` + `PRAGMA query_only=ON`)."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        pool_size: int = 4,
+        busy_timeout_ms: int = 5_000,
+    ) -> None:
+        if pool_size < 1:
+            raise ValueError("pool_size must be >= 1")
+        if not path.is_file():
+            raise FileNotFoundError(f"Read-only SQLite database does not exist: {path}")
+        self._path = path.resolve()
+        self._busy_timeout_ms = int(busy_timeout_ms)
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=pool_size)
+        self._all_conns: list[sqlite3.Connection] = []
+        for _ in range(pool_size):
+            conn = self._open_ro_connection()
+            self._all_conns.append(conn)
+            self._pool.put(conn)
+
+    def _open_ro_connection(self) -> sqlite3.Connection:
+        uri = f"file:{self._path.as_posix()}?mode=ro"
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            isolation_level=None,
+            check_same_thread=False,
+            timeout=self._busy_timeout_ms / 1000.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;")
+        conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms};")
+        return conn
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._pool.get()
+        try:
+            yield conn
+        finally:
+            self._pool.put(conn)
+
+    def fetchone(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
+        with self.connection() as conn:
+            return conn.execute(sql, params).fetchone()
+
+    def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            return conn.execute(sql, params).fetchall()
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        """Execute a read-only statement (writes raise sqlite3.OperationalError)."""
+        with self.connection() as conn:
+            return conn.execute(sql, params).fetchall()
+
+    def data_version(self) -> int:
+        row = self.fetchone("PRAGMA data_version;")
+        return int(row[0]) if row is not None else 0
+
+    def close(self) -> None:
+        for conn in self._all_conns:
+            conn.close()
+        self._all_conns.clear()
+
+    def __enter__(self) -> ReadOnlyPool:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def init_all_databases(dbs: DatabasePaths, *, busy_timeout_ms: int = 5_000) -> None:
+    """Initialize all three isolated databases with their respective schemas."""
+    specs = (
+        (dbs.market_db, MARKET_SCHEMA_SQL),
+        (dbs.execution_db, EXECUTION_SCHEMA_SQL),
+        (dbs.delivery_db, DELIVERY_SCHEMA_SQL),
+    )
+    for db_path, schema_sql in specs:
+        with DBWriter(db_path, busy_timeout_ms=busy_timeout_ms) as writer:
+            writer.init_schema(schema_sql)
+
+
+def _split_sql(schema_sql: str) -> list[str]:
+    return [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]

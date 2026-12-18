@@ -1,0 +1,24 @@
+[Unit]
+Description=Prizrak Trade Platform — Market Collector (sole writer to data/market.db)
+After=network-online.target
+Wants=network-online.target
+Conflicts=edgehunter-engine.service edgehunter-delivery.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pt-platform
+EnvironmentFile=-/etc/pt-platform.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/opt/pt-platform/.venv/bin/python -m pt_platform --mode collector
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+MemoryMax=1200M
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

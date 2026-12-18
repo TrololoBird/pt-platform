@@ -1,0 +1,13 @@
+{
+  "pythonVersion": "3.14",
+  "pythonPlatform": "Linux",
+  "venvPath": ".",
+  "venv": ".venv",
+  "typeCheckingMode": "standard",
+  "include": ["pt_platform", "tests"],
+  "exclude": [".venv", "**/__pycache__", "pt_platform/delivery/static/vendor", "docs"],
+  "reportMissingTypeStubs": "none",
+  "reportUnusedImport": "error",
+  "reportUnusedVariable": "error",
+  "reportUnnecessaryIsInstance": "warning"
+}

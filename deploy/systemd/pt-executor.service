@@ -1,0 +1,24 @@
+[Unit]
+Description=Prizrak Trade Platform — BingX VST Autonomous OMS Executor (sole writer to data/execution.db)
+After=network-online.target pt-collector.service
+Wants=network-online.target
+Conflicts=edgehunter-engine.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pt-platform
+EnvironmentFile=-/etc/pt-platform.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/opt/pt-platform/.venv/bin/python -m pt_platform --mode executor
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+MemoryMax=512M
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

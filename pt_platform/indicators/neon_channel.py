@@ -1,0 +1,114 @@
+"""PT Neon Channel — strictly causal one-sided Nadaraya-Watson envelope.
+
+Methodology (docs/MASTER_PLAN.md & docs/references/05_pt_neon_channel.jpg):
+- One-sided Gaussian kernel strictly over past lags k in [0, W - 1] (W=60, h=14).
+- Adaptive spread: sigma_t = 0.5 * MAE_t + 0.5 * ATR_14.
+- Inner band: m_hat +/- 2.0 * sigma_t; Outer band: m_hat +/- 3.0 * sigma_t.
+- Strictly zero-repainting: compute(candles[:t+1])[t] == compute(candles[:T])[t].
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from pt_platform.indicators.common import FloatArr, OHLCVArrays, atr_wilder, rolling_mean
+
+
+@dataclass(frozen=True, slots=True)
+class NeonChannelResult:
+    """Complete causal output of PT Neon Channel."""
+
+    mid: FloatArr
+    upper_inner: FloatArr
+    upper_outer: FloatArr
+    lower_inner: FloatArr
+    lower_outer: FloatArr
+    sigma: FloatArr
+    status: str
+
+
+def _causal_nadaraya_watson(close: FloatArr, window: int, bandwidth: float) -> FloatArr:
+    """Vectorized one-sided Gaussian kernel regression strictly using lags [0, window - 1]."""
+    n = close.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+
+    w = min(window, n)
+    lags = np.arange(w, dtype=np.float64)
+    weights = np.exp(-0.5 * (lags / max(bandwidth, 1e-6)) ** 2)
+
+    # Full causal convolution: index t uses weights[0]*close[t] + weights[1]*close[t-1] + ...
+    num = np.convolve(close, weights, mode="full")[:n]
+    ones = np.ones(n, dtype=np.float64)
+    den = np.convolve(ones, weights, mode="full")[:n]
+    return num / np.maximum(den, 1e-12)
+
+
+def _channel_status(
+    close_last: float,
+    upper_in: float,
+    upper_out: float,
+    lower_in: float,
+    lower_out: float,
+) -> str:
+    if close_last >= upper_out:
+        return "Пробой верхней внешней границы"
+    if close_last >= upper_in:
+        return "В верхней зоне перекупленности"
+    if close_last <= lower_out:
+        return "Пробой нижней внешней границы"
+    if close_last <= lower_in:
+        return "В нижней зоне перепроданности"
+    return "Цена внутри канала"
+
+
+def compute_neon_channel(
+    ohlcv: OHLCVArrays,
+    *,
+    window: int = 60,
+    bandwidth: float = 14.0,
+    inner_mult: float = 2.0,
+    outer_mult: float = 3.0,
+) -> NeonChannelResult:
+    """Compute strictly causal PT Neon Channel."""
+    n = len(ohlcv)
+    if n == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return NeonChannelResult(
+            mid=empty,
+            upper_inner=empty,
+            upper_outer=empty,
+            lower_inner=empty,
+            lower_outer=empty,
+            sigma=empty,
+            status="Нет данных",
+        )
+
+    mid = _causal_nadaraya_watson(ohlcv.close, window=window, bandwidth=bandwidth)
+    mae = rolling_mean(np.abs(ohlcv.close - mid), window=window)
+    atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
+    sigma = 0.5 * mae + 0.5 * atr
+
+    upper_inner = mid + inner_mult * sigma
+    upper_outer = mid + outer_mult * sigma
+    lower_inner = mid - inner_mult * sigma
+    lower_outer = mid - outer_mult * sigma
+
+    status = _channel_status(
+        float(ohlcv.close[-1]),
+        float(upper_inner[-1]),
+        float(upper_outer[-1]),
+        float(lower_inner[-1]),
+        float(lower_outer[-1]),
+    )
+    return NeonChannelResult(
+        mid=mid,
+        upper_inner=upper_inner,
+        upper_outer=upper_outer,
+        lower_inner=lower_inner,
+        lower_outer=lower_outer,
+        sigma=sigma,
+        status=status,
+    )

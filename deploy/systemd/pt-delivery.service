@@ -1,0 +1,24 @@
+[Unit]
+Description=Prizrak Trade Platform — Web Terminal & Telegram Delivery (sole writer to data/delivery.db)
+After=network-online.target pt-collector.service
+Wants=network-online.target
+Conflicts=edgehunter-delivery.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pt-platform
+EnvironmentFile=-/etc/pt-platform.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/opt/pt-platform/.venv/bin/python -m pt_platform --mode delivery --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=25
+KillSignal=SIGTERM
+MemoryMax=768M
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

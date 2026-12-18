@@ -1,0 +1,189 @@
+"""End-to-end FastAPI/Uvicorn endpoint tests for pt-delivery using aiohttp."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+from pathlib import Path
+
+import aiohttp
+import uvicorn
+
+from pt_platform.config import DatabasePaths, PlatformConfig
+from pt_platform.core.types import TF_MS
+from pt_platform.delivery.web_api import create_app
+from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
+from tests.test_indicators_stage2_3 import _make_synthetic_ohlcv
+
+
+def _seed_market_db(db_path: Path) -> None:
+    ohlcv = _make_synthetic_ohlcv(120, seed=55)
+    with DBWriter(db_path) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        with writer.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO instruments (
+                    symbol, exchange_id, base, quote, tick_size, step_size,
+                    min_qty, min_notional, price_precision, amount_precision,
+                    volume_24h_usdt, tradable_on_bingx, is_active, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    "BTC/USDT:USDT",
+                    "BTCUSDT",
+                    "BTC",
+                    "USDT",
+                    0.1,
+                    0.001,
+                    0.001,
+                    5.0,
+                    2,
+                    3,
+                    2_500_000_000.0,
+                    1,
+                    1,
+                    1_700_000_000_000,
+                ),
+            )
+            tf_ms = TF_MS["1h"]
+            rows = [
+                (
+                    "BTC/USDT:USDT",
+                    "1h",
+                    int(ohlcv.open_ts[i]),
+                    int(ohlcv.open_ts[i]) + tf_ms - 1,
+                    float(ohlcv.open[i]),
+                    float(ohlcv.high[i]),
+                    float(ohlcv.low[i]),
+                    float(ohlcv.close[i]),
+                    float(ohlcv.volume[i]),
+                    float(ohlcv.quote_volume[i]),
+                    float(ohlcv.taker_buy_quote_volume[i]),
+                    100,
+                )
+                for i in range(len(ohlcv))
+            ]
+            conn.executemany(
+                """
+                INSERT INTO candles (
+                    symbol, tf, open_ts, close_ts, open, high, low, close,
+                    volume, quote_volume, taker_buy_quote_volume, trades_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                rows,
+            )
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
+    dbs = DatabasePaths(
+        market_db=tmp_path / "market.db",
+        execution_db=tmp_path / "execution.db",
+        delivery_db=tmp_path / "delivery.db",
+    )
+    _seed_market_db(dbs.market_db)
+
+    with ReadOnlyPool(dbs.market_db, pool_size=1) as ro_check:
+        dv_before = ro_check.data_version()
+
+    cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    app = create_app(cfg)
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+
+    async def _exercise() -> None:
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        server = uvicorn.Server(uv_cfg)
+        task = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.02)
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{base_url}/") as r:
+                    assert r.status == 200
+                    body = await r.text()
+                    assert "lightweight-charts.standalone.production.js" in body
+
+                async with session.get(
+                    f"{base_url}/static/vendor/lightweight-charts.standalone.production.js"
+                ) as r:
+                    assert r.status == 200
+
+                async with session.get(f"{base_url}/api/health") as r:
+                    assert r.status == 200
+                    h = await r.json()
+                    assert h["status"] == "ok"
+                    assert h["market_symbols"] == 1
+                    assert h["market_candles"] == 120
+                    assert h["db_modes"] == {
+                        "market": "ro",
+                        "execution": "absent",
+                        "delivery": "rw",
+                    }
+
+                async with session.get(
+                    f"{base_url}/api/instruments?q=BTC&bingx_only=true"
+                ) as r:
+                    assert r.status == 200
+                    assert len(await r.json()) == 1
+
+                async with session.get(
+                    f"{base_url}/api/candles?symbol=BTC/USDT:USDT&tf=1h&limit=120"
+                ) as r:
+                    assert r.status == 200
+                    assert len((await r.json())["bars"]) == 120
+
+                async with session.get(
+                    f"{base_url}/api/indicators?symbol=BTC/USDT:USDT&tf=1h&limit=120"
+                    "&layers=liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal"
+                ) as r:
+                    assert r.status == 200
+                    ind = await r.json()
+                    assert "liquidity_zones" in ind
+                    assert "heatmap_bands" in ind
+                    assert "divergences" in ind
+                    assert ind["neon_channel"] is not None
+                    assert ind["disbalance"] is not None
+                    assert ind["peak_dump"] is not None
+                    assert ind["reversal"] is not None
+
+                async with session.get(f"{base_url}/api/divergences?tf=1h&limit=20") as r:
+                    assert r.status == 200
+                    assert (await r.json())["scanned_symbols"] == 1
+
+                async with session.get(f"{base_url}/api/scanners/peak-dump?tf=1h&limit=20") as r:
+                    assert r.status == 200
+                    assert (await r.json())["scanned_symbols"] == 1
+
+                async with session.get(f"{base_url}/api/scanners/reversal?limit=20") as r:
+                    assert r.status == 200
+                    assert "items" in await r.json()
+
+                async with session.get(f"{base_url}/api/trades") as r:
+                    assert r.status == 200
+                    assert (await r.json())["execution_available"] is False
+
+                async with session.post(
+                    f"{base_url}/api/focus",
+                    json={"symbol": "BTC/USDT:USDT", "tf": "1h"},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["symbol"] == "BTC/USDT:USDT"
+
+                async with session.get(f"{base_url}/api/health") as r:
+                    assert (await r.json())["ui_focus"]["symbol"] == "BTC/USDT:USDT"
+        finally:
+            server.should_exit = True
+            await task
+
+    asyncio.run(_exercise())
+
+    with ReadOnlyPool(dbs.market_db, pool_size=1) as ro_check_after:
+        assert ro_check_after.data_version() == dv_before

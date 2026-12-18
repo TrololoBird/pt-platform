@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prizrak Trade Platform — Analytical Terminal</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">PRIZRAK TRADE</div>
+      <div class="search-wrap">
+        <input id="symbol-search" class="search-input" type="text" placeholder="Поиск пары (BTC, ETH, SOL...)" autocomplete="off" />
+        <label class="layer-check" title="Показывать только пары BingX">
+          <input id="bingx-only" type="checkbox" /> BingX
+        </label>
+        <div id="symbol-dropdown" class="symbol-dropdown"></div>
+      </div>
+
+      <div class="tf-group">
+        <button class="tf-btn" data-tf="5m">5m</button>
+        <button class="tf-btn" data-tf="15m">15m</button>
+        <button class="tf-btn" data-tf="30m">30m</button>
+        <button class="tf-btn active" data-tf="1h">1h</button>
+        <button class="tf-btn" data-tf="4h">4h</button>
+        <button class="tf-btn" data-tf="1d">1d</button>
+      </div>
+
+      <button id="autoscale-btn" class="theme-btn" title="Автомасштаб цены и последних 150 баров (клавиша A)">Auto</button>
+      <button id="theme-toggle" class="theme-btn" title="Переключить тему графика">☀ Light</button>
+      <div id="health-pill" class="health-pill">Loading...</div>
+    </header>
+
+    <div class="layers-bar">
+      <label class="layer-check"><input id="layer-liquidity" type="checkbox" checked /> PT Liquidity Detector</label>
+      <label class="layer-check"><input id="layer-heatmap" type="checkbox" checked /> PT Heatmap</label>
+      <label class="layer-check"><input id="layer-neon" type="checkbox" /> PT Neon Channel</label>
+      <label class="layer-check"><input id="layer-disbalance" type="checkbox" checked /> PT Disbalance Zones</label>
+      <label class="layer-check"><input id="layer-peak_dump" type="checkbox" /> PT Peak &amp; Dump</label>
+      <label class="layer-check"><input id="layer-reversal" type="checkbox" /> PT Зоны разворота</label>
+      <label class="layer-check"><input id="layer-divergences" type="checkbox" checked /> Дивергенции</label>
+    </div>
+
+    <main class="workspace">
+      <section class="chart-wrap">
+        <div id="chart-hud" class="chart-hud">Initializing...</div>
+        <div id="chart-container"></div>
+      </section>
+
+      <section class="bottom-panel">
+        <div class="tabs-header">
+          <button class="tab-btn active" data-tab="signals">Лента сигналов</button>
+          <button class="tab-btn" data-tab="divergences">Монитор дивергенций</button>
+          <button class="tab-btn" data-tab="peakdump">Сканер Peak &amp; Dump</button>
+          <button class="tab-btn" data-tab="reversal">Зоны разворота (1D)</button>
+          <button class="tab-btn" data-tab="zones">Зоны ликвидности</button>
+          <button class="tab-btn" data-tab="trades">Журнал BingX VST</button>
+          <button id="panel-toggle" class="theme-btn" style="margin-left:auto;padding:2px 8px;" title="Свернуть/развернуть панель">▼</button>
+        </div>
+
+        <div class="tab-body">
+          <div id="tab-signals" class="tab-pane">
+            <table>
+              <thead>
+                <tr>
+                  <th>Монета</th>
+                  <th>ТФ</th>
+                  <th>Стратегия</th>
+                  <th>Сторона</th>
+                  <th>Вход</th>
+                  <th>SL (Стоп %)</th>
+                  <th>TP</th>
+                  <th>Причина</th>
+                  <th>Время (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="signals-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="tab-divergences" class="tab-pane" style="display: none;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Монета</th>
+                  <th>ТФ</th>
+                  <th>Тип</th>
+                  <th>Метрика</th>
+                  <th>Пивоты (Цена)</th>
+                  <th>Сила</th>
+                  <th>Подтверждено (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="div-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="tab-peakdump" class="tab-pane" style="display: none;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Монета</th>
+                  <th>ТФ</th>
+                  <th>Сигнал</th>
+                  <th>Грейд</th>
+                  <th>Z-dev</th>
+                  <th>RSI(7)</th>
+                  <th>V-spike</th>
+                  <th>Время (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="pd-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="tab-reversal" class="tab-pane" style="display: none;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Монета</th>
+                  <th>Цена</th>
+                  <th>Macro Floor</th>
+                  <th>Просадка %</th>
+                  <th>Капитуляция</th>
+                  <th>Статус</th>
+                </tr>
+              </thead>
+              <tbody id="rev-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="tab-zones" class="tab-pane" style="display: none;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Тип</th>
+                  <th>Конструкция</th>
+                  <th>Направление</th>
+                  <th>Статус</th>
+                  <th>Границы</th>
+                  <th>POC</th>
+                  <th>Касаний</th>
+                  <th>Подтверждено (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="zones-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="tab-trades" class="tab-pane" style="display: none;">
+            <div id="trades-kpis" class="kpi-grid"></div>
+            <p id="trades-summary" style="margin: 6px 0; color: var(--muted);"></p>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Монета</th>
+                  <th>Сторона</th>
+                  <th>Вход</th>
+                  <th>Выход</th>
+                  <th>Объём</th>
+                  <th>Net PnL (VST)</th>
+                  <th>Закрыта (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="trades-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/primitives.js?v=3"></script>
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>
