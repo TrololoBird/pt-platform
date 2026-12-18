@@ -224,8 +224,7 @@ def create_app(
     async def health() -> HealthResponse:
         def _build() -> HealthResponse:
             rt = _rt()
-            sym_row = rt.market_pool.fetchone("SELECT COUNT(*) AS cnt FROM instruments;")
-            can_row = rt.market_pool.fetchone("SELECT COUNT(*) AS cnt FROM candles;")
+            syms_cnt, cans_cnt = rt.load_market_counts()
             focus_row = rt.delivery_writer.fetchone(
                 "SELECT symbol, tf, updated_at_ms FROM ui_focus WHERE slot = 'primary';"
             )
@@ -240,8 +239,8 @@ def create_app(
             )
             return HealthResponse(
                 status="ok",
-                market_symbols=int(sym_row["cnt"]) if sym_row is not None else 0,
-                market_candles=int(can_row["cnt"]) if can_row is not None else 0,
+                market_symbols=syms_cnt,
+                market_candles=cans_cnt,
                 execution_available=rt.execution_pool is not None,
                 ui_focus=focus,
                 db_modes={

@@ -49,6 +49,7 @@ class DeliveryRuntime:
         self._pd_cache: dict[tuple[int, str, int], PeakDumpScannerResponse] = {}
         self._rev_cache: dict[tuple[int, int], ReversalScannerResponse] = {}
         self._inst_cache: dict[tuple[str, bool, int], tuple[float, list[InstrumentItem]]] = {}
+        self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
 
     def close(self) -> None:
         self.market_pool.close()
@@ -56,9 +57,21 @@ class DeliveryRuntime:
             self.execution_pool.close()
         self.delivery_writer.close()
 
-    def _tf_latest_close_ts(self, tf: str) -> int:
+    def load_market_counts(self) -> tuple[int, int]:
+        """Return cached `(symbols_count, candles_count)` (15s TTL avoids 1.5M-row scans)."""
+        now_s = time.monotonic()
+        if (now_s - self._counts_cache[0]) < 15.0 and self._counts_cache[0] > 0.0:
+            return self._counts_cache[1], self._counts_cache[2]
+        sym_row = self.market_pool.fetchone("SELECT COUNT(*) AS cnt FROM instruments;")
+        can_row = self.market_pool.fetchone("SELECT COUNT(*) AS cnt FROM candles;")
+        syms = int(sym_row["cnt"]) if sym_row is not None else 0
+        cans = int(can_row["cnt"]) if can_row is not None else 0
+        self._counts_cache = (now_s, syms, cans)
+        return syms, cans
+
+    def _tf_latest_open_ts(self, tf: str) -> int:
         row = self.market_pool.fetchone(
-            "SELECT MAX(close_ts) AS mx FROM candles WHERE tf = ?;",
+            "SELECT MAX(open_ts) AS mx FROM candles WHERE tf = ?;",
             (tf,),
         )
         return int(row["mx"]) if row is not None and row["mx"] is not None else 0
@@ -188,13 +201,8 @@ class DeliveryRuntime:
 
     def load_series(self, symbol: str, tf: str, limit: int) -> MarketSeriesData:
         series = load_market_series(
-            self.market_pool,
-            symbol,
-            tf,
-            limit=limit,
-            min_bars=1,
-            include_oi=True,
-            include_force_orders=True,
+            self.market_pool, symbol, tf, limit=limit, min_bars=1,
+            include_oi=True, include_force_orders=True,
         )
         if series is None:
             raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
@@ -248,7 +256,7 @@ class DeliveryRuntime:
         return series.ohlcv if series is not None else None
 
     def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:
-        tf_ver = self._tf_latest_close_ts(tf)
+        tf_ver = self._tf_latest_open_ts(tf)
         key = (tf_ver, tf, limit)
         cached = self._div_cache.get(key)
         if cached is not None:
@@ -293,7 +301,7 @@ class DeliveryRuntime:
         return resp
 
     def scan_peak_dump(self, tf: str, limit: int) -> PeakDumpScannerResponse:
-        tf_ver = self._tf_latest_close_ts(tf)
+        tf_ver = self._tf_latest_open_ts(tf)
         key = (tf_ver, tf, limit)
         cached = self._pd_cache.get(key)
         if cached is not None:
@@ -334,7 +342,7 @@ class DeliveryRuntime:
         return resp
 
     def scan_reversal_zones(self, limit: int) -> ReversalScannerResponse:
-        tf_ver = self._tf_latest_close_ts("1d")
+        tf_ver = self._tf_latest_open_ts("1d")
         key = (tf_ver, limit)
         cached = self._rev_cache.get(key)
         if cached is not None:
@@ -379,15 +387,9 @@ class DeliveryRuntime:
         ex_tel = self.load_executor_telemetry()
         if self.execution_pool is None:
             return TradesSummaryResponse(
-                execution_available=False,
-                executor_status="OFFLINE",
-                executor_mode="UNKNOWN",
-                total_trades=0,
-                winrate_pct=0.0,
-                profit_factor=None,
-                max_drawdown_usdt=0.0,
-                net_pnl_usdt=0.0,
-                trades=[],
+                execution_available=False, executor_status="OFFLINE", executor_mode="UNKNOWN",
+                total_trades=0, winrate_pct=0.0, profit_factor=None,
+                max_drawdown_usdt=0.0, net_pnl_usdt=0.0, trades=[],
             )
         # Compute aggregates over ALL closed trades (not just the 100-row table page!)
         all_rows = self.execution_pool.fetchall(
@@ -433,15 +435,9 @@ class DeliveryRuntime:
             for r in page_rows
         ]
         return TradesSummaryResponse(
-            execution_available=True,
-            executor_status=ex_tel.status,
-            executor_mode=ex_tel.mode,
-            last_reconcile_ms=ex_tel.last_reconcile_ms,
-            heartbeat_updated_ms=ex_tel.updated_at_ms,
-            total_trades=total,
-            winrate_pct=round((wins / total) * 100.0, 2) if total > 0 else 0.0,
-            profit_factor=pf,
-            max_drawdown_usdt=round(max_dd, 2),
-            net_pnl_usdt=round(equity, 2),
-            trades=trades,
+            execution_available=True, executor_status=ex_tel.status, executor_mode=ex_tel.mode,
+            last_reconcile_ms=ex_tel.last_reconcile_ms, heartbeat_updated_ms=ex_tel.updated_at_ms,
+            total_trades=total, winrate_pct=round((wins / total) * 100.0, 2) if total > 0 else 0.0,
+            profit_factor=pf, max_drawdown_usdt=round(max_dd, 2),
+            net_pnl_usdt=round(equity, 2), trades=trades,
         )
