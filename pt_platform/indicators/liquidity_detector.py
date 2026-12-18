@@ -22,7 +22,7 @@ from typing import Literal
 
 import numpy as np
 
-from pt_platform.indicators.common import BoolArr, FloatArr, IntArr, OHLCVArrays, atr_wilder
+from pt_platform.indicators.common import BoolArr, IntArr, OHLCVArrays, atr_wilder
 
 ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP"]
 ZoneConstruct = Literal[
@@ -82,59 +82,97 @@ class LiquidityDetectorResult:
     first_touch_events: tuple[FirstTouchEvent, ...] = ()
 
 
-def _count_independent_touches(
-    highs: FloatArr,
-    lows: FloatArr,
+def _count_independent_touches_list(
+    highs: list[float],
+    lows: list[float],
+    start: int,
+    end: int,
     top: float,
     bottom: float,
     tol: float,
 ) -> tuple[int, int]:
     """Count top and bottom boundary touches so a single bar cannot count for both sides."""
-    top_hit = highs >= top - tol
-    bot_hit = lows <= bottom + tol
-    both = top_hit & bot_hit
-    if bool(np.any(both)):
-        top_dist = np.abs(top - highs)
-        bot_dist = np.abs(lows - bottom)
-        top_only = top_hit & (~both | (top_dist <= bot_dist))
-        bot_only = bot_hit & (~both | (bot_dist < top_dist))
-        return int(np.sum(top_only)), int(np.sum(bot_only))
-    return int(np.sum(top_hit)), int(np.sum(bot_hit))
+    top_thresh = top - tol
+    bot_thresh = bottom + tol
+    top_cnt = 0
+    bot_cnt = 0
+    for i in range(start, end):
+        hi = highs[i]
+        lo = lows[i]
+        t_hit = hi >= top_thresh
+        b_hit = lo <= bot_thresh
+        if t_hit and b_hit:
+            if abs(top - hi) <= abs(lo - bottom):
+                top_cnt += 1
+            else:
+                bot_cnt += 1
+        elif t_hit:
+            top_cnt += 1
+        elif b_hit:
+            bot_cnt += 1
+    return top_cnt, bot_cnt
 
 
-def _compute_modal_bin_poc(
-    highs: FloatArr,
-    lows: FloatArr,
-    closes: FloatArr,
-    volumes: FloatArr,
+def _compute_modal_bin_poc_list(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    volumes: list[float],
+    start: int,
+    end: int,
     bottom: float,
     top: float,
     n_bins: int = 12,
 ) -> float:
     """Compute modal price-bin POC by distributing each bar's volume across overlapped bins."""
     height = top - bottom
-    if height <= 1e-12 or highs.size == 0:
+    if height <= 1e-12 or end <= start:
         return 0.5 * (top + bottom)
-    bin_vols = np.zeros(n_bins, dtype=np.float64)
-    bin_w = height / float(n_bins)
-    for i in range(highs.size):
-        v = float(volumes[i])
+    bin_vols = [0.0] * n_bins
+    inv_bin_w = float(n_bins) / height
+    max_b = n_bins - 1
+    total_v = 0.0
+    for i in range(start, end):
+        v = volumes[i]
         if v <= 0.0:
             continue
-        lo_i = max(float(lows[i]), bottom)
-        hi_i = min(float(highs[i]), top)
+        total_v += v
+        lo_i = lows[i]
+        if lo_i < bottom:
+            lo_i = bottom
+        hi_i = highs[i]
+        if hi_i > top:
+            hi_i = top
         if hi_i < lo_i:
-            b = int(np.clip((float(closes[i]) - bottom) / bin_w, 0, n_bins - 1))
+            b = int((closes[i] - bottom) * inv_bin_w)
+            if b < 0:
+                b = 0
+            elif b > max_b:
+                b = max_b
             bin_vols[b] += v
             continue
-        b0 = int(np.clip((lo_i - bottom) / bin_w, 0, n_bins - 1))
-        b1 = int(np.clip((hi_i - bottom) / bin_w, 0, n_bins - 1))
+        b0 = int((lo_i - bottom) * inv_bin_w)
+        if b0 < 0:
+            b0 = 0
+        elif b0 > max_b:
+            b0 = max_b
+        b1 = int((hi_i - bottom) * inv_bin_w)
+        if b1 < 0:
+            b1 = 0
+        elif b1 > max_b:
+            b1 = max_b
         share = v / float(b1 - b0 + 1)
-        bin_vols[b0 : b1 + 1] += share
-    if float(np.sum(bin_vols)) <= 1e-12:
+        for b in range(b0, b1 + 1):
+            bin_vols[b] += share
+    if total_v <= 1e-12:
         return 0.5 * (top + bottom)
-    best_bin = int(np.argmax(bin_vols))
-    return bottom + (best_bin + 0.5) * bin_w
+    best_bin = 0
+    best_vol = bin_vols[0]
+    for b in range(1, n_bins):
+        if bin_vols[b] > best_vol:
+            best_vol = bin_vols[b]
+            best_bin = b
+    return bottom + (best_bin + 0.5) * (height / float(n_bins))
 
 
 def _classify_construct(
@@ -254,68 +292,80 @@ def _advance_zone_lifecycle(
     )
 
 
+_BASE_SPECS: tuple[tuple[int, int, float, float, ZoneKind], ...] = (
+    (10, 4, 2.3, 1.05, "BASE"),
+    (14, 4, 2.5, 1.10, "BASE"),
+    (7, 4, 2.0, 1.05, "BASE"),
+    (22, 4, 3.2, 1.15, "RANGE"),
+    (4, 3, 1.5, 0.90, "MICRO_BASE"),
+)
+
+
 def _detect_base_at_bar(
-    ohlcv: OHLCVArrays,
-    atr: FloatArr,
+    open_ts: list[int],
+    opens: list[float],
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    volumes: list[float],
+    atr_t: float,
     t: int,
     last_base_end: int,
 ) -> LiquidityZone | None:
     """Detect a causal base / micro-base / range breaking out at bar *t*."""
-    if t < 15:
-        return None
-    atr_t = float(atr[t])
-    if atr_t <= 1e-12:
+    if t < 15 or atr_t <= 1e-12:
         return None
 
-    c_t = float(ohlcv.close[t])
-    o_t = float(ohlcv.open[t])
+    c_t = closes[t]
+    o_t = opens[t]
     if abs(c_t - o_t) < 0.45 * atr_t:
         return None
 
-    # Tight BASE first, then wider RANGE (before MICRO_BASE so 4-bar windows never shadow RANGE)
-    specs: tuple[tuple[int, int, float, float, ZoneKind], ...] = (
-        (10, 4, 2.3, 1.05, "BASE"),
-        (14, 4, 2.5, 1.10, "BASE"),
-        (7, 4, 2.0, 1.05, "BASE"),
-        (22, 4, 3.2, 1.15, "RANGE"),
-        (4, 3, 1.5, 0.90, "MICRO_BASE"),
-    )
-
-    for width, min_touches, max_range_atr, min_disp_atr, kind in specs:
+    for width, min_touches, max_range_atr, min_disp_atr, kind in _BASE_SPECS:
         start = t - width
         if start < 0 or start <= last_base_end - 2:
             continue
-        w_h = ohlcv.high[start:t]
-        w_l = ohlcv.low[start:t]
-        w_c = ohlcv.close[start:t]
-        w_v = ohlcv.volume[start:t]
 
-        top = float(np.max(w_h))
-        bottom = float(np.min(w_l))
+        top = highs[start]
+        bottom = lows[start]
+        for k in range(start + 1, t):
+            hk = highs[k]
+            lk = lows[k]
+            if hk > top:
+                top = hk
+            if lk < bottom:
+                bottom = lk
+
         height = top - bottom
-        if height <= 1e-12 or (height / atr_t) > max_range_atr:
+        if height <= 1e-12 or height > max_range_atr * atr_t:
+            continue
+
+        # Check breakout displacement before counting touches (fast reject)
+        min_disp = min_disp_atr * atr_t
+        min_edge = min_disp * 0.55
+        direction: ZoneDirection | None = None
+        if (c_t - top) >= min_edge and (c_t - bottom) >= min_disp:
+            direction = "BULL"
+        elif (bottom - c_t) >= min_edge and (top - c_t) >= min_disp:
+            direction = "BEAR"
+        if direction is None:
             continue
 
         tol = max(0.18 * height, 0.15 * atr_t)
-        top_t, bot_t = _count_independent_touches(w_h, w_l, top, bottom, tol)
+        top_t, bot_t = _count_independent_touches_list(
+            highs, lows, start, t, top, bottom, tol
+        )
         touches = top_t + bot_t
         if top_t < 1 or bot_t < 1 or touches < min_touches:
             continue
         if kind != "MICRO_BASE" and (top_t < 2 or bot_t < 2):
             continue
 
-        # Exact displacement measured from the broken box boundary
-        direction: ZoneDirection | None = None
-        if (c_t - top) >= min_disp_atr * 0.55 * atr_t and (c_t - bottom) >= min_disp_atr * atr_t:
-            direction = "BULL"
-        elif (bottom - c_t) >= min_disp_atr * 0.55 * atr_t and (top - c_t) >= min_disp_atr * atr_t:
-            direction = "BEAR"
-        if direction is None:
-            continue
-
-        poc = _compute_modal_bin_poc(w_h, w_l, w_c, w_v, bottom, top)
+        poc = _compute_modal_bin_poc_list(
+            highs, lows, closes, volumes, start, t, bottom, top
+        )
         return LiquidityZone(
-            zone_id=f"{kind}_{ohlcv.open_ts[start]}_{t}",
+            zone_id=f"{kind}_{open_ts[start]}_{t}",
             kind=kind,
             construct="RANGE_BOX" if kind == "RANGE" else "PURE_BASE",
             direction=direction,
@@ -323,9 +373,9 @@ def _detect_base_at_bar(
             start_idx=start,
             end_idx=t - 1,
             confirmed_idx=t,
-            start_ts=int(ohlcv.open_ts[start]),
-            end_ts=int(ohlcv.open_ts[t - 1]),
-            confirmed_ts=int(ohlcv.open_ts[t]),
+            start_ts=open_ts[start],
+            end_ts=open_ts[t - 1],
+            confirmed_ts=open_ts[t],
             top=top,
             bottom=bottom,
             poc=poc,
@@ -336,8 +386,12 @@ def _detect_base_at_bar(
 
 
 def _detect_pp_at_bar(
-    ohlcv: OHLCVArrays,
-    atr: FloatArr,
+    open_ts: list[int],
+    opens: list[float],
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    atr: list[float],
     t: int,
     last_pp_idx: int,
 ) -> LiquidityZone | None:
@@ -345,50 +399,54 @@ def _detect_pp_at_bar(
     if t < 15 or t - last_pp_idx < 4:
         return None
     p = t - 2
-    atr_p = float(atr[p])
+    atr_p = atr[p]
     if atr_p <= 1e-12:
         return None
 
-    o_p = float(ohlcv.open[p])
-    h_p = float(ohlcv.high[p])
-    l_p = float(ohlcv.low[p])
-    c_p = float(ohlcv.close[p])
-    body_top_p = max(o_p, c_p)
-    body_bot_p = min(o_p, c_p)
+    o_p = opens[p]
+    h_p = highs[p]
+    l_p = lows[p]
+    c_p = closes[p]
+    body_top_p = o_p if o_p >= c_p else c_p
+    body_bot_p = o_p if o_p <= c_p else c_p
 
     upper_wick = h_p - body_top_p
     lower_wick = body_bot_p - l_p
+    min_wick = 0.45 * atr_p
+    if upper_wick < min_wick and lower_wick < min_wick:
+        return None
 
-    o1, c1 = float(ohlcv.open[p + 1]), float(ohlcv.close[p + 1])
-    o2, c2 = float(ohlcv.open[t]), float(ohlcv.close[t])
+    o1, c1 = opens[p + 1], closes[p + 1]
+    o2, c2 = opens[t], closes[t]
+    win_start = p - 6 if p >= 6 else 0
 
     pp_spec: tuple[ZoneDirection, float, float] | None = None
     # Both full bodies (open AND close) strictly outside wick boundary
     if (
-        upper_wick >= 0.45 * atr_p
-        and h_p >= float(np.max(ohlcv.high[max(p - 6, 0) : p + 1]))
+        upper_wick >= min_wick
         and c1 < o1
         and c2 < o2
-        and max(o1, c1) <= body_top_p
-        and max(o2, c2) <= body_bot_p
         and c2 < c1
+        and (o1 if o1 >= c1 else c1) <= body_top_p
+        and (o2 if o2 >= c2 else c2) <= body_bot_p
+        and h_p >= max(highs[win_start : p + 1])
     ):
         pp_spec = ("BEAR", h_p, body_top_p)
     elif (
-        lower_wick >= 0.45 * atr_p
-        and l_p <= float(np.min(ohlcv.low[max(p - 6, 0) : p + 1]))
+        lower_wick >= min_wick
         and c1 > o1
         and c2 > o2
-        and min(o1, c1) >= body_bot_p
-        and min(o2, c2) >= body_top_p
         and c2 > c1
+        and (o1 if o1 <= c1 else c1) >= body_bot_p
+        and (o2 if o2 <= c2 else c2) >= body_top_p
+        and l_p <= min(lows[win_start : p + 1])
     ):
         pp_spec = ("BULL", body_bot_p, l_p)
 
     if pp_spec is None:
         return None
     direction, top, bottom = pp_spec
-    ts_p = int(ohlcv.open_ts[p])
+    ts_p = open_ts[p]
     return LiquidityZone(
         zone_id=f"PP_{direction}_{ts_p}_{t}",
         kind="PP",
@@ -400,7 +458,7 @@ def _detect_pp_at_bar(
         confirmed_idx=t,
         start_ts=ts_p,
         end_ts=ts_p,
-        confirmed_ts=int(ohlcv.open_ts[t]),
+        confirmed_ts=open_ts[t],
         top=top,
         bottom=bottom,
         poc=(top + bottom) * 0.5,
@@ -431,27 +489,29 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
             first_touch_events=(),
         )
 
-    atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
+    atr_arr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
     zones: list[LiquidityZone] = []
     active_indices: list[int] = []
     first_touches: list[FirstTouchEvent] = []
     last_base_end = -1
     last_pp_idx = -1
-    body_ok = np.abs(ohlcv.close - ohlcv.open) >= (0.45 * atr)
 
-    open_ts = ohlcv.open_ts
-    opens = ohlcv.open
-    highs = ohlcv.high
-    lows = ohlcv.low
-    closes = ohlcv.close
+    open_ts_l: list[int] = ohlcv.open_ts.tolist()
+    opens_l: list[float] = ohlcv.open.tolist()
+    highs_l: list[float] = ohlcv.high.tolist()
+    lows_l: list[float] = ohlcv.low.tolist()
+    closes_l: list[float] = ohlcv.close.tolist()
+    volumes_l: list[float] = ohlcv.volume.tolist()
+    atr_l: list[float] = atr_arr.tolist()
+    body_ok_l: list[bool] = (np.abs(ohlcv.close - ohlcv.open) >= (0.45 * atr_arr)).tolist()
 
     for t in range(n):
-        ts_t = int(open_ts[t])
-        o_t = float(opens[t])
-        h_t = float(highs[t])
-        l_t = float(lows[t])
-        c_t = float(closes[t])
-        atr_t = float(atr[t])
+        ts_t = open_ts_l[t]
+        o_t = opens_l[t]
+        h_t = highs_l[t]
+        l_t = lows_l[t]
+        c_t = closes_l[t]
+        atr_t = atr_l[t]
 
         # 1. Advance lifecycle of active zones with bar t
         still_active: list[int] = []
@@ -459,6 +519,17 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
         bear_c = 0
         for idx in active_indices:
             z = zones[idx]
+            is_bull = z.direction == "BULL"
+            if not (
+                (l_t <= z.top and h_t >= z.bottom)
+                or (h_t < z.bottom if is_bull else l_t > z.top)
+            ):
+                still_active.append(idx)
+                if is_bull:
+                    bull_c += 1
+                else:
+                    bear_c += 1
+                continue
             updated, is_mit, is_trap, is_dtrap, ft = _advance_zone_lifecycle(
                 z,
                 bar_idx=t,
@@ -487,8 +558,10 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
         active_indices = still_active
 
         # 2. Detect new base / micro-base / range breaking out at bar t (only for t >= 15)
-        if t >= 15 and bool(body_ok[t]):
-            new_base = _detect_base_at_bar(ohlcv, atr, t, last_base_end)
+        if t >= 15 and body_ok_l[t]:
+            new_base = _detect_base_at_bar(
+                open_ts_l, opens_l, highs_l, lows_l, closes_l, volumes_l, atr_t, t, last_base_end
+            )
             if new_base is not None:
                 construct = _classify_construct(
                     kind=new_base.kind,
@@ -507,7 +580,9 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
                     bear_c += 1
 
         # 3. Detect causal ПереПриор (ПП) confirmed at bar t
-        new_pp = _detect_pp_at_bar(ohlcv, atr, t, last_pp_idx)
+        new_pp = _detect_pp_at_bar(
+            open_ts_l, opens_l, highs_l, lows_l, closes_l, atr_l, t, last_pp_idx
+        )
         if new_pp is not None:
             zones.append(new_pp)
             active_indices.append(len(zones) - 1)

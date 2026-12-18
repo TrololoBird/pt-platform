@@ -15,7 +15,7 @@ from __future__ import annotations
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import Direction, Timeframe, TradePlan
 from pt_platform.indicators.common import OHLCVArrays, atr_wilder
-from pt_platform.indicators.peak_dump import compute_peak_dump
+from pt_platform.indicators.peak_dump import PeakDumpResult, compute_peak_dump
 from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyCooldownTracker,
@@ -47,6 +47,7 @@ def evaluate_peak_dump_strategy(
     funnel: RejectionFunnel | None = None,
     target_atr_mult: float = 2.0,
     record_cooldown_immediately: bool = False,
+    precomputed_pd: PeakDumpResult | None = None,
 ) -> TradePlan | None:
     """Evaluate closed bar `n-1` of 15m/30m for GOLDEN/SNIPER Peak & Dump TradePlan."""
     if tf not in ALLOWED_TFS or len(ohlcv) < 30:
@@ -54,7 +55,11 @@ def evaluate_peak_dump_strategy(
 
     pol = policy or StrategyPolicy()
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
-    pd_res = compute_peak_dump(ohlcv, oi_fresh=oi_fresh)
+    pd_res = (
+        precomputed_pd
+        if precomputed_pd is not None
+        else compute_peak_dump(ohlcv, oi_fresh=oi_fresh)
+    )
 
     last_idx = len(ohlcv) - 1
     code = int(pd_res.grade_code[last_idx])

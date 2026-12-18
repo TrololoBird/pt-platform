@@ -33,6 +33,16 @@ EntryMode = Literal["LIMIT", "MARKET", "POST_ONLY"]
 OrderOwner = Literal["BOT", "EXTERNAL"]
 OrderRole = Literal["ENTRY", "SL", "TP", "EMERGENCY"]
 ExecMode = Literal["VST", "LIVE"]
+MarketKind = Literal["futures", "spot"]
+DecisionVerdict = Literal[
+    "PLAN_FORMED",
+    "WATCH",
+    "REJECTED",
+    "COOLDOWN",
+    "CONFLICT",
+    "NO_SETUP",
+    "NO_STRATEGY_TF",
+]
 
 
 class OrderStatus(StrEnum):
@@ -277,6 +287,50 @@ class PositionState:
     event_ts_ms: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class SpotInstrument:
+    """Binance Spot USDT instrument mapped to its corresponding USD-M futures symbol."""
+
+    symbol: str
+    exchange_id: str
+    base: str
+    quote: str
+    futures_symbol: str | None
+    is_active: bool
+    updated_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionTraceRecord:
+    """Authoritative closed-bar evaluation trace persisted by pt-collector in market.db."""
+
+    trace_id: str
+    symbol: str
+    market: MarketKind
+    tf: Timeframe
+    bar_open_ts: int
+    bar_close_ts: int
+    evaluated_at_ms: int
+    verdict: DecisionVerdict
+    plan_id: str | None
+    expires_at_ms: int
+    observations_json: str
+    reasons_json: str
+    metrics_json: str
+    calc_window: int = 500
+
+    @staticmethod
+    def make_trace_id(
+        *,
+        symbol: str,
+        market: MarketKind,
+        tf: Timeframe,
+        bar_open_ts: int,
+    ) -> str:
+        raw = f"{market}|{symbol}|{tf}|{bar_open_ts}".encode()
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+
 class CollectorHealthDict(TypedDict):
     """Structured runtime health payload for pt-collector."""
 
@@ -305,3 +359,6 @@ class CollectorHealthDict(TypedDict):
     runtime_errors: dict[str, int]
     channel_ages_ms: dict[str, int]
     orderbook_status: dict[str, Any]
+    spot_1d_ready: bool
+    spot_symbols_total: int
+    tf_last_close_ms: dict[str, int]

@@ -202,3 +202,26 @@ def test_liquidity_detector_emits_first_touch_event_on_confirmed_zone() -> None:
     assert ft_33[0].zone.confirmed_idx < 33
     assert ft_33[0].zone.state == "ACTIVE"
     assert ft_33[0].reaction_ok is True
+
+
+def test_heatmap_zero_retroactive_tier_change_on_seed33() -> None:
+    """No HeatmapBand may ever change its tier retroactively after creation."""
+    full = _make_rich_ohlcv(260, seed=33)
+    full_hm = compute_liq_heatmap(full)
+    full_by_id = {b.band_id: b for b in full_hm.bands}
+    # Check several prefix snapshots to confirm every band keeps its birth tier
+    for length in (50, 100, 150, 200, 240):
+        pref_hm = compute_liq_heatmap(full.slice_prefix(length))
+        for b in pref_hm.bands:
+            assert b.band_id in full_by_id
+            assert full_by_id[b.band_id].tier == b.tier
+
+
+def test_disbalance_no_consecutive_double_firing_seed7() -> None:
+    """Disbalance must re-arm strictly AFTER evaluating bar i (no back-to-back signals)."""
+    ohlcv = _make_rich_ohlcv(200, seed=7)
+    res = compute_disbalance_zones(ohlcv)
+    sig = res.signal
+    for i in range(1, len(sig)):
+        if sig[i] != 0:
+            assert sig[i - 1] != sig[i], f"Consecutive double-firing at bar {i}"

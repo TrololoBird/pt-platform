@@ -116,7 +116,7 @@ def compute_reversal_zones(
     if n > 1:
         prev_red_body[1:] = red_body[:-1]
     shrinking_sell = (ohlcv.close > ohlcv.open) | (
-        red_body < 0.65 * np.maximum(prev_red_body, 1e-12)
+        (prev_red_body > 1e-12) & (red_body < 0.65 * prev_red_body)
     )
     fading_sell = has_vol & (buy_share >= 0.45) & shrinking_sell
 
@@ -134,19 +134,22 @@ def compute_reversal_zones(
     )
     warmup = 20
 
-    # Strict episode deduplication: re-arms when price recovers above floor + 0.5 ATR or new -6% low
+    # Strict episode deduplication: re-arms only when price exits floor zone without touching
     touch_signal = np.zeros(n, dtype=np.bool_)
     armed = True
     last_touch_low = float("inf")
+    dist_atr_l: list[float] = distance_atr.tolist()
+    raw_touch_l: list[bool] = raw_touch.tolist()
+    lows_l: list[float] = ohlcv.low.tolist()
     for i in range(n):
         if i < warmup:
             continue
-        if float(distance_atr[i]) >= 0.5:
-            armed = True
-            last_touch_low = float("inf")
-        if not bool(raw_touch[i]):
+        if not raw_touch_l[i]:
+            if dist_atr_l[i] >= 0.5:
+                armed = True
+                last_touch_low = float("inf")
             continue
-        low_i = float(ohlcv.low[i])
+        low_i = lows_l[i]
         if armed or low_i < last_touch_low * 0.94:
             touch_signal[i] = True
             armed = False

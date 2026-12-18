@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import dataclass, field
 
 from pt_platform.core.json_codec import dumps_str
-from pt_platform.core.types import TF_MS, Direction, Timeframe, TradePlan
+from pt_platform.core.types import TF_MS, DecisionTraceRecord, Direction, Timeframe, TradePlan
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import write_trade_plan_and_alert
 
@@ -192,8 +192,11 @@ def publish_trade_plan_and_alert(
     title: str,
     now_ms: int,
     cooldown: StrategyCooldownTracker | None = None,
+    trace: DecisionTraceRecord | None = None,
 ) -> tuple[bool, bool]:
-    """Atomically write TradePlan + Alert and record cooldown strictly AFTER COMMIT."""
+    """Atomically write Plan + Alert (+ DecisionTrace) and record cooldown AFTER COMMIT."""
+    if plan.expires_at_ms <= now_ms:
+        return False, False
     key_str = f"{plan.strategy}|{plan.symbol}|{plan.tf}|{plan.strategy_bar_ts}|{plan.direction}"
     aid = hashlib.sha256(key_str.encode()).hexdigest()[:24]
     ttl_min = max((plan.expires_at_ms - now_ms) // 60_000, 1)
@@ -212,6 +215,7 @@ def publish_trade_plan_and_alert(
         payload_json=dumps_str(plan),
         bar_ts=plan.strategy_bar_ts,
         created_at_ms=now_ms,
+        trace=trace,
     )
     if p_ok and cooldown is not None:
         cooldown.record(

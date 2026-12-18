@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import hashlib
 import logging
@@ -16,36 +17,51 @@ import numpy as np
 
 from pt_platform.collector.backfill import (
     BinanceRestBackfill,
+    BinanceSpotBackfill,
     heal_reconnected_series,
     parse_reconnected_kline_series,
     run_initial_backfill,
     run_oi_funding_cycle,
+    run_spot_1d_backfill,
 )
 from pt_platform.collector.binance_ws import BinanceMarketWS
 from pt_platform.collector.orderbook_worker import OrderBookRadarResult, OrderBookWorker
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import (
+    TF_MS,
     Candle,
     CollectorHealthDict,
+    DecisionTraceRecord,
+    DecisionVerdict,
     ForceOrderEvent,
     Instrument,
     MarketSnapshot,
+    SpotInstrument,
     TickerSnapshot,
     Timeframe,
+    TradePlan,
 )
 from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
 from pt_platform.indicators.divergences import compute_divergences
+from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
+from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+from pt_platform.indicators.neon_channel import compute_neon_channel
+from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
+    CANONICAL_CALC_WINDOW,
     load_market_snapshot,
     load_median_5m_quote_volume,
+    load_spot_market_snapshot,
     prune_auxiliary_tables,
     prune_candles_for_tf,
     write_alert,
     write_candles,
     write_collector_health,
+    write_decision_trace,
     write_force_orders,
     write_instruments,
     write_ticker_snapshots,
@@ -178,8 +194,12 @@ class CollectorService:
         busy_ms = config.collector.sqlite_busy_timeout_ms
         self._writer = DBWriter(config.dbs.market_db, busy_timeout_ms=busy_ms)
         self._rest = BinanceRestBackfill(oi_requests_per_sec=config.collector.oi_requests_per_sec)
+        self._spot_rest = BinanceSpotBackfill()
         self._ws: BinanceMarketWS | None = None
         self._instruments: list[Instrument] = []
+        self._spot_instruments: list[SpotInstrument] = []
+        self._spot_1d_ready = False
+        self._tf_last_close_ms: dict[str, int] = {}
         self._inst_map: dict[str, Instrument] = {}
         self._ex_id_to_inst: dict[str, Instrument] = {}
 
@@ -250,6 +270,9 @@ class CollectorService:
             runtime_errors=dict(self._telemetry.runtime_errors),
             channel_ages_ms=self._ws.channel_ages_ms(now_ms) if self._ws is not None else {},
             orderbook_status=self._ob_worker.status_snapshot(),
+            spot_1d_ready=self._spot_1d_ready,
+            spot_symbols_total=len(self._spot_instruments),
+            tf_last_close_ms=dict(self._tf_last_close_ms),
         )
 
     def _enqueue_heal(self, series: list[tuple[str, Timeframe]]) -> None:
@@ -370,6 +393,7 @@ class CollectorService:
                 asyncio.create_task(self._prune_loop(), name="prune-loop"),
                 asyncio.create_task(self._layer_b_focus_loop(), name="layer-b-focus"),
                 asyncio.create_task(self._reconnect_heal_loop(), name="reconnect-heal"),
+                asyncio.create_task(self._spot_1d_loop(), name="spot-1d-loop"),
             ]
             if duration_s is not None and duration_s > 0:
                 bg_tasks.append(
@@ -453,6 +477,7 @@ class CollectorService:
                 await self._ws.stop()
             self._ob_worker.stop()
             await self._rest.close()
+            await self._spot_rest.close()
             try:
                 await asyncio.wait_for(self._flush_pending_writes(run_signals=False), timeout=10.0)
                 await asyncio.to_thread(self._persist_health)
@@ -502,6 +527,12 @@ class CollectorService:
             await self._flush_pending_writes(run_signals=True)
 
     async def _flush_pending_writes(self, *, run_signals: bool) -> None:
+        # Flush force_orders BEFORE signals so Heatmap sees all liquidations up to close_ts
+        if self._force_orders:
+            fo_batch = list(self._force_orders)
+            written_fo = await asyncio.to_thread(write_force_orders, self._writer, fo_batch)
+            del self._force_orders[: len(fo_batch)]
+            self._force_orders_written += written_fo
         if self._live_candles:
             batch = list(self._live_candles)
             try:
@@ -522,11 +553,11 @@ class CollectorService:
                 except Exception as exc:
                     self._telemetry.record_error("signal_engine")
                     LOGGER.exception("SignalEngine isolated error: %s", exc)
-        if self._force_orders:
-            fo_batch = list(self._force_orders)
-            written_fo = await asyncio.to_thread(write_force_orders, self._writer, fo_batch)
-            del self._force_orders[: len(fo_batch)]
-            self._force_orders_written += written_fo
+            for c in batch:
+                if c.is_closed:
+                    prev_ts = self._tf_last_close_ms.get(c.tf, 0)
+                    if c.close_ts > prev_ts:
+                        self._tf_last_close_ms[c.tf] = c.close_ts
 
     async def _evaluate_closed_candles_chunked(
         self,
@@ -581,113 +612,339 @@ class CollectorService:
         plans_written = 0
         alerts_written = 0
         for c in chunk:
-            snap = load_market_snapshot(
-                self._writer,
-                c.symbol,
-                c.tf,
-                limit=260,
-                include_oi=True,
-                include_force_orders=True,
+            try:
+                p_w, a_w = self._evaluate_single_bar_sync(c, now_ms, max_ticker_age_ms)
+                plans_written += p_w
+                alerts_written += a_w
+            except Exception as exc:
+                self._telemetry.record_error("signal_eval_bar")
+                LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)
+        return plans_written, alerts_written
+
+    def _evaluate_single_bar_sync(
+        self,
+        c: Candle,
+        now_ms: int,
+        max_ticker_age_ms: int,
+    ) -> tuple[int, int]:
+        plans_written = 0
+        alerts_written = 0
+        snap = load_market_snapshot(
+            self._writer,
+            c.symbol,
+            c.tf,
+            limit=CANONICAL_CALC_WINDOW,
+            include_oi=True,
+            include_force_orders=True,
+            as_of_open_ts=c.open_ts,
+        )
+        if snap is None or snap.n_bars < 30:
+            return 0, 0
+        ohlcv = _snapshot_to_ohlcv(snap)
+        fo_pairs = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
+        vol_24h = self._fresh_volume_24h(c.symbol, now_ms, max_ticker_age_ms)
+
+        # Compute all indicators ONCE on the canonical 500-bar snapshot
+        liq = compute_liquidity_detector(ohlcv)
+        hm = compute_liq_heatmap(ohlcv, force_orders=fo_pairs)
+        neon = compute_neon_channel(ohlcv)
+        disb = compute_disbalance_zones(ohlcv)
+        div = compute_divergences(ohlcv)
+        pd_res = compute_peak_dump(ohlcv, oi_fresh=snap.oi_available)
+
+        last_idx = len(ohlcv) - 1
+        bar_open_ts = int(ohlcv.open_ts[last_idx])
+        bar_close_ts = (
+            int(ohlcv.close_ts[last_idx])
+            if ohlcv.close_ts is not None
+            else bar_open_ts + TF_MS[c.tf] - 1
+        )
+
+        # Evaluate trading strategies on trading TFs (15m, 30m, 1h, 4h) with per-bar funnel
+        bar_funnel = RejectionFunnel()
+        bar_plans: list[TradePlan] = []
+        if c.tf in ("15m", "1h", "4h"):
+            plan = evaluate_profile_strategy(
+                symbol=c.symbol,
+                tf=c.tf,
+                ohlcv=ohlcv,
+                volume_24h_usdt=vol_24h,
+                now_ms=now_ms,
+                policy=self._policy,
+                cooldown=self._cooldown,
+                funnel=bar_funnel,
+                force_orders=fo_pairs,
+                precomputed_liq=liq,
+                precomputed_hm=hm,
+                precomputed_neon=neon,
+                precomputed_disb=disb,
+                precomputed_div=div,
             )
-            if snap is None or snap.n_bars < 30:
-                continue
-            ohlcv = _snapshot_to_ohlcv(snap)
-            vol_24h = self._fresh_volume_24h(c.symbol, now_ms, max_ticker_age_ms)
+            if plan is not None:
+                bar_plans.append(plan)
 
-            bar_plans = []
-            if c.tf in ("15m", "1h", "4h"):
-                plan = evaluate_profile_strategy(
+        if c.tf in ("15m", "30m"):
+            pd_plan = evaluate_peak_dump_strategy(
+                symbol=c.symbol,
+                tf=c.tf,
+                ohlcv=ohlcv,
+                volume_24h_usdt=vol_24h,
+                now_ms=now_ms,
+                oi_fresh=snap.oi_available,
+                policy=self._policy,
+                cooldown=self._cooldown,
+                funnel=bar_funnel,
+                precomputed_pd=pd_res,
+            )
+            if pd_plan is not None:
+                bar_plans.append(pd_plan)
+
+        for k, cnt in bar_funnel.counts.items():
+            self._funnel.counts[k] = self._funnel.counts.get(k, 0) + cnt
+
+        # Build structured observations & exact indicator metrics
+        active_zones = [z for z in liq.zones if z.state != "MITIGATED"]
+        ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
+        active_hm = [b for b in hm.bands if b.state == "ACTIVE"]
+        disb_val = round(float(disb.score[last_idx]), 2)
+        pd_code = int(pd_res.grade_code[last_idx])
+        div_last = [s for s in div.signals if s.confirmed_idx == last_idx]
+
+        observations: list[dict[str, Any]] = []
+        if ft_last:
+            ft0 = ft_last[-1]
+            observations.append({
+                "module": "Liquidity",
+                "label": "Первое касание зоны",
+                "detail": f"{ft0.zone.kind} ({ft0.zone.construct}, {ft0.zone.direction})",
+                "tone": "bull" if ft0.zone.direction == "BULL" else "bear",
+            })
+        elif active_zones:
+            traps = sum(1 for z in active_zones if "TRAP" in z.state)
+            observations.append({
+                "module": "Liquidity",
+                "label": "Активные зоны",
+                "detail": f"{len(active_zones)} нерасторгованных (ловушек: {traps})",
+                "tone": "neutral",
+            })
+        if active_hm:
+            high_cnt = sum(1 for b in active_hm if b.tier == "HIGH")
+            observations.append({
+                "module": "Heatmap",
+                "label": "Пулы ликвидности",
+                "detail": f"{len(active_hm)} активных (HIGH: {high_cnt})",
+                "tone": "warn" if high_cnt > 0 else "neutral",
+            })
+        neon_low = neon.status.lower()
+        neon_tone = "bull" if "ниже" in neon_low else ("bear" if "выше" in neon_low else "neutral")
+        observations.append({
+            "module": "Neon",
+            "label": "Неоновый канал",
+            "detail": neon.status,
+            "tone": neon_tone,
+        })
+        observations.append({
+            "module": "Disbalance",
+            "label": f"Дисбаланс {disb_val:+.1f}",
+            "detail": disb.status,
+            "tone": "bull" if disb_val <= -55.0 else ("bear" if disb_val >= 55.0 else "neutral"),
+        })
+        if div_last:
+            d0 = div_last[-1]
+            observations.append({
+                "module": "Дивергенции",
+                "label": f"{d0.kind} ({d0.metric})",
+                "detail": f"Сила {d0.strength:.1f}",
+                "tone": "bull" if "BULL" in d0.kind else "bear",
+            })
+        if pd_code != 0:
+            grade_lbl = {1: "DIAMOND", 2: "GOLDEN", 3: "SNIPER"}.get(abs(pd_code), "")
+            z_v = float(pd_res.z_dev[last_idx])
+            v_sp = float(pd_res.v_spike[last_idx])
+            observations.append({
+                "module": "Peak & Dump",
+                "label": f"{grade_lbl} {'LONG' if pd_code > 0 else 'SHORT'}",
+                "detail": f"Z={z_v:+.2f}, V={v_sp:.1f}x",
+                "tone": "bull" if pd_code > 0 else "bear",
+            })
+
+        metrics = {
+            "close": float(ohlcv.close[last_idx]),
+            "disbalance": disb_val,
+            "rsi": round(float(div.rsi[last_idx]), 2),
+            "neon_mid": round(float(neon.mid[last_idx]), 6),
+            "neon_status": neon.status,
+            "active_zones": len(active_zones),
+            "active_heatmap": len(active_hm),
+            "peak_dump_code": pd_code,
+            "oi_valid": bool(snap.oi_available),
+            "volume_24h_usdt": round(vol_24h, 2),
+            "bars_used": snap.n_bars,
+        }
+
+        chosen = resolve_conflicting_plans(bar_plans)
+        had_conflict = len(bar_plans) > 1
+        reasons: list[dict[str, Any]] = [
+            {"code": code, "count": cnt} for code, cnt in sorted(bar_funnel.counts.items())
+        ]
+        if had_conflict and chosen is not None:
+            dropped_strats = [p.strategy for p in bar_plans if p.plan_id != chosen.plan_id]
+            reasons.append({"code": "CONFLICT_RESOLVED", "dropped": dropped_strats})
+
+        is_trading_tf = c.tf in ("15m", "30m", "1h", "4h")
+        trace_id = DecisionTraceRecord.make_trace_id(
+            symbol=c.symbol, market="futures", tf=c.tf, bar_open_ts=bar_open_ts
+        )
+
+        if is_trading_tf and chosen is not None and chosen.expires_at_ms > now_ms:
+            trace = DecisionTraceRecord(
+                trace_id=trace_id,
+                symbol=c.symbol,
+                market="futures",
+                tf=c.tf,
+                bar_open_ts=bar_open_ts,
+                bar_close_ts=bar_close_ts,
+                evaluated_at_ms=now_ms,
+                verdict="PLAN_FORMED",
+                plan_id=chosen.plan_id,
+                expires_at_ms=chosen.expires_at_ms,
+                observations_json=dumps_str(observations),
+                reasons_json=dumps_str(reasons),
+                metrics_json=dumps_str(metrics),
+                calc_window=CANONICAL_CALC_WINDOW,
+            )
+            prefix = "Profile" if chosen.strategy == "profile_strategy" else "Peak&Dump"
+            p_ok, a_ok = publish_trade_plan_and_alert(
+                self._writer,
+                chosen,
+                title=f"{prefix} {chosen.direction} | {c.symbol} ({c.tf})",
+                now_ms=now_ms,
+                cooldown=self._cooldown,
+                trace=trace,
+            )
+            if p_ok:
+                plans_written += 1
+            if a_ok:
+                alerts_written += 1
+        elif is_trading_tf:
+            verdict: DecisionVerdict
+            if chosen is not None and chosen.expires_at_ms <= now_ms:
+                verdict = "REJECTED"
+                reasons.append({"code": "EXPIRED_BEFORE_PUBLISH", "count": 1})
+            elif "COOLDOWN" in bar_funnel.counts:
+                verdict = "COOLDOWN"
+            elif bar_funnel.counts:
+                verdict = "REJECTED"
+            elif ft_last or div_last or pd_code != 0 or abs(disb_val) >= 55.0:
+                verdict = "WATCH"
+            else:
+                verdict = "NO_SETUP"
+            trace = DecisionTraceRecord(
+                trace_id=trace_id,
+                symbol=c.symbol,
+                market="futures",
+                tf=c.tf,
+                bar_open_ts=bar_open_ts,
+                bar_close_ts=bar_close_ts,
+                evaluated_at_ms=now_ms,
+                verdict=verdict,
+                plan_id=None,
+                expires_at_ms=0,
+                observations_json=dumps_str(observations),
+                reasons_json=dumps_str(reasons),
+                metrics_json=dumps_str(metrics),
+                calc_window=CANONICAL_CALC_WINDOW,
+            )
+            write_decision_trace(self._writer, trace)
+
+        if c.tf in ("15m", "1h", "4h", "1d"):
+            for sig in div_last:
+                aid = _alert_id(
+                    "divergences", c.symbol, c.tf, bar_open_ts, f"{sig.kind}_{sig.metric}"
+                )
+                if write_alert(
+                    self._writer,
+                    alert_id=aid,
                     symbol=c.symbol,
                     tf=c.tf,
-                    ohlcv=ohlcv,
-                    volume_24h_usdt=vol_24h,
-                    now_ms=now_ms,
-                    policy=self._policy,
-                    cooldown=self._cooldown,
-                    funnel=self._funnel,
-                )
-                if plan is not None:
-                    bar_plans.append(plan)
-
-            if c.tf in ("15m", "30m"):
-                pd_plan = evaluate_peak_dump_strategy(
-                    symbol=c.symbol,
-                    tf=c.tf,
-                    ohlcv=ohlcv,
-                    volume_24h_usdt=vol_24h,
-                    now_ms=now_ms,
-                    policy=self._policy,
-                    cooldown=self._cooldown,
-                    funnel=self._funnel,
-                )
-                if pd_plan is not None:
-                    bar_plans.append(pd_plan)
-
-            chosen = resolve_conflicting_plans(bar_plans)
-            if chosen is not None:
-                prefix = "Profile" if chosen.strategy == "profile_strategy" else "Peak&Dump"
-                p_ok, a_ok = publish_trade_plan_and_alert(
-                    self._writer,
-                    chosen,
-                    title=f"{prefix} {chosen.direction} | {c.symbol} ({c.tf})",
-                    now_ms=now_ms,
-                    cooldown=self._cooldown,
-                )
-                if p_ok:
-                    plans_written += 1
-                if a_ok:
-                    alerts_written += 1
-
-            if c.tf in ("15m", "1h", "4h", "1d"):
-                div = compute_divergences(ohlcv)
-                last_idx = len(ohlcv) - 1
-                for sig in div.signals:
-                    if sig.confirmed_idx != last_idx:
-                        continue
-                    aid = _alert_id(
-                        "divergences", c.symbol, c.tf, c.open_ts, f"{sig.kind}_{sig.metric}"
-                    )
-                    if write_alert(
-                        self._writer,
-                        alert_id=aid,
-                        symbol=c.symbol,
-                        tf=c.tf,
-                        module="divergences",
-                        severity="P2",
-                        title=f"{sig.kind} ({sig.metric}) | {c.symbol} ({c.tf})",
-                        body=f"Price {sig.price1:.6g}->{sig.price2:.6g} | Str {sig.strength}",
-                        payload_json=dumps_str(sig),
-                        bar_ts=c.open_ts,
-                        created_at_ms=now_ms,
-                    ):
-                        alerts_written += 1
-
-            if c.tf == "1d":
-                rev = compute_reversal_zones(ohlcv)
-                if bool(rev.accumulation_bar[-1]) and write_alert(
-                    self._writer,
-                    alert_id=_alert_id("reversal_zones", c.symbol, "1d", c.open_ts, "ACCUM"),
-                    symbol=c.symbol,
-                    tf="1d",
-                    module="spot_bottom",
-                    severity="P1",
-                    title=f"Spot Bottom Accumulation | {c.symbol} (1D)",
-                    body=(
-                        f"Close {ohlcv.close[-1]:.6g} | Floor {rev.macro_floor[-1]:.6g} | "
-                        f"Cap {rev.capitulation_index[-1]:.1f}"
-                    ),
-                    payload_json=dumps_str(
-                        {
-                            "close": float(ohlcv.close[-1]),
-                            "macro_floor": float(rev.macro_floor[-1]),
-                            "capitulation": float(rev.capitulation_index[-1]),
-                        }
-                    ),
-                    bar_ts=c.open_ts,
+                    module="divergences",
+                    severity="P2",
+                    title=f"{sig.kind} ({sig.metric}) | {c.symbol} ({c.tf})",
+                    body=f"Price {sig.price1:.6g}->{sig.price2:.6g} | Str {sig.strength}",
+                    payload_json=dumps_str(sig),
+                    bar_ts=bar_open_ts,
                     created_at_ms=now_ms,
                 ):
                     alerts_written += 1
         return plans_written, alerts_written
+
+    async def _spot_1d_loop(self) -> None:
+        """Backfill real Binance Spot 1D candles on startup and refresh daily after 00:00 UTC."""
+        # Wait briefly so futures startup isn't contended
+        await asyncio.sleep(3.0)
+        while not self._stop_evt.is_set():
+            try:
+                spot_insts, _written, updated_syms = await run_spot_1d_backfill(
+                    spot_rest=self._spot_rest,
+                    writer=self._writer,
+                    futures_instruments=self._instruments,
+                    stop_evt=self._stop_evt,
+                    limit=CANONICAL_CALC_WINDOW,
+                    concurrency=6,
+                    on_error=self._telemetry.record_error,
+                )
+                if spot_insts:
+                    self._spot_instruments = spot_insts
+                    self._spot_1d_ready = True
+                    if updated_syms:
+                        await asyncio.to_thread(self._evaluate_spot_1d_alerts, updated_syms)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._telemetry.record_error("spot_1d_loop")
+                LOGGER.warning("Spot 1D refresh loop error: %s", exc)
+            # Re-check every 10 minutes (picks up 00:00 UTC daily close promptly)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_evt.wait(), timeout=600.0)
+
+    def _evaluate_spot_1d_alerts(self, spot_symbols: Sequence[str]) -> int:
+        """Evaluate PT Зоны разворота strictly on real Binance Spot 1D candles (>= 180 bars)."""
+        now_ms = int(time.time() * 1000)
+        alerts_written = 0
+        for sym in spot_symbols:
+            snap = load_spot_market_snapshot(self._writer, sym, limit=CANONICAL_CALC_WINDOW)
+            if snap is None or snap.n_bars < 180:
+                continue
+            ohlcv = _snapshot_to_ohlcv(snap)
+            rev = compute_reversal_zones(ohlcv)
+            last_idx = len(ohlcv) - 1
+            bar_open_ts = int(ohlcv.open_ts[last_idx])
+            if bool(rev.accumulation_bar[last_idx]) and write_alert(
+                self._writer,
+                alert_id=_alert_id("reversal_zones", sym, "1d", bar_open_ts, "SPOT_ACCUM"),
+                symbol=sym,
+                tf="1d",
+                module="spot_bottom",
+                severity="P1",
+                title=f"Spot Bottom Accumulation | {sym} (Spot 1D)",
+                body=(
+                    f"Close {ohlcv.close[last_idx]:.6g} | Floor {rev.macro_floor[last_idx]:.6g} | "
+                    f"Cap {rev.capitulation_index[last_idx]:.1f}"
+                ),
+                payload_json=dumps_str(
+                    {
+                        "market": "spot",
+                        "close": float(ohlcv.close[last_idx]),
+                        "macro_floor": float(rev.macro_floor[last_idx]),
+                        "capitulation": float(rev.capitulation_index[last_idx]),
+                        "regime": rev.regime,
+                    }
+                ),
+                bar_ts=bar_open_ts,
+                created_at_ms=now_ms,
+            ):
+                alerts_written += 1
+        return alerts_written
 
     async def _layer_b_focus_loop(self) -> None:
         current_ex_id: str | None = None
@@ -797,16 +1054,17 @@ class CollectorService:
             await asyncio.sleep(probe_s)
             self._telemetry.record_lag_ms((time.perf_counter() - t0 - probe_s) * 1000.0)
 
-    def _persist_health(self) -> None:
+    def _persist_health(self, snapshot: CollectorHealthDict | None = None) -> None:
         now_ms = int(time.time() * 1000)
-        write_collector_health(self._writer, self.health_snapshot(), updated_at_ms=now_ms)
+        h = snapshot if snapshot is not None else self.health_snapshot()
+        write_collector_health(self._writer, h, updated_at_ms=now_ms)
 
     async def _health_log_loop(self) -> None:
         interval = self._cfg.collector.health_log_interval_s
         while not self._stop_evt.is_set():
             await asyncio.sleep(interval)
             h = self.health_snapshot()
-            await asyncio.to_thread(self._persist_health)
+            await asyncio.to_thread(self._persist_health, h)
             LOGGER.info(
                 "HEALTH syms=%d(bx=%d,vst=%d) ws=%d/%d(rc=%d) bf=%s deg=%s c=%d oi=%d "
                 "cpu=%.2f%% lag95=%.2fms lagMax=%.2fms gcMax=%.2fms",

@@ -61,12 +61,15 @@ def ema(series: FloatArr, period: int) -> FloatArr:
     n = series.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
-    out = np.empty(n, dtype=np.float64)
+    vals: list[float] = series.tolist()
+    out_l = [0.0] * n
     alpha = 2.0 / float(period + 1)
-    out[0] = float(series[0])
+    prev = vals[0]
+    out_l[0] = prev
     for i in range(1, n):
-        out[i] = out[i - 1] + alpha * (float(series[i]) - out[i - 1])
-    return out
+        prev = prev + alpha * (vals[i] - prev)
+        out_l[i] = prev
+    return np.array(out_l, dtype=np.float64)
 
 
 def rolling_mean(arr: FloatArr, window: int) -> FloatArr:
@@ -102,16 +105,21 @@ def atr_wilder(high: FloatArr, low: FloatArr, close: FloatArr, period: int = 14)
     n = close.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
-    tr = true_range(high, low, close)
-    out = np.empty(n, dtype=np.float64)
+    tr_l: list[float] = true_range(high, low, close).tolist()
+    out_l = [0.0] * n
     alpha = 1.0 / float(period)
-    out[0] = tr[0]
-    for i in range(1, n):
-        if i < period:
-            out[i] = float(np.mean(tr[: i + 1]))
-        else:
-            out[i] = out[i - 1] + alpha * (tr[i] - out[i - 1])
-    return out
+    acc = tr_l[0]
+    out_l[0] = acc
+    prev = acc
+    limit = period if period < n else n
+    for i in range(1, limit):
+        acc += tr_l[i]
+        prev = acc / float(i + 1)
+        out_l[i] = prev
+    for i in range(limit, n):
+        prev = prev + alpha * (tr_l[i] - prev)
+        out_l[i] = prev
+    return np.array(out_l, dtype=np.float64)
 
 
 def rsi_wilder(close: FloatArr, period: int = 14) -> FloatArr:
@@ -119,29 +127,34 @@ def rsi_wilder(close: FloatArr, period: int = 14) -> FloatArr:
     n = close.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
-    out = np.full(n, 50.0, dtype=np.float64)
     if n <= 1:
-        return out
+        return np.full(n, 50.0, dtype=np.float64)
     diff = np.diff(close)
-    gains = np.maximum(diff, 0.0)
-    losses = np.maximum(-diff, 0.0)
+    gains_l: list[float] = np.maximum(diff, 0.0).tolist()
+    losses_l: list[float] = np.maximum(-diff, 0.0).tolist()
+    out_l = [50.0] * n
+    sum_g = 0.0
+    sum_l = 0.0
     avg_g = 0.0
     avg_l = 0.0
+    inv_p = 1.0 / float(period)
+    pm1 = float(period - 1)
     for i in range(1, n):
-        g = float(gains[i - 1])
-        lo = float(losses[i - 1])
+        g = gains_l[i - 1]
+        lo = losses_l[i - 1]
         if i <= period:
-            avg_g = float(np.mean(gains[:i]))
-            avg_l = float(np.mean(losses[:i]))
+            sum_g += g
+            sum_l += lo
+            avg_g = sum_g / float(i)
+            avg_l = sum_l / float(i)
         else:
-            avg_g = (avg_g * (period - 1) + g) / period
-            avg_l = (avg_l * (period - 1) + lo) / period
+            avg_g = (avg_g * pm1 + g) * inv_p
+            avg_l = (avg_l * pm1 + lo) * inv_p
         if avg_l <= 1e-12:
-            out[i] = 100.0 if avg_g > 1e-12 else 50.0
+            out_l[i] = 100.0 if avg_g > 1e-12 else 50.0
         else:
-            rs = avg_g / avg_l
-            out[i] = 100.0 - (100.0 / (1.0 + rs))
-    return out
+            out_l[i] = 100.0 - (100.0 / (1.0 + (avg_g / avg_l)))
+    return np.array(out_l, dtype=np.float64)
 
 
 def cumulative_delta(quote_volume: FloatArr, taker_buy_quote_volume: FloatArr) -> FloatArr:

@@ -79,26 +79,26 @@ def compute_disbalance_zones(
     in_attention = np.abs(score) >= attention_level
     signal = np.zeros(n, dtype=np.int64)
 
-    # Strict episode state machine: re-arms only after exiting extreme zone
+    # Strict episode state machine: re-arms only AFTER checking current bar (no double-firing)
     reset_level = attention_level * 0.65
     warmup = 14
     bull_armed = True
     bear_armed = True
+    score_l: list[float] = score.tolist()
     for i in range(1, n):
-        prev_v = float(score[i - 1])
-        curr_v = float(score[i])
+        prev_v = score_l[i - 1]
+        curr_v = score_l[i]
+        if i >= warmup:
+            if bull_armed and prev_v <= -signal_level and curr_v > prev_v:
+                signal[i] = 1
+                bull_armed = False
+            elif bear_armed and prev_v >= signal_level and curr_v < prev_v:
+                signal[i] = -1
+                bear_armed = False
         if curr_v > -reset_level:
             bull_armed = True
         if curr_v < reset_level:
             bear_armed = True
-        if i < warmup:
-            continue
-        if bull_armed and prev_v <= -signal_level and curr_v > prev_v:
-            signal[i] = 1
-            bull_armed = False
-        elif bear_armed and prev_v >= signal_level and curr_v < prev_v:
-            signal[i] = -1
-            bear_armed = False
 
     last_val = float(score[-1])
     if last_val <= -attention_level:

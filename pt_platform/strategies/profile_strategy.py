@@ -15,16 +15,21 @@ Rules (P0.3 fixed):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import Direction, Timeframe, TradePlan
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
-from pt_platform.indicators.divergences import compute_divergences
-from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
-from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
-from pt_platform.indicators.neon_channel import compute_neon_channel
+from pt_platform.indicators.disbalance_zones import DisbalanceResult, compute_disbalance_zones
+from pt_platform.indicators.divergences import DivergenceResult, compute_divergences
+from pt_platform.indicators.liq_heatmap import HeatmapResult, compute_liq_heatmap
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityDetectorResult,
+    LiquidityZone,
+    compute_liquidity_detector,
+)
+from pt_platform.indicators.neon_channel import NeonChannelResult, compute_neon_channel
 from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyCooldownTracker,
@@ -121,17 +126,27 @@ def evaluate_profile_strategy(
     funnel: RejectionFunnel | None = None,
     sl_buffer_ratio: float = 0.15,
     record_cooldown_immediately: bool = False,
+    force_orders: Sequence[tuple[int, float]] | None = None,
+    precomputed_liq: LiquidityDetectorResult | None = None,
+    precomputed_hm: HeatmapResult | None = None,
+    precomputed_neon: NeonChannelResult | None = None,
+    precomputed_disb: DisbalanceResult | None = None,
+    precomputed_div: DivergenceResult | None = None,
 ) -> TradePlan | None:
     """Evaluate closed bar `n-1` of *tf* for FIRST_TOUCH (priority) or BREAKOUT_LIMIT TradePlan."""
     if tf not in ALLOWED_TFS or len(ohlcv) < 30:
         return None
 
     pol = policy or StrategyPolicy()
-    liq = compute_liquidity_detector(ohlcv)
-    hm = compute_liq_heatmap(ohlcv)
-    neon = compute_neon_channel(ohlcv)
-    disb = compute_disbalance_zones(ohlcv)
-    div = compute_divergences(ohlcv)
+    liq = precomputed_liq if precomputed_liq is not None else compute_liquidity_detector(ohlcv)
+    hm = (
+        precomputed_hm
+        if precomputed_hm is not None
+        else compute_liq_heatmap(ohlcv, force_orders=force_orders)
+    )
+    neon = precomputed_neon if precomputed_neon is not None else compute_neon_channel(ohlcv)
+    disb = precomputed_disb if precomputed_disb is not None else compute_disbalance_zones(ohlcv)
+    div = precomputed_div if precomputed_div is not None else compute_divergences(ohlcv)
 
     last_idx = len(ohlcv) - 1
     last_bar_ts = int(ohlcv.open_ts[last_idx])

@@ -15,14 +15,18 @@ from pt_platform.core.types import (
     Candle,
     Instrument,
     OiFundingPoint,
+    SpotInstrument,
     TickerSnapshot,
     Timeframe,
 )
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     get_candle_series_state,
+    get_spot_1d_series_state,
     write_candles,
     write_oi_funding,
+    write_spot_candles_1d,
+    write_spot_instruments,
 )
 
 LOGGER = logging.getLogger("pt_platform.collector.backfill")
@@ -671,3 +675,207 @@ async def run_oi_funding_cycle(
     if oi_batch:
         written += await asyncio.to_thread(write_oi_funding, writer, oi_batch)
     return written, next_cursor, errors
+
+
+class BinanceSpotBackfill:
+    """Dedicated Binance Spot REST client for real Spot 1D candles (never uses fapi/Futures)."""
+
+    def __init__(self, *, weight_per_sec: float = 16.0) -> None:
+        self._exchange = ccxt_async.binance(
+            {
+                "enableRateLimit": True,
+                "options": {"defaultType": "spot"},
+            }
+        )
+        self._budget = AsyncWeightBudget(rate_per_sec=weight_per_sec, capacity=24.0)
+
+    async def close(self) -> None:
+        await self._exchange.close()
+
+    async def discover_spot_instruments(
+        self,
+        futures_instruments: Sequence[Instrument],
+    ) -> list[SpotInstrument]:
+        """Discover active Binance Spot USDT markets matching our active Futures universe."""
+        markets = await self._exchange.load_markets()
+        futures_by_base: dict[str, str] = {
+            inst.base.upper(): inst.symbol for inst in futures_instruments if inst.is_active
+        }
+        now_ms = int(time.time() * 1000)
+        spot_list: list[SpotInstrument] = []
+        for market in markets.values():
+            if not isinstance(market, dict):
+                continue
+            info = market.get("info") or {}
+            if not (
+                market.get("active")
+                and market.get("spot")
+                and market.get("quote") == "USDT"
+                and info.get("status") == "TRADING"
+            ):
+                continue
+            base = str(market["base"]).upper()
+            fut_sym = futures_by_base.get(base)
+            if fut_sym is None:
+                continue
+            spot_list.append(
+                SpotInstrument(
+                    symbol=str(market["symbol"]),
+                    exchange_id=str(market["id"]),
+                    base=base,
+                    quote="USDT",
+                    futures_symbol=fut_sym,
+                    is_active=True,
+                    updated_at_ms=now_ms,
+                )
+            )
+        LOGGER.info(
+            "Discovered %d active Binance Spot USDT pairs matching Futures universe",
+            len(spot_list),
+        )
+        return spot_list
+
+    async def fetch_spot_1d_klines(
+        self,
+        *,
+        symbol: str,
+        exchange_id: str,
+        limit: int = 500,
+        end_ms: int | None = None,
+    ) -> list[Candle]:
+        """Fetch closed Binance Spot 1D candles strictly via Spot publicGetKlines."""
+        tf_ms = TF_MS["1d"]
+        now_ms = int(time.time() * 1000)
+        eff_now = min(now_ms, end_ms) if end_ms is not None else now_ms
+        expected_last_open = last_closed_open_ts(eff_now, tf_ms)
+        strict_end_ms = expected_last_open + tf_ms - 1
+
+        req_limit = min(max(limit, 1) + 1, _MAX_KLINE_LIMIT)
+        params: dict[str, Any] = {
+            "symbol": exchange_id,
+            "interval": "1d",
+            "limit": req_limit,
+            "endTime": strict_end_ms,
+        }
+        weight = _kline_weight(req_limit)
+        raw: list[list[Any]] = []
+        for attempt in range(3):
+            await self._budget.acquire(weight)
+            try:
+                spot_kline_fn: Any = self._exchange.publicGetKlines
+                resp: Any = await spot_kline_fn(params)
+                raw = resp if isinstance(resp, list) else []
+                break
+            except (ccxt_async.RateLimitExceeded, ccxt_async.DDoSProtection) as exc:
+                LOGGER.warning("Spot 1D rate limit for %s: %s", exchange_id, exc)
+                await asyncio.sleep(2.0 * (attempt + 1))
+            except ccxt_async.NetworkError as exc:
+                if attempt == 2:
+                    raise
+                LOGGER.warning("Spot 1D network error for %s: %s", exchange_id, exc)
+                await asyncio.sleep(1.0 * (attempt + 1))
+
+        candles = _parse_raw_klines(symbol, "1d", raw, max_close_ts=strict_end_ms)
+        by_open_ts = {c.open_ts: c for c in candles}
+        ordered = [by_open_ts[ts] for ts in sorted(by_open_ts)]
+        if len(ordered) > limit:
+            ordered = ordered[-limit:]
+        return ordered
+
+
+async def run_spot_1d_backfill(
+    *,
+    spot_rest: BinanceSpotBackfill,
+    writer: DBWriter,
+    futures_instruments: Sequence[Instrument],
+    stop_evt: asyncio.Event,
+    limit: int = 500,
+    concurrency: int = 6,
+    on_error: Any | None = None,
+) -> tuple[list[SpotInstrument], int, list[str]]:
+    """Discover and incrementally backfill real Binance Spot 1D candles.
+
+    Returns `(spot_instruments, candles_written, updated_spot_symbols)`.
+    """
+    spot_insts = await spot_rest.discover_spot_instruments(futures_instruments)
+    if not spot_insts:
+        return [], 0, []
+    await asyncio.to_thread(write_spot_instruments, writer, spot_insts)
+
+    existing = await asyncio.to_thread(get_spot_1d_series_state, writer)
+    now_ms = int(time.time() * 1000)
+    expected_open = last_closed_open_ts(now_ms, TF_MS["1d"])
+
+    jobs: list[tuple[SpotInstrument, int]] = []
+    skipped = 0
+    for si in spot_insts:
+        prev = existing.get(si.symbol)
+        if prev is not None:
+            prev_cnt, prev_max_ts = prev
+            missing = max(int((expected_open - prev_max_ts) // TF_MS["1d"]), 0)
+            if prev_cnt >= min(limit, 180) and missing == 0:
+                skipped += 1
+                continue
+            if prev_cnt >= min(limit, 180) and missing < limit:
+                jobs.append((si, min(missing + 3, limit)))
+                continue
+        jobs.append((si, limit))
+
+    LOGGER.info(
+        "Spot 1D backfill plan: %d pairs (%d up-to-date, %d to fetch)",
+        len(spot_insts),
+        skipped,
+        len(jobs),
+    )
+
+    sem = asyncio.Semaphore(max(concurrency, 1))
+    pending: list[Candle] = []
+    pending_lock = asyncio.Lock()
+    updated_symbols: list[str] = []
+    written_total = 0
+
+    async def _flush_locked() -> None:
+        nonlocal written_total
+        if not pending:
+            return
+        batch = list(pending)
+        written = await asyncio.to_thread(write_spot_candles_1d, writer, batch)
+        del pending[: len(batch)]
+        written_total += written
+
+    async def _worker(si: SpotInstrument, lim: int) -> None:
+        if stop_evt.is_set():
+            return
+        async with sem:
+            if stop_evt.is_set():
+                return
+            try:
+                candles = await spot_rest.fetch_spot_1d_klines(
+                    symbol=si.symbol,
+                    exchange_id=si.exchange_id,
+                    limit=lim,
+                    end_ms=now_ms,
+                )
+            except Exception as exc:
+                LOGGER.warning("Spot 1D fetch failed for %s: %s", si.symbol, exc)
+                if on_error is not None:
+                    on_error("spot_1d_fetch")
+                return
+            if not candles:
+                return
+            async with pending_lock:
+                pending.extend(candles)
+                updated_symbols.append(si.symbol)
+                if len(pending) >= 2_500:
+                    await _flush_locked()
+
+    await asyncio.gather(*(_worker(si, lim) for si, lim in jobs))
+    async with pending_lock:
+        await _flush_locked()
+    LOGGER.info(
+        "Spot 1D backfill finished: pairs=%d written=%d updated=%d",
+        len(spot_insts),
+        written_total,
+        len(updated_symbols),
+    )
+    return spot_insts, written_total, updated_symbols

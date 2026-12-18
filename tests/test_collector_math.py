@@ -172,6 +172,9 @@ def test_sqlite_window_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
                 "runtime_errors": {},
                 "channel_ages_ms": {"kline": 100, "ticker": 200},
                 "orderbook_status": {"ws_acked": True},
+                "spot_1d_ready": True,
+                "spot_symbols_total": 2,
+                "tf_last_close_ms": {"15m": 1_700_000_000_000},
             },
             updated_at_ms=1_700_000_001_000,
         )

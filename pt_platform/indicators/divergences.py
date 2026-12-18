@@ -15,6 +15,7 @@ Methodology:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Literal
 
 import numpy as np
@@ -26,7 +27,6 @@ from pt_platform.indicators.common import (
     OHLCVArrays,
     causal_pivot_confirmations,
     cumulative_delta,
-    is_ray_clean,
     rsi_wilder,
 )
 
@@ -64,42 +64,57 @@ class DivergenceResult:
     cvd: FloatArr
 
 
-def _check_pair_and_emit(
+def _is_ray_clean_list(
+    series: list[float],
+    p1: int,
+    p2: int,
+    *,
+    is_upper: bool,
+    tol: float = 1e-9,
+) -> bool:
+    """Fast pure-Python ray cleanliness check on a list (zero NumPy allocation)."""
+    span = p2 - p1
+    if span <= 1:
+        return True
+    v1 = series[p1]
+    slope = (series[p2] - v1) / float(span)
+    if is_upper:
+        return all(series[p1 + k] <= v1 + slope * k + tol for k in range(1, span))
+    return all(series[p1 + k] >= v1 + slope * k - tol for k in range(1, span))
+
+
+def _check_osc_and_emit(
     *,
     metric: DivergenceMetric,
-    price_arr: FloatArr,
-    osc_arr: FloatArr,
-    open_ts: IntArr,
+    p_val1: float,
+    p_val2: float,
+    price_pct: float,
+    osc_list: list[float],
+    open_ts: list[int],
     p1: int,
     p2: int,
     confirm_t: int,
     is_high: bool,
     min_osc_diff: float,
-    abs_delta_csum: FloatArr | None = None,
-    oi_valid_csum: IntArr | None = None,
-    min_price_pct: float = 0.004,
+    abs_delta_csum: list[float] | None = None,
+    oi_valid_csum: list[int] | None = None,
 ) -> DivergenceSignal | None:
-    if metric == "OI" and oi_valid_csum is not None:
-        seg_len = p2 - p1 + 1
-        valid_cnt = int(oi_valid_csum[p2 + 1] - oi_valid_csum[p1])
-        if valid_cnt < seg_len:
-            return None
+    if (
+        metric == "OI"
+        and oi_valid_csum is not None
+        and oi_valid_csum[p2 + 1] - oi_valid_csum[p1] < (p2 - p1 + 1)
+    ):
+        return None
 
-    p_val1 = float(price_arr[p1])
-    p_val2 = float(price_arr[p2])
-    o_val1 = float(osc_arr[p1])
-    o_val2 = float(osc_arr[p2])
-
-    if not (np.isfinite(o_val1) and np.isfinite(o_val2)):
+    o_val1 = osc_list[p1]
+    o_val2 = osc_list[p2]
+    if not (isfinite(o_val1) and isfinite(o_val2)):
         return None
     if metric == "OI" and (o_val1 <= 0.0 or o_val2 <= 0.0):
         return None
 
     diff_osc = o_val2 - o_val1
     if abs(diff_osc) <= min_osc_diff:
-        return None
-    price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-12)
-    if price_pct < min_price_pct:
         return None
 
     kind: DivergenceKind | None = None
@@ -117,14 +132,11 @@ def _check_pair_and_emit(
     if kind is None:
         return None
 
-    if not is_ray_clean(price_arr, p1, p2, is_upper=is_high):
-        return None
-    if not is_ray_clean(osc_arr, p1, p2, is_upper=is_high):
+    if not _is_ray_clean_list(osc_list, p1, p2, is_upper=is_high):
         return None
 
     if metric == "CVD" and abs_delta_csum is not None:
-        # Window-boundary-invariant CVD strength: |ΔCVD| / sum(|bar_delta| in (p1..p2])
-        seg_abs = float(abs_delta_csum[p2 + 1] - abs_delta_csum[p1 + 1])
+        seg_abs = abs_delta_csum[p2 + 1] - abs_delta_csum[p1 + 1]
         if seg_abs <= 1e-12:
             return None
         osc_pct = min(abs(diff_osc) / seg_abs, 1.0)
@@ -144,9 +156,9 @@ def _check_pair_and_emit(
         pivot1_idx=p1,
         pivot2_idx=p2,
         confirmed_idx=confirm_t,
-        pivot1_ts=int(open_ts[p1]),
-        pivot2_ts=int(open_ts[p2]),
-        confirmed_ts=int(open_ts[confirm_t]),
+        pivot1_ts=open_ts[p1],
+        pivot2_ts=open_ts[p2],
+        confirmed_ts=open_ts[confirm_t],
         price1=p_val1,
         price2=p_val2,
         osc1=o_val1,
@@ -190,11 +202,11 @@ def compute_divergences(
         right=pivot_right,
     )
 
-    metrics: list[tuple[DivergenceMetric, FloatArr, float]] = [
-        ("RSI", rsi, 3.0),
-        ("CVD", cvd, 1e-6),
+    metrics: list[tuple[DivergenceMetric, list[float], float]] = [
+        ("RSI", rsi.tolist(), 3.0),
+        ("CVD", cvd.tolist(), 1e-6),
     ]
-    oi_valid_csum: IntArr | None = None
+    oi_valid_csum_l: list[int] | None = None
     if ohlcv.open_interest is not None:
         oi_arr = ohlcv.open_interest
         oi_mask: BoolArr = np.isfinite(oi_arr) & (oi_arr > 0.0)
@@ -203,15 +215,24 @@ def compute_divergences(
         if bool(np.any(oi_mask)):
             oi_valid_csum = np.zeros(n + 1, dtype=np.int64)
             oi_valid_csum[1:] = np.cumsum(oi_mask.astype(np.int64), dtype=np.int64)
-            metrics.append(("OI", oi_arr, 1e-6))
+            oi_valid_csum_l = oi_valid_csum.tolist()
+            metrics.append(("OI", oi_arr.tolist(), 1e-6))
+
+    abs_delta_csum_l: list[float] = abs_delta_csum.tolist()
+    highs_l: list[float] = ohlcv.high.tolist()
+    lows_l: list[float] = ohlcv.low.tolist()
+    open_ts_l: list[int] = ohlcv.open_ts.tolist()
+    confirm_high_l: list[int] = confirm_high.tolist()
+    confirm_low_l: list[int] = confirm_low.tolist()
 
     recent_high_pivots: list[int] = []
     recent_low_pivots: list[int] = []
     signals: list[DivergenceSignal] = []
 
     for t in range(n):
-        p_hi = int(confirm_high[t])
+        p_hi = confirm_high_l[t]
         if p_hi >= 0:
+            p_val2 = highs_l[p_hi]
             best_by_metric_hi: dict[DivergenceMetric, DivergenceSignal] = {}
             for p1 in reversed(recent_high_pivots):
                 dist = p_hi - p1
@@ -219,19 +240,27 @@ def compute_divergences(
                     continue
                 if dist > max_dist:
                     break
-                for metric_name, osc_arr, min_diff in metrics:
-                    sig = _check_pair_and_emit(
+                p_val1 = highs_l[p1]
+                price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-12)
+                if price_pct < 0.004:
+                    continue
+                if not _is_ray_clean_list(highs_l, p1, p_hi, is_upper=True):
+                    continue
+                for metric_name, osc_list, min_diff in metrics:
+                    sig = _check_osc_and_emit(
                         metric=metric_name,
-                        price_arr=ohlcv.high,
-                        osc_arr=osc_arr,
-                        open_ts=ohlcv.open_ts,
+                        p_val1=p_val1,
+                        p_val2=p_val2,
+                        price_pct=price_pct,
+                        osc_list=osc_list,
+                        open_ts=open_ts_l,
                         p1=p1,
                         p2=p_hi,
                         confirm_t=t,
                         is_high=True,
                         min_osc_diff=min_diff,
-                        abs_delta_csum=abs_delta_csum,
-                        oi_valid_csum=oi_valid_csum,
+                        abs_delta_csum=abs_delta_csum_l,
+                        oi_valid_csum=oi_valid_csum_l,
                     )
                     if sig is not None:
                         prev_best = best_by_metric_hi.get(metric_name)
@@ -242,8 +271,9 @@ def compute_divergences(
                 bear_sig[t] += 1
             recent_high_pivots.append(p_hi)
 
-        p_lo = int(confirm_low[t])
+        p_lo = confirm_low_l[t]
         if p_lo >= 0:
+            p_val2 = lows_l[p_lo]
             best_by_metric_lo: dict[DivergenceMetric, DivergenceSignal] = {}
             for p1 in reversed(recent_low_pivots):
                 dist = p_lo - p1
@@ -251,19 +281,27 @@ def compute_divergences(
                     continue
                 if dist > max_dist:
                     break
-                for metric_name, osc_arr, min_diff in metrics:
-                    sig = _check_pair_and_emit(
+                p_val1 = lows_l[p1]
+                price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-12)
+                if price_pct < 0.004:
+                    continue
+                if not _is_ray_clean_list(lows_l, p1, p_lo, is_upper=False):
+                    continue
+                for metric_name, osc_list, min_diff in metrics:
+                    sig = _check_osc_and_emit(
                         metric=metric_name,
-                        price_arr=ohlcv.low,
-                        osc_arr=osc_arr,
-                        open_ts=ohlcv.open_ts,
+                        p_val1=p_val1,
+                        p_val2=p_val2,
+                        price_pct=price_pct,
+                        osc_list=osc_list,
+                        open_ts=open_ts_l,
                         p1=p1,
                         p2=p_lo,
                         confirm_t=t,
                         is_high=False,
                         min_osc_diff=min_diff,
-                        abs_delta_csum=abs_delta_csum,
-                        oi_valid_csum=oi_valid_csum,
+                        abs_delta_csum=abs_delta_csum_l,
+                        oi_valid_csum=oi_valid_csum_l,
                     )
                     if sig is not None:
                         prev_best = best_by_metric_lo.get(metric_name)

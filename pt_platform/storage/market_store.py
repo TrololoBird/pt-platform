@@ -13,10 +13,13 @@ from pt_platform.core.types import (
     TF_MS,
     Candle,
     CollectorHealthDict,
+    DecisionTraceRecord,
     ForceOrderEvent,
     Instrument,
+    MarketKind,
     MarketSnapshot,
     OiFundingPoint,
+    SpotInstrument,
     TickerSnapshot,
     Timeframe,
     TradePlan,
@@ -24,6 +27,7 @@ from pt_platform.core.types import (
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 
 DEFAULT_OI_MAX_AGE_MS = 1_800_000
+CANONICAL_CALC_WINDOW = 500
 
 
 def prune_candles_for_tf(
@@ -301,6 +305,95 @@ def get_candle_series_state(writer: DBWriter) -> dict[tuple[str, str], tuple[int
     }
 
 
+def _insert_decision_trace_conn(
+    conn: sqlite3.Connection,
+    trace: DecisionTraceRecord,
+) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO decision_traces (
+            trace_id, symbol, market, tf, bar_open_ts, bar_close_ts,
+            evaluated_at_ms, verdict, plan_id, expires_at_ms,
+            observations_json, reasons_json, metrics_json, calc_window
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """,
+        (
+            trace.trace_id,
+            trace.symbol,
+            trace.market,
+            trace.tf,
+            trace.bar_open_ts,
+            trace.bar_close_ts,
+            trace.evaluated_at_ms,
+            trace.verdict,
+            trace.plan_id,
+            trace.expires_at_ms,
+            trace.observations_json,
+            trace.reasons_json,
+            trace.metrics_json,
+            trace.calc_window,
+        ),
+    )
+
+
+def write_decision_trace(writer: DBWriter, trace: DecisionTraceRecord) -> None:
+    """Persist an authoritative DecisionTrace record into market.db."""
+    with writer.transaction() as conn:
+        _insert_decision_trace_conn(conn, trace)
+
+
+def load_latest_decision_trace(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    market: MarketKind,
+    tf: str,
+) -> sqlite3.Row | None:
+    """Fetch the most recent authoritative DecisionTrace for `(symbol, market, tf)`."""
+    return db.fetchone(
+        """
+        SELECT * FROM decision_traces
+        WHERE symbol = ? AND market = ? AND tf = ?
+        ORDER BY bar_open_ts DESC
+        LIMIT 1;
+        """,
+        (symbol, market, tf),
+    )
+
+
+def load_decision_trace_by_plan_id(
+    db: DBWriter | ReadOnlyPool,
+    plan_id: str,
+) -> sqlite3.Row | None:
+    """Fetch the authoritative DecisionTrace linked to *plan_id*."""
+    return db.fetchone(
+        """
+        SELECT * FROM decision_traces
+        WHERE plan_id = ?
+        ORDER BY evaluated_at_ms DESC
+        LIMIT 1;
+        """,
+        (plan_id,),
+    )
+
+
+def load_decision_trace_by_bar(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    market: MarketKind,
+    tf: str,
+    bar_open_ts: int,
+) -> sqlite3.Row | None:
+    """Fetch the authoritative DecisionTrace for an exact closed bar."""
+    return db.fetchone(
+        """
+        SELECT * FROM decision_traces
+        WHERE symbol = ? AND market = ? AND tf = ? AND bar_open_ts = ?
+        LIMIT 1;
+        """,
+        (symbol, market, tf, bar_open_ts),
+    )
+
+
 def write_trade_plan_and_alert(
     writer: DBWriter,
     plan: TradePlan,
@@ -313,8 +406,9 @@ def write_trade_plan_and_alert(
     payload_json: str,
     bar_ts: int,
     created_at_ms: int,
+    trace: DecisionTraceRecord | None = None,
 ) -> tuple[bool, bool]:
-    """Atomically persist TradePlan and its alert in a single market.db transaction."""
+    """Atomically persist TradePlan, its alert, and optional DecisionTrace in one transaction."""
     with writer.transaction() as conn:
         p_cur = conn.execute(
             """
@@ -368,6 +462,8 @@ def write_trade_plan_and_alert(
                 ),
             )
             alert_inserted = a_cur.rowcount == 1
+        if trace is not None:
+            _insert_decision_trace_conn(conn, trace)
         return plan_inserted, alert_inserted
 
 
@@ -494,9 +590,11 @@ def write_collector_health(
                 cpu_pct, loop_lag_p95_ms, loop_lag_max_ms, gc_pause_max_ms,
                 last_exchange_event_ms, backfill_complete, degraded, degraded_reasons_json,
                 wal_busy, wal_log, wal_checkpointed,
-                runtime_errors_json, channel_ages_json, orderbook_status_json
+                runtime_errors_json, channel_ages_json, orderbook_status_json,
+                spot_1d_ready, spot_symbols_total, tf_last_close_json
             ) VALUES (
-                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             );
             """,
             (
@@ -526,6 +624,9 @@ def write_collector_health(
                 dumps_str(health["runtime_errors"]),
                 dumps_str(health["channel_ages_ms"]),
                 dumps_str(health["orderbook_status"]),
+                1 if health.get("spot_1d_ready", False) else 0,
+                int(health.get("spot_symbols_total", 0)),
+                dumps_str(health.get("tf_last_close_ms", {})),
             ),
         )
 
@@ -536,7 +637,7 @@ def prune_auxiliary_tables(
 ) -> tuple[int, tuple[int, int, int]]:
     """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
     ticker_cutoff = now_ms - 1_800_000          # 30m of ticker-only rows
-    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding & force_orders
+    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding, force_orders & decision_traces
     alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts/plans
     deleted = 0
     with writer.transaction() as conn:
@@ -547,6 +648,7 @@ def prune_auxiliary_tables(
             ),
             ("DELETE FROM market_context WHERE ts_ms < ?;", oi_cutoff),
             ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
+            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", oi_cutoff),
             ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
             ("DELETE FROM trade_plans WHERE created_at_ms < ?;", alerts_cutoff),
         ):
@@ -557,33 +659,238 @@ def prune_auxiliary_tables(
     return deleted, ckpt
 
 
+def write_spot_instruments(writer: DBWriter, instruments: Sequence[SpotInstrument]) -> int:
+    """Atomically upsert active Binance Spot USDT instruments."""
+    rows = [
+        (
+            i.symbol,
+            i.exchange_id,
+            i.base,
+            i.quote,
+            i.futures_symbol,
+            1 if i.is_active else 0,
+            i.updated_at_ms,
+        )
+        for i in instruments
+    ]
+    if not rows:
+        return 0
+    active_syms = [i.symbol for i in instruments if i.is_active]
+    with writer.transaction() as conn:
+        conn.executemany(
+            """
+            INSERT INTO spot_instruments (
+                symbol, exchange_id, base, quote, futures_symbol, is_active, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                exchange_id = excluded.exchange_id,
+                base = excluded.base,
+                quote = excluded.quote,
+                futures_symbol = excluded.futures_symbol,
+                is_active = excluded.is_active,
+                updated_at_ms = excluded.updated_at_ms;
+            """,
+            rows,
+        )
+        if active_syms:
+            placeholders = ",".join("?" for _ in active_syms)
+            conn.execute(
+                f"UPDATE spot_instruments SET is_active = 0 "
+                f"WHERE is_active = 1 AND symbol NOT IN ({placeholders});",
+                active_syms,
+            )
+    return len(rows)
+
+
+def write_spot_candles_1d(writer: DBWriter, candles: Sequence[Candle]) -> int:
+    """Persist closed Binance Spot 1D candles into spot_candles_1d."""
+    rows = [
+        (
+            c.symbol,
+            c.open_ts,
+            c.close_ts,
+            c.open,
+            c.high,
+            c.low,
+            c.close,
+            c.volume,
+            c.quote_volume,
+            c.taker_buy_quote_volume,
+            c.trades_count,
+        )
+        for c in candles
+        if c.is_closed
+    ]
+    if not rows:
+        return 0
+    with writer.transaction() as conn:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO spot_candles_1d (
+                symbol, open_ts, close_ts, open, high, low, close,
+                volume, quote_volume, taker_buy_quote_volume, trades_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def get_spot_1d_series_state(writer: DBWriter) -> dict[str, tuple[int, int]]:
+    """Return `(count, max_open_ts)` per spot symbol for incremental 1D backfill."""
+    rows = writer.fetchall(
+        """
+        SELECT symbol, COUNT(*) AS cnt, MAX(open_ts) AS max_ts
+        FROM spot_candles_1d
+        GROUP BY symbol;
+        """
+    )
+    return {
+        str(r["symbol"]): (int(r["cnt"]), int(r["max_ts"]))
+        for r in rows
+        if r["max_ts"] is not None
+    }
+
+
+def resolve_spot_symbol(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+) -> str | None:
+    """Resolve either a Spot symbol (`BTC/USDT`) or Futures symbol (`BTC/USDT:USDT`) to Spot."""
+    row = db.fetchone(
+        """
+        SELECT symbol FROM spot_instruments
+        WHERE is_active = 1 AND (symbol = ? OR futures_symbol = ?)
+        LIMIT 1;
+        """,
+        (symbol, symbol),
+    )
+    if row is not None:
+        return str(row["symbol"])
+    # Fallback: check if candles already exist directly under spot symbol
+    candidate = symbol.split(":", 1)[0] if ":" in symbol else symbol
+    c_row = db.fetchone(
+        "SELECT symbol FROM spot_candles_1d WHERE symbol = ? LIMIT 1;",
+        (candidate,),
+    )
+    return str(c_row["symbol"]) if c_row is not None else None
+
+
+def load_spot_market_snapshot(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    *,
+    limit: int = CANONICAL_CALC_WINDOW,
+    as_of_open_ts: int | None = None,
+    version: int = 0,
+) -> MarketSnapshot | None:
+    """Load real Binance Spot 1D candles strictly from `spot_candles_1d` (never Futures)."""
+    spot_sym = resolve_spot_symbol(db, symbol)
+    if spot_sym is None:
+        return None
+    if as_of_open_ts is not None:
+        rows: list[sqlite3.Row] = db.fetchall(
+            """
+            SELECT open_ts, close_ts, open, high, low, close,
+                   volume, quote_volume, taker_buy_quote_volume
+            FROM spot_candles_1d
+            WHERE symbol = ? AND open_ts <= ?
+            ORDER BY open_ts DESC
+            LIMIT ?;
+            """,
+            (spot_sym, as_of_open_ts, limit),
+        )
+    else:
+        rows = db.fetchall(
+            """
+            SELECT open_ts, close_ts, open, high, low, close,
+                   volume, quote_volume, taker_buy_quote_volume
+            FROM spot_candles_1d
+            WHERE symbol = ?
+            ORDER BY open_ts DESC
+            LIMIT ?;
+            """,
+            (spot_sym, limit),
+        )
+    if not rows:
+        return None
+    rows.reverse()
+
+    n = len(rows)
+    open_ts = np.fromiter((int(r["open_ts"]) for r in rows), dtype=np.int64, count=n)
+    close_ts = np.fromiter((int(r["close_ts"]) for r in rows), dtype=np.int64, count=n)
+    open_ = np.fromiter((float(r["open"]) for r in rows), dtype=np.float64, count=n)
+    high = np.fromiter((float(r["high"]) for r in rows), dtype=np.float64, count=n)
+    low = np.fromiter((float(r["low"]) for r in rows), dtype=np.float64, count=n)
+    close = np.fromiter((float(r["close"]) for r in rows), dtype=np.float64, count=n)
+    volume = np.fromiter((float(r["volume"]) for r in rows), dtype=np.float64, count=n)
+    quote_volume = np.fromiter((float(r["quote_volume"]) for r in rows), dtype=np.float64, count=n)
+    taker_buy_quote_volume = np.fromiter(
+        (float(r["taker_buy_quote_volume"]) for r in rows), dtype=np.float64, count=n
+    )
+    return MarketSnapshot(
+        symbol=spot_sym,
+        tf="1d",
+        open_ts=open_ts,
+        close_ts=close_ts,
+        open=open_,
+        high=high,
+        low=low,
+        close=close,
+        volume=volume,
+        quote_volume=quote_volume,
+        taker_buy_quote_volume=taker_buy_quote_volume,
+        oi_value=np.full(n, np.nan, dtype=np.float64),
+        oi_ts_ms=np.zeros(n, dtype=np.int64),
+        oi_valid=np.zeros(n, dtype=np.bool_),
+        force_orders=[],
+        closed_through_ms=int(close_ts[-1]),
+        version=version,
+    )
+
+
 def load_market_snapshot(
     db: DBWriter | ReadOnlyPool,
     symbol: str,
     tf: Timeframe,
     *,
-    limit: int = 500,
+    limit: int = CANONICAL_CALC_WINDOW,
     include_oi: bool = True,
     include_force_orders: bool = True,
     max_oi_age_ms: int | None = None,
+    as_of_open_ts: int | None = None,
     version: int = 0,
 ) -> MarketSnapshot | None:
     """Unified builder of MarketSnapshot (OHLCV + per-bar OI validity mask + force_orders).
 
     Never substitutes 0.0 for missing OI; sets `oi_valid[i] = False` and `oi_value[i] = np.nan`.
     Force orders are strictly bounded by `ts_ms <= last_close_ts`.
+    When `as_of_open_ts` is set, loads the canonical window ending at `open_ts <= as_of_open_ts`.
     """
-    rows: list[sqlite3.Row] = db.fetchall(
-        """
-        SELECT open_ts, close_ts, open, high, low, close,
-               volume, quote_volume, taker_buy_quote_volume
-        FROM candles
-        WHERE symbol = ? AND tf = ?
-        ORDER BY open_ts DESC
-        LIMIT ?;
-        """,
-        (symbol, tf, limit),
-    )
+    if as_of_open_ts is not None:
+        rows: list[sqlite3.Row] = db.fetchall(
+            """
+            SELECT open_ts, close_ts, open, high, low, close,
+                   volume, quote_volume, taker_buy_quote_volume
+            FROM candles
+            WHERE symbol = ? AND tf = ? AND open_ts <= ?
+            ORDER BY open_ts DESC
+            LIMIT ?;
+            """,
+            (symbol, tf, as_of_open_ts, limit),
+        )
+    else:
+        rows = db.fetchall(
+            """
+            SELECT open_ts, close_ts, open, high, low, close,
+                   volume, quote_volume, taker_buy_quote_volume
+            FROM candles
+            WHERE symbol = ? AND tf = ?
+            ORDER BY open_ts DESC
+            LIMIT ?;
+            """,
+            (symbol, tf, limit),
+        )
     if not rows:
         return None
     rows.reverse()

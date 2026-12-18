@@ -257,5 +257,5 @@ def test_benchmark_450_symbols_x_500_bars() -> None:
         compute_liq_heatmap(sample)
         compute_divergences(sample)
     elapsed = time.perf_counter() - t0
-    # Must comfortably fit 2-core budget (< 12s even in debug/single-thread Python loop)
-    assert elapsed < 12.0, f"Benchmark too slow: {elapsed:.2f}s for 450x500"
+    # Must comfortably fit 2-core budget (< 7.5s for 450x500)
+    assert elapsed < 7.5, f"Benchmark too slow: {elapsed:.2f}s for 450x500"

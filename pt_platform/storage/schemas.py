@@ -11,7 +11,7 @@ from __future__ import annotations
 import sqlite3
 
 MARKET_SCHEMA_SQL = """
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -116,7 +116,10 @@ CREATE TABLE IF NOT EXISTS collector_health (
     wal_checkpointed INTEGER NOT NULL DEFAULT 0,
     runtime_errors_json TEXT NOT NULL DEFAULT '{}',
     channel_ages_json TEXT NOT NULL DEFAULT '{}',
-    orderbook_status_json TEXT NOT NULL DEFAULT '{}'
+    orderbook_status_json TEXT NOT NULL DEFAULT '{}',
+    spot_1d_ready INTEGER NOT NULL DEFAULT 0,
+    spot_symbols_total INTEGER NOT NULL DEFAULT 0,
+    tf_last_close_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -158,6 +161,57 @@ CREATE TABLE IF NOT EXISTS trade_plans (
 
 CREATE INDEX IF NOT EXISTS idx_trade_plans_created
     ON trade_plans (created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS decision_traces (
+    trace_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    market TEXT NOT NULL DEFAULT 'futures',
+    tf TEXT NOT NULL,
+    bar_open_ts INTEGER NOT NULL,
+    bar_close_ts INTEGER NOT NULL,
+    evaluated_at_ms INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    plan_id TEXT,
+    expires_at_ms INTEGER NOT NULL DEFAULT 0,
+    observations_json TEXT NOT NULL DEFAULT '[]',
+    reasons_json TEXT NOT NULL DEFAULT '[]',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    calc_window INTEGER NOT NULL DEFAULT 500
+);
+
+CREATE INDEX IF NOT EXISTS idx_decision_traces_sym_tf_bar
+    ON decision_traces (symbol, market, tf, bar_open_ts DESC);
+
+CREATE INDEX IF NOT EXISTS idx_decision_traces_plan
+    ON decision_traces (plan_id);
+
+CREATE TABLE IF NOT EXISTS spot_instruments (
+    symbol TEXT PRIMARY KEY,
+    exchange_id TEXT NOT NULL,
+    base TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    futures_symbol TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spot_instruments_futures
+    ON spot_instruments (futures_symbol);
+
+CREATE TABLE IF NOT EXISTS spot_candles_1d (
+    symbol TEXT NOT NULL,
+    open_ts INTEGER NOT NULL,
+    close_ts INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume REAL NOT NULL,
+    quote_volume REAL NOT NULL,
+    taker_buy_quote_volume REAL NOT NULL,
+    trades_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (symbol, open_ts)
+) WITHOUT ROWID;
 """
 
 EXECUTION_SCHEMA_SQL = """
@@ -374,7 +428,80 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(
         conn, "collector_health", "orderbook_status_json", "TEXT NOT NULL DEFAULT '{}'"
     )
+    _add_column_if_missing(
+        conn, "collector_health", "spot_1d_ready", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "spot_symbols_total", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "tf_last_close_json", "TEXT NOT NULL DEFAULT '{}'"
+    )
     _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS decision_traces (
+            trace_id TEXT PRIMARY KEY,
+            symbol TEXT NOT NULL,
+            market TEXT NOT NULL DEFAULT 'futures',
+            tf TEXT NOT NULL,
+            bar_open_ts INTEGER NOT NULL,
+            bar_close_ts INTEGER NOT NULL,
+            evaluated_at_ms INTEGER NOT NULL,
+            verdict TEXT NOT NULL,
+            plan_id TEXT,
+            expires_at_ms INTEGER NOT NULL DEFAULT 0,
+            observations_json TEXT NOT NULL DEFAULT '[]',
+            reasons_json TEXT NOT NULL DEFAULT '[]',
+            metrics_json TEXT NOT NULL DEFAULT '{}',
+            calc_window INTEGER NOT NULL DEFAULT 500
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decision_traces_sym_tf_bar "
+        "ON decision_traces (symbol, market, tf, bar_open_ts DESC);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decision_traces_plan "
+        "ON decision_traces (plan_id);"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS spot_instruments (
+            symbol TEXT PRIMARY KEY,
+            exchange_id TEXT NOT NULL,
+            base TEXT NOT NULL,
+            quote TEXT NOT NULL,
+            futures_symbol TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            updated_at_ms INTEGER NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spot_instruments_futures "
+        "ON spot_instruments (futures_symbol);"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS spot_candles_1d (
+            symbol TEXT NOT NULL,
+            open_ts INTEGER NOT NULL,
+            close_ts INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL NOT NULL,
+            quote_volume REAL NOT NULL,
+            taker_buy_quote_volume REAL NOT NULL,
+            trades_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (symbol, open_ts)
+        ) WITHOUT ROWID;
+        """
+    )
 
     alert_cols = _table_columns(conn, "alerts")
     if "seq_id" not in alert_cols:
@@ -415,6 +542,34 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at_ms DESC);"
         )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts (seq_id ASC);")
+    # Backfill plan_id & expires_at_ms on legacy alerts so Telegram skips expired archive
+    conn.execute(
+        """
+        UPDATE alerts
+        SET plan_id = json_extract(payload_json, '$.plan_id')
+        WHERE plan_id IS NULL
+          AND module = 'signals'
+          AND json_valid(payload_json)
+          AND json_extract(payload_json, '$.plan_id') IS NOT NULL;
+        """
+    )
+    conn.execute(
+        """
+        UPDATE alerts
+        SET expires_at_ms = COALESCE(
+            (SELECT tp.expires_at_ms FROM trade_plans tp WHERE tp.plan_id = alerts.plan_id),
+            CASE
+                WHEN json_valid(payload_json)
+                     AND json_extract(payload_json, '$.expires_at_ms') IS NOT NULL
+                THEN CAST(json_extract(payload_json, '$.expires_at_ms') AS INTEGER)
+                ELSE alerts.created_at_ms + 3600000
+            END
+        )
+        WHERE expires_at_ms = 0
+          AND module = 'signals';
+        """
+    )
+    conn.execute("PRAGMA user_version = 3;")
 
 
 def migrate_execution_schema(conn: sqlite3.Connection) -> None:
