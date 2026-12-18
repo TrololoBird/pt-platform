@@ -6,8 +6,10 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import (
     Candle,
+    CollectorHealthDict,
     ForceOrderEvent,
     Instrument,
     OiFundingPoint,
@@ -17,16 +19,6 @@ from pt_platform.core.types import (
 )
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.storage.db import DBWriter
-
-
-def select_bars_to_keep(open_timestamps: Sequence[int], limit: int) -> list[int]:
-    """Return sorted latest *limit* open timestamps for rolling window pruning."""
-    if limit <= 0:
-        raise ValueError(f"limit must be positive, got {limit}")
-    ordered = sorted(set(open_timestamps))
-    if len(ordered) <= limit:
-        return ordered
-    return ordered[-limit:]
 
 
 def prune_candles_window(
@@ -330,8 +322,88 @@ def write_alert(
         return cur.rowcount == 1
 
 
-def prune_auxiliary_tables(writer: DBWriter, now_ms: int) -> int:
-    """Trim old ticker-only market_context, force_orders, and alerts to prevent DB bloat."""
+def wal_checkpoint_passive(writer: DBWriter) -> tuple[int, int, int]:
+    """Run PRAGMA wal_checkpoint(PASSIVE) and return `(busy, log, checkpointed)`."""
+    row = writer.fetchone("PRAGMA wal_checkpoint(PASSIVE);")
+    if row is None:
+        return (0, 0, 0)
+    return (int(row[0]), int(row[1]), int(row[2]))
+
+
+def load_median_5m_quote_volume(
+    writer: DBWriter,
+    symbol: str,
+    *,
+    limit: int = 100,
+    fallback_24h_vol: float = 0.0,
+) -> float:
+    """Compute real median 5m quote_volume for *symbol* from market.db."""
+    rows = writer.fetchall(
+        """
+        SELECT quote_volume FROM candles
+        WHERE symbol = ? AND tf = '5m'
+        ORDER BY open_ts DESC
+        LIMIT ?;
+        """,
+        (symbol, limit),
+    )
+    vals = [float(r["quote_volume"]) for r in rows if float(r["quote_volume"]) > 0.0]
+    if vals:
+        return float(np.median(np.array(vals, dtype=np.float64)))
+    if fallback_24h_vol > 0.0:
+        return fallback_24h_vol / 288.0
+    return 100_000.0
+
+
+def write_collector_health(
+    writer: DBWriter,
+    health: CollectorHealthDict,
+    *,
+    updated_at_ms: int,
+) -> None:
+    """Persist latest pt-collector runtime telemetry into market.db."""
+    with writer.transaction() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO collector_health (
+                id, updated_at_ms, symbols_total, symbols_bingx,
+                ws_shards_connected, ws_shards_total, ws_reconnects,
+                candles_written, force_orders_written, oi_points_written,
+                cpu_pct, loop_lag_p95_ms, loop_lag_max_ms, gc_pause_max_ms,
+                last_exchange_event_ms, backfill_complete, degraded,
+                wal_busy, wal_log, wal_checkpointed, runtime_errors_json
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                updated_at_ms,
+                health["symbols_total"],
+                health["symbols_bingx"],
+                health["ws_shards_connected"],
+                health["ws_shards_total"],
+                health["ws_reconnects"],
+                health["candles_written"],
+                health["force_orders_written"],
+                health["oi_points_written"],
+                health["cpu_pct"],
+                health["loop_lag_p95_ms"],
+                health["loop_lag_max_ms"],
+                health["gc_pause_max_ms"],
+                health["last_exchange_event_ms"],
+                1 if health["backfill_complete"] else 0,
+                1 if health["degraded"] else 0,
+                health["wal_busy"],
+                health["wal_log"],
+                health["wal_checkpointed"],
+                dumps_str(health["runtime_errors"]),
+            ),
+        )
+
+
+def prune_auxiliary_tables(
+    writer: DBWriter,
+    now_ms: int,
+) -> tuple[int, tuple[int, int, int]]:
+    """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
     ticker_cutoff = now_ms - 1_800_000          # keep 30m of ticker-only rows
     oi_cutoff = now_ms - 7 * 86_400_000         # keep 7d of OI/funding history & force_orders
     alerts_cutoff = now_ms - 14 * 86_400_000    # keep 14d of alerts/plans
@@ -362,5 +434,5 @@ def prune_auxiliary_tables(writer: DBWriter, now_ms: int) -> int:
             cur = conn.execute(sql, (param,))
             if cur.rowcount > 0:
                 deleted += cur.rowcount
-    writer.execute("PRAGMA wal_checkpoint(PASSIVE);")
-    return deleted
+    ckpt = wal_checkpoint_passive(writer)
+    return deleted, ckpt

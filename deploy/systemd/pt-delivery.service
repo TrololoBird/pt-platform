@@ -7,7 +7,7 @@ Conflicts=edgehunter-delivery.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/pt-platform
-EnvironmentFile=-/etc/pt-platform.env
+EnvironmentFile=-/etc/pt-delivery.env
 Environment=PYTHONUNBUFFERED=1
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/pt-platform/.venv/bin/python -m pt_platform --mode delivery --host 127.0.0.1 --port 8765

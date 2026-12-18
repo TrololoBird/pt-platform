@@ -20,13 +20,7 @@ from typing import Any
 import picows
 
 from pt_platform.core.json_codec import JSONDecodeError, dumps_bytes, loads
-from pt_platform.core.types import (
-    TF_MS,
-    Candle,
-    ForceOrderEvent,
-    TickerSnapshot,
-    Timeframe,
-)
+from pt_platform.core.types import TF_MS, Candle, ForceOrderEvent, TickerSnapshot, Timeframe
 
 LOGGER = logging.getLogger("pt_platform.collector.binance_ws")
 
@@ -39,11 +33,7 @@ def build_market_streams(
     timeframes: Sequence[Timeframe],
 ) -> list[str]:
     """Build Layer A stream list: @kline for all symbols x TFs + global market arrays."""
-    streams: list[str] = [
-        "!ticker@arr",
-        "!markPrice@arr",
-        "!forceOrder@arr",
-    ]
+    streams: list[str] = ["!ticker@arr", "!markPrice@arr", "!forceOrder@arr"]
     for ex_id in exchange_ids:
         lower = ex_id.strip().lower()
         if not lower:
@@ -66,7 +56,7 @@ def shard_streams(streams: Sequence[str], max_per_shard: int = 180) -> list[list
 
 
 class _BinanceShardListener(picows.WSListener):
-    """Per-connection picows listener handling fragmented frames and event dispatch."""
+    """Per-connection picows listener handling fragmented frames, ACK tracking, and dispatch."""
 
     def __init__(
         self,
@@ -74,20 +64,32 @@ class _BinanceShardListener(picows.WSListener):
         shard_id: int,
         streams: list[str],
         on_payload: Callable[[Any], None],
-        on_connected: Callable[[int], None],
+        on_ack_ready: Callable[[int], None],
+        on_subscribe_error: Callable[[int, Any], None],
         on_disconnected: Callable[[int], None],
     ) -> None:
         super().__init__()
         self._shard_id = shard_id
         self._streams = streams
         self._on_payload = on_payload
-        self._on_connected = on_connected
+        self._on_ack_ready = on_ack_ready
+        self._on_subscribe_error = on_subscribe_error
         self._on_disconnected = on_disconnected
         self._frag_buf = bytearray()
         self._sub_task: asyncio.Task[None] | None = None
+        self._expected_req_ids: set[int] = set(
+            range(1, (len(streams) + _SUBSCRIBE_BATCH_SIZE - 1) // _SUBSCRIBE_BATCH_SIZE + 1)
+        )
+        self._acked_req_ids: set[int] = set()
+        self._ready_fired = False
 
     def on_ws_connected(self, transport: picows.WSTransport) -> None:
-        self._on_connected(self._shard_id)
+        self._acked_req_ids.clear()
+        self._ready_fired = False
+        if not self._expected_req_ids:
+            self._ready_fired = True
+            self._on_ack_ready(self._shard_id)
+            return
         self._sub_task = asyncio.create_task(self._send_subscriptions(transport))
 
     async def _send_subscriptions(self, transport: picows.WSTransport) -> None:
@@ -102,6 +104,24 @@ class _BinanceShardListener(picows.WSListener):
                     await asyncio.sleep(0.25)
         except Exception as exc:
             LOGGER.warning("Shard %d subscription send error: %s", self._shard_id, exc)
+            self._on_subscribe_error(self._shard_id, str(exc))
+            transport.disconnect()
+
+    def _handle_control_msg(self, transport: picows.WSTransport, msg: dict[str, Any]) -> bool:
+        if "id" not in msg or ("result" not in msg and "error" not in msg):
+            return False
+        req_id = msg.get("id")
+        if "error" in msg and msg["error"] is not None:
+            LOGGER.warning("Shard %d SUB err id=%s: %s", self._shard_id, req_id, msg["error"])
+            self._on_subscribe_error(self._shard_id, msg["error"])
+            transport.disconnect()
+            return True
+        if isinstance(req_id, int) and req_id in self._expected_req_ids:
+            self._acked_req_ids.add(req_id)
+            if not self._ready_fired and self._acked_req_ids >= self._expected_req_ids:
+                self._ready_fired = True
+                self._on_ack_ready(self._shard_id)
+        return True
 
     def on_ws_frame(self, transport: picows.WSTransport, frame: picows.WSFrame) -> None:
         msg_type = frame.msg_type
@@ -114,25 +134,20 @@ class _BinanceShardListener(picows.WSListener):
             picows.WSMsgType.CONTINUATION,
         ):
             return
-
         chunk = frame.get_payload_as_bytes()
         if not frame.fin:
             self._frag_buf.extend(chunk)
             return
-
-        if self._frag_buf:
-            self._frag_buf.extend(chunk)
-            raw = bytes(self._frag_buf)
-            self._frag_buf.clear()
-        else:
-            raw = chunk
-
+        raw = bytes(self._frag_buf) + chunk if self._frag_buf else chunk
+        self._frag_buf.clear()
         if not raw:
             return
         try:
             parsed = loads(raw)
         except JSONDecodeError as exc:
             LOGGER.debug("Shard %d JSON decode error: %s", self._shard_id, exc)
+            return
+        if isinstance(parsed, dict) and self._handle_control_msg(transport, parsed):
             return
         self._on_payload(parsed)
 
@@ -160,6 +175,8 @@ class BinanceMarketWS:
         on_closed_candle: Callable[[Candle], None],
         on_ticker_update: Callable[[TickerSnapshot], None],
         on_force_order: Callable[[ForceOrderEvent], None],
+        on_shard_reconnected: Callable[[int, list[str]], None] | None = None,
+        on_subscribe_error: Callable[[int, Any], None] | None = None,
     ) -> None:
         self._ws_url = ws_url
         self._id_to_symbol = {k.upper(): v for k, v in exchange_id_to_symbol.items()}
@@ -172,10 +189,16 @@ class BinanceMarketWS:
         self._on_closed_candle = on_closed_candle
         self._on_ticker_update = on_ticker_update
         self._on_force_order = on_force_order
+        self._on_shard_reconnected = on_shard_reconnected
+        self._on_subscribe_error_cb = on_subscribe_error
 
         streams = build_market_streams(list(self._id_to_symbol.keys()), self._timeframes)
         self._shards = shard_streams(streams, max_per_shard=max_streams_per_shard)
         self._connected_shards: set[int] = set()
+        self._ever_connected_shards: set[int] = set()
+        self._reconnect_count = 0
+        self._subscribe_error_count = 0
+        self._last_exchange_event_ms = 0
         self._all_connected_evt = asyncio.Event()
         self._stop_evt = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
@@ -189,6 +212,18 @@ class BinanceMarketWS:
     @property
     def shards_connected(self) -> int:
         return len(self._connected_shards)
+
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
+
+    @property
+    def subscribe_error_count(self) -> int:
+        return self._subscribe_error_count
+
+    @property
+    def last_exchange_event_ms(self) -> int:
+        return self._last_exchange_event_ms
 
     async def start(self) -> None:
         """Spawn reconnect supervisor tasks for every WS shard."""
@@ -227,22 +262,35 @@ class BinanceMarketWS:
         self._transports.clear()
         self._connected_shards.clear()
 
-    def _mark_connected(self, shard_id: int) -> None:
+    def _mark_ack_ready(self, shard_id: int) -> None:
+        is_reconnect = shard_id in self._ever_connected_shards
+        self._ever_connected_shards.add(shard_id)
         self._connected_shards.add(shard_id)
         if len(self._connected_shards) >= len(self._shards):
             self._all_connected_evt.set()
+        if is_reconnect:
+            self._reconnect_count += 1
+            if self._on_shard_reconnected is not None:
+                self._on_shard_reconnected(shard_id, self._shards[shard_id])
+
+    def _handle_subscribe_error(self, shard_id: int, err: Any) -> None:
+        self._subscribe_error_count += 1
+        if self._on_subscribe_error_cb is not None:
+            self._on_subscribe_error_cb(shard_id, err)
 
     def _mark_disconnected(self, shard_id: int) -> None:
         self._connected_shards.discard(shard_id)
 
     async def _run_shard(self, shard_id: int, streams: list[str]) -> None:
         backoff = self._reconnect_min_s
+
         def _make_listener() -> picows.WSListener:
             return _BinanceShardListener(
                 shard_id=shard_id,
                 streams=streams,
                 on_payload=self._handle_payload,
-                on_connected=self._mark_connected,
+                on_ack_ready=self._mark_ack_ready,
+                on_subscribe_error=self._handle_subscribe_error,
                 on_disconnected=self._mark_disconnected,
             )
 
@@ -263,12 +311,7 @@ class BinanceMarketWS:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                LOGGER.warning(
-                    "WS shard %d error: %s (reconnect in %.1fs)",
-                    shard_id,
-                    exc,
-                    backoff,
-                )
+                LOGGER.warning("WS shard %d error: %s (reconnect in %.1fs)", shard_id, exc, backoff)
             finally:
                 self._transports.pop(shard_id, None)
                 self._connected_shards.discard(shard_id)
@@ -295,6 +338,11 @@ class BinanceMarketWS:
             self._dispatch_event(msg)
 
     def _dispatch_event(self, event: dict[str, Any]) -> None:
+        ev_ts = event.get("E")
+        if ev_ts is not None:
+            ev_ms = int(ev_ts)
+            if ev_ms > self._last_exchange_event_ms:
+                self._last_exchange_event_ms = ev_ms
         etype = event.get("e")
         if etype == "kline":
             self._handle_kline(event)

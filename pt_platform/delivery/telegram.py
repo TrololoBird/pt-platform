@@ -48,7 +48,6 @@ class TelegramConfig:
     chat_id: str
     topic_threads: dict[TopicName, int | None]
     max_msg_per_min: int = 16
-    batch_window_s: float = 6.0
 
 
 @dataclass(frozen=True, slots=True)

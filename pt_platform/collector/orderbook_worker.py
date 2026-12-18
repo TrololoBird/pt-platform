@@ -159,15 +159,21 @@ class _PublicStreamListener(picows.WSListener):
         self,
         streams: list[str],
         on_payload: Callable[[Any], None],
+        on_disconnected: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self._streams = streams
         self._on_payload = on_payload
+        self._on_disconnected = on_disconnected
         self._frag = bytearray()
 
     def on_ws_connected(self, transport: picows.WSTransport) -> None:
         payload = dumps_bytes({"method": "SUBSCRIBE", "params": self._streams, "id": 1})
         transport.send(picows.WSMsgType.TEXT, payload)
+
+    def on_ws_disconnected(self, transport: picows.WSTransport) -> None:
+        if self._on_disconnected is not None:
+            self._on_disconnected()
 
     def on_ws_frame(self, transport: picows.WSTransport, frame: picows.WSFrame) -> None:
         if frame.msg_type == picows.WSMsgType.CLOSE:
@@ -213,6 +219,7 @@ class OrderBookWorker:
 
         self._books: dict[str, LocalOrderBook] = {}
         self._trackers: dict[str, OrderBookSpoofTracker] = {}
+        self._best_quotes: dict[str, tuple[float, float]] = {}
         self._median_5m_vol: dict[str, float] = {}
         self._stop_evt = asyncio.Event()
         self._resync_queue: asyncio.Queue[str] = asyncio.Queue()
@@ -254,6 +261,13 @@ class OrderBookWorker:
         if not ex_id:
             return
 
+        if etype == "bookTicker" or (etype is None and "b" in msg and "a" in msg and "u" in msg):
+            bid_p = float(msg.get("b") or 0.0)
+            ask_p = float(msg.get("a") or 0.0)
+            if bid_p > 0.0 and ask_p > 0.0:
+                self._best_quotes[ex_id] = (bid_p, ask_p)
+            return
+
         if etype == "depthUpdate":
             book = self._books.get(ex_id)
             if book is None:
@@ -274,11 +288,16 @@ class OrderBookWorker:
                 tracker = self._trackers.get(ex_id)
                 book = self._books.get(ex_id)
                 if tracker is not None and book is not None and book.synced:
-                    bids_arr, asks_arr = book.to_numpy_arrays()
-                    if bids_arr.shape[0] > 0 and asks_arr.shape[0] > 0:
+                    quote = self._best_quotes.get(ex_id)
+                    if quote is not None:
+                        mid = 0.5 * (quote[0] + quote[1])
+                    else:
+                        bids_arr, asks_arr = book.to_numpy_arrays()
+                        if bids_arr.shape[0] == 0 or asks_arr.shape[0] == 0:
+                            return
                         mid = 0.5 * (float(np.max(bids_arr[:, 0])) + float(np.min(asks_arr[:, 0])))
-                        side = "BID" if bool(msg.get("m")) else "ASK"
-                        tracker.record_fill(side, price, mid)
+                    side = "BID" if bool(msg.get("m")) else "ASK"
+                    tracker.record_fill(side, price, mid)
 
     async def run_for_symbols(
         self,
@@ -319,9 +338,20 @@ class OrderBookWorker:
     def stop(self) -> None:
         self._stop_evt.set()
 
+    def _reset_all_books_unsynced(self) -> None:
+        self._best_quotes.clear()
+        for ex, book in self._books.items():
+            if book.synced or book.last_update_id > 0:
+                book.reset_for_resync()
+            self._resync_queue.put_nowait(ex)
+
     async def _ws_loop(self, streams: list[str]) -> None:
         def _factory() -> picows.WSListener:
-            return _PublicStreamListener(streams, self._handle_payload)
+            return _PublicStreamListener(
+                streams,
+                self._handle_payload,
+                on_disconnected=self._reset_all_books_unsynced,
+            )
 
         while not self._stop_evt.is_set():
             try:
@@ -336,6 +366,9 @@ class OrderBookWorker:
                 raise
             except Exception as exc:
                 LOGGER.warning("Layer B WS error: %s", exc)
+            finally:
+                self._reset_all_books_unsynced()
+            if not self._stop_evt.is_set():
                 await asyncio.sleep(2.0)
 
     async def _resync_loop(self, session: aiohttp.ClientSession) -> None:
@@ -366,10 +399,13 @@ class OrderBookWorker:
                 if not book.synced:
                     continue
                 bids, asks = book.to_numpy_arrays()
+                med_vol = self._median_5m_vol.get(ex, 0.0)
+                if med_vol <= 0.0:
+                    continue
                 res = evaluate_orderbook_radar(
                     bids,
                     asks,
-                    median_5m_vol_usdt=self._median_5m_vol.get(ex, 1_000_000.0),
+                    median_5m_vol_usdt=med_vol,
                     now_s=now_s,
                     tracker=self._trackers[ex],
                 )

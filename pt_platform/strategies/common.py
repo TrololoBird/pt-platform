@@ -18,7 +18,6 @@ class StrategyPolicy:
     round_trip_fee_maker: float = 0.0004
     round_trip_fee_taker: float = 0.0012
     cooldown_ms: int = 3_600_000
-    plan_ttl_ms: int = 900_000
 
 
 class StrategyCooldownTracker:

@@ -10,7 +10,11 @@ from pt_platform.collector.backfill import detect_candle_gaps
 from pt_platform.collector.binance_ws import build_market_streams, shard_streams
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS
 from pt_platform.storage.db import DBWriter
-from pt_platform.storage.market_store import prune_candles_window, select_bars_to_keep
+from pt_platform.storage.market_store import (
+    prune_auxiliary_tables,
+    prune_candles_window,
+    write_collector_health,
+)
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 
 
@@ -63,11 +67,7 @@ def test_detect_candle_gaps_exact_and_missing_bars() -> None:
         detect_candle_gaps(contiguous, 0)
 
 
-def test_select_bars_to_keep_and_sqlite_window_pruning(tmp_path: Path) -> None:
-    ts_list = [1000 * i for i in range(10)]
-    assert select_bars_to_keep(ts_list, 4) == [6000, 7000, 8000, 9000]
-    assert select_bars_to_keep(ts_list, 20) == ts_list
-
+def test_sqlite_window_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
     db_path = tmp_path / "market.db"
     with DBWriter(db_path) as writer:
         writer.init_schema(MARKET_SCHEMA_SQL)
@@ -140,3 +140,36 @@ def test_select_bars_to_keep_and_sqlite_window_pruning(tmp_path: Path) -> None:
         assert [int(r["open_ts"]) for r in eth_1h] == [
             1_700_000_000_000 + i * TF_MS["1h"] for i in range(5, 8)
         ]
+
+        _aux_del, ckpt = prune_auxiliary_tables(writer, 1_700_000_000_000)
+        assert len(ckpt) == 3
+        assert all(isinstance(v, int) for v in ckpt)
+        write_collector_health(
+            writer,
+            {
+                "symbols_total": 2,
+                "symbols_bingx": 2,
+                "ws_shards_connected": 1,
+                "ws_shards_total": 1,
+                "ws_reconnects": 0,
+                "candles_written": 20,
+                "force_orders_written": 0,
+                "oi_points_written": 0,
+                "cpu_pct": 1.2,
+                "loop_lag_p95_ms": 0.5,
+                "loop_lag_max_ms": 1.1,
+                "gc_pause_max_ms": 0.4,
+                "last_exchange_event_ms": 1_700_000_000_000,
+                "backfill_complete": True,
+                "degraded": False,
+                "wal_busy": ckpt[0],
+                "wal_log": ckpt[1],
+                "wal_checkpointed": ckpt[2],
+                "runtime_errors": {},
+            },
+            updated_at_ms=1_700_000_001_000,
+        )
+        row = writer.fetchone("SELECT * FROM collector_health WHERE id = 1;")
+        assert row is not None
+        assert int(row["symbols_total"]) == 2
+        assert float(row["loop_lag_max_ms"]) == 1.1

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import queue
 import sqlite3
-from collections.abc import Iterable, Iterator, Sequence
+import threading
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -55,19 +56,16 @@ class DBWriter:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK;")
             raise
-        else:
-            if self._conn.in_transaction:
+        if self._conn.in_transaction:
+            try:
                 self._conn.execute("COMMIT;")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
         return self._conn.execute(sql, params)
-
-    def executemany(
-        self,
-        sql: str,
-        seq_of_params: Iterable[Sequence[Any]],
-    ) -> sqlite3.Cursor:
-        return self._conn.executemany(sql, seq_of_params)
 
     def fetchone(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
         return self._conn.execute(sql, params).fetchone()
@@ -129,6 +127,8 @@ class ReadOnlyPool:
             conn = self._open_ro_connection()
             self._all_conns.append(conn)
             self._pool.put(conn)
+        self._observer_conn = self._open_ro_connection()
+        self._observer_lock = threading.Lock()
 
     def _open_ro_connection(self) -> sqlite3.Connection:
         uri = f"file:{self._path.as_posix()}?mode=ro"
@@ -146,7 +146,13 @@ class ReadOnlyPool:
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self._pool.get()
+        timeout_s = max(self._busy_timeout_ms / 1000.0, 1.0)
+        try:
+            conn = self._pool.get(timeout=timeout_s)
+        except queue.Empty as exc:
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.1f}s waiting for RO connection on {self._path.name}"
+            ) from exc
         try:
             yield conn
         finally:
@@ -160,16 +166,15 @@ class ReadOnlyPool:
         with self.connection() as conn:
             return conn.execute(sql, params).fetchall()
 
-    def execute(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
-        """Execute a read-only statement (writes raise sqlite3.OperationalError)."""
-        with self.connection() as conn:
-            return conn.execute(sql, params).fetchall()
-
     def data_version(self) -> int:
-        row = self.fetchone("PRAGMA data_version;")
-        return int(row[0]) if row is not None else 0
+        """Read PRAGMA data_version on a pinned RO observer connection."""
+        with self._observer_lock:
+            row = self._observer_conn.execute("PRAGMA data_version;").fetchone()
+            return int(row[0]) if row is not None else 0
 
     def close(self) -> None:
+        with self._observer_lock:
+            self._observer_conn.close()
         for conn in self._all_conns:
             conn.close()
         self._all_conns.clear()

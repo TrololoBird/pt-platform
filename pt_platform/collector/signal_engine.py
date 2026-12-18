@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping, Sequence
 
 from pt_platform.core.json_codec import dumps_str
-from pt_platform.core.types import Candle, Instrument
+from pt_platform.core.types import Candle, Instrument, TickerSnapshot
 from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter
@@ -39,6 +39,10 @@ class SignalEngine:
         self,
         candles: Sequence[Candle],
         instruments: Mapping[str, Instrument],
+        *,
+        latest_tickers: Mapping[str, TickerSnapshot] | None = None,
+        max_ticker_age_ms: int = 600_000,
+        excluded_series: set[tuple[str, str]] | None = None,
     ) -> tuple[int, int]:
         """Evaluate strategies and alerts for closed candles; returns `(plans, alerts)`."""
         now_ms = int(time.time() * 1000)
@@ -52,10 +56,27 @@ class SignalEngine:
             key = (c.symbol, c.tf)
             if key in seen:
                 continue
+            if excluded_series is not None and key in excluded_series:
+                continue
             seen.add(key)
 
-            inst = instruments.get(c.symbol)
-            vol_24h = inst.volume_24h_usdt if inst is not None else 0.0
+            vol_24h = 0.0
+            if latest_tickers is not None:
+                snap = latest_tickers.get(c.symbol)
+                if (
+                    snap is not None
+                    and snap.volume_24h_usdt > 0.0
+                    and (now_ms - snap.ts_ms) <= max_ticker_age_ms
+                ):
+                    vol_24h = snap.volume_24h_usdt
+            else:
+                inst = instruments.get(c.symbol)
+                if (
+                    inst is not None
+                    and inst.volume_24h_usdt > 0.0
+                    and (now_ms - inst.updated_at_ms) <= max_ticker_age_ms
+                ):
+                    vol_24h = inst.volume_24h_usdt
             ohlcv = load_recent_ohlcv(self._writer, c.symbol, c.tf, limit=260)
             if ohlcv is None:
                 continue

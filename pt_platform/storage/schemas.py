@@ -82,15 +82,29 @@ CREATE TABLE IF NOT EXISTS force_orders (
 CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts
     ON force_orders (symbol, ts_ms DESC);
 
-CREATE TABLE IF NOT EXISTS indicator_snapshots (
-    symbol TEXT NOT NULL,
-    tf TEXT NOT NULL,
-    module TEXT NOT NULL,
-    bar_ts INTEGER NOT NULL,
-    payload_json TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS collector_health (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
     updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (symbol, tf, module, bar_ts)
-) WITHOUT ROWID;
+    symbols_total INTEGER NOT NULL,
+    symbols_bingx INTEGER NOT NULL,
+    ws_shards_connected INTEGER NOT NULL,
+    ws_shards_total INTEGER NOT NULL,
+    ws_reconnects INTEGER NOT NULL DEFAULT 0,
+    candles_written INTEGER NOT NULL,
+    force_orders_written INTEGER NOT NULL,
+    oi_points_written INTEGER NOT NULL,
+    cpu_pct REAL NOT NULL,
+    loop_lag_p95_ms REAL NOT NULL,
+    loop_lag_max_ms REAL NOT NULL DEFAULT 0.0,
+    gc_pause_max_ms REAL NOT NULL DEFAULT 0.0,
+    last_exchange_event_ms INTEGER NOT NULL DEFAULT 0,
+    backfill_complete INTEGER NOT NULL,
+    degraded INTEGER NOT NULL DEFAULT 0,
+    wal_busy INTEGER NOT NULL DEFAULT 0,
+    wal_log INTEGER NOT NULL DEFAULT 0,
+    wal_checkpointed INTEGER NOT NULL DEFAULT 0,
+    runtime_errors_json TEXT NOT NULL DEFAULT '{}'
+);
 
 CREATE TABLE IF NOT EXISTS alerts (
     alert_id TEXT PRIMARY KEY,

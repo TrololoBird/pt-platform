@@ -183,9 +183,18 @@ class CollectorHealthDict(TypedDict):
     symbols_bingx: int
     ws_shards_connected: int
     ws_shards_total: int
+    ws_reconnects: int
     candles_written: int
     force_orders_written: int
     oi_points_written: int
     cpu_pct: float
     loop_lag_p95_ms: float
+    loop_lag_max_ms: float
+    gc_pause_max_ms: float
+    last_exchange_event_ms: int
     backfill_complete: bool
+    degraded: bool
+    wal_busy: int
+    wal_log: int
+    wal_checkpointed: int
+    runtime_errors: dict[str, int]

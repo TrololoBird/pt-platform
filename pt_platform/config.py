@@ -48,7 +48,6 @@ class CollectorConfig:
     timeframes: tuple[Timeframe, ...] = COLLECTOR_TFS
     backfill_concurrency: int = 8
     oi_poll_interval_s: float = 300.0
-    funding_poll_interval_s: float = 300.0
     oi_requests_per_sec: float = 4.0
     oi_batch_max_symbols: int = 250
     context_flush_interval_s: float = 60.0
@@ -64,9 +63,6 @@ class DeliveryConfig:
 
     host: str = "127.0.0.1"
     port: int = 8765
-    default_symbol: str = "BTC/USDT:USDT"
-    default_tf: Timeframe = "1h"
-    divergence_scan_limit: int = 120
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,13 +193,6 @@ def load_config(
                 str(col_cfg.get("oi_poll_interval_s", 300.0)),
             )
         ),
-        funding_poll_interval_s=float(
-            _get_setting(
-                "PT_FUNDING_POLL_INTERVAL_S",
-                env_map,
-                str(col_cfg.get("funding_poll_interval_s", 300.0)),
-            )
-        ),
         oi_requests_per_sec=float(
             _get_setting(
                 "PT_OI_REQUESTS_PER_SEC",
@@ -233,8 +222,6 @@ def load_config(
     delivery = DeliveryConfig(
         host=_get_setting("PT_WEB_HOST", env_map, str(del_cfg.get("host", "127.0.0.1"))),
         port=int(_get_setting("PT_WEB_PORT", env_map, str(del_cfg.get("port", 8765)))),
-        default_symbol=str(del_cfg.get("default_symbol", "BTC/USDT:USDT")),
-        divergence_scan_limit=int(del_cfg.get("divergence_scan_limit", 120)),
     )
     ex_toml = toml_data.get("execution")
     ex_cfg = ex_toml if isinstance(ex_toml, dict) else {}

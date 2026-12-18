@@ -39,7 +39,7 @@ def test_init_all_three_databases_and_wal_mode(tmp_path: Path) -> None:
             "candles",
             "market_context",
             "force_orders",
-            "indicator_snapshots",
+            "collector_health",
             "alerts",
             "trade_plans",
         },
@@ -153,16 +153,16 @@ def test_read_only_pool_strictly_blocks_writes(tmp_path: Path) -> None:
         assert pool.data_version() >= 1
 
         with pytest.raises(sqlite3.OperationalError):
-            pool.execute(
+            pool.fetchall(
                 "UPDATE instruments SET is_active = 0 WHERE symbol = ?;",
                 ("BTC/USDT:USDT",),
             )
 
         with pytest.raises(sqlite3.OperationalError):
-            pool.execute("DELETE FROM instruments;")
+            pool.fetchall("DELETE FROM instruments;")
 
         with pytest.raises(sqlite3.OperationalError):
-            pool.execute("CREATE TABLE forbidden_write (id INTEGER PRIMARY KEY);")
+            pool.fetchall("CREATE TABLE forbidden_write (id INTEGER PRIMARY KEY);")
 
 
 def test_config_bar_limits_and_json_codec(tmp_path: Path) -> None:
