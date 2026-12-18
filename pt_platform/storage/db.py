@@ -5,17 +5,10 @@ from __future__ import annotations
 import queue
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-
-from pt_platform.config import DatabasePaths
-from pt_platform.storage.schemas import (
-    DELIVERY_SCHEMA_SQL,
-    EXECUTION_SCHEMA_SQL,
-    MARKET_SCHEMA_SQL,
-)
 
 
 class DBWriter:
@@ -42,11 +35,18 @@ class DBWriter:
     def path(self) -> Path:
         return self._path
 
-    def init_schema(self, schema_sql: str) -> None:
-        """Apply idempotent DDL statements inside an immediate transaction."""
+    def init_schema(
+        self,
+        schema_sql: str,
+        *,
+        migrate_fn: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
+        """Apply idempotent DDL statements and optional migrations inside a transaction."""
         with self.transaction() as conn:
             for stmt in _split_sql(schema_sql):
                 conn.execute(stmt)
+            if migrate_fn is not None:
+                migrate_fn(conn)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -79,6 +79,13 @@ class DBWriter:
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
 
+    def wal_checkpoint_passive(self) -> tuple[int, int, int]:
+        """Run PRAGMA wal_checkpoint(PASSIVE) and return (busy, log, checkpointed)."""
+        row = self.fetchone("PRAGMA wal_checkpoint(PASSIVE);")
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
     def try_consume_plan(
         self,
         *,
@@ -86,18 +93,19 @@ class DBWriter:
         status: str,
         ts_ms: int,
         reason: str = "",
+        account_id: str = "default",
+        mode: str = "VST",
     ) -> bool:
-        """Atomically record a plan_id in execution.db consumed_plans.
-
-        Returns True if this call claimed the plan_id, False if already consumed.
-        """
+        """Atomically record a plan_id in execution.db consumed_plans."""
         with self.transaction() as conn:
             cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO consumed_plans (plan_id, status, reason, ts_ms)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO consumed_plans (
+                    plan_id, account_id, mode, status, reason, ts_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (plan_id, status, reason, ts_ms),
+                (plan_id, account_id, mode, status, reason, ts_ms),
             )
             return cur.rowcount == 1
 
@@ -179,6 +187,11 @@ class ReadOnlyPool:
             row = self._observer_conn.execute("PRAGMA data_version;").fetchone()
             return int(row[0]) if row is not None else 0
 
+    def fetchone_observer(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
+        """Execute a lightweight metadata read on the dedicated RO observer connection."""
+        with self._observer_lock:
+            return self._observer_conn.execute(sql, params).fetchone()
+
     def close(self) -> None:
         with self._observer_lock:
             self._observer_conn.close()
@@ -191,18 +204,6 @@ class ReadOnlyPool:
 
     def __exit__(self, *_: object) -> None:
         self.close()
-
-
-def init_all_databases(dbs: DatabasePaths, *, busy_timeout_ms: int = 5_000) -> None:
-    """Initialize all three isolated databases with their respective schemas."""
-    specs = (
-        (dbs.market_db, MARKET_SCHEMA_SQL),
-        (dbs.execution_db, EXECUTION_SCHEMA_SQL),
-        (dbs.delivery_db, DELIVERY_SCHEMA_SQL),
-    )
-    for db_path, schema_sql in specs:
-        with DBWriter(db_path, busy_timeout_ms=busy_timeout_ms) as writer:
-            writer.init_schema(schema_sql)
 
 
 def _split_sql(schema_sql: str) -> list[str]:

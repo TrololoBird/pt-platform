@@ -149,12 +149,15 @@ def test_sqlite_window_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
             {
                 "symbols_total": 2,
                 "symbols_bingx": 2,
+                "symbols_bingx_vst": 2,
                 "ws_shards_connected": 1,
                 "ws_shards_total": 1,
                 "ws_reconnects": 0,
                 "candles_written": 20,
                 "force_orders_written": 0,
+                "force_orders_dropped": 0,
                 "oi_points_written": 0,
+                "oi_errors": 0,
                 "cpu_pct": 1.2,
                 "loop_lag_p95_ms": 0.5,
                 "loop_lag_max_ms": 1.1,
@@ -162,10 +165,13 @@ def test_sqlite_window_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
                 "last_exchange_event_ms": 1_700_000_000_000,
                 "backfill_complete": True,
                 "degraded": False,
+                "degraded_reasons": [],
                 "wal_busy": ckpt[0],
                 "wal_log": ckpt[1],
                 "wal_checkpointed": ckpt[2],
                 "runtime_errors": {},
+                "channel_ages_ms": {"kline": 100, "ticker": 200},
+                "orderbook_status": {"ws_acked": True},
             },
             updated_at_ms=1_700_000_001_000,
         )
@@ -173,3 +179,117 @@ def test_sqlite_window_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
         assert row is not None
         assert int(row["symbols_total"]) == 2
         assert float(row["loop_lag_max_ms"]) == 1.1
+
+
+def test_market_snapshot_oi_mask_and_context_merge(tmp_path: Path) -> None:
+    import numpy as np
+
+    from pt_platform.core.types import Candle, Instrument, OiFundingPoint, TickerSnapshot
+    from pt_platform.storage.market_store import (
+        load_market_snapshot,
+        write_candles,
+        write_instruments,
+        write_oi_funding,
+        write_ticker_snapshots,
+    )
+
+    db_path = tmp_path / "market.db"
+    with DBWriter(db_path) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        base = 1_700_000_000_000
+        tf_ms = TF_MS["1h"]
+
+        # Atomic deactivation of removed instruments
+        inst_a = Instrument(
+            symbol="BTC/USDT:USDT", exchange_id="BTCUSDT", base="BTC", quote="USDT",
+            tick_size=0.1, step_size=0.001, min_qty=0.001, min_notional=5.0,
+            price_precision=1, amount_precision=3, volume_24h_usdt=1e9,
+            tradable_on_bingx=True, tradable_on_bingx_live=True, tradable_on_bingx_vst=True,
+            bingx_checked_ms=base, is_active=True, updated_at_ms=base,
+        )
+        inst_b = Instrument(
+            symbol="OLD/USDT:USDT", exchange_id="OLDUSDT", base="OLD", quote="USDT",
+            tick_size=0.01, step_size=1.0, min_qty=1.0, min_notional=5.0,
+            price_precision=2, amount_precision=0, volume_24h_usdt=1e6,
+            tradable_on_bingx=False, is_active=True, updated_at_ms=base,
+        )
+        write_instruments(writer, [inst_a, inst_b])
+        write_instruments(writer, [inst_a])
+        row_old = writer.fetchone(
+            "SELECT is_active FROM instruments WHERE symbol = 'OLD/USDT:USDT';"
+        )
+        assert row_old is not None and int(row_old["is_active"]) == 0
+
+        # Non-clobbering market_context merge on same (symbol, ts_ms)
+        ts_bar2_close = base + 3 * tf_ms - 1
+        write_ticker_snapshots(
+            writer,
+            [
+                TickerSnapshot(
+                    symbol="BTC/USDT:USDT", ts_ms=ts_bar2_close, last_price=102.0,
+                    mark_price=102.1, index_price=102.0, funding_rate=0.0001,
+                    next_funding_ts=base + 8 * tf_ms, volume_24h_usdt=5e8,
+                    price_change_pct_24h=1.5, ts_ticker_ms=ts_bar2_close, ts_mark_ms=ts_bar2_close,
+                )
+            ],
+        )
+        write_oi_funding(
+            writer,
+            [
+                OiFundingPoint(
+                    symbol="BTC/USDT:USDT", ts_ms=ts_bar2_close,
+                    open_interest=12345.0, open_interest_usdt=1_259_190.0,
+                    funding_rate=0.0001, mark_price=102.1, index_price=102.0,
+                    next_funding_ts=base + 8 * tf_ms,
+                )
+            ],
+        )
+        mc = writer.fetchone(
+            "SELECT last_price, open_interest, volume_24h_usdt FROM market_context "
+            "WHERE symbol = 'BTC/USDT:USDT' AND ts_ms = ?;",
+            (ts_bar2_close,),
+        )
+        assert mc is not None
+        assert float(mc["last_price"]) == 102.0
+        assert float(mc["open_interest"]) == 12345.0
+        assert float(mc["volume_24h_usdt"]) == 5e8
+
+        # MarketSnapshot OI validity mask: bar 0 & 1 have NO OI (NaN, valid=False), bar 2 has OI
+        candles = [
+            Candle(
+                symbol="BTC/USDT:USDT", tf="1h",
+                open_ts=base + i * tf_ms, close_ts=base + (i + 1) * tf_ms - 1,
+                open=100.0 + i, high=101.0 + i, low=99.0 + i, close=100.5 + i,
+                volume=10.0, quote_volume=1000.0, taker_buy_quote_volume=550.0, trades_count=20,
+            )
+            for i in range(3)
+        ]
+        write_candles(writer, candles)
+        snap = load_market_snapshot(writer, "BTC/USDT:USDT", "1h", limit=10)
+        assert snap is not None
+        assert snap.n_bars == 3
+        assert list(snap.oi_valid) == [False, False, True]
+        assert np.isnan(snap.oi_value[0]) and np.isnan(snap.oi_value[1])
+        assert float(snap.oi_value[2]) == 12345.0
+        assert snap.oi_available is True
+
+
+def test_orderbook_spoof_tracker_absolute_tick_identity() -> None:
+    from pt_platform.collector.orderbook_worker import OrderBookSpoofTracker
+
+    tracker = OrderBookSpoofTracker(tick_size=0.1)
+    # Wall at 100.0 observed at t=0 and t=35 -> lifetime 35s
+    lt0, _ = tracker.observe(side="BID", price=100.0, notional_usdt=500_000.0, now_s=100.0)
+    assert lt0 == 0.0
+    lt1, _ = tracker.observe(side="BID", price=100.0, notional_usdt=500_000.0, now_s=110.0)
+    assert lt1 == 10.0
+    # Different absolute price 100.5 must NOT inherit wall age from 100.0
+    lt_other, _ = tracker.observe(side="BID", price=100.5, notional_usdt=500_000.0, now_s=110.0)
+    assert lt_other == 0.0
+    # Disappearance without aggTrade fill increments cancel_events
+    tracker.mark_absent_and_prune({("BID", round(100.5 / 0.1))}, now_s=112.0)
+    _, c2f = tracker.observe(side="BID", price=100.0, notional_usdt=500_000.0, now_s=114.0)
+    assert c2f >= 1.0
+    tracker.reset()
+    lt_reset, _ = tracker.observe(side="BID", price=100.0, notional_usdt=500_000.0, now_s=120.0)
+    assert lt_reset == 0.0

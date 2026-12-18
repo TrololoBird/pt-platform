@@ -1,11 +1,11 @@
-"""Binance USD-M REST discovery, BingX tradable mapping, backfill, and OI/funding polling."""
+"""Binance USD-M REST discovery, BingX Live/VST mapping, backfill, heal, and OI/funding rotation."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ccxt.async_support as ccxt_async
@@ -15,12 +15,20 @@ from pt_platform.core.types import (
     Candle,
     Instrument,
     OiFundingPoint,
+    TickerSnapshot,
     Timeframe,
+)
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.market_store import (
+    get_candle_series_state,
+    write_candles,
+    write_oi_funding,
 )
 
 LOGGER = logging.getLogger("pt_platform.collector.backfill")
 
 _MAX_KLINE_LIMIT = 1000
+_BACKFILL_FLUSH_BATCH = 5_000
 
 
 class AsyncWeightBudget:
@@ -65,6 +73,11 @@ def detect_candle_gaps(open_timestamps: Sequence[int], tf_ms: int) -> list[tuple
     return gaps
 
 
+def last_closed_open_ts(now_ms: int, tf_ms: int) -> int:
+    """Return open_ts of the most recently closed candle at *now_ms*."""
+    return ((now_ms // tf_ms) - 1) * tf_ms
+
+
 def _kline_weight(limit: int) -> float:
     if limit < 100:
         return 1.0
@@ -91,7 +104,7 @@ def _parse_raw_klines(
     tf: Timeframe,
     rows: Sequence[Sequence[Any]],
     *,
-    now_ms: int,
+    max_close_ts: int,
 ) -> list[Candle]:
     candles: list[Candle] = []
     for row in rows:
@@ -99,7 +112,7 @@ def _parse_raw_klines(
             continue
         open_ts = int(row[0])
         close_ts = int(row[6])
-        if close_ts > now_ms:
+        if close_ts > max_close_ts:
             continue
         candles.append(
             Candle(
@@ -121,14 +134,15 @@ def _parse_raw_klines(
     return candles
 
 
-async def fetch_bingx_tradable_bases() -> set[str]:
-    """Load public BingX swap markets once and return active USDT swap unified symbols."""
+async def _fetch_bingx_swap_symbols(*, sandbox: bool) -> set[str]:
     bingx = ccxt_async.bingx(
         {
             "enableRateLimit": True,
             "options": {"defaultType": "swap"},
         }
     )
+    if sandbox:
+        bingx.set_sandbox_mode(True)
     try:
         markets = await bingx.load_markets()
     finally:
@@ -147,12 +161,46 @@ async def fetch_bingx_tradable_bases() -> set[str]:
             sym = market.get("symbol")
             if isinstance(sym, str):
                 tradable.add(sym)
-    LOGGER.info("Loaded %d active BingX USDT-M swap symbols", len(tradable))
     return tradable
 
 
+async def fetch_bingx_catalogs() -> tuple[set[str], set[str], int]:
+    """Load public BingX Live and VST USDT-M swap catalogs separately."""
+    checked_ms = int(time.time() * 1000)
+    live_syms: set[str] = set()
+    vst_syms: set[str] = set()
+    try:
+        live_syms = await _fetch_bingx_swap_symbols(sandbox=False)
+        LOGGER.info("Loaded %d active BingX LIVE USDT-M swap symbols", len(live_syms))
+    except Exception as exc:
+        LOGGER.warning("Failed to load BingX LIVE catalog: %s", exc)
+    try:
+        vst_syms = await _fetch_bingx_swap_symbols(sandbox=True)
+        LOGGER.info("Loaded %d active BingX VST USDT-M swap symbols", len(vst_syms))
+    except Exception as exc:
+        LOGGER.warning("Failed to load BingX VST catalog: %s", exc)
+    return live_syms, vst_syms, checked_ms
+
+
+def parse_reconnected_kline_series(
+    streams: Sequence[str],
+    ex_id_to_inst: Mapping[str, Instrument],
+) -> list[tuple[str, Timeframe]]:
+    """Extract `(symbol, tf)` pairs from WS kline stream names on a shard."""
+    out: list[tuple[str, Timeframe]] = []
+    for s in streams:
+        if "@kline_" not in s:
+            continue
+        ex_raw, tf_raw = s.split("@kline_", 1)
+        inst = ex_id_to_inst.get(ex_raw.upper())
+        if inst is not None and tf_raw in TF_MS:
+            tf: Timeframe = tf_raw  # type: ignore[assignment]
+            out.append((inst.symbol, tf))
+    return out
+
+
 class BinanceRestBackfill:
-    """Single ccxt.async_support.binanceusdm client for discovery, backfill, and OI/funding."""
+    """Single ccxt.async_support.binanceusdm client for discovery, backfill, heal, OI/funding."""
 
     def __init__(
         self,
@@ -173,8 +221,8 @@ class BinanceRestBackfill:
         await self._exchange.close()
 
     async def discover_instruments(self) -> list[Instrument]:
-        """Discover all active Binance USD-M USDT perpetuals and mark tradable_on_bingx."""
-        bingx_symbols = await fetch_bingx_tradable_bases()
+        """Discover all active Binance USD-M USDT perpetuals and mark BingX Live/VST flags."""
+        live_syms, vst_syms, bingx_checked_ms = await fetch_bingx_catalogs()
         markets = await self._exchange.load_markets()
 
         tickers: dict[str, Any] = {}
@@ -219,6 +267,8 @@ class BinanceRestBackfill:
             if isinstance(ticker, dict) and ticker.get("quoteVolume") is not None:
                 vol_24h = float(ticker["quoteVolume"])
 
+            on_live = symbol in live_syms
+            on_vst = symbol in vst_syms
             instruments.append(
                 Instrument(
                     symbol=symbol,
@@ -232,7 +282,10 @@ class BinanceRestBackfill:
                     price_precision=_precision_digits(precision.get("price"), fallback=4),
                     amount_precision=_precision_digits(precision.get("amount"), fallback=3),
                     volume_24h_usdt=vol_24h,
-                    tradable_on_bingx=symbol in bingx_symbols,
+                    tradable_on_bingx=(on_live or on_vst),
+                    tradable_on_bingx_live=on_live,
+                    tradable_on_bingx_vst=on_vst,
+                    bingx_checked_ms=bingx_checked_ms,
                     is_active=True,
                     updated_at_ms=now_ms,
                 )
@@ -242,11 +295,11 @@ class BinanceRestBackfill:
             key=lambda inst: (inst.tradable_on_bingx, inst.volume_24h_usdt),
             reverse=True,
         )
-        bingx_count = sum(1 for inst in instruments if inst.tradable_on_bingx)
         LOGGER.info(
-            "Discovered %d active Binance USD-M USDT pairs (%d tradable on BingX)",
+            "Discovered %d active Binance USD-M pairs (BingX live=%d, vst=%d)",
             len(instruments),
-            bingx_count,
+            sum(1 for i in instruments if i.tradable_on_bingx_live),
+            sum(1 for i in instruments if i.tradable_on_bingx_vst),
         )
         return instruments
 
@@ -259,21 +312,25 @@ class BinanceRestBackfill:
         limit: int,
         end_ms: int,
     ) -> tuple[list[Candle], int]:
-        """Fetch up to *limit* closed candles ending <= *end_ms* and heal sequence gaps."""
+        """Fetch exactly up to *limit* closed candles ending at or before the last closed bar."""
         tf_ms = TF_MS[tf]
-        capped_limit = min(max(limit, 1), _MAX_KLINE_LIMIT)
+        now_ms = int(time.time() * 1000)
+        eff_now = min(now_ms, end_ms)
+        expected_last_open = last_closed_open_ts(eff_now, tf_ms)
+        strict_end_ms = expected_last_open + tf_ms - 1
+
+        # Request limit + 1 so dropping any unclosed tail never causes -1 bar underfetch
+        req_limit = min(max(limit, 1) + 1, _MAX_KLINE_LIMIT)
         raw = await self._request_klines(
             exchange_id=exchange_id,
             tf=tf,
-            limit=capped_limit,
-            end_ms=end_ms,
+            limit=req_limit,
+            end_ms=strict_end_ms,
         )
-        now_ms = int(time.time() * 1000)
-        candles = _parse_raw_klines(symbol, tf, raw, now_ms=min(now_ms, end_ms + tf_ms))
+        candles = _parse_raw_klines(symbol, tf, raw, max_close_ts=strict_end_ms)
         by_open_ts = {c.open_ts: c for c in candles}
 
         gaps = detect_candle_gaps(list(by_open_ts.keys()), tf_ms)
-        healed_gaps = 0
         for prev_ts, next_ts in gaps:
             missing_bars = int((next_ts - prev_ts) // tf_ms) - 1
             if missing_bars <= 0:
@@ -285,23 +342,13 @@ class BinanceRestBackfill:
                 start_ms=prev_ts + tf_ms,
                 end_ms=next_ts - 1,
             )
-            healed = _parse_raw_klines(symbol, tf, heal_raw, now_ms=now_ms)
-            for candle in healed:
+            for candle in _parse_raw_klines(symbol, tf, heal_raw, max_close_ts=strict_end_ms):
                 by_open_ts[candle.open_ts] = candle
-            if healed:
-                healed_gaps += 1
 
         ordered = [by_open_ts[ts] for ts in sorted(by_open_ts)]
         if len(ordered) > limit:
             ordered = ordered[-limit:]
         remaining_gaps = len(detect_candle_gaps([c.open_ts for c in ordered], tf_ms))
-        if remaining_gaps > 0 and healed_gaps == 0:
-            LOGGER.debug(
-                "Series %s %s has %d exchange-side historical gap(s)",
-                symbol,
-                tf,
-                remaining_gaps,
-            )
         return ordered, remaining_gaps
 
     async def _request_klines(
@@ -332,13 +379,7 @@ class BinanceRestBackfill:
                 return resp if isinstance(resp, list) else []
             except (ccxt_async.RateLimitExceeded, ccxt_async.DDoSProtection) as exc:
                 backoff_s = 2.0 * (attempt + 1)
-                LOGGER.warning(
-                    "Rate limit on klines %s %s: %s (sleep %.1fs)",
-                    exchange_id,
-                    tf,
-                    exc,
-                    backoff_s,
-                )
+                LOGGER.warning("Rate limit on klines %s %s: %s", exchange_id, tf, exc)
                 await asyncio.sleep(backoff_s)
             except ccxt_async.NetworkError as exc:
                 if attempt == 2:
@@ -347,13 +388,21 @@ class BinanceRestBackfill:
                 await asyncio.sleep(1.0 * (attempt + 1))
         return []
 
-    async def fetch_funding_rates_bulk(self) -> dict[str, OiFundingPoint]:
-        """Bulk-fetch funding rates and mark/index prices for all Binance USD-M symbols."""
+    async def fetch_funding_rates_bulk(
+        self,
+        *,
+        active_symbols: set[str] | None = None,
+    ) -> dict[str, OiFundingPoint]:
+        """Bulk-fetch funding rates & mark/index prices, filtered to *active_symbols*."""
         await self._kline_budget.acquire(1.0)
         raw = await self._exchange.fetch_funding_rates()
         now_ms = int(time.time() * 1000)
         points: dict[str, OiFundingPoint] = {}
         for symbol, item in raw.items():
+            if active_symbols is not None and symbol not in active_symbols:
+                continue
+            # CCXT binanceusdm puts nextFundingTime in `fundingTimestamp`
+            next_ts = int(item.get("fundingTimestamp") or item.get("nextFundingTimestamp") or 0)
             points[symbol] = OiFundingPoint(
                 symbol=symbol,
                 ts_ms=int(item.get("timestamp") or now_ms),
@@ -362,7 +411,7 @@ class BinanceRestBackfill:
                 funding_rate=float(item.get("fundingRate") or 0.0),
                 mark_price=float(item.get("markPrice") or 0.0),
                 index_price=float(item.get("indexPrice") or 0.0),
-                next_funding_ts=int(item.get("nextFundingTimestamp") or 0),
+                next_funding_ts=next_ts,
             )
         return points
 
@@ -402,3 +451,223 @@ class BinanceRestBackfill:
             index_price=index_price,
             next_funding_ts=next_funding_ts,
         )
+
+
+async def run_initial_backfill(
+    *,
+    rest: BinanceRestBackfill,
+    writer: DBWriter,
+    instruments: Sequence[Instrument],
+    timeframes: Sequence[Timeframe],
+    bar_limits: Mapping[Timeframe, int],
+    concurrency: int,
+    ws_ready_ms: int,
+    stop_evt: asyncio.Event,
+    on_error: Any | None = None,
+) -> tuple[int, list[tuple[str, Timeframe]]]:
+    """Run incremental zero-gap backfill across all `(symbol, tf)` pairs.
+
+    Returns `(candles_written, failed_or_gapped_series)`.
+    """
+    existing = await asyncio.to_thread(get_candle_series_state, writer)
+    jobs: list[tuple[Instrument, Timeframe, int]] = []
+    skipped = 0
+    for inst in instruments:
+        for tf in timeframes:
+            target = bar_limits[tf]
+            tf_ms = TF_MS[tf]
+            expected_open = last_closed_open_ts(ws_ready_ms, tf_ms)
+            prev = existing.get((inst.symbol, tf))
+            if prev is not None:
+                prev_cnt, prev_max_ts = prev
+                missing = max(int((expected_open - prev_max_ts) // tf_ms), 0)
+                if prev_cnt >= target and missing == 0:
+                    skipped += 1
+                    continue
+                if prev_cnt >= target and missing < target:
+                    jobs.append((inst, tf, min(missing + 3, target)))
+                    continue
+            jobs.append((inst, tf, target))
+
+    total_series = len(instruments) * len(timeframes)
+    LOGGER.info(
+        "Backfill plan: %d total series (%d up-to-date, %d to fetch)",
+        total_series,
+        skipped,
+        len(jobs),
+    )
+
+    sem = asyncio.Semaphore(max(concurrency, 1))
+    pending: list[Candle] = []
+    pending_lock = asyncio.Lock()
+    failed_series: list[tuple[str, Timeframe]] = []
+    completed = 0
+    written_total = 0
+
+    async def _flush_pending_locked() -> None:
+        nonlocal written_total
+        if not pending:
+            return
+        batch = list(pending)
+        written = await asyncio.to_thread(write_candles, writer, batch)
+        del pending[: len(batch)]
+        written_total += written
+
+    async def _worker(inst: Instrument, tf: Timeframe, limit: int) -> None:
+        nonlocal completed
+        if stop_evt.is_set():
+            return
+        async with sem:
+            if stop_evt.is_set():
+                return
+            try:
+                candles, gaps = await rest.fetch_klines_window(
+                    symbol=inst.symbol,
+                    exchange_id=inst.exchange_id,
+                    tf=tf,
+                    limit=limit,
+                    end_ms=ws_ready_ms,
+                )
+                if gaps > 0:
+                    failed_series.append((inst.symbol, tf))
+            except Exception as exc:
+                LOGGER.warning("Backfill failed for %s %s: %s", inst.symbol, tf, exc)
+                if on_error is not None:
+                    on_error("backfill_fetch")
+                failed_series.append((inst.symbol, tf))
+                return
+            async with pending_lock:
+                pending.extend(candles)
+                completed += 1
+                if len(pending) >= _BACKFILL_FLUSH_BATCH:
+                    await _flush_pending_locked()
+                if completed % 250 == 0 or completed == len(jobs):
+                    LOGGER.info(
+                        "Backfill progress: %d/%d fetched (written=%d, buffered=%d)",
+                        completed,
+                        len(jobs),
+                        written_total,
+                        len(pending),
+                    )
+
+    await asyncio.gather(*(_worker(inst, tf, lim) for inst, tf, lim in jobs))
+    async with pending_lock:
+        await _flush_pending_locked()
+    return written_total, failed_series
+
+
+async def heal_reconnected_series(
+    *,
+    rest: BinanceRestBackfill,
+    writer: DBWriter,
+    inst_map: Mapping[str, Instrument],
+    bar_limits: Mapping[Timeframe, int],
+    series_list: Sequence[tuple[str, Timeframe]],
+    unhealed_series: set[tuple[str, str]],
+    concurrency: int = 4,
+    on_error: Any | None = None,
+) -> int:
+    """Backfill missed closed candles and release from *unhealed_series* only when continuous."""
+    if not series_list:
+        return 0
+    existing = await asyncio.to_thread(get_candle_series_state, writer)
+    now_ms = int(time.time() * 1000)
+    sem = asyncio.Semaphore(max(concurrency, 1))
+    written_total = 0
+
+    async def _heal_one(symbol: str, tf: Timeframe) -> None:
+        nonlocal written_total
+        inst = inst_map.get(symbol)
+        if inst is None:
+            unhealed_series.discard((symbol, tf))
+            return
+        tf_ms = TF_MS[tf]
+        expected_open = last_closed_open_ts(now_ms, tf_ms)
+        prev = existing.get((symbol, tf))
+        limit = bar_limits[tf]
+        if prev is not None:
+            missing = max(int((expected_open - prev[1]) // tf_ms), 0)
+            limit = min(max(missing + 4, 5), bar_limits[tf])
+        async with sem:
+            try:
+                candles, gaps = await rest.fetch_klines_window(
+                    symbol=symbol,
+                    exchange_id=inst.exchange_id,
+                    tf=tf,
+                    limit=limit,
+                    end_ms=now_ms,
+                )
+                if candles:
+                    written = await asyncio.to_thread(write_candles, writer, candles)
+                    written_total += written
+                    last_ts = candles[-1].open_ts
+                    if gaps == 0 and last_ts >= expected_open:
+                        unhealed_series.discard((symbol, tf))
+                elif prev is not None and prev[1] >= expected_open:
+                    unhealed_series.discard((symbol, tf))
+            except Exception as exc:
+                LOGGER.warning("Reconnect heal failed for %s %s: %s", symbol, tf, exc)
+                if on_error is not None:
+                    on_error("reconnect_heal")
+
+    await asyncio.gather(*(_heal_one(sym, tf) for sym, tf in series_list))
+    return written_total
+
+
+async def run_oi_funding_cycle(
+    *,
+    rest: BinanceRestBackfill,
+    writer: DBWriter,
+    instruments: Sequence[Instrument],
+    latest_tickers: Mapping[str, TickerSnapshot],
+    cursor: int,
+    batch_size: int,
+    stop_evt: asyncio.Event,
+) -> tuple[int, int, int]:
+    """Run one rotating OI + bulk funding cycle across ALL active symbols.
+
+    Returns `(oi_points_written, next_cursor, oi_errors)`.
+    """
+    active_symbols = {inst.symbol for inst in instruments if inst.is_active}
+    funding_map = await rest.fetch_funding_rates_bulk(active_symbols=active_symbols)
+    if funding_map:
+        await asyncio.to_thread(write_oi_funding, writer, list(funding_map.values()))
+
+    n_inst = len(instruments)
+    if n_inst == 0:
+        return 0, 0, 0
+    count = min(max(batch_size, 1), n_inst)
+    start = cursor % n_inst
+    batch_insts = [instruments[(start + i) % n_inst] for i in range(count)]
+    next_cursor = (start + count) % n_inst
+
+    oi_batch: list[OiFundingPoint] = []
+    written = 0
+    errors = 0
+    for inst in batch_insts:
+        if stop_evt.is_set():
+            break
+        fpt = funding_map.get(inst.symbol)
+        tick = latest_tickers.get(inst.symbol)
+        mark = fpt.mark_price if fpt else (tick.mark_price if tick else 0.0)
+        funding = fpt.funding_rate if fpt else (tick.funding_rate if tick else 0.0)
+        index_p = fpt.index_price if fpt else (tick.index_price if tick else 0.0)
+        next_ts = fpt.next_funding_ts if fpt else (tick.next_funding_ts if tick else 0)
+        pt = await rest.fetch_open_interest_symbol(
+            inst.symbol,
+            mark_price=mark,
+            funding_rate=funding,
+            index_price=index_p,
+            next_funding_ts=next_ts,
+        )
+        if pt is None:
+            errors += 1
+        elif pt.open_interest > 0:
+            oi_batch.append(pt)
+            if len(oi_batch) >= 25:
+                written += await asyncio.to_thread(write_oi_funding, writer, oi_batch)
+                oi_batch.clear()
+
+    if oi_batch:
+        written += await asyncio.to_thread(write_oi_funding, writer, oi_batch)
+    return written, next_cursor, errors

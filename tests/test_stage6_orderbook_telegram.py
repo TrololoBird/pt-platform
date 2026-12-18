@@ -7,7 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
-from pt_platform.collector.orderbook_worker import DepthDelta, LocalOrderBook
+from pt_platform.collector.orderbook_worker import (
+    DepthDelta,
+    LocalOrderBook,
+    OrderBookSpoofTracker,
+    evaluate_orderbook_radar,
+)
 from pt_platform.delivery.chart_png import AsyncChartRenderer, ChartRenderRequest
 from pt_platform.delivery.telegram import (
     PRIORITY_P0,
@@ -17,10 +22,6 @@ from pt_platform.delivery.telegram import (
     TelegramConfig,
     TelegramDispatcher,
     batch_p2_messages,
-)
-from pt_platform.indicators.orderbook_radar import (
-    OrderBookSpoofTracker,
-    evaluate_orderbook_radar,
 )
 from pt_platform.storage.db import DBWriter
 from tests.test_indicators_stage2_3 import _make_synthetic_ohlcv

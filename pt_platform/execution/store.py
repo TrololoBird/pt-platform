@@ -275,7 +275,7 @@ def upsert_positions_ws(
                     symbol, position_side, side, amount, entry_price, mark_price,
                     unrealized_pnl, leverage, origin, opened_at_ms, updated_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INTERNAL', ?, ?)
-                ON CONFLICT(symbol, position_side) DO UPDATE SET
+                ON CONFLICT(account_id, mode, symbol, position_side) DO UPDATE SET
                     side = excluded.side,
                     amount = excluded.amount,
                     entry_price = excluded.entry_price,

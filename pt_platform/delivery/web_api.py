@@ -63,9 +63,7 @@ def _validate_tf(tf: str) -> str:
 def _compute_indicators_sync(
     rt: DeliveryRuntime, symbol: str, tf: str, limit: int, layers: str
 ) -> IndicatorsResponse:
-    series = rt.load_series(symbol, tf, limit)
-    ohlcv = series.ohlcv
-    force_orders = series.force_orders
+    ohlcv, force_orders, oi_available = rt.load_snapshot(symbol, tf, limit)
     enabled = {item.strip().lower() for item in layers.split(",") if item.strip()}
 
     liq_dtos: list[LiquidityZoneDto] = []
@@ -178,7 +176,7 @@ def _compute_indicators_sync(
         )
 
     return IndicatorsResponse(
-        symbol=symbol, tf=tf, oi_available=series.oi_available,
+        symbol=symbol, tf=tf, oi_available=oi_available,
         liquidity_zones=liq_dtos, heatmap_bands=hm_dtos, divergences=div_dtos,
         neon_channel=neon_dto, disbalance=disb_dto, peak_dump=pd_dto, reversal=rev_dto,
     )

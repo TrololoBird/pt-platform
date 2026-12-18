@@ -1,12 +1,14 @@
-"""Layer B isolated OrderBook worker: deterministic L2 reconstruction on focus symbols only.
+"""Layer B isolated OrderBook worker + OrderBook & Liquidity Radar.
 
-Strict transport & single-writer discipline (docs/MASTER_PLAN.md):
-- Subscribes to @depth@100ms, @bookTicker (and optional filtered @aggTrade) on
+Strict transport & single-writer discipline:
+- Subscribes to @depth@100ms, @bookTicker, @aggTrade on
   wss://fstream.binance.com/public/stream ONLY for active focus / radar candidates (<= 8 symbols).
 - Reads ui_focus from data/delivery.db strictly in mode=ro (ReadOnlyPool).
-- Deterministic L2 orderbook reconstruction:
-  buffer WS deltas -> REST depth=500 snapshot -> verify U <= lastUpdateId + 1 <= u
-  -> apply continuous deltas (pu == last_update_id) -> auto-resync on any gap.
+- Explicit disconnect() + await close on old transport on focus switch (zero dangling sockets).
+- Generation-isolated callbacks & resync queue + SUBSCRIBE ACK verification.
+- OrderBook Radar: wall identity strictly by (side, absolute_tick_price), level disappearance
+  tracking, volume-drop vs aggTrade fill reconciliation, 5/10/25/50 bps depth normalized to
+  real median 5m quote volume, full tracker reset on resync.
 """
 
 from __future__ import annotations
@@ -17,24 +19,242 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 import numpy as np
 import picows
 
 from pt_platform.core.json_codec import JSONDecodeError, dumps_bytes, loads
-from pt_platform.indicators.common import FloatArr
-from pt_platform.indicators.orderbook_radar import (
-    OrderBookRadarResult,
-    OrderBookSpoofTracker,
-    evaluate_orderbook_radar,
-)
+from pt_platform.core.types import FloatArr
 from pt_platform.storage.db import ReadOnlyPool
 
 LOGGER = logging.getLogger("pt_platform.collector.orderbook_worker")
 
 BINANCE_DEPTH_REST_URL = "https://fapi.binance.com/fapi/v1/depth"
+BANDS_BPS: tuple[float, ...] = (5.0, 10.0, 25.0, 50.0)
+
+
+@dataclass(frozen=True, slots=True)
+class BandDepthMetric:
+    """Normalized L2 depth and imbalance for one bps band around mid price."""
+
+    bps: float
+    bid_usdt: float
+    ask_usdt: float
+    bid_norm: float
+    ask_norm: float
+    imbalance: float
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmedWall:
+    """Persistent non-spoofed orderbook density wall."""
+
+    side: Literal["BID", "ASK"]
+    price: float
+    distance_bps: float
+    notional_usdt: float
+    norm_to_5m_vol: float
+    lifetime_sec: float
+    cancel_to_fill_ratio: float
+
+
+@dataclass(frozen=True, slots=True)
+class OrderBookRadarResult:
+    """Structured snapshot output of OrderBook & Liquidity Radar."""
+
+    mid_price: float
+    spread_bps: float
+    bands: tuple[BandDepthMetric, ...]
+    walls: tuple[ConfirmedWall, ...]
+    spoof_filtered_count: int
+
+
+@dataclass(slots=True)
+class _TrackedLevel:
+    first_seen_s: float
+    last_seen_s: float
+    last_notional: float
+    recent_fill_usdt: float = 0.0
+    cancel_events: int = 0
+    fill_events: int = 0
+
+
+class OrderBookSpoofTracker:
+    """Tracks persistent L2 walls strictly by `(side, absolute_tick_index)`."""
+
+    def __init__(self, *, tick_size: float = 0.01, stale_ttl_s: float = 120.0) -> None:
+        self._tick_size = max(float(tick_size), 1e-12)
+        self._stale_ttl_s = stale_ttl_s
+        self._levels: dict[tuple[str, int], _TrackedLevel] = {}
+
+    def reset(self) -> None:
+        """Clear all tracked walls on L2 resync / disconnect."""
+        self._levels.clear()
+
+    def _price_key(self, side: str, price: float) -> tuple[str, int]:
+        return (side, round(price / self._tick_size))
+
+    def record_fill(
+        self,
+        side: Literal["BID", "ASK"],
+        price: float,
+        notional_usdt: float = 0.0,
+    ) -> None:
+        key = self._price_key(side, price)
+        lvl = self._levels.get(key)
+        if lvl is not None:
+            lvl.fill_events += 1
+            lvl.recent_fill_usdt += max(float(notional_usdt), 0.0)
+
+    def observe(
+        self,
+        *,
+        side: Literal["BID", "ASK"],
+        price: float,
+        notional_usdt: float,
+        now_s: float,
+    ) -> tuple[float, float]:
+        """Update tracked absolute price level and return `(lifetime_sec, cancel_to_fill_ratio)`."""
+        key = self._price_key(side, price)
+        lvl = self._levels.get(key)
+        if lvl is None or (now_s - lvl.last_seen_s) > 15.0:
+            lvl = _TrackedLevel(
+                first_seen_s=now_s,
+                last_seen_s=now_s,
+                last_notional=notional_usdt,
+            )
+            self._levels[key] = lvl
+        else:
+            drop = lvl.last_notional - notional_usdt
+            if drop > lvl.last_notional * 0.5:
+                # Reconcile drop against observed aggTrade fills at this exact tick
+                unfilled_drop = drop - lvl.recent_fill_usdt
+                if unfilled_drop > lvl.last_notional * 0.35:
+                    lvl.cancel_events += 1
+            lvl.recent_fill_usdt = 0.0
+            lvl.last_seen_s = now_s
+            lvl.last_notional = notional_usdt
+
+        lifetime = max(now_s - lvl.first_seen_s, 0.0)
+        c2f = float(lvl.cancel_events) / float(max(lvl.fill_events, 1))
+        return lifetime, c2f
+
+    def mark_absent_and_prune(self, active_keys: set[tuple[str, int]], now_s: float) -> None:
+        """Record cancel on suddenly vanished walls (without matching fills) and prune stale."""
+        expired: list[tuple[str, int]] = []
+        for key, lvl in self._levels.items():
+            if key not in active_keys:
+                if lvl.last_notional > 0.0:
+                    unfilled = lvl.last_notional - lvl.recent_fill_usdt
+                    if unfilled > lvl.last_notional * 0.5:
+                        lvl.cancel_events += 1
+                    lvl.last_notional = 0.0
+                    lvl.recent_fill_usdt = 0.0
+                if (now_s - lvl.last_seen_s) > self._stale_ttl_s:
+                    expired.append(key)
+        for key in expired:
+            del self._levels[key]
+
+
+def evaluate_orderbook_radar(
+    bids: FloatArr,
+    asks: FloatArr,
+    *,
+    median_5m_vol_usdt: float,
+    now_s: float,
+    tracker: OrderBookSpoofTracker,
+    min_lifetime_sec: float = 30.0,
+    max_cancel_to_fill: float = 6.0,
+    wall_min_ratio: float = 0.08,
+    max_wall_bps: float = 50.0,
+) -> OrderBookRadarResult:
+    """Evaluate normalized L2 depth in 5/10/25/50 bps bands and filter spoofed walls."""
+    if bids.ndim != 2 or asks.ndim != 2 or bids.shape[0] == 0 or asks.shape[0] == 0:
+        return OrderBookRadarResult(0.0, 0.0, (), (), 0)
+
+    best_bid = float(np.max(bids[:, 0]))
+    best_ask = float(np.min(asks[:, 0]))
+    mid = 0.5 * (best_bid + best_ask)
+    if mid <= 0.0:
+        return OrderBookRadarResult(0.0, 0.0, (), (), 0)
+
+    spread_bps = ((best_ask - best_bid) / mid) * 10_000.0
+    norm_base = max(float(median_5m_vol_usdt), 1.0)
+
+    bid_prices = bids[:, 0]
+    bid_notionals = bid_prices * bids[:, 1]
+    bid_dist_bps = ((mid - bid_prices) / mid) * 10_000.0
+
+    ask_prices = asks[:, 0]
+    ask_notionals = ask_prices * asks[:, 1]
+    ask_dist_bps = ((ask_prices - mid) / mid) * 10_000.0
+
+    band_metrics: list[BandDepthMetric] = []
+    for bps in BANDS_BPS:
+        b_usdt = float(np.sum(bid_notionals[(bid_dist_bps >= 0.0) & (bid_dist_bps <= bps)]))
+        a_usdt = float(np.sum(ask_notionals[(ask_dist_bps >= 0.0) & (ask_dist_bps <= bps)]))
+        denom = b_usdt + a_usdt
+        imb = ((b_usdt - a_usdt) / denom) if denom > 1e-9 else 0.0
+        band_metrics.append(
+            BandDepthMetric(
+                bps=bps,
+                bid_usdt=round(b_usdt, 2),
+                ask_usdt=round(a_usdt, 2),
+                bid_norm=round(b_usdt / norm_base, 4),
+                ask_norm=round(a_usdt / norm_base, 4),
+                imbalance=round(imb, 4),
+            )
+        )
+
+    wall_threshold = norm_base * wall_min_ratio
+    walls: list[ConfirmedWall] = []
+    spoof_filtered = 0
+    seen_keys: set[tuple[str, int]] = set()
+
+    for side_label, prices, dists, notionals in (
+        ("BID", bid_prices, bid_dist_bps, bid_notionals),
+        ("ASK", ask_prices, ask_dist_bps, ask_notionals),
+    ):
+        mask = (dists >= 0.0) & (dists <= max_wall_bps) & (notionals >= wall_threshold)
+        indices = np.nonzero(mask)[0]
+        side_lit: Literal["BID", "ASK"] = "BID" if side_label == "BID" else "ASK"
+        for idx_np in indices:
+            i = int(idx_np)
+            p = float(prices[i])
+            notional = float(notionals[i])
+            seen_keys.add(tracker._price_key(side_lit, p))
+            lifetime, c2f = tracker.observe(
+                side=side_lit,
+                price=p,
+                notional_usdt=notional,
+                now_s=now_s,
+            )
+            if lifetime < min_lifetime_sec or c2f > max_cancel_to_fill:
+                spoof_filtered += 1
+                continue
+            walls.append(
+                ConfirmedWall(
+                    side=side_lit,
+                    price=p,
+                    distance_bps=round(float(dists[i]), 2),
+                    notional_usdt=round(notional, 2),
+                    norm_to_5m_vol=round(notional / norm_base, 4),
+                    lifetime_sec=round(lifetime, 1),
+                    cancel_to_fill_ratio=round(c2f, 2),
+                )
+            )
+
+    tracker.mark_absent_and_prune(seen_keys, now_s)
+    walls.sort(key=lambda w: w.notional_usdt, reverse=True)
+    return OrderBookRadarResult(
+        mid_price=mid,
+        spread_bps=round(spread_bps, 3),
+        bands=tuple(band_metrics),
+        walls=tuple(walls[:20]),
+        spoof_filtered_count=spoof_filtered,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,10 +311,7 @@ class LocalOrderBook:
         bids: Sequence[tuple[float, float]],
         asks: Sequence[tuple[float, float]],
     ) -> bool:
-        """Apply REST depth snapshot and replay valid buffered WS deltas.
-
-        Returns False if buffered deltas indicate a sequence gap requiring a fresh snapshot.
-        """
+        """Apply REST depth snapshot and replay valid buffered WS deltas."""
         self._bids.clear()
         self._asks.clear()
         self._apply_levels(bids, asks)
@@ -157,13 +374,18 @@ class LocalOrderBook:
 class _PublicStreamListener(picows.WSListener):
     def __init__(
         self,
+        *,
+        generation: int,
         streams: list[str],
-        on_payload: Callable[[Any], None],
-        on_disconnected: Callable[[], None] | None = None,
+        on_payload: Callable[[int, Any], None],
+        on_ack_ready: Callable[[int], None],
+        on_disconnected: Callable[[int], None],
     ) -> None:
         super().__init__()
+        self._gen = generation
         self._streams = streams
         self._on_payload = on_payload
+        self._on_ack_ready = on_ack_ready
         self._on_disconnected = on_disconnected
         self._frag = bytearray()
 
@@ -172,8 +394,7 @@ class _PublicStreamListener(picows.WSListener):
         transport.send(picows.WSMsgType.TEXT, payload)
 
     def on_ws_disconnected(self, transport: picows.WSTransport) -> None:
-        if self._on_disconnected is not None:
-            self._on_disconnected()
+        self._on_disconnected(self._gen)
 
     def on_ws_frame(self, transport: picows.WSTransport, frame: picows.WSFrame) -> None:
         if frame.msg_type == picows.WSMsgType.CLOSE:
@@ -194,9 +415,16 @@ class _PublicStreamListener(picows.WSListener):
         if not raw:
             return
         try:
-            self._on_payload(loads(raw))
+            parsed = loads(raw)
         except JSONDecodeError:
             return
+        if isinstance(parsed, dict) and parsed.get("id") == 1 and "result" in parsed:
+            if parsed.get("error") is None:
+                self._on_ack_ready(self._gen)
+            else:
+                transport.disconnect()
+            return
+        self._on_payload(self._gen, parsed)
 
 
 class OrderBookWorker:
@@ -217,20 +445,39 @@ class OrderBookWorker:
         self._min_agg_notional = min_agg_notional_usdt
         self._on_radar_update = on_radar_update
 
+        self._generation = 0
+        self._ws_acked = False
+        self._active_transport: picows.WSTransport | None = None
         self._books: dict[str, LocalOrderBook] = {}
         self._trackers: dict[str, OrderBookSpoofTracker] = {}
         self._best_quotes: dict[str, tuple[float, float]] = {}
         self._median_5m_vol: dict[str, float] = {}
         self._stop_evt = asyncio.Event()
-        self._resync_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._resync_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        self._last_eval_ms = 0
+        self._last_error = ""
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "symbols": list(self._books.keys()),
+            "ws_acked": self._ws_acked,
+            "synced": {k: b.synced for k, b in self._books.items()},
+            "resyncs": {k: b.resync_count for k, b in self._books.items()},
+            "last_eval_ms": self._last_eval_ms,
+            "last_error": self._last_error,
+        }
 
     def read_ui_focus_symbol(self) -> str | None:
         """Read active UI focus symbol from delivery.db strictly in mode=ro."""
         if self._delivery_db_path is None or not self._delivery_db_path.is_file():
             return None
-        with ReadOnlyPool(self._delivery_db_path, pool_size=1) as pool:
-            row = pool.fetchone("SELECT symbol FROM ui_focus WHERE slot = 'primary';")
-            return str(row["symbol"]) if row is not None else None
+        try:
+            with ReadOnlyPool(self._delivery_db_path, pool_size=1) as pool:
+                row = pool.fetchone("SELECT symbol FROM ui_focus WHERE slot = 'primary';")
+                return str(row["symbol"]) if row is not None else None
+        except Exception as exc:
+            LOGGER.debug("read_ui_focus_symbol failed: %s", exc)
+            return None
 
     async def fetch_depth_snapshot(
         self,
@@ -251,7 +498,22 @@ class OrderBookWorker:
         asks = [(float(p), float(q)) for p, q in data.get("asks", [])]
         return last_id, bids, asks
 
-    def _handle_payload(self, msg: Any) -> None:
+    def _on_ack_ready(self, gen: int) -> None:
+        if gen != self._generation:
+            return
+        self._ws_acked = True
+        for ex in self._books:
+            self._resync_queue.put_nowait((gen, ex))
+
+    def _on_ws_disconnected(self, gen: int) -> None:
+        if gen != self._generation:
+            return
+        self._ws_acked = False
+        self._reset_all_books_unsynced(gen)
+
+    def _handle_payload(self, gen: int, msg: Any) -> None:
+        if gen != self._generation:
+            return
         if isinstance(msg, dict) and "data" in msg:
             msg = msg["data"]
         if not isinstance(msg, dict):
@@ -280,39 +542,45 @@ class OrderBookWorker:
                 asks=tuple((float(p), float(q)) for p, q in msg.get("a", [])),
             )
             if not book.on_ws_delta(delta):
-                self._resync_queue.put_nowait(ex_id)
+                tracker = self._trackers.get(ex_id)
+                if tracker is not None:
+                    tracker.reset()
+                self._resync_queue.put_nowait((gen, ex_id))
         elif etype == "aggTrade":
             price = float(msg.get("p") or 0.0)
             qty = float(msg.get("q") or 0.0)
-            if price * qty >= self._min_agg_notional:
+            notional = price * qty
+            if notional >= self._min_agg_notional:
                 tracker = self._trackers.get(ex_id)
                 book = self._books.get(ex_id)
                 if tracker is not None and book is not None and book.synced:
-                    quote = self._best_quotes.get(ex_id)
-                    if quote is not None:
-                        mid = 0.5 * (quote[0] + quote[1])
-                    else:
-                        bids_arr, asks_arr = book.to_numpy_arrays()
-                        if bids_arr.shape[0] == 0 or asks_arr.shape[0] == 0:
-                            return
-                        mid = 0.5 * (float(np.max(bids_arr[:, 0])) + float(np.min(asks_arr[:, 0])))
-                    side = "BID" if bool(msg.get("m")) else "ASK"
-                    tracker.record_fill(side, price, mid)
+                    side: Literal["BID", "ASK"] = "BID" if bool(msg.get("m")) else "ASK"
+                    tracker.record_fill(side, price, notional)
 
     async def run_for_symbols(
         self,
         exchange_ids: Sequence[str],
         *,
         median_5m_vol_map: dict[str, float] | None = None,
+        tick_size_map: dict[str, float] | None = None,
         eval_interval_s: float = 2.0,
     ) -> None:
-        """Stream L2 orderbooks strictly for *exchange_ids* (capped to max_symbols)."""
+        """Stream L2 orderbooks strictly for *exchange_ids* with explicit transport cleanup."""
         targets = [ex.upper() for ex in exchange_ids[: self._max_symbols]]
         if not targets:
             return
+        self._generation += 1
+        gen = self._generation
+        self._ws_acked = False
+        self._last_error = ""
         self._stop_evt.clear()
+        self._resync_queue = asyncio.Queue()
         self._books = {ex: LocalOrderBook(ex) for ex in targets}
-        self._trackers = {ex: OrderBookSpoofTracker() for ex in targets}
+        ticks = tick_size_map or {}
+        self._trackers = {
+            ex: OrderBookSpoofTracker(tick_size=max(ticks.get(ex, 0.01), 1e-9)) for ex in targets
+        }
+        self._best_quotes.clear()
         self._median_5m_vol = dict(median_5m_vol_map or {})
 
         streams: list[str] = []
@@ -323,37 +591,74 @@ class OrderBookWorker:
             streams.append(f"{low}@aggTrade")
 
         async with aiohttp.ClientSession() as session:
-            ws_task = asyncio.create_task(self._ws_loop(streams))
-            resync_task = asyncio.create_task(self._resync_loop(session))
-            eval_task = asyncio.create_task(self._eval_loop(eval_interval_s))
-            for ex in targets:
-                self._resync_queue.put_nowait(ex)
+            ws_task = asyncio.create_task(self._ws_loop(gen, streams), name="layer-b-ws")
+            resync_task = asyncio.create_task(
+                self._resync_loop(gen, session), name="layer-b-resync"
+            )
+            eval_task = asyncio.create_task(
+                self._eval_loop(gen, eval_interval_s), name="layer-b-eval"
+            )
+            stop_task = asyncio.create_task(self._stop_evt.wait(), name="layer-b-stop")
+            children: list[asyncio.Task[Any]] = [ws_task, resync_task, eval_task]
             try:
-                await self._stop_evt.wait()
+                done, _ = await asyncio.wait(
+                    [*children, stop_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task is stop_task:
+                        continue
+                    exc = task.exception()
+                    if exc is not None:
+                        self._last_error = f"{task.get_name()}: {exc}"
+                        LOGGER.warning("Layer B child task %s failed: %s", task.get_name(), exc)
             finally:
-                for t in (ws_task, resync_task, eval_task):
+                self._stop_evt.set()
+                await self._disconnect_active_transport()
+                all_tasks: list[asyncio.Task[Any]] = [*children, stop_task]
+                for t in all_tasks:
                     t.cancel()
-                await asyncio.gather(ws_task, resync_task, eval_task, return_exceptions=True)
+                await asyncio.gather(*all_tasks, return_exceptions=True)
 
     def stop(self) -> None:
         self._stop_evt.set()
+        if self._active_transport is not None:
+            self._active_transport.disconnect()
 
-    def _reset_all_books_unsynced(self) -> None:
+    async def _disconnect_active_transport(self) -> None:
+        transport = self._active_transport
+        self._active_transport = None
+        if transport is None:
+            return
+        transport.disconnect()
+        try:
+            await asyncio.wait_for(transport.wait_disconnected(), timeout=3.0)
+        except Exception:
+            LOGGER.debug("Layer B transport disconnect wait timed out")
+
+    def _reset_all_books_unsynced(self, gen: int) -> None:
+        if gen != self._generation:
+            return
         self._best_quotes.clear()
         for ex, book in self._books.items():
             if book.synced or book.last_update_id > 0:
                 book.reset_for_resync()
-            self._resync_queue.put_nowait(ex)
+            tracker = self._trackers.get(ex)
+            if tracker is not None:
+                tracker.reset()
 
-    async def _ws_loop(self, streams: list[str]) -> None:
+    async def _ws_loop(self, gen: int, streams: list[str]) -> None:
         def _factory() -> picows.WSListener:
             return _PublicStreamListener(
-                streams,
-                self._handle_payload,
-                on_disconnected=self._reset_all_books_unsynced,
+                generation=gen,
+                streams=streams,
+                on_payload=self._handle_payload,
+                on_ack_ready=self._on_ack_ready,
+                on_disconnected=self._on_ws_disconnected,
             )
 
-        while not self._stop_evt.is_set():
+        while not self._stop_evt.is_set() and gen == self._generation:
+            transport: picows.WSTransport | None = None
             try:
                 transport, _ = await picows.ws_connect(
                     _factory,
@@ -361,39 +666,56 @@ class OrderBookWorker:
                     enable_auto_ping=True,
                     enable_auto_pong=True,
                 )
+                self._active_transport = transport
                 await transport.wait_disconnected()
             except asyncio.CancelledError:
+                if transport is not None:
+                    transport.disconnect()
                 raise
             except Exception as exc:
+                self._last_error = f"ws: {exc}"
                 LOGGER.warning("Layer B WS error: %s", exc)
             finally:
-                self._reset_all_books_unsynced()
-            if not self._stop_evt.is_set():
+                if self._active_transport is transport:
+                    self._active_transport = None
+                self._ws_acked = False
+                self._reset_all_books_unsynced(gen)
+            if not self._stop_evt.is_set() and gen == self._generation:
                 await asyncio.sleep(2.0)
 
-    async def _resync_loop(self, session: aiohttp.ClientSession) -> None:
-        while not self._stop_evt.is_set():
-            ex = await self._resync_queue.get()
+    async def _resync_loop(self, gen: int, session: aiohttp.ClientSession) -> None:
+        while not self._stop_evt.is_set() and gen == self._generation:
+            item_gen, ex = await self._resync_queue.get()
+            if item_gen != gen or not self._ws_acked:
+                continue
             book = self._books.get(ex)
             if book is None:
                 continue
             try:
                 await asyncio.sleep(0.35)
+                if gen != self._generation or not self._ws_acked:
+                    continue
                 last_id, bids, asks = await self.fetch_depth_snapshot(session, ex, limit=500)
+                if gen != self._generation or not self._ws_acked:
+                    continue
                 if not book.apply_snapshot(last_update_id=last_id, bids=bids, asks=asks):
                     LOGGER.info("L2 sequence gap on %s during snapshot; retrying resync", ex)
                     await asyncio.sleep(1.0)
-                    self._resync_queue.put_nowait(ex)
+                    self._resync_queue.put_nowait((gen, ex))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._last_error = f"snapshot({ex}): {exc}"
                 LOGGER.warning("L2 snapshot failed for %s: %s", ex, exc)
                 await asyncio.sleep(2.0)
-                self._resync_queue.put_nowait(ex)
+                if gen == self._generation and self._ws_acked:
+                    self._resync_queue.put_nowait((gen, ex))
 
-    async def _eval_loop(self, interval_s: float) -> None:
-        while not self._stop_evt.is_set():
+    async def _eval_loop(self, gen: int, interval_s: float) -> None:
+        while not self._stop_evt.is_set() and gen == self._generation:
             await asyncio.sleep(interval_s)
+            if not self._ws_acked:
+                continue
             now_s = time.monotonic()
             for ex, book in self._books.items():
                 if not book.synced:
@@ -409,5 +731,6 @@ class OrderBookWorker:
                     now_s=now_s,
                     tracker=self._trackers[ex],
                 )
+                self._last_eval_ms = int(time.time() * 1000)
                 if self._on_radar_update is not None:
                     self._on_radar_update(ex, res)

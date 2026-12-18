@@ -187,12 +187,12 @@ async def _telegram_alert_loop(
                             ):
                                 sym, tf = first_item.photo_path.split("|", 1)
                                 try:
-                                    series = runtime.load_series(sym, tf, 260)
+                                    ohlcv, _, _ = runtime.load_snapshot(sym, tf, 260)
                                     req = ChartRenderRequest(
                                         symbol=sym,
                                         tf=tf,
                                         title=f"PT {topic_str}",
-                                        ohlcv=series.ohlcv,
+                                        ohlcv=ohlcv,
                                     )
                                     png_bytes = await renderer.render_png(req, timeout_s=2.0)
                                 except Exception as exc:

@@ -1,4 +1,4 @@
-"""DDL schemas for the three isolated SQLite WAL databases.
+"""DDL schemas and idempotent migrations for the three isolated SQLite WAL databases.
 
 Single-writer ownership:
 - market.db    -> pt-collector
@@ -8,8 +8,10 @@ Single-writer ownership:
 
 from __future__ import annotations
 
+import sqlite3
+
 MARKET_SCHEMA_SQL = """
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -24,6 +26,9 @@ CREATE TABLE IF NOT EXISTS instruments (
     amount_precision INTEGER NOT NULL,
     volume_24h_usdt REAL NOT NULL DEFAULT 0.0,
     tradable_on_bingx INTEGER NOT NULL DEFAULT 0,
+    tradable_on_bingx_live INTEGER NOT NULL DEFAULT 0,
+    tradable_on_bingx_vst INTEGER NOT NULL DEFAULT 0,
+    bingx_checked_ms INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
     updated_at_ms INTEGER NOT NULL
 );
@@ -62,6 +67,8 @@ CREATE TABLE IF NOT EXISTS market_context (
     open_interest_usdt REAL,
     volume_24h_usdt REAL,
     price_change_pct_24h REAL,
+    ts_ticker_ms INTEGER NOT NULL DEFAULT 0,
+    ts_mark_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (symbol, ts_ms)
 ) WITHOUT ROWID;
 
@@ -87,12 +94,15 @@ CREATE TABLE IF NOT EXISTS collector_health (
     updated_at_ms INTEGER NOT NULL,
     symbols_total INTEGER NOT NULL,
     symbols_bingx INTEGER NOT NULL,
+    symbols_bingx_vst INTEGER NOT NULL DEFAULT 0,
     ws_shards_connected INTEGER NOT NULL,
     ws_shards_total INTEGER NOT NULL,
     ws_reconnects INTEGER NOT NULL DEFAULT 0,
     candles_written INTEGER NOT NULL,
     force_orders_written INTEGER NOT NULL,
+    force_orders_dropped INTEGER NOT NULL DEFAULT 0,
     oi_points_written INTEGER NOT NULL,
+    oi_errors INTEGER NOT NULL DEFAULT 0,
     cpu_pct REAL NOT NULL,
     loop_lag_p95_ms REAL NOT NULL,
     loop_lag_max_ms REAL NOT NULL DEFAULT 0.0,
@@ -100,14 +110,19 @@ CREATE TABLE IF NOT EXISTS collector_health (
     last_exchange_event_ms INTEGER NOT NULL DEFAULT 0,
     backfill_complete INTEGER NOT NULL,
     degraded INTEGER NOT NULL DEFAULT 0,
+    degraded_reasons_json TEXT NOT NULL DEFAULT '[]',
     wal_busy INTEGER NOT NULL DEFAULT 0,
     wal_log INTEGER NOT NULL DEFAULT 0,
     wal_checkpointed INTEGER NOT NULL DEFAULT 0,
-    runtime_errors_json TEXT NOT NULL DEFAULT '{}'
+    runtime_errors_json TEXT NOT NULL DEFAULT '{}',
+    channel_ages_json TEXT NOT NULL DEFAULT '{}',
+    orderbook_status_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
-    alert_id TEXT PRIMARY KEY,
+    seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id TEXT UNIQUE NOT NULL,
+    plan_id TEXT,
     symbol TEXT NOT NULL,
     tf TEXT NOT NULL,
     module TEXT NOT NULL,
@@ -116,11 +131,15 @@ CREATE TABLE IF NOT EXISTS alerts (
     body TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     bar_ts INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_alerts_created
     ON alerts (created_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_seq
+    ON alerts (seq_id ASC);
 
 CREATE TABLE IF NOT EXISTS trade_plans (
     plan_id TEXT PRIMARY KEY,
@@ -136,7 +155,8 @@ CREATE TABLE IF NOT EXISTS trade_plans (
     created_at_ms INTEGER NOT NULL,
     expires_at_ms INTEGER NOT NULL,
     risk_scale REAL NOT NULL,
-    reason TEXT NOT NULL
+    reason TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_trade_plans_created
@@ -144,10 +164,12 @@ CREATE INDEX IF NOT EXISTS idx_trade_plans_created
 """
 
 EXECUTION_SCHEMA_SQL = """
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE IF NOT EXISTS consumed_plans (
     plan_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
     status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     ts_ms INTEGER NOT NULL
@@ -155,6 +177,8 @@ CREATE TABLE IF NOT EXISTS consumed_plans (
 
 CREATE TABLE IF NOT EXISTS orders (
     client_order_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
     exchange_order_id TEXT,
     plan_id TEXT,
     symbol TEXT NOT NULL,
@@ -172,15 +196,19 @@ CREATE TABLE IF NOT EXISTS orders (
     sl_price REAL,
     tp_price REAL,
     expires_at_ms INTEGER,
+    protection_pending INTEGER NOT NULL DEFAULT 0,
+    event_ts_ms INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     raw_error TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_symbol_status
-    ON orders (symbol, status);
+    ON orders (account_id, mode, symbol, status);
 
 CREATE TABLE IF NOT EXISTS positions (
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
     symbol TEXT NOT NULL,
     position_side TEXT NOT NULL DEFAULT 'BOTH',
     side TEXT NOT NULL,
@@ -191,17 +219,21 @@ CREATE TABLE IF NOT EXISTS positions (
     leverage REAL NOT NULL DEFAULT 1.0,
     sl_price REAL,
     tp_price REAL,
-    origin TEXT NOT NULL DEFAULT 'INTERNAL',
+    origin TEXT NOT NULL DEFAULT 'UNKNOWN',
     opened_at_ms INTEGER NOT NULL DEFAULT 0,
+    event_ts_ms INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (symbol, position_side)
+    PRIMARY KEY (account_id, mode, symbol, position_side)
 );
 
 CREATE TABLE IF NOT EXISTS fills (
     fill_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
     client_order_id TEXT,
     exchange_order_id TEXT,
     symbol TEXT NOT NULL,
+    position_side TEXT NOT NULL DEFAULT 'BOTH',
     side TEXT NOT NULL,
     price REAL NOT NULL,
     amount REAL NOT NULL,
@@ -211,19 +243,25 @@ CREATE TABLE IF NOT EXISTS fills (
 );
 
 CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts
-    ON fills (symbol, ts_ms DESC);
+    ON fills (account_id, mode, symbol, ts_ms DESC);
 
 CREATE TABLE IF NOT EXISTS fills_cursor (
-    symbol TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
+    symbol TEXT NOT NULL,
     last_ts_ms INTEGER NOT NULL,
     last_fill_id TEXT NOT NULL DEFAULT '',
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (account_id, mode, symbol)
 );
 
 CREATE TABLE IF NOT EXISTS trades_pnl (
     trade_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
     plan_id TEXT,
     symbol TEXT NOT NULL,
+    position_side TEXT NOT NULL DEFAULT 'BOTH',
     side TEXT NOT NULL,
     entry_price REAL NOT NULL,
     exit_price REAL NOT NULL,
@@ -236,10 +274,11 @@ CREATE TABLE IF NOT EXISTS trades_pnl (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed
-    ON trades_pnl (closed_at_ms DESC);
+    ON trades_pnl (account_id, mode, closed_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS executor_heartbeat (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    account_id TEXT NOT NULL DEFAULT 'default',
     updated_at_ms INTEGER NOT NULL,
     mode TEXT NOT NULL,
     reconciled INTEGER NOT NULL,
@@ -247,12 +286,16 @@ CREATE TABLE IF NOT EXISTS executor_heartbeat (
     ws_orders_ok INTEGER NOT NULL,
     ws_positions_ok INTEGER NOT NULL,
     position_mode_synced INTEGER NOT NULL,
+    auth_locked INTEGER NOT NULL DEFAULT 0,
     free_balance_usdt REAL NOT NULL,
+    balance_updated_ms INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS oms_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
     severity TEXT NOT NULL,
     event_type TEXT NOT NULL,
     symbol TEXT NOT NULL DEFAULT '',
@@ -265,7 +308,7 @@ CREATE INDEX IF NOT EXISTS idx_oms_events_id
 """
 
 DELIVERY_SCHEMA_SQL = """
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE IF NOT EXISTS tg_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -274,6 +317,7 @@ CREATE TABLE IF NOT EXISTS tg_outbox (
     priority INTEGER NOT NULL DEFAULT 1,
     text TEXT NOT NULL,
     photo_path TEXT,
+    expires_at_ms INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'PENDING',
     tg_message_id INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -298,3 +342,186 @@ CREATE TABLE IF NOT EXISTS ui_focus (
     updated_at_ms INTEGER NOT NULL
 );
 """
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table});").fetchall()
+    return {str(r[1]) for r in rows}
+
+
+def _add_column_if_missing(
+    conn: sqlite3.Connection,
+    table: str,
+    column: str,
+    definition: str,
+) -> None:
+    if column not in _table_columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition};")
+
+
+def migrate_market_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate existing market.db tables to v2 columns."""
+    _add_column_if_missing(
+        conn, "instruments", "tradable_on_bingx_live", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "instruments", "tradable_on_bingx_vst", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(conn, "instruments", "bingx_checked_ms", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "market_context", "ts_ticker_ms", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "market_context", "ts_mark_ms", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(
+        conn, "collector_health", "symbols_bingx_vst", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "force_orders_dropped", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(conn, "collector_health", "oi_errors", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(
+        conn, "collector_health", "degraded_reasons_json", "TEXT NOT NULL DEFAULT '[]'"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "channel_ages_json", "TEXT NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "orderbook_status_json", "TEXT NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+
+    alert_cols = _table_columns(conn, "alerts")
+    if "seq_id" not in alert_cols:
+        conn.execute("ALTER TABLE alerts RENAME TO alerts_v1;")
+        conn.execute(
+            """
+            CREATE TABLE alerts (
+                seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id TEXT UNIQUE NOT NULL,
+                plan_id TEXT,
+                symbol TEXT NOT NULL,
+                tf TEXT NOT NULL,
+                module TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                bar_ts INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO alerts (
+                alert_id, plan_id, symbol, tf, module, severity, title, body,
+                payload_json, bar_ts, expires_at_ms, created_at_ms
+            )
+            SELECT alert_id, NULL, symbol, tf, module, severity, title, body,
+                   payload_json, bar_ts, 0, created_at_ms
+            FROM alerts_v1
+            ORDER BY created_at_ms ASC, rowid ASC;
+            """
+        )
+        conn.execute("DROP TABLE alerts_v1;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at_ms DESC);"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts (seq_id ASC);")
+
+
+def migrate_execution_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate existing execution.db tables to v3 columns."""
+    _add_column_if_missing(conn, "consumed_plans", "account_id", "TEXT NOT NULL DEFAULT 'default'")
+    _add_column_if_missing(conn, "consumed_plans", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+    _add_column_if_missing(conn, "orders", "account_id", "TEXT NOT NULL DEFAULT 'default'")
+    _add_column_if_missing(conn, "orders", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+    _add_column_if_missing(conn, "orders", "protection_pending", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "orders", "event_ts_ms", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "fills", "account_id", "TEXT NOT NULL DEFAULT 'default'")
+    _add_column_if_missing(conn, "fills", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+    _add_column_if_missing(conn, "fills", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
+    _add_column_if_missing(conn, "trades_pnl", "account_id", "TEXT NOT NULL DEFAULT 'default'")
+    _add_column_if_missing(conn, "trades_pnl", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+    _add_column_if_missing(conn, "trades_pnl", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
+    _add_column_if_missing(
+        conn, "executor_heartbeat", "account_id", "TEXT NOT NULL DEFAULT 'default'"
+    )
+    _add_column_if_missing(conn, "executor_heartbeat", "auth_locked", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(
+        conn, "executor_heartbeat", "balance_updated_ms", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(conn, "oms_events", "account_id", "TEXT NOT NULL DEFAULT 'default'")
+    _add_column_if_missing(conn, "oms_events", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+
+    pos_cols = _table_columns(conn, "positions")
+    if "account_id" not in pos_cols:
+        conn.execute("ALTER TABLE positions RENAME TO positions_v2;")
+        conn.execute(
+            """
+            CREATE TABLE positions (
+                account_id TEXT NOT NULL DEFAULT 'default',
+                mode TEXT NOT NULL DEFAULT 'VST',
+                symbol TEXT NOT NULL,
+                position_side TEXT NOT NULL DEFAULT 'BOTH',
+                side TEXT NOT NULL,
+                amount REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                mark_price REAL,
+                unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+                leverage REAL NOT NULL DEFAULT 1.0,
+                sl_price REAL,
+                tp_price REAL,
+                origin TEXT NOT NULL DEFAULT 'UNKNOWN',
+                opened_at_ms INTEGER NOT NULL DEFAULT 0,
+                event_ts_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (account_id, mode, symbol, position_side)
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO positions (
+                account_id, mode, symbol, position_side, side, amount, entry_price,
+                mark_price, unrealized_pnl, leverage, sl_price, tp_price, origin,
+                opened_at_ms, event_ts_ms, updated_at_ms
+            )
+            SELECT 'default', 'VST', symbol, position_side, side, amount, entry_price,
+                   mark_price, unrealized_pnl, leverage, sl_price, tp_price, origin,
+                   opened_at_ms, 0, updated_at_ms
+            FROM positions_v2;
+            """
+        )
+        conn.execute("DROP TABLE positions_v2;")
+
+    cur_cols = _table_columns(conn, "fills_cursor")
+    if "account_id" not in cur_cols:
+        conn.execute("ALTER TABLE fills_cursor RENAME TO fills_cursor_v2;")
+        conn.execute(
+            """
+            CREATE TABLE fills_cursor (
+                account_id TEXT NOT NULL DEFAULT 'default',
+                mode TEXT NOT NULL DEFAULT 'VST',
+                symbol TEXT NOT NULL,
+                last_ts_ms INTEGER NOT NULL,
+                last_fill_id TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (account_id, mode, symbol)
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO fills_cursor (
+                account_id, mode, symbol, last_ts_ms, last_fill_id, updated_at_ms
+            )
+            SELECT 'default', 'VST', symbol, last_ts_ms, last_fill_id, updated_at_ms
+            FROM fills_cursor_v2;
+            """
+        )
+        conn.execute("DROP TABLE fills_cursor_v2;")
+
+
+def migrate_delivery_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate existing delivery.db tables to v2 columns."""
+    _add_column_if_missing(conn, "tg_outbox", "expires_at_ms", "INTEGER NOT NULL DEFAULT 0")

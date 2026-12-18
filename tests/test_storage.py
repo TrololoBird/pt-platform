@@ -11,7 +11,22 @@ import pytest
 from pt_platform.config import DatabasePaths, load_config
 from pt_platform.core.json_codec import dumps_bytes, dumps_str, loads
 from pt_platform.core.types import TradePlan
-from pt_platform.storage.db import DBWriter, ReadOnlyPool, init_all_databases
+from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.schemas import (
+    DELIVERY_SCHEMA_SQL,
+    EXECUTION_SCHEMA_SQL,
+    MARKET_SCHEMA_SQL,
+)
+
+
+def _init_all_test_dbs(dbs: DatabasePaths) -> None:
+    for path, sql in (
+        (dbs.market_db, MARKET_SCHEMA_SQL),
+        (dbs.execution_db, EXECUTION_SCHEMA_SQL),
+        (dbs.delivery_db, DELIVERY_SCHEMA_SQL),
+    ):
+        with DBWriter(path) as writer:
+            writer.init_schema(sql)
 
 
 def _make_dbs(tmp_path: Path) -> DatabasePaths:
@@ -31,7 +46,7 @@ def _list_tables(pool: ReadOnlyPool) -> set[str]:
 
 def test_init_all_three_databases_and_wal_mode(tmp_path: Path) -> None:
     dbs = _make_dbs(tmp_path)
-    init_all_databases(dbs)
+    _init_all_test_dbs(dbs)
 
     expected = {
         dbs.market_db: {
@@ -73,7 +88,7 @@ def test_init_all_three_databases_and_wal_mode(tmp_path: Path) -> None:
 
 def test_consumed_plans_idempotency(tmp_path: Path) -> None:
     dbs = _make_dbs(tmp_path)
-    init_all_databases(dbs)
+    _init_all_test_dbs(dbs)
 
     plan_id = TradePlan.make_plan_id(
         symbol="BTC/USDT:USDT",
@@ -120,7 +135,7 @@ def test_consumed_plans_idempotency(tmp_path: Path) -> None:
 
 def test_read_only_pool_strictly_blocks_writes(tmp_path: Path) -> None:
     dbs = _make_dbs(tmp_path)
-    init_all_databases(dbs)
+    _init_all_test_dbs(dbs)
 
     with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
         conn.execute(

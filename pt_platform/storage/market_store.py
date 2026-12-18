@@ -1,59 +1,74 @@
-"""Batch SQLite write operations and rolling-window pruning for data/market.db."""
+"""Unified SQLite write/read operations and MarketSnapshot builder for data/market.db."""
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import (
+    TF_MS,
     Candle,
     CollectorHealthDict,
     ForceOrderEvent,
     Instrument,
+    MarketSnapshot,
     OiFundingPoint,
     TickerSnapshot,
     Timeframe,
     TradePlan,
 )
-from pt_platform.storage.db import DBWriter
+from pt_platform.storage.db import DBWriter, ReadOnlyPool
+
+DEFAULT_OI_MAX_AGE_MS = 1_800_000
+
+
+def prune_candles_for_tf(
+    writer: DBWriter,
+    tf: Timeframe,
+    limit: int,
+) -> int:
+    """Trim candles for a single timeframe so each symbol keeps at most *limit* latest bars."""
+    if limit <= 0:
+        return 0
+    with writer.transaction() as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM candles
+            WHERE tf = ?
+              AND (symbol, open_ts) IN (
+                  SELECT symbol, open_ts FROM (
+                      SELECT symbol, open_ts,
+                             ROW_NUMBER() OVER (
+                                 PARTITION BY symbol ORDER BY open_ts DESC
+                             ) AS rn
+                      FROM candles
+                      WHERE tf = ?
+                  )
+                  WHERE rn > ?
+              );
+            """,
+            (tf, tf, limit),
+        )
+        return cur.rowcount if cur.rowcount > 0 else 0
 
 
 def prune_candles_window(
     writer: DBWriter,
     bar_limits: Mapping[Timeframe, int],
 ) -> int:
-    """Trim candles in market.db so each (symbol, tf) keeps at most bar_limits[tf] latest bars."""
+    """Trim candles in market.db across all timeframes."""
     total_deleted = 0
-    with writer.transaction() as conn:
-        for tf, limit in bar_limits.items():
-            if limit <= 0:
-                continue
-            cur = conn.execute(
-                """
-                DELETE FROM candles
-                WHERE tf = ?
-                  AND (symbol, open_ts) IN (
-                      SELECT symbol, open_ts FROM (
-                          SELECT symbol, open_ts,
-                                 ROW_NUMBER() OVER (
-                                     PARTITION BY symbol ORDER BY open_ts DESC
-                                 ) AS rn
-                          FROM candles
-                          WHERE tf = ?
-                      )
-                      WHERE rn > ?
-                  );
-                """,
-                (tf, tf, limit),
-            )
-            if cur.rowcount > 0:
-                total_deleted += cur.rowcount
+    for tf, limit in bar_limits.items():
+        total_deleted += prune_candles_for_tf(writer, tf, limit)
     return total_deleted
 
 
 def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> int:
+    """Atomically upsert active instruments and deactivate symbols missing from the universe."""
     rows = [
         (
             i.symbol,
@@ -67,7 +82,12 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
             i.price_precision,
             i.amount_precision,
             i.volume_24h_usdt,
-            1 if i.tradable_on_bingx else 0,
+            1
+            if (i.tradable_on_bingx or i.tradable_on_bingx_live or i.tradable_on_bingx_vst)
+            else 0,
+            1 if i.tradable_on_bingx_live else 0,
+            1 if i.tradable_on_bingx_vst else 0,
+            i.bingx_checked_ms,
             1 if i.is_active else 0,
             i.updated_at_ms,
         )
@@ -75,17 +95,43 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
     ]
     if not rows:
         return 0
+    active_symbols = [i.symbol for i in instruments if i.is_active]
     with writer.transaction() as conn:
         conn.executemany(
             """
-            INSERT OR REPLACE INTO instruments (
+            INSERT INTO instruments (
                 symbol, exchange_id, base, quote, tick_size, step_size,
                 min_qty, min_notional, price_precision, amount_precision,
-                volume_24h_usdt, tradable_on_bingx, is_active, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                volume_24h_usdt, tradable_on_bingx, tradable_on_bingx_live,
+                tradable_on_bingx_vst, bingx_checked_ms, is_active, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                exchange_id = excluded.exchange_id,
+                base = excluded.base,
+                quote = excluded.quote,
+                tick_size = excluded.tick_size,
+                step_size = excluded.step_size,
+                min_qty = excluded.min_qty,
+                min_notional = excluded.min_notional,
+                price_precision = excluded.price_precision,
+                amount_precision = excluded.amount_precision,
+                volume_24h_usdt = excluded.volume_24h_usdt,
+                tradable_on_bingx = excluded.tradable_on_bingx,
+                tradable_on_bingx_live = excluded.tradable_on_bingx_live,
+                tradable_on_bingx_vst = excluded.tradable_on_bingx_vst,
+                bingx_checked_ms = excluded.bingx_checked_ms,
+                is_active = excluded.is_active,
+                updated_at_ms = excluded.updated_at_ms;
             """,
             rows,
         )
+        if active_symbols:
+            placeholders = ",".join("?" for _ in active_symbols)
+            conn.execute(
+                f"UPDATE instruments SET is_active = 0 "
+                f"WHERE is_active = 1 AND symbol NOT IN ({placeholders});",
+                active_symbols,
+            )
     return len(rows)
 
 
@@ -124,17 +170,20 @@ def write_candles(writer: DBWriter, candles: Sequence[Candle]) -> int:
 
 
 def write_ticker_snapshots(writer: DBWriter, snaps: Sequence[TickerSnapshot]) -> int:
+    """Upsert ticker/mark context without clobbering OI columns on matching (symbol, ts_ms)."""
     rows = [
         (
             s.symbol,
             s.ts_ms,
-            s.last_price,
-            s.mark_price,
-            s.index_price,
-            s.funding_rate,
-            s.next_funding_ts,
-            s.volume_24h_usdt,
-            s.price_change_pct_24h,
+            s.last_price if s.last_price > 0 else None,
+            s.mark_price if s.mark_price > 0 else None,
+            s.index_price if s.index_price > 0 else None,
+            s.funding_rate if s.ts_mark_ms > 0 else None,
+            s.next_funding_ts if s.next_funding_ts > 0 else None,
+            s.volume_24h_usdt if s.ts_ticker_ms > 0 else None,
+            s.price_change_pct_24h if s.ts_ticker_ms > 0 else None,
+            s.ts_ticker_ms,
+            s.ts_mark_ms,
         )
         for s in snaps
     ]
@@ -143,10 +192,29 @@ def write_ticker_snapshots(writer: DBWriter, snaps: Sequence[TickerSnapshot]) ->
     with writer.transaction() as conn:
         conn.executemany(
             """
-            INSERT OR REPLACE INTO market_context (
+            INSERT INTO market_context (
                 symbol, ts_ms, last_price, mark_price, index_price,
-                funding_rate, next_funding_ts, volume_24h_usdt, price_change_pct_24h
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                funding_rate, next_funding_ts, volume_24h_usdt,
+                price_change_pct_24h, ts_ticker_ms, ts_mark_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, ts_ms) DO UPDATE SET
+                last_price = COALESCE(excluded.last_price, market_context.last_price),
+                mark_price = COALESCE(excluded.mark_price, market_context.mark_price),
+                index_price = COALESCE(excluded.index_price, market_context.index_price),
+                funding_rate = COALESCE(excluded.funding_rate, market_context.funding_rate),
+                next_funding_ts = CASE
+                    WHEN excluded.next_funding_ts IS NOT NULL AND excluded.next_funding_ts > 0
+                    THEN excluded.next_funding_ts
+                    ELSE market_context.next_funding_ts
+                END,
+                volume_24h_usdt = COALESCE(
+                    excluded.volume_24h_usdt, market_context.volume_24h_usdt
+                ),
+                price_change_pct_24h = COALESCE(
+                    excluded.price_change_pct_24h, market_context.price_change_pct_24h
+                ),
+                ts_ticker_ms = MAX(excluded.ts_ticker_ms, market_context.ts_ticker_ms),
+                ts_mark_ms = MAX(excluded.ts_mark_ms, market_context.ts_mark_ms);
             """,
             rows,
         )
@@ -154,16 +222,18 @@ def write_ticker_snapshots(writer: DBWriter, snaps: Sequence[TickerSnapshot]) ->
 
 
 def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
+    """Upsert OI/funding points without clobbering ticker columns on matching (symbol, ts_ms)."""
     rows = [
         (
             p.symbol,
             p.ts_ms,
-            p.mark_price,
-            p.index_price,
+            p.mark_price if p.mark_price > 0 else None,
+            p.index_price if p.index_price > 0 else None,
             p.funding_rate,
-            p.next_funding_ts,
+            p.next_funding_ts if p.next_funding_ts > 0 else None,
             p.open_interest if p.open_interest > 0 else None,
             p.open_interest_usdt if p.open_interest_usdt > 0 else None,
+            p.ts_ms if p.mark_price > 0 else 0,
         )
         for p in points
     ]
@@ -172,10 +242,24 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
     with writer.transaction() as conn:
         conn.executemany(
             """
-            INSERT OR REPLACE INTO market_context (
+            INSERT INTO market_context (
                 symbol, ts_ms, mark_price, index_price, funding_rate,
-                next_funding_ts, open_interest, open_interest_usdt
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                next_funding_ts, open_interest, open_interest_usdt, ts_mark_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, ts_ms) DO UPDATE SET
+                mark_price = COALESCE(excluded.mark_price, market_context.mark_price),
+                index_price = COALESCE(excluded.index_price, market_context.index_price),
+                funding_rate = COALESCE(excluded.funding_rate, market_context.funding_rate),
+                next_funding_ts = CASE
+                    WHEN excluded.next_funding_ts IS NOT NULL AND excluded.next_funding_ts > 0
+                    THEN excluded.next_funding_ts
+                    ELSE market_context.next_funding_ts
+                END,
+                open_interest = COALESCE(excluded.open_interest, market_context.open_interest),
+                open_interest_usdt = COALESCE(
+                    excluded.open_interest_usdt, market_context.open_interest_usdt
+                ),
+                ts_mark_ms = MAX(excluded.ts_mark_ms, market_context.ts_mark_ms);
             """,
             rows,
         )
@@ -202,7 +286,7 @@ def write_force_orders(writer: DBWriter, events: Sequence[ForceOrderEvent]) -> i
 
 
 def get_candle_series_state(writer: DBWriter) -> dict[tuple[str, str], tuple[int, int]]:
-    """Return `(count, max_open_ts)` per `(symbol, tf)` for fast incremental backfill."""
+    """Return `(count, max_open_ts)` per `(symbol, tf)` for incremental backfill."""
     rows = writer.fetchall(
         """
         SELECT symbol, tf, COUNT(*) AS cnt, MAX(open_ts) AS max_ts
@@ -236,43 +320,9 @@ def write_trade_plan_and_alert(
             """
             INSERT OR IGNORE INTO trade_plans (
                 plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
-                entry_price, sl_price, tp_price, created_at_ms, expires_at_ms, risk_scale, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                plan.plan_id, plan.symbol, plan.tf, plan.strategy, plan.strategy_bar_ts,
-                plan.direction, plan.entry_mode, plan.entry_price, plan.sl_price, plan.tp_price,
-                plan.created_at_ms, plan.expires_at_ms, plan.risk_scale, plan.reason,
-            ),
-        )
-        plan_inserted = p_cur.rowcount == 1
-        alert_inserted = False
-        if plan_inserted:
-            a_cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO alerts (
-                    alert_id, symbol, tf, module, severity, title, body,
-                    payload_json, bar_ts, created_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    alert_id, plan.symbol, plan.tf, module, severity, title, body,
-                    payload_json, bar_ts, created_at_ms,
-                ),
-            )
-            alert_inserted = a_cur.rowcount == 1
-        return plan_inserted, alert_inserted
-
-
-def write_trade_plan(writer: DBWriter, plan: TradePlan) -> bool:
-    """Persist a deterministic TradePlan into market.db (idempotent on plan_id)."""
-    with writer.transaction() as conn:
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO trade_plans (
-                plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
-                entry_price, sl_price, tp_price, created_at_ms, expires_at_ms, risk_scale, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
+                risk_scale, reason, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 plan.plan_id,
@@ -289,6 +339,65 @@ def write_trade_plan(writer: DBWriter, plan: TradePlan) -> bool:
                 plan.expires_at_ms,
                 plan.risk_scale,
                 plan.reason,
+                plan.meta_json,
+            ),
+        )
+        plan_inserted = p_cur.rowcount == 1
+        alert_inserted = False
+        if plan_inserted:
+            a_cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO alerts (
+                    alert_id, plan_id, symbol, tf, module, severity, title, body,
+                    payload_json, bar_ts, expires_at_ms, created_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    alert_id,
+                    plan.plan_id,
+                    plan.symbol,
+                    plan.tf,
+                    module,
+                    severity,
+                    title,
+                    body,
+                    payload_json,
+                    bar_ts,
+                    plan.expires_at_ms,
+                    created_at_ms,
+                ),
+            )
+            alert_inserted = a_cur.rowcount == 1
+        return plan_inserted, alert_inserted
+
+
+def write_trade_plan(writer: DBWriter, plan: TradePlan) -> bool:
+    """Persist a deterministic TradePlan into market.db (idempotent on plan_id)."""
+    with writer.transaction() as conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO trade_plans (
+                plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
+                entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
+                risk_scale, reason, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                plan.plan_id,
+                plan.symbol,
+                plan.tf,
+                plan.strategy,
+                plan.strategy_bar_ts,
+                plan.direction,
+                plan.entry_mode,
+                plan.entry_price,
+                plan.sl_price,
+                plan.tp_price,
+                plan.created_at_ms,
+                plan.expires_at_ms,
+                plan.risk_scale,
+                plan.reason,
+                plan.meta_json,
             ),
         )
         return cur.rowcount == 1
@@ -307,18 +416,21 @@ def write_alert(
     payload_json: str,
     bar_ts: int,
     created_at_ms: int,
+    plan_id: str | None = None,
+    expires_at_ms: int = 0,
 ) -> bool:
-    """Persist an idempotent alert into market.db."""
+    """Persist an idempotent alert into market.db with monotonic seq_id."""
     with writer.transaction() as conn:
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO alerts (
-                alert_id, symbol, tf, module, severity, title, body,
-                payload_json, bar_ts, created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                alert_id, plan_id, symbol, tf, module, severity, title, body,
+                payload_json, bar_ts, expires_at_ms, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 alert_id,
+                plan_id,
                 symbol,
                 tf,
                 module,
@@ -327,6 +439,7 @@ def write_alert(
                 body,
                 payload_json,
                 bar_ts,
+                expires_at_ms,
                 created_at_ms,
             ),
         )
@@ -335,10 +448,7 @@ def write_alert(
 
 def wal_checkpoint_passive(writer: DBWriter) -> tuple[int, int, int]:
     """Run PRAGMA wal_checkpoint(PASSIVE) and return `(busy, log, checkpointed)`."""
-    row = writer.fetchone("PRAGMA wal_checkpoint(PASSIVE);")
-    if row is None:
-        return (0, 0, 0)
-    return (int(row[0]), int(row[1]), int(row[2]))
+    return writer.wal_checkpoint_passive()
 
 
 def load_median_5m_quote_volume(
@@ -377,24 +487,31 @@ def write_collector_health(
         conn.execute(
             """
             INSERT OR REPLACE INTO collector_health (
-                id, updated_at_ms, symbols_total, symbols_bingx,
+                id, updated_at_ms, symbols_total, symbols_bingx, symbols_bingx_vst,
                 ws_shards_connected, ws_shards_total, ws_reconnects,
-                candles_written, force_orders_written, oi_points_written,
+                candles_written, force_orders_written, force_orders_dropped,
+                oi_points_written, oi_errors,
                 cpu_pct, loop_lag_p95_ms, loop_lag_max_ms, gc_pause_max_ms,
-                last_exchange_event_ms, backfill_complete, degraded,
-                wal_busy, wal_log, wal_checkpointed, runtime_errors_json
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                last_exchange_event_ms, backfill_complete, degraded, degraded_reasons_json,
+                wal_busy, wal_log, wal_checkpointed,
+                runtime_errors_json, channel_ages_json, orderbook_status_json
+            ) VALUES (
+                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            );
             """,
             (
                 updated_at_ms,
                 health["symbols_total"],
                 health["symbols_bingx"],
+                health["symbols_bingx_vst"],
                 health["ws_shards_connected"],
                 health["ws_shards_total"],
                 health["ws_reconnects"],
                 health["candles_written"],
                 health["force_orders_written"],
+                health["force_orders_dropped"],
                 health["oi_points_written"],
+                health["oi_errors"],
                 health["cpu_pct"],
                 health["loop_lag_p95_ms"],
                 health["loop_lag_max_ms"],
@@ -402,10 +519,13 @@ def write_collector_health(
                 health["last_exchange_event_ms"],
                 1 if health["backfill_complete"] else 0,
                 1 if health["degraded"] else 0,
+                dumps_str(health["degraded_reasons"]),
                 health["wal_busy"],
                 health["wal_log"],
                 health["wal_checkpointed"],
                 dumps_str(health["runtime_errors"]),
+                dumps_str(health["channel_ages_ms"]),
+                dumps_str(health["orderbook_status"]),
             ),
         )
 
@@ -415,9 +535,9 @@ def prune_auxiliary_tables(
     now_ms: int,
 ) -> tuple[int, tuple[int, int, int]]:
     """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
-    ticker_cutoff = now_ms - 1_800_000          # keep 30m of ticker-only rows
-    oi_cutoff = now_ms - 7 * 86_400_000         # keep 7d of OI/funding history & force_orders
-    alerts_cutoff = now_ms - 14 * 86_400_000    # keep 14d of alerts/plans
+    ticker_cutoff = now_ms - 1_800_000          # 30m of ticker-only rows
+    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding & force_orders
+    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts/plans
     deleted = 0
     with writer.transaction() as conn:
         for sql, param in (
@@ -425,25 +545,172 @@ def prune_auxiliary_tables(
                 "DELETE FROM market_context WHERE open_interest IS NULL AND ts_ms < ?;",
                 ticker_cutoff,
             ),
-            (
-                "DELETE FROM market_context WHERE ts_ms < ?;",
-                oi_cutoff,
-            ),
-            (
-                "DELETE FROM force_orders WHERE ts_ms < ?;",
-                oi_cutoff,
-            ),
-            (
-                "DELETE FROM alerts WHERE created_at_ms < ?;",
-                alerts_cutoff,
-            ),
-            (
-                "DELETE FROM trade_plans WHERE created_at_ms < ?;",
-                alerts_cutoff,
-            ),
+            ("DELETE FROM market_context WHERE ts_ms < ?;", oi_cutoff),
+            ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
+            ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
+            ("DELETE FROM trade_plans WHERE created_at_ms < ?;", alerts_cutoff),
         ):
             cur = conn.execute(sql, (param,))
             if cur.rowcount > 0:
                 deleted += cur.rowcount
-    ckpt = wal_checkpoint_passive(writer)
+    ckpt = writer.wal_checkpoint_passive()
     return deleted, ckpt
+
+
+def load_market_snapshot(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    tf: Timeframe,
+    *,
+    limit: int = 500,
+    include_oi: bool = True,
+    include_force_orders: bool = True,
+    max_oi_age_ms: int | None = None,
+    version: int = 0,
+) -> MarketSnapshot | None:
+    """Unified builder of MarketSnapshot (OHLCV + per-bar OI validity mask + force_orders).
+
+    Never substitutes 0.0 for missing OI; sets `oi_valid[i] = False` and `oi_value[i] = np.nan`.
+    Force orders are strictly bounded by `ts_ms <= last_close_ts`.
+    """
+    rows: list[sqlite3.Row] = db.fetchall(
+        """
+        SELECT open_ts, close_ts, open, high, low, close,
+               volume, quote_volume, taker_buy_quote_volume
+        FROM candles
+        WHERE symbol = ? AND tf = ?
+        ORDER BY open_ts DESC
+        LIMIT ?;
+        """,
+        (symbol, tf, limit),
+    )
+    if not rows:
+        return None
+    rows.reverse()
+
+    n = len(rows)
+    open_ts = np.fromiter((int(r["open_ts"]) for r in rows), dtype=np.int64, count=n)
+    close_ts = np.fromiter((int(r["close_ts"]) for r in rows), dtype=np.int64, count=n)
+    open_ = np.fromiter((float(r["open"]) for r in rows), dtype=np.float64, count=n)
+    high = np.fromiter((float(r["high"]) for r in rows), dtype=np.float64, count=n)
+    low = np.fromiter((float(r["low"]) for r in rows), dtype=np.float64, count=n)
+    close = np.fromiter((float(r["close"]) for r in rows), dtype=np.float64, count=n)
+    volume = np.fromiter((float(r["volume"]) for r in rows), dtype=np.float64, count=n)
+    quote_volume = np.fromiter((float(r["quote_volume"]) for r in rows), dtype=np.float64, count=n)
+    taker_buy_quote_volume = np.fromiter(
+        (float(r["taker_buy_quote_volume"]) for r in rows), dtype=np.float64, count=n
+    )
+
+    oi_value = np.full(n, np.nan, dtype=np.float64)
+    oi_ts_ms = np.zeros(n, dtype=np.int64)
+    oi_valid = np.zeros(n, dtype=np.bool_)
+
+    first_open_ts = int(open_ts[0])
+    last_close_ts = int(close_ts[-1])
+    age_limit = (
+        max_oi_age_ms
+        if max_oi_age_ms is not None
+        else max(TF_MS[tf] * 3, DEFAULT_OI_MAX_AGE_MS)
+    )
+
+    if include_oi:
+        oi_rows: list[sqlite3.Row] = db.fetchall(
+            """
+            SELECT ts_ms, open_interest
+            FROM market_context
+            WHERE symbol = ? AND open_interest IS NOT NULL AND open_interest > 0
+              AND ts_ms >= ? AND ts_ms <= ?
+            ORDER BY ts_ms ASC;
+            """,
+            (symbol, first_open_ts - age_limit, last_close_ts),
+        )
+        if oi_rows:
+            oi_ts_arr = np.fromiter(
+                (int(r["ts_ms"]) for r in oi_rows), dtype=np.int64, count=len(oi_rows)
+            )
+            oi_vals_arr = np.fromiter(
+                (float(r["open_interest"]) for r in oi_rows),
+                dtype=np.float64,
+                count=len(oi_rows),
+            )
+            # Match latest OI point strictly with ts_ms <= close_ts[i]
+            pos = np.searchsorted(oi_ts_arr, close_ts, side="right") - 1
+            has_pt = pos >= 0
+            valid_indices = np.nonzero(has_pt)[0]
+            if valid_indices.size > 0:
+                matched_ts = oi_ts_arr[pos[valid_indices]]
+                ages = close_ts[valid_indices] - matched_ts
+                fresh_mask = (ages >= 0) & (ages <= age_limit)
+                fresh_bars = valid_indices[fresh_mask]
+                if fresh_bars.size > 0:
+                    oi_value[fresh_bars] = oi_vals_arr[pos[fresh_bars]]
+                    oi_ts_ms[fresh_bars] = matched_ts[fresh_mask]
+                    oi_valid[fresh_bars] = True
+
+    force_orders: list[ForceOrderEvent] = []
+    if include_force_orders:
+        fo_rows: list[sqlite3.Row] = db.fetchall(
+            """
+            SELECT symbol, ts_ms, side, price, qty, quote_qty, order_status
+            FROM force_orders
+            WHERE symbol = ? AND ts_ms >= ? AND ts_ms <= ?
+            ORDER BY ts_ms ASC;
+            """,
+            (symbol, first_open_ts, last_close_ts),
+        )
+        for r in fo_rows:
+            side_lit: Literal["BUY", "SELL"] = "BUY" if str(r["side"]) == "BUY" else "SELL"
+            force_orders.append(
+                ForceOrderEvent(
+                    symbol=str(r["symbol"]),
+                    ts_ms=int(r["ts_ms"]),
+                    side=side_lit,
+                    price=float(r["price"]),
+                    qty=float(r["qty"]),
+                    quote_qty=float(r["quote_qty"]),
+                    order_status=str(r["order_status"]),
+                )
+            )
+
+    return MarketSnapshot(
+        symbol=symbol,
+        tf=tf,
+        open_ts=open_ts,
+        close_ts=close_ts,
+        open=open_,
+        high=high,
+        low=low,
+        close=close,
+        volume=volume,
+        quote_volume=quote_volume,
+        taker_buy_quote_volume=taker_buy_quote_volume,
+        oi_value=oi_value,
+        oi_ts_ms=oi_ts_ms,
+        oi_valid=oi_valid,
+        force_orders=force_orders,
+        closed_through_ms=last_close_ts,
+        version=version,
+    )
+
+
+def load_unified_ohlcv(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    tf: Timeframe,
+    *,
+    limit: int = 500,
+    include_oi: bool = True,
+    include_force_orders: bool = True,
+    max_oi_age_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Backward-compatible wrapper around load_market_snapshot()."""
+    snap = load_market_snapshot(
+        db,
+        symbol,
+        tf,
+        limit=limit,
+        include_oi=include_oi,
+        include_force_orders=include_force_orders,
+        max_oi_age_ms=max_oi_age_ms,
+    )
+    return snap.to_ohlcv_dict() if snap is not None else None

@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
+
+import numpy as np
+from numpy.typing import NDArray
+
+FloatArr = NDArray[np.float64]
+IntArr = NDArray[np.int64]
+BoolArr = NDArray[np.bool_]
 
 Timeframe = Literal["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
 
@@ -23,6 +30,9 @@ COLLECTOR_TFS: tuple[Timeframe, ...] = ("5m", "15m", "30m", "1h", "4h", "1d")
 
 Direction = Literal["LONG", "SHORT"]
 EntryMode = Literal["LIMIT", "MARKET", "POST_ONLY"]
+OrderOwner = Literal["BOT", "EXTERNAL"]
+OrderRole = Literal["ENTRY", "SL", "TP", "EMERGENCY"]
+ExecMode = Literal["VST", "LIVE"]
 
 
 class OrderStatus(StrEnum):
@@ -42,7 +52,7 @@ class OrderStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Instrument:
-    """Binance USD-M perpetual contract specification and BingX mapping."""
+    """Binance USD-M perpetual contract specification and BingX Live/VST mapping."""
 
     symbol: str
     exchange_id: str
@@ -58,6 +68,9 @@ class Instrument:
     tradable_on_bingx: bool
     is_active: bool
     updated_at_ms: int
+    tradable_on_bingx_live: bool = False
+    tradable_on_bingx_vst: bool = False
+    bingx_checked_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +94,7 @@ class Candle:
 
 @dataclass(frozen=True, slots=True)
 class TickerSnapshot:
-    """Latest ticker and mark-price snapshot from !ticker@arr / !markPrice@arr."""
+    """Latest ticker and mark-price snapshot with independent channel timestamps."""
 
     symbol: str
     ts_ms: int
@@ -92,6 +105,8 @@ class TickerSnapshot:
     next_funding_ts: int
     volume_24h_usdt: float
     price_change_pct_24h: float
+    ts_ticker_ms: int = 0
+    ts_mark_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +137,60 @@ class ForceOrderEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class MarketSnapshot:
+    """Unified OHLCV + per-bar OI validity mask + force_orders snapshot.
+
+    Shared by strategies, web chart, scanners, and PNG renderer so every consumer
+    computes indicators on identical closed-bar inputs.
+    """
+
+    symbol: str
+    tf: Timeframe
+    open_ts: IntArr
+    close_ts: IntArr
+    open: FloatArr
+    high: FloatArr
+    low: FloatArr
+    close: FloatArr
+    volume: FloatArr
+    quote_volume: FloatArr
+    taker_buy_quote_volume: FloatArr
+    oi_value: FloatArr
+    oi_ts_ms: IntArr
+    oi_valid: BoolArr
+    force_orders: list[ForceOrderEvent] = field(default_factory=list)
+    closed_through_ms: int = 0
+    version: int = 0
+
+    @property
+    def n_bars(self) -> int:
+        return int(self.close.shape[0])
+
+    @property
+    def oi_available(self) -> bool:
+        return bool(self.oi_valid.size > 0 and self.oi_valid[-1])
+
+    def to_ohlcv_dict(self) -> dict[str, Any]:
+        """Backward-compatible projection for indicator call sites."""
+        return {
+            "open_ts": self.open_ts,
+            "close_ts": self.close_ts,
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "volume": self.volume,
+            "quote_volume": self.quote_volume,
+            "taker_buy_quote_volume": self.taker_buy_quote_volume,
+            "oi": self.oi_value,
+            "oi_ts_ms": self.oi_ts_ms,
+            "oi_valid": self.oi_valid,
+            "oi_available": self.oi_available,
+            "force_orders": self.force_orders,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class TradePlan:
     """Deterministic strategy output consumed idempotently by pt-executor."""
 
@@ -139,6 +208,7 @@ class TradePlan:
     expires_at_ms: int
     risk_scale: float
     reason: str
+    meta_json: str = "{}"
 
     @staticmethod
     def make_plan_id(
@@ -152,10 +222,6 @@ class TradePlan:
         """Build a deterministic 24-char hex plan_id for idempotent execution."""
         raw = f"{symbol}|{tf}|{strategy}|{strategy_bar_ts}|{direction}".encode()
         return hashlib.sha256(raw).hexdigest()[:24]
-
-
-OrderOwner = Literal["BOT", "EXTERNAL"]
-OrderRole = Literal["ENTRY", "SL", "TP", "EMERGENCY"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +249,32 @@ class OrderState:
     reduce_only: bool = False
     position_side: str = "BOTH"
     expires_at_ms: int | None = None
+    account_id: str = "default"
+    mode: ExecMode = "VST"
+    protection_pending: bool = False
+    event_ts_ms: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PositionState:
+    """Snapshot of a position persisted in execution.db."""
+
+    symbol: str
+    position_side: str
+    side: Direction
+    amount: float
+    entry_price: float
+    mark_price: float | None
+    unrealized_pnl: float
+    leverage: float
+    sl_price: float | None
+    tp_price: float | None
+    origin: Literal["INTERNAL", "EXTERNAL", "UNKNOWN"]
+    opened_at_ms: int
+    updated_at_ms: int
+    account_id: str = "default"
+    mode: ExecMode = "VST"
+    event_ts_ms: int = 0
 
 
 class CollectorHealthDict(TypedDict):
@@ -190,12 +282,15 @@ class CollectorHealthDict(TypedDict):
 
     symbols_total: int
     symbols_bingx: int
+    symbols_bingx_vst: int
     ws_shards_connected: int
     ws_shards_total: int
     ws_reconnects: int
     candles_written: int
     force_orders_written: int
+    force_orders_dropped: int
     oi_points_written: int
+    oi_errors: int
     cpu_pct: float
     loop_lag_p95_ms: float
     loop_lag_max_ms: float
@@ -203,7 +298,10 @@ class CollectorHealthDict(TypedDict):
     last_exchange_event_ms: int
     backfill_complete: bool
     degraded: bool
+    degraded_reasons: list[str]
     wal_busy: int
     wal_log: int
     wal_checkpointed: int
     runtime_errors: dict[str, int]
+    channel_ages_ms: dict[str, int]
+    orderbook_status: dict[str, Any]

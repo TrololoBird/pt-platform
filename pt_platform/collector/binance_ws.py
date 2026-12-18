@@ -6,7 +6,7 @@ Layer A subscribes strictly to:
 - !markPrice@arr
 - !forceOrder@arr
 
-Strictly NO @aggTrade and NO @depth streams in Layer A.
+Strictly NO @aggTrade, @depth, or @bookTicker streams in Layer A.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def shard_streams(streams: Sequence[str], max_per_shard: int = 180) -> list[list
 
 
 class _BinanceShardListener(picows.WSListener):
-    """Per-connection picows listener handling fragmented frames, ACK tracking, and dispatch."""
+    """Per-connection picows listener handling frames, full ACK tracking, and dispatch."""
 
     def __init__(
         self,
@@ -102,6 +102,8 @@ class _BinanceShardListener(picows.WSListener):
                 req_id += 1
                 if i + _SUBSCRIBE_BATCH_SIZE < len(self._streams):
                     await asyncio.sleep(0.25)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             LOGGER.warning("Shard %d subscription send error: %s", self._shard_id, exc)
             self._on_subscribe_error(self._shard_id, str(exc))
@@ -176,6 +178,7 @@ class BinanceMarketWS:
         on_ticker_update: Callable[[TickerSnapshot], None],
         on_force_order: Callable[[ForceOrderEvent], None],
         on_shard_reconnected: Callable[[int, list[str]], None] | None = None,
+        on_shard_disconnected: Callable[[int, list[str]], None] | None = None,
         on_subscribe_error: Callable[[int, Any], None] | None = None,
     ) -> None:
         self._ws_url = ws_url
@@ -190,6 +193,7 @@ class BinanceMarketWS:
         self._on_ticker_update = on_ticker_update
         self._on_force_order = on_force_order
         self._on_shard_reconnected = on_shard_reconnected
+        self._on_shard_disconnected = on_shard_disconnected
         self._on_subscribe_error_cb = on_subscribe_error
 
         streams = build_market_streams(list(self._id_to_symbol.keys()), self._timeframes)
@@ -199,6 +203,10 @@ class BinanceMarketWS:
         self._reconnect_count = 0
         self._subscribe_error_count = 0
         self._last_exchange_event_ms = 0
+        self._last_kline_ms = 0
+        self._last_ticker_ms = 0
+        self._last_mark_ms = 0
+        self._last_force_order_ms = 0
         self._all_connected_evt = asyncio.Event()
         self._stop_evt = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
@@ -225,9 +233,29 @@ class BinanceMarketWS:
     def last_exchange_event_ms(self) -> int:
         return self._last_exchange_event_ms
 
+    def channel_ages_ms(self, now_ms: int) -> dict[str, int]:
+        def _age(ts: int) -> int:
+            return max(now_ms - ts, 0) if ts > 0 else -1
+
+        return {
+            "kline": _age(self._last_kline_ms),
+            "ticker": _age(self._last_ticker_ms),
+            "mark": _age(self._last_mark_ms),
+            "force_order": _age(self._last_force_order_ms),
+        }
+
+    def unacked_shard_streams(self) -> list[str]:
+        """Return streams belonging to shards that have not completed SUBSCRIBE ACK."""
+        out: list[str] = []
+        for idx, shard in enumerate(self._shards):
+            if idx not in self._connected_shards:
+                out.extend(shard)
+        return out
+
     async def start(self) -> None:
         """Spawn reconnect supervisor tasks for every WS shard."""
         self._stop_evt.clear()
+        self._all_connected_evt.clear()
         for shard_id, shard in enumerate(self._shards):
             task = asyncio.create_task(
                 self._run_shard(shard_id, shard),
@@ -236,18 +264,18 @@ class BinanceMarketWS:
             self._tasks.append(task)
             await asyncio.sleep(0.15)
 
-    async def wait_connected(self, timeout_s: float = 30.0) -> bool:
-        """Wait until all shards have established initial connection."""
+    async def wait_connected(self, timeout_s: float = 35.0) -> bool:
+        """Wait until ALL shards have completed full SUBSCRIBE ACK."""
         try:
             await asyncio.wait_for(self._all_connected_evt.wait(), timeout=timeout_s)
-            return True
+            return len(self._connected_shards) >= len(self._shards)
         except TimeoutError:
             LOGGER.warning(
-                "Timed out waiting for all WS shards (%d/%d connected)",
+                "Timed out waiting for all WS shards ACK (%d/%d connected)",
                 self.shards_connected,
                 self.shards_total,
             )
-            return self.shards_connected > 0
+            return False
 
     async def stop(self) -> None:
         """Gracefully disconnect all shards and cancel supervisor tasks."""
@@ -261,6 +289,7 @@ class BinanceMarketWS:
         self._tasks.clear()
         self._transports.clear()
         self._connected_shards.clear()
+        self._all_connected_evt.clear()
 
     def _mark_ack_ready(self, shard_id: int) -> None:
         is_reconnect = shard_id in self._ever_connected_shards
@@ -270,8 +299,8 @@ class BinanceMarketWS:
             self._all_connected_evt.set()
         if is_reconnect:
             self._reconnect_count += 1
-            if self._on_shard_reconnected is not None:
-                self._on_shard_reconnected(shard_id, self._shards[shard_id])
+        if is_reconnect and self._on_shard_reconnected is not None:
+            self._on_shard_reconnected(shard_id, self._shards[shard_id])
 
     def _handle_subscribe_error(self, shard_id: int, err: Any) -> None:
         self._subscribe_error_count += 1
@@ -279,7 +308,16 @@ class BinanceMarketWS:
             self._on_subscribe_error_cb(shard_id, err)
 
     def _mark_disconnected(self, shard_id: int) -> None:
+        was_connected = shard_id in self._connected_shards
         self._connected_shards.discard(shard_id)
+        if len(self._connected_shards) < len(self._shards):
+            self._all_connected_evt.clear()
+        if (
+            was_connected
+            and not self._stop_evt.is_set()
+            and self._on_shard_disconnected is not None
+        ):
+            self._on_shard_disconnected(shard_id, self._shards[shard_id])
 
     async def _run_shard(self, shard_id: int, streams: list[str]) -> None:
         backoff = self._reconnect_min_s
@@ -314,7 +352,7 @@ class BinanceMarketWS:
                 LOGGER.warning("WS shard %d error: %s (reconnect in %.1fs)", shard_id, exc, backoff)
             finally:
                 self._transports.pop(shard_id, None)
-                self._connected_shards.discard(shard_id)
+                self._mark_disconnected(shard_id)
 
             if self._stop_evt.is_set():
                 break
@@ -362,6 +400,9 @@ class BinanceMarketWS:
         tf_raw = str(k.get("i") or "")
         if symbol is None or tf_raw not in TF_MS:
             return
+        ev_ms = int(event.get("E") or k.get("T") or time.time() * 1000)
+        if ev_ms > self._last_kline_ms:
+            self._last_kline_ms = ev_ms
         tf: Timeframe = tf_raw  # type: ignore[assignment]
         candle = Candle(
             symbol=symbol,
@@ -385,10 +426,13 @@ class BinanceMarketWS:
         symbol = self._id_to_symbol.get(ex_id)
         if symbol is None:
             return
+        ev_ms = int(event.get("E") or time.time() * 1000)
+        if ev_ms > self._last_ticker_ms:
+            self._last_ticker_ms = ev_ms
         prev = self._ticker_cache.get(symbol)
         snap = TickerSnapshot(
             symbol=symbol,
-            ts_ms=int(event.get("E") or time.time() * 1000),
+            ts_ms=ev_ms,
             last_price=float(event.get("c") or 0.0),
             mark_price=prev.mark_price if prev is not None else 0.0,
             index_price=prev.index_price if prev is not None else 0.0,
@@ -396,6 +440,8 @@ class BinanceMarketWS:
             next_funding_ts=prev.next_funding_ts if prev is not None else 0,
             volume_24h_usdt=float(event.get("q") or 0.0),
             price_change_pct_24h=float(event.get("P") or 0.0),
+            ts_ticker_ms=ev_ms,
+            ts_mark_ms=prev.ts_mark_ms if prev is not None else 0,
         )
         self._ticker_cache[symbol] = snap
         self._on_ticker_update(snap)
@@ -405,10 +451,13 @@ class BinanceMarketWS:
         symbol = self._id_to_symbol.get(ex_id)
         if symbol is None:
             return
+        ev_ms = int(event.get("E") or time.time() * 1000)
+        if ev_ms > self._last_mark_ms:
+            self._last_mark_ms = ev_ms
         prev = self._ticker_cache.get(symbol)
         snap = TickerSnapshot(
             symbol=symbol,
-            ts_ms=int(event.get("E") or time.time() * 1000),
+            ts_ms=ev_ms,
             last_price=prev.last_price if prev is not None else 0.0,
             mark_price=float(event.get("p") or 0.0),
             index_price=float(event.get("i") or 0.0),
@@ -416,6 +465,8 @@ class BinanceMarketWS:
             next_funding_ts=int(event.get("T") or 0),
             volume_24h_usdt=prev.volume_24h_usdt if prev is not None else 0.0,
             price_change_pct_24h=prev.price_change_pct_24h if prev is not None else 0.0,
+            ts_ticker_ms=prev.ts_ticker_ms if prev is not None else 0,
+            ts_mark_ms=ev_ms,
         )
         self._ticker_cache[symbol] = snap
         self._on_ticker_update(snap)
@@ -428,13 +479,16 @@ class BinanceMarketWS:
         symbol = self._id_to_symbol.get(ex_id)
         if symbol is None:
             return
+        ev_ms = int(order.get("T") or event.get("E") or time.time() * 1000)
+        if ev_ms > self._last_force_order_ms:
+            self._last_force_order_ms = ev_ms
         side_raw = str(order.get("S") or "SELL").upper()
         side = "BUY" if side_raw == "BUY" else "SELL"
         price = float(order.get("ap") or order.get("p") or 0.0)
         qty = float(order.get("z") or order.get("q") or 0.0)
         fo = ForceOrderEvent(
             symbol=symbol,
-            ts_ms=int(order.get("T") or event.get("E") or time.time() * 1000),
+            ts_ms=ev_ms,
             side=side,
             price=price,
             qty=qty,

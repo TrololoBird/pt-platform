@@ -5,10 +5,12 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import numpy as np
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import loads
+from pt_platform.core.types import TF_MS, Timeframe
 from pt_platform.delivery.schemas import (
     CollectorTelemetryDto,
     DivergenceDto,
@@ -27,8 +29,8 @@ from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
-from pt_platform.storage.market_data import MarketSeriesData, load_market_series
-from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL
+from pt_platform.storage.market_store import load_market_snapshot
+from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
 
 
 class DeliveryRuntime:
@@ -43,7 +45,7 @@ class DeliveryRuntime:
             else None
         )
         self.delivery_writer = DBWriter(config.dbs.delivery_db)
-        self.delivery_writer.init_schema(DELIVERY_SCHEMA_SQL)
+        self.delivery_writer.init_schema(DELIVERY_SCHEMA_SQL, migrate_fn=migrate_delivery_schema)
         # Scanner caches keyed by TF's latest close_ts (not global data_version!)
         self._div_cache: dict[tuple[int, str, int], DivergencesScannerResponse] = {}
         self._pd_cache: dict[tuple[int, str, int], PeakDumpScannerResponse] = {}
@@ -199,20 +201,36 @@ class DeliveryRuntime:
         self._inst_cache[cache_key] = (now_s, result)
         return result
 
-    def load_series(self, symbol: str, tf: str, limit: int) -> MarketSeriesData:
-        series = load_market_series(
-            self.market_pool, symbol, tf, limit=limit, min_bars=1,
+    def load_snapshot(
+        self, symbol: str, tf: str, limit: int
+    ) -> tuple[OHLCVArrays, list[tuple[int, float]], bool]:
+        tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+        snap = load_market_snapshot(
+            self.market_pool, symbol, tf_lit, limit=limit,
             include_oi=True, include_force_orders=True,
         )
-        if series is None:
+        if snap is None:
             raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
-        return series
+        oi_arr = snap.oi_value if bool(np.any(snap.oi_valid)) else None
+        ohlcv = OHLCVArrays(
+            open_ts=snap.open_ts,
+            open=snap.open,
+            high=snap.high,
+            low=snap.low,
+            close=snap.close,
+            volume=snap.volume,
+            quote_volume=snap.quote_volume,
+            taker_buy_quote_volume=snap.taker_buy_quote_volume,
+            open_interest=oi_arr,
+        )
+        force_orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
+        return ohlcv, force_orders, snap.oi_available
 
     def load_ohlcv(
         self, symbol: str, tf: str, limit: int
     ) -> tuple[OHLCVArrays, list[tuple[int, float]]]:
-        series = self.load_series(symbol, tf, limit)
-        return series.ohlcv, series.force_orders
+        ohlcv, force_orders, _ = self.load_snapshot(symbol, tf, limit)
+        return ohlcv, force_orders
 
     def load_latest_bar_and_price(self, symbol: str, tf: str) -> dict[str, Any] | None:
         row = self.market_pool.fetchone(
@@ -249,11 +267,25 @@ class DeliveryRuntime:
     def _load_scan_bars(
         self, sym: str, tf: str, limit: int, *, include_oi: bool = False
     ) -> OHLCVArrays | None:
-        series = load_market_series(
-            self.market_pool, sym, tf, limit=limit, min_bars=40,
+        tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+        snap = load_market_snapshot(
+            self.market_pool, sym, tf_lit, limit=limit,
             include_oi=include_oi, include_force_orders=False,
         )
-        return series.ohlcv if series is not None else None
+        if snap is None or snap.n_bars < 40:
+            return None
+        oi_arr = snap.oi_value if (include_oi and bool(np.any(snap.oi_valid))) else None
+        return OHLCVArrays(
+            open_ts=snap.open_ts,
+            open=snap.open,
+            high=snap.high,
+            low=snap.low,
+            close=snap.close,
+            volume=snap.volume,
+            quote_volume=snap.quote_volume,
+            taker_buy_quote_volume=snap.taker_buy_quote_volume,
+            open_interest=oi_arr,
+        )
 
     def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:
         tf_ver = self._tf_latest_open_ts(tf)
