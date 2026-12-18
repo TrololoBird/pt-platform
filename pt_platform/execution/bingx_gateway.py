@@ -1,10 +1,13 @@
-"""Thin ccxt.pro.bingx gateway (<=250 lines) for VST sandbox & swap execution."""
+"""Thin ccxt.pro.bingx gateway for VST sandbox & swap execution (P0.1 fixed)."""
 
 from __future__ import annotations
 
 import logging
+import math
+import time
 from enum import StrEnum
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import ccxt
 import ccxt.pro as ccxtpro
@@ -12,6 +15,8 @@ import ccxt.pro as ccxtpro
 from pt_platform.config import ExecutionConfig
 
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
+
+_VST_ALLOWED_HOSTS = {"open-api-vst.bingx.com", "vst-open-api-ws.bingx.com"}
 
 
 class GatewayErrorKind(StrEnum):
@@ -34,14 +39,24 @@ def classify_ccxt_error(exc: BaseException) -> GatewayErrorKind:
     return GatewayErrorKind.IN_FLIGHT
 
 
+def _verify_vst_host(label: str, raw_url: str) -> None:
+    """Unconditional VST host verification (never disabled under python -O)."""
+    if not raw_url:
+        raise RuntimeError(f"Missing BingX VST URL for {label}")
+    host = (urlparse(raw_url).hostname or "").lower()
+    if host not in _VST_ALLOWED_HOSTS and "vst" not in host:
+        raise RuntimeError(f"Unsafe non-VST host for {label}: {raw_url!r} (host={host!r})")
+
+
 class BingXGateway:
-    """Single-per-process ccxt.pro.bingx swap gateway with strict VST host guard."""
+    """Single-per-process ccxt.pro.bingx swap gateway with unconditional VST host guard."""
 
     def __init__(self, cfg: ExecutionConfig) -> None:
         self._cfg = cfg
         self.hedged: bool = cfg.hedged
         self.position_mode_synced: bool = False
-        self.mode_label: str = "VST" if cfg.vst_sandbox else "LIVE"
+        self.mode_label: Literal["VST", "LIVE"] = "VST" if cfg.vst_sandbox else "LIVE"
+        self.account_id: str = f"bingx_{self.mode_label.lower()}"
         ex_cfg: dict[str, Any] = {
             "apiKey": cfg.api_key,
             "secret": cfg.api_secret,
@@ -63,9 +78,11 @@ class BingXGateway:
             self._ex.set_sandbox_mode(True)
             api_urls = self._ex.urls.get("api") or {}
             swap_url = str(api_urls.get("swap", ""))
+            user_url = str(api_urls.get("user", swap_url))
             ws_url = str((api_urls.get("ws") or {}).get("linear", ""))
-            assert "vst" in swap_url.lower(), f"Expected BingX VST REST URL, got: {swap_url}"
-            assert "vst" in ws_url.lower(), f"Expected BingX VST WS URL, got: {ws_url}"
+            _verify_vst_host("swap", swap_url)
+            _verify_vst_host("user", user_url)
+            _verify_vst_host("ws.linear", ws_url)
             LOGGER.info("BingXGateway initialized in VST sandbox mode (%s)", swap_url)
         else:
             LOGGER.warning("BingXGateway initialized in LIVE mode")
@@ -81,7 +98,12 @@ class BingXGateway:
             current = bool(mode_info.get("hedged", False))
             if current != desired_hedged:
                 await self._ex.set_position_mode(desired_hedged)
-                current = desired_hedged
+                verify_info = await self._ex.fetch_position_mode()
+                current = bool(verify_info.get("hedged", False))
+                if current != desired_hedged:
+                    raise RuntimeError(
+                        f"Position mode verify mismatch: wanted {desired_hedged}, got {current}"
+                    )
             self.hedged = current
             self.position_mode_synced = True
             return self.hedged
@@ -89,6 +111,9 @@ class BingXGateway:
             self.position_mode_synced = False
             LOGGER.error("Position mode sync failed (entries blocked): %s", exc)
             raise
+
+    def has_market(self, symbol: str) -> bool:
+        return symbol in (self._ex.markets or {})
 
     def market(self, symbol: str) -> dict[str, Any]:
         return dict(self._ex.market(symbol))
@@ -112,14 +137,41 @@ class BingXGateway:
     def format_amount(self, symbol: str, amount: float) -> float:
         return float(self._ex.amount_to_precision(symbol, amount))
 
-    async def fetch_quote(self, symbol: str) -> tuple[float, float, float]:
-        """Fetch live BingX bid/ask/mark without substituting last price on missing fields."""
+    async def fetch_quote(self, symbol: str) -> tuple[float, float, float, int]:
+        """Fetch live BingX bid/ask from fetch_ticker AND markPrice from fetch_mark_price (P0.1).
+
+        Returns `(bid, ask, mark, ts_ms)`. Never substitutes `last` for missing fields.
+        """
         t = await self._ex.fetch_ticker(symbol)
-        info = t.get("info") or {}
         bid = float(t.get("bid") or 0.0)
         ask = float(t.get("ask") or 0.0)
+        info = t.get("info") or {}
         mark = float(info.get("markPrice") or t.get("markPrice") or 0.0)
-        return bid, ask, mark
+        ts_ticker = int(t.get("timestamp") or time.time() * 1000)
+
+        # P0.1: BingX VST fetch_ticker omits markPrice -> always query fetch_mark_price
+        if not (math.isfinite(mark) and mark > 0.0):
+            mp = await self._ex.fetch_mark_price(symbol)
+            mp_info = mp.get("info") or {} if isinstance(mp, dict) else {}
+            raw_mp = (
+                mp.get("markPrice")
+                if isinstance(mp, dict) and mp.get("markPrice") is not None
+                else mp_info.get("markPrice")
+            )
+            mark = float(raw_mp or 0.0)
+            ts_mark = int(mp.get("timestamp") or time.time() * 1000) if isinstance(mp, dict) else 0
+            if ts_mark > 0 and abs(ts_mark - ts_ticker) > 30_000:
+                return 0.0, 0.0, 0.0, ts_ticker
+
+        if not (
+            math.isfinite(bid)
+            and math.isfinite(ask)
+            and math.isfinite(mark)
+            and 0.0 < bid <= ask
+            and mark > 0.0
+        ):
+            return 0.0, 0.0, 0.0, ts_ticker
+        return bid, ask, mark, ts_ticker
 
     async def fetch_free_balance_usdt(self) -> float:
         bal = await self._ex.fetch_balance()
@@ -148,6 +200,8 @@ class BingXGateway:
         fmt_sl = self.format_price(symbol, sl_price)
         fmt_tp = self.format_price(symbol, tp_price)
 
+        if fmt_amt <= 0.0:
+            raise ValueError(f"Rounded amount <= 0 for {symbol}: {fmt_amt}")
         if fmt_price is not None:
             if side == "buy" and not (fmt_sl < fmt_price < fmt_tp):
                 raise ValueError(

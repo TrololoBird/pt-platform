@@ -1,4 +1,11 @@
-"""pt-executor service: sole writer to execution.db, mode=ro on market.db."""
+"""pt-executor service: sole writer to execution.db, mode=ro on market.db.
+
+Design invariants:
+- Separate high-priority protection & TTL loop vs paginated plan-poll loop.
+- Immediate entry block on WS error until full reconciliation completes.
+- Re-checks expires_at_ms, kill_switch, auth_locked, and atomic risk reservation
+  strictly inside per-symbol lock right before network send.
+"""
 
 from __future__ import annotations
 
@@ -12,14 +19,16 @@ from pt_platform.core.types import Direction, EntryMode, Timeframe, TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
 from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
-from pt_platform.execution.store import (
+from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.execution_store import (
     ensure_execution_schema,
     update_consumed_plan,
     write_executor_heartbeat,
 )
-from pt_platform.storage.db import DBWriter, ReadOnlyPool
 
 LOGGER = logging.getLogger("pt_platform.execution.service")
+
+_MAX_BALANCE_AGE_MS = 120_000
 
 
 class ExecutorService:
@@ -45,6 +54,7 @@ class ExecutorService:
         self._reconcile_lock = asyncio.Lock()
         self._last_market_dv = -1
         self._free_balance_usdt = 0.0
+        self._balance_updated_ms = 0
         self._ws_orders_ok = False
         self._ws_positions_ok = False
         self._last_error = ""
@@ -76,7 +86,14 @@ class ExecutorService:
             position_mode_synced=self._gw.position_mode_synced,
             free_balance_usdt=self._free_balance_usdt,
             last_error=self._last_error,
+            account_id=self._gw.account_id,
+            auth_locked=self._oms.auth_locked,
+            balance_updated_ms=self._balance_updated_ms,
         )
+
+    async def _refresh_balance(self) -> None:
+        self._free_balance_usdt = await self._gw.fetch_free_balance_usdt()
+        self._balance_updated_ms = int(time.time() * 1000)
 
     async def _reconcile_after_disconnect(self, reason: str) -> None:
         async with self._reconcile_lock:
@@ -84,9 +101,9 @@ class ExecutorService:
             self._last_error = reason
             self._write_heartbeat()
             try:
-                await self._oms.startup_reconciliation()
-                self._free_balance_usdt = await self._gw.fetch_free_balance_usdt()
-                self._last_error = ""
+                ok = await self._oms.startup_reconciliation()
+                await self._refresh_balance()
+                self._last_error = "" if ok else "protection_unverified"
             except Exception as exc:
                 self._last_error = f"reconcile: {exc}"
                 LOGGER.warning("Post-disconnect reconciliation failed: %s", exc)
@@ -99,17 +116,21 @@ class ExecutorService:
             self._recover_interrupted_claims()
             await self._gw.start()
             await self._oms.startup_reconciliation()
-            self._free_balance_usdt = await self._gw.fetch_free_balance_usdt()
+            await self._refresh_balance()
             self._write_heartbeat()
             LOGGER.info(
-                "BingX %s ready | hedged=%s | free=%.2f USDT/VST",
-                self._gw.mode_label, self._gw.hedged, self._free_balance_usdt,
+                "BingX %s ready | hedged=%s | reconciled=%s | free=%.2f",
+                self._gw.mode_label,
+                self._gw.hedged,
+                self._oms.reconciled,
+                self._free_balance_usdt,
             )
 
             tasks = [
                 asyncio.create_task(self._watch_orders_loop(), name="watch-orders"),
                 asyncio.create_task(self._watch_positions_loop(), name="watch-positions"),
                 asyncio.create_task(self._watch_balance_loop(), name="watch-balance"),
+                asyncio.create_task(self._protection_and_ttl_loop(), name="protection-ttl"),
                 asyncio.create_task(self._plan_poll_loop(), name="plan-poll"),
                 asyncio.create_task(self._heartbeat_loop(), name="heartbeat"),
             ]
@@ -137,6 +158,23 @@ class ExecutorService:
             self._write_heartbeat()
             await asyncio.sleep(5.0)
 
+    async def _protection_and_ttl_loop(self) -> None:
+        """Dedicated high-priority loop for SL/TP verification, TTL expiry, and fill sync."""
+        last_fill_sync = time.monotonic()
+        while not self._stop_evt.is_set():
+            try:
+                await self._oms.process_protection_pending()
+                await self._oms.poll_and_expire_orders()
+                if time.monotonic() - last_fill_sync >= 30.0:
+                    await self._oms.sync_recent_fills()
+                    last_fill_sync = time.monotonic()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._last_error = f"prot_ttl: {exc}"
+                LOGGER.warning("Protection/TTL loop error: %s", exc)
+            await asyncio.sleep(3.0)
+
     async def _watch_orders_loop(self) -> None:
         while not self._stop_evt.is_set():
             try:
@@ -144,17 +182,24 @@ class ExecutorService:
                 self._ws_orders_ok = True
                 if orders:
                     triggers = self._oms.handle_ws_orders(orders)
-                    for sym, direction, qty, sl_p, tp_p, plan_id in triggers:
+                    for sym, direction, filled_qty, sl_p, tp_p, plan_id, coid in triggers:
                         async with self._oms.symbol_lock(sym):
                             await self._oms.verify_or_repair_protection(
-                                symbol=sym, direction=direction, expected_qty=qty,
-                                sl_price=sl_p, tp_price=tp_p, plan_id=plan_id,
+                                symbol=sym,
+                                direction=direction,
+                                expected_qty=filled_qty,
+                                sl_price=sl_p,
+                                tp_price=tp_p,
+                                plan_id=plan_id,
+                                entry_coid=coid,
                             )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                # P0.8: Immediately block entries on WS disconnect before sleeping
                 self._ws_orders_ok = False
-                LOGGER.warning("watch_orders error: %s", exc)
+                self._oms.reconciled = False
+                LOGGER.warning("watch_orders disconnected (entries blocked): %s", exc)
                 await asyncio.sleep(2.0)
                 if not self._stop_evt.is_set():
                     await self._reconcile_after_disconnect(f"watch_orders: {exc}")
@@ -165,14 +210,13 @@ class ExecutorService:
                 positions = await self._gw.watch_positions()
                 self._ws_positions_ok = True
                 if positions:
-                    closed_syms = self._oms.handle_ws_positions(positions)
-                    if closed_syms:
-                        await self._oms.sync_recent_fills(closed_syms)
+                    self._oms.handle_ws_positions(positions)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._ws_positions_ok = False
-                LOGGER.warning("watch_positions error: %s", exc)
+                self._oms.reconciled = False
+                LOGGER.warning("watch_positions disconnected (entries blocked): %s", exc)
                 await asyncio.sleep(2.0)
                 if not self._stop_evt.is_set():
                     await self._reconcile_after_disconnect(f"watch_positions: {exc}")
@@ -185,36 +229,55 @@ class ExecutorService:
                     entry = bal.get(code)
                     if isinstance(entry, dict) and entry.get("free") is not None:
                         self._free_balance_usdt = float(entry["free"])
+                        self._balance_updated_ms = int(time.time() * 1000)
                         break
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                LOGGER.warning("watch_balance error: %s", exc)
-                await asyncio.sleep(2.0)
+                LOGGER.debug("watch_balance retry: %s", exc)
+                await asyncio.sleep(5.0)
+                if not self._stop_evt.is_set():
+                    try:
+                        await self._refresh_balance()
+                    except Exception as bal_exc:
+                        LOGGER.debug("Balance fallback refresh failed: %s", bal_exc)
 
     async def _plan_poll_loop(self) -> None:
-        interval = self._cfg.execution.plan_poll_interval_s
-        last_maint = time.monotonic()
         while not self._stop_evt.is_set():
             try:
                 dv = self._market_pool.data_version()
-                if dv != self._last_market_dv and self._oms.reconciled:
+                if dv != self._last_market_dv:
                     self._last_market_dv = dv
-                    await self._process_pending_plans()
-                if time.monotonic() - last_maint >= 30.0:
-                    last_maint = time.monotonic()
-                    await self._oms.reconcile_in_flight_and_stale()
-                    await self._oms.sync_recent_fills()
+                    await self._consume_new_trade_plans()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._last_error = f"plan_poll: {exc}"
                 LOGGER.warning("Plan poll error: %s", exc)
-            await asyncio.sleep(interval)
+            await asyncio.sleep(2.0)
 
-    async def _process_pending_plans(self) -> None:
+    def _can_accept_new_entries(self, now_ms: int) -> tuple[bool, str]:
+        if self._cfg.execution.kill_switch:
+            return False, "KILL_SWITCH"
+        if self._oms.auth_locked:
+            return False, "AUTH_LOCKED"
+        if not self._gw.position_mode_synced:
+            return False, "POS_MODE_UNSYNCED"
+        if not self._oms.reconciled:
+            return False, "NOT_RECONCILED"
+        if (now_ms - self._balance_updated_ms) > _MAX_BALANCE_AGE_MS:
+            return False, "STALE_BALANCE"
+        return True, "OK"
+
+    async def _consume_new_trade_plans(self) -> None:
+        """Paginate ALL active trade_plans by (created_at_ms, plan_id) to prevent starvation."""
         now_ms = int(time.time() * 1000)
-        cursor_ts = -1
+        can_enter, gate_reason = self._can_accept_new_entries(now_ms)
+        if not can_enter:
+            LOGGER.debug("Skipping plan poll: %s", gate_reason)
+            return
+
+        cursor_ts = 0
         cursor_id = ""
         page_size = 50
         while not self._stop_evt.is_set():
@@ -236,154 +299,149 @@ class ExecutorService:
             for r in rows:
                 cursor_ts = int(r["created_at_ms"])
                 cursor_id = str(r["plan_id"])
-                plan_id = cursor_id
-                tf_str = str(r["tf"])
-                dir_str = str(r["direction"])
-                mode_str = str(r["entry_mode"])
-                plan = TradePlan(
-                    plan_id=plan_id,
-                    symbol=str(r["symbol"]),
-                    tf=tf_str,  # type: ignore[arg-type]
-                    strategy=str(r["strategy"]),
-                    strategy_bar_ts=int(r["strategy_bar_ts"]),
-                    direction=dir_str,  # type: ignore[arg-type]
-                    entry_mode=mode_str,  # type: ignore[arg-type]
-                    entry_price=float(r["entry_price"]),
-                    sl_price=float(r["sl_price"]),
-                    tp_price=float(r["tp_price"]),
-                    created_at_ms=cursor_ts,
-                    expires_at_ms=int(r["expires_at_ms"]),
-                    risk_scale=float(r["risk_scale"]),
-                    reason=str(r["reason"]),
-                )
-                if not self._writer.try_consume_plan(
-                    plan_id=plan.plan_id, status="CLAIMED", ts_ms=now_ms, reason=plan.reason
-                ):
-                    continue
-                try:
-                    await self._evaluate_and_execute(plan)
-                except Exception as exc:
-                    update_consumed_plan(
-                        self._writer, plan_id=plan.plan_id, status="ERROR",
-                        reason=str(exc)[:200], ts_ms=int(time.time() * 1000),
-                    )
-                    LOGGER.warning("Plan %s (%s) exec error: %s", plan.plan_id, plan.symbol, exc)
+                await self._process_single_plan(r)
             if len(rows) < page_size:
                 break
 
-    async def _compute_reserved_risk(self, symbol: str) -> tuple[int, float, bool, bool]:
-        """Return `(slots, exposure_usdt, has_symbol, exposure_unknown)` across positions+orders."""
-        pos_rows = self._writer.fetchall(
-            "SELECT symbol, amount, mark_price, entry_price FROM positions;"
-        )
-        ord_rows = self._writer.fetchall(
-            """
-            SELECT symbol, amount, filled, price
-            FROM orders
-            WHERE owner = 'BOT' AND role = 'ENTRY' AND reduce_only = 0
-              AND status IN ('QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED');
-            """
-        )
-        active_syms: set[str] = set()
-        exposure = 0.0
-        unknown = False
-
-        for p in pos_rows:
-            p_sym = str(p["symbol"])
-            amt = float(p["amount"])
-            mark = float(p["mark_price"]) if p["mark_price"] is not None else 0.0
-            if mark <= 0.0:
-                try:
-                    _b, _a, fetched_mark = await self._gw.fetch_quote(p_sym)
-                    mark = fetched_mark
-                except Exception:
-                    mark = 0.0
-            if mark <= 0.0:
-                unknown = True
-            else:
-                exposure += amt * mark
-            active_syms.add(p_sym)
-
-        for o in ord_rows:
-            o_sym = str(o["symbol"])
-            rem = max(float(o["amount"]) - float(o["filled"]), 0.0)
-            ref_p = float(o["price"]) if o["price"] is not None else 0.0
-            if rem > 0.0:
-                if ref_p <= 0.0:
-                    try:
-                        _b, _a, ref_p = await self._gw.fetch_quote(o_sym)
-                    except Exception:
-                        ref_p = 0.0
-                if ref_p <= 0.0:
-                    unknown = True
-                else:
-                    exposure += rem * ref_p
-            active_syms.add(o_sym)
-
-        return len(active_syms), exposure, symbol in active_syms, unknown
-
-    async def _evaluate_and_execute(self, plan: TradePlan) -> None:
+    async def _process_single_plan(self, r: object) -> None:
+        row: dict[str, object] = dict(r)  # type: ignore[call-overload]
+        plan_id = str(row["plan_id"])
         now_ms = int(time.time() * 1000)
-        if plan.expires_at_ms <= now_ms:
-            update_consumed_plan(
-                self._writer, plan_id=plan.plan_id, status="REJECTED_EXPIRED",
-                reason="EXPIRED_BEFORE_SEND", ts_ms=now_ms,
-            )
-            return
-        if not self._gw.position_mode_synced or not self._oms.reconciled:
-            update_consumed_plan(
-                self._writer, plan_id=plan.plan_id, status="REJECTED_RISK",
-                reason="POSITION_MODE_OR_RECONCILE_NOT_READY", ts_ms=now_ms,
-            )
+        if not self._writer.try_consume_plan(
+            plan_id=plan_id,
+            status="CLAIMED",
+            ts_ms=now_ms,
+            account_id=self._gw.account_id,
+            mode=self._gw.mode_label,
+        ):
             return
 
-        inst = self._market_pool.fetchone(
-            "SELECT tradable_on_bingx FROM instruments WHERE symbol = ?;",
-            (plan.symbol,),
+        sym = str(row["symbol"])
+        tf_val: Timeframe = str(row["tf"])  # type: ignore[assignment]
+        dir_val: Direction = "LONG" if str(row["direction"]) == "LONG" else "SHORT"
+        em_raw = str(row["entry_mode"])
+        entry_mode: EntryMode = (
+            "POST_ONLY" if em_raw == "POST_ONLY" else ("MARKET" if em_raw == "MARKET" else "LIMIT")
         )
-        tradable = bool(inst["tradable_on_bingx"]) if inst is not None else False
+        plan = TradePlan(
+            plan_id=plan_id,
+            symbol=sym,
+            tf=tf_val,
+            strategy=str(row["strategy"]),
+            strategy_bar_ts=int(row["strategy_bar_ts"]),  # type: ignore[arg-type]
+            direction=dir_val,
+            entry_mode=entry_mode,
+            entry_price=float(row["entry_price"]),  # type: ignore[arg-type]
+            sl_price=float(row["sl_price"]),  # type: ignore[arg-type]
+            tp_price=float(row["tp_price"]),  # type: ignore[arg-type]
+            created_at_ms=int(row["created_at_ms"]),  # type: ignore[arg-type]
+            expires_at_ms=int(row["expires_at_ms"]),  # type: ignore[arg-type]
+            risk_scale=float(row["risk_scale"]),  # type: ignore[arg-type]
+            reason=str(row["reason"]),
+        )
+
         try:
-            min_qty, _step, _tick, min_notional = self._gw.market_rules(plan.symbol)
-        except Exception:
-            tradable = False
-            min_qty, min_notional = 0.0, 5.0
+            if not self._gw.has_market(sym):
+                update_consumed_plan(
+                    self._writer,
+                    plan_id=plan_id,
+                    status="REJECTED",
+                    reason="NO_BINGX_MARKET",
+                    ts_ms=now_ms,
+                    account_id=self._gw.account_id,
+                    mode=self._gw.mode_label,
+                )
+                return
 
-        bid, ask, mark = await self._gw.fetch_quote(plan.symbol)
-        open_count, open_exp, has_sym, unknown_exp = await self._compute_reserved_risk(plan.symbol)
-        if unknown_exp:
-            update_consumed_plan(
-                self._writer, plan_id=plan.plan_id, status="REJECTED_RISK",
-                reason="UNKNOWN_POSITION_EXPOSURE", ts_ms=int(time.time() * 1000),
+            min_qty, step_size, tick_size, min_notional = self._gw.market_rules(sym)
+            bid, ask, mark, quote_ts = await self._gw.fetch_quote(sym)
+            quote = BingXQuote(bid=bid, ask=ask, mark=mark, ts_ms=quote_ts)
+            target_ps = dir_val if self._gw.hedged else "BOTH"
+
+            # Preliminary risk check before acquiring lock
+            exp_known, open_slots, open_exp, has_conflict = self._oms.compute_reserved_risk(
+                symbol=sym, target_pos_side=target_ps, quote_mark=mark
             )
-            return
+            if not exp_known:
+                update_consumed_plan(
+                    self._writer,
+                    plan_id=plan_id,
+                    status="REJECTED",
+                    reason="UNKNOWN_OPEN_EXPOSURE",
+                    ts_ms=int(time.time() * 1000),
+                    account_id=self._gw.account_id,
+                    mode=self._gw.mode_label,
+                )
+                return
 
-        risk_eval = evaluate_pre_trade_risk(
-            plan=plan,
-            tradable_on_bingx=tradable,
-            quote=BingXQuote(bid=bid, ask=ask, mark=mark),
-            free_balance_usdt=self._free_balance_usdt,
-            open_positions_count=open_count,
-            open_exposure_usdt=open_exp,
-            has_symbol_position=has_sym,
-            min_qty=min_qty,
-            min_notional=min_notional,
-            cfg=self._cfg.execution,
-        )
-        if not risk_eval.approved:
-            update_consumed_plan(
-                self._writer, plan_id=plan.plan_id, status="REJECTED_RISK",
-                reason=risk_eval.reason, ts_ms=int(time.time() * 1000),
+            ev = evaluate_pre_trade_risk(
+                plan=plan,
+                tradable_on_bingx=True,
+                quote=quote,
+                free_balance_usdt=self._free_balance_usdt,
+                open_positions_count=open_slots,
+                open_exposure_usdt=open_exp,
+                has_symbol_position=has_conflict,
+                min_qty=min_qty,
+                min_notional=min_notional,
+                cfg=self._cfg.execution,
+                now_ms=int(time.time() * 1000),
+                step_size=step_size,
+                tick_size=tick_size,
             )
-            LOGGER.info("Plan %s (%s) rejected: %s", plan.plan_id, plan.symbol, risk_eval.reason)
-            return
+            if not ev.approved:
+                update_consumed_plan(
+                    self._writer,
+                    plan_id=plan_id,
+                    status="REJECTED",
+                    reason=ev.reason,
+                    ts_ms=int(time.time() * 1000),
+                    account_id=self._gw.account_id,
+                    mode=self._gw.mode_label,
+                )
+                return
 
-        final_status = await self._oms.execute_plan(plan, amount=risk_eval.amount)
-        update_consumed_plan(
-            self._writer, plan_id=plan.plan_id, status=f"ACCEPTED_{final_status.value}",
-            reason="OK", ts_ms=int(time.time() * 1000),
-        )
+            def _locked_recheck() -> tuple[bool, str]:
+                t_now = int(time.time() * 1000)
+                ok_g, rsn_g = self._can_accept_new_entries(t_now)
+                if not ok_g:
+                    return False, rsn_g
+                k2, slots2, exp2, conflict2 = self._oms.compute_reserved_risk(
+                    symbol=sym, target_pos_side=target_ps, quote_mark=mark
+                )
+                if not k2:
+                    return False, "UNKNOWN_OPEN_EXPOSURE"
+                if conflict2:
+                    return False, "SYMBOL_POSITION_ALREADY_OPEN"
+                if slots2 >= self._cfg.execution.max_open_positions:
+                    return False, "MAX_OPEN_POSITIONS_REACHED"
+                if exp2 + ev.notional_usdt > self._cfg.execution.max_exposure_usdt:
+                    return False, "MAX_EXPOSURE_EXCEEDED"
+                return True, "OK"
 
-
-_DIR_TYPE: type[Direction] | None = None
-_MODE_TYPE: type[EntryMode] | None = None
-_TF_TYPE: type[Timeframe] | None = None
+            status = await self._oms.execute_plan(
+                plan=plan,
+                amount=ev.amount,
+                recheck_before_send=_locked_recheck,
+            )
+            update_consumed_plan(
+                self._writer,
+                plan_id=plan_id,
+                status=status.value,
+                reason="",
+                ts_ms=int(time.time() * 1000),
+                account_id=self._gw.account_id,
+                mode=self._gw.mode_label,
+            )
+            LOGGER.info("Plan %s (%s %s) -> %s", plan_id[:10], sym, dir_val, status.value)
+        except Exception as exc:
+            update_consumed_plan(
+                self._writer,
+                plan_id=plan_id,
+                status="ERROR",
+                reason=str(exc)[:200],
+                ts_ms=int(time.time() * 1000),
+                account_id=self._gw.account_id,
+                mode=self._gw.mode_label,
+            )
+            LOGGER.warning("Plan %s (%s) processing error: %s", plan_id[:10], sym, exc)

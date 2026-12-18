@@ -1,0 +1,385 @@
+"""Comprehensive Stage 5 OMS tests covering P0.4, P0.5, P0.6, P0.7, P0.8, P0.9 & FIFO PnL."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any, Literal
+
+from pt_platform.core.types import OrderState, OrderStatus
+from pt_platform.execution.oms import OrderManagementSystem, reconstruct_trades_pnl_from_fills
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.execution_store import (
+    ensure_execution_schema,
+    infer_order_meta,
+    position_direction_and_side,
+    record_fill,
+)
+
+
+class _StubGateway:
+    """Minimal protocol stub for deterministic OMS FSM transition testing."""
+
+    def __init__(self, *, hedged: bool = False) -> None:
+        self.hedged = hedged
+        self.position_mode_synced = True
+        self.mode_label: Literal["VST", "LIVE"] = "VST"
+        self.account_id = "bingx_vst"
+        self.positions: list[dict[str, Any]] = []
+        self.open_orders: list[dict[str, Any]] = []
+        self.cancelled: list[str] = []
+        self.placed_prot: list[tuple[str, float, float]] = []
+        self.emergency_closed: list[tuple[str, str, float]] = []
+        self.fail_sl_place = False
+
+    def format_price(self, symbol: str, price: float) -> float:
+        _ = symbol
+        return round(price, 4)
+
+    def format_amount(self, symbol: str, amount: float) -> float:
+        _ = symbol
+        return round(amount, 4)
+
+    async def create_entry_order(
+        self,
+        *,
+        symbol: str,
+        side: Literal["buy", "sell"],
+        order_type: Literal["limit", "market"],
+        amount: float,
+        price: float | None,
+        sl_price: float,
+        tp_price: float,
+        client_order_id: str,
+        post_only: bool,
+    ) -> dict[str, Any]:
+        _ = (
+            symbol, side, order_type, amount, price, sl_price, tp_price, client_order_id, post_only
+        )
+        return {}
+
+    async def place_protection_order(
+        self,
+        *,
+        symbol: str,
+        close_side: Literal["buy", "sell"],
+        kind: Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"],
+        amount: float,
+        trigger_price: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        if kind == "STOP_MARKET" and self.fail_sl_place:
+            raise RuntimeError("SL exchange rejection")
+        self.placed_prot.append((kind, amount, trigger_price))
+        return {
+            "id": f"ex_{client_order_id}",
+            "clientOrderId": client_order_id,
+            "symbol": symbol,
+            "side": close_side,
+            "type": "market",
+            "status": "open",
+            "amount": amount,
+            "filled": 0.0,
+            "info": {"type": kind, "reduceOnly": True},
+        }
+
+    async def emergency_close_position(
+        self,
+        *,
+        symbol: str,
+        close_side: Literal["buy", "sell"],
+        amount: float,
+        client_order_id: str,
+    ) -> dict[str, Any]:
+        self.emergency_closed.append((symbol, close_side, amount))
+        return {"id": f"emg_{client_order_id}", "status": "closed"}
+
+    async def fetch_order(self, order_id: str, symbol: str) -> dict[str, Any]:
+        _ = (order_id, symbol)
+        return {}
+
+    async def fetch_order_by_client_id(self, coid: str, symbol: str) -> dict[str, Any]:
+        _ = (coid, symbol)
+        return {}
+
+    async def cancel_order(self, order_id: str, symbol: str) -> dict[str, Any]:
+        _ = symbol
+        self.cancelled.append(order_id)
+        return {"id": order_id, "status": "canceled"}
+
+    async def fetch_open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        _ = symbol
+        return list(self.open_orders)
+
+    async def fetch_positions(self, symbols: list[str] | None = None) -> list[dict[str, Any]]:
+        _ = symbols
+        return list(self.positions)
+
+    async def fetch_my_trades(
+        self, symbol: str, *, since: int | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        _ = (symbol, since, limit)
+        return []
+
+
+def test_p0_5_both_signed_short_and_hedge_closing_pair() -> None:
+    # Signed positionAmt = -2.5 in BOTH mode with CCXT side="both" MUST normalize to SHORT!
+    direction, ps, amt = position_direction_and_side(
+        {
+            "symbol": "BTC/USDT:USDT",
+            "side": "both",
+            "contracts": 2.5,
+            "info": {"positionSide": "BOTH", "positionAmt": "-2.5"},
+        },
+        hedged=False,
+    )
+    assert direction == "SHORT"
+    assert ps == "BOTH"
+    assert amt == 2.5
+
+    # In Hedge mode, CCXT strips reduceOnly; LONG+SELL with STOP_MARKET is closing SL
+    owner, role, ro, ord_ps = infer_order_meta(
+        {
+            "clientOrderId": "pt_fake_prefix",
+            "side": "sell",
+            "type": "market",
+            "reduceOnly": False,
+            "info": {"type": "STOP_MARKET", "ps": "LONG"},
+        },
+        known_bot_coids={"pt_real_bot_order"},
+        hedged=True,
+    )
+    assert owner == "EXTERNAL"  # P0.4: pt_ prefix alone is NOT trusted!
+    assert role == "SL"
+    assert ro is True
+    assert ord_ps == "LONG"
+
+
+def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Path) -> None:
+    gw = _StubGateway(hedged=False)
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+
+        def _exploding_p0(_msg: str) -> None:
+            raise RuntimeError("P0 callback crash!")
+
+        oms = OrderManagementSystem(writer=writer, gateway=gw, on_p0_alert=_exploding_p0)
+        # Register one BOT SL order and one EXTERNAL SL order
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_plan1_sl",
+                exchange_order_id="ex_bot_sl",
+                plan_id="plan1",
+                symbol="BTC/USDT:USDT",
+                side="SELL",
+                order_type="STOP_MARKET",
+                status=OrderStatus.WORKING,
+                price=None,
+                amount=1.0,
+                filled=0.0,
+                avg_price=None,
+                sl_price=95.0,
+                tp_price=None,
+                created_at_ms=1000,
+                updated_at_ms=1000,
+                owner="BOT",
+                role="SL",
+                reduce_only=True,
+                position_side="BOTH",
+                account_id="bingx_vst",
+                mode="VST",
+            )
+        )
+        gw.positions = [
+            {
+                "symbol": "BTC/USDT:USDT",
+                "side": "both",
+                "contracts": 1.0,
+                "info": {"positionSide": "BOTH", "positionAmt": "1.0"},
+            }
+        ]
+        # Valid BOT SL exists, EXTERNAL manual SL exists, TP is missing
+        gw.open_orders = [
+            {
+                "id": "ex_bot_sl",
+                "clientOrderId": "pt_plan1_sl",
+                "symbol": "BTC/USDT:USDT",
+                "side": "sell",
+                "type": "market",
+                "amount": 1.0,
+                "remaining": 1.0,
+                "stopLossPrice": 95.0,
+                "reduceOnly": True,
+                "info": {"type": "STOP_MARKET", "positionSide": "BOTH", "reduceOnly": True},
+            },
+            {
+                "id": "ex_manual_sl",
+                "clientOrderId": "manual_1",
+                "symbol": "BTC/USDT:USDT",
+                "side": "sell",
+                "type": "market",
+                "amount": 1.0,
+                "remaining": 1.0,
+                "stopLossPrice": 94.0,
+                "reduceOnly": True,
+                "info": {"type": "STOP_MARKET", "positionSide": "BOTH", "reduceOnly": True},
+            },
+        ]
+
+        # P0.6: SL is valid -> must repair ONLY TP, never cancel BOT SL or manual SL!
+        ok = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol="BTC/USDT:USDT",
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=95.0,
+                tp_price=110.0,
+                plan_id="plan1",
+            )
+        )
+        assert ok is True
+        assert gw.cancelled == []
+        assert len(gw.placed_prot) == 1
+        assert gw.placed_prot[0][0] == "TAKE_PROFIT_MARKET"
+
+        # P0.9: Now remove SL and force SL placement failure -> exploding P0 callback MUST NOT
+        # stop emergency_close_position from executing!
+        gw.open_orders = []
+        gw.fail_sl_place = True
+        ok2 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol="BTC/USDT:USDT",
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=95.0,
+                tp_price=110.0,
+                plan_id="plan1",
+            )
+        )
+        assert ok2 is False
+        assert gw.emergency_closed == [("BTC/USDT:USDT", "sell", 1.0)]
+
+
+def test_p0_8_atomic_risk_reservation_holds_unreflected_fill(tmp_path: Path) -> None:
+    gw = _StubGateway(hedged=False)
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        now_ms = int(__import__("time").time() * 1000)
+        # BOT ENTRY filled 2.0 @ 100.0, but `positions` table has NOT caught up yet!
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_filled_1",
+                exchange_order_id="ex1",
+                plan_id="p1",
+                symbol="BTC/USDT:USDT",
+                side="BUY",
+                order_type="LIMIT",
+                status=OrderStatus.FILLED,
+                price=100.0,
+                amount=2.0,
+                filled=2.0,
+                avg_price=100.0,
+                sl_price=95.0,
+                tp_price=110.0,
+                created_at_ms=now_ms,
+                updated_at_ms=now_ms,
+                owner="BOT",
+                role="ENTRY",
+                position_side="BOTH",
+                account_id="bingx_vst",
+                mode="VST",
+            )
+        )
+        known, slots, exp, conflict = oms.compute_reserved_risk(
+            symbol="BTC/USDT:USDT", target_pos_side="BOTH", quote_mark=100.0
+        )
+        assert known is True
+        assert slots == 1
+        assert exp == 200.0
+        assert conflict is True
+
+
+def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
+    gw = _StubGateway(hedged=False)
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_bot_e",
+                exchange_order_id="ex_bot_e",
+                plan_id="p_bot",
+                symbol="ETH/USDT:USDT",
+                side="BUY",
+                order_type="LIMIT",
+                status=OrderStatus.FILLED,
+                price=2000.0,
+                amount=1.0,
+                filled=1.0,
+                avg_price=2000.0,
+                sl_price=1950.0,
+                tp_price=2100.0,
+                created_at_ms=1000,
+                updated_at_ms=1000,
+                owner="BOT",
+                role="ENTRY",
+                account_id="bingx_vst",
+                mode="VST",
+            )
+        )
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_bot_tp",
+                exchange_order_id="ex_bot_tp",
+                plan_id="p_bot",
+                symbol="ETH/USDT:USDT",
+                side="SELL",
+                order_type="TAKE_PROFIT_MARKET",
+                status=OrderStatus.FILLED,
+                price=2100.0,
+                amount=1.0,
+                filled=1.0,
+                avg_price=2100.0,
+                sl_price=None,
+                tp_price=None,
+                created_at_ms=2000,
+                updated_at_ms=2000,
+                owner="BOT",
+                role="TP",
+                reduce_only=True,
+                account_id="bingx_vst",
+                mode="VST",
+            )
+        )
+        # BOT fills
+        record_fill(
+            writer, fill_id="f1", client_order_id="pt_bot_e", exchange_order_id="ex_bot_e",
+            symbol="ETH/USDT:USDT", side="BUY", price=2000.0, amount=1.0, fee=0.4,
+            fee_currency="USDT", ts_ms=1000, account_id="bingx_vst", mode="VST",
+        )
+        record_fill(
+            writer, fill_id="f2", client_order_id="pt_bot_tp", exchange_order_id="ex_bot_tp",
+            symbol="ETH/USDT:USDT", side="SELL", price=2100.0, amount=1.0, fee=1.0,
+            fee_currency="USDT", ts_ms=2000, account_id="bingx_vst", mode="VST",
+        )
+        # EXTERNAL manual fills (must be excluded from bot trades_pnl!)
+        record_fill(
+            writer, fill_id="f_ext_1", client_order_id="manual_1", exchange_order_id="ex_m1",
+            symbol="ETH/USDT:USDT", side="BUY", price=1900.0, amount=5.0, fee=1.0,
+            fee_currency="USDT", ts_ms=3000, account_id="bingx_vst", mode="VST",
+        )
+        record_fill(
+            writer, fill_id="f_ext_2", client_order_id="manual_2", exchange_order_id="ex_m2",
+            symbol="ETH/USDT:USDT", side="SELL", price=1800.0, amount=5.0, fee=1.0,
+            fee_currency="USDT", ts_ms=4000, account_id="bingx_vst", mode="VST",
+        )
+
+        written = reconstruct_trades_pnl_from_fills(
+            writer, "ETH/USDT:USDT", account_id="bingx_vst", mode="VST"
+        )
+        assert written == 1
+        row = writer.fetchone("SELECT net_pnl, plan_id FROM trades_pnl;")
+        assert row is not None
+        assert float(row["net_pnl"]) == 98.6
+        assert row["plan_id"] == "p_bot"

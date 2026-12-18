@@ -1,0 +1,629 @@
+"""Unified SQLite persistence for data/execution.db scoped by (account_id, mode)."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any, Literal
+
+from pt_platform.core.types import OrderOwner, OrderRole, OrderState, OrderStatus
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
+
+_STATUS_RANK: dict[str, int] = {
+    OrderStatus.QUEUED.value: 1,
+    OrderStatus.IN_FLIGHT.value: 2,
+    OrderStatus.SUBMITTED.value: 3,
+    OrderStatus.WORKING.value: 4,
+    OrderStatus.PARTIALLY_FILLED.value: 5,
+    OrderStatus.FILLED.value: 6,
+    OrderStatus.CANCELLED.value: 6,
+    OrderStatus.EXPIRED.value: 6,
+    OrderStatus.REJECTED.value: 6,
+    OrderStatus.CLOSED.value: 7,
+}
+
+
+def ensure_execution_schema(writer: DBWriter) -> None:
+    """Apply execution.db schema and idempotent v3 migrations."""
+    writer.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
+
+
+def map_ccxt_status(raw_status: str | None, filled: float, amount: float) -> OrderStatus:
+    s = (raw_status or "").lower()
+    if s in ("closed", "filled"):
+        return OrderStatus.FILLED
+    if s in ("canceled", "cancelled"):
+        return OrderStatus.CANCELLED
+    if s == "expired":
+        return OrderStatus.EXPIRED
+    if s == "rejected":
+        return OrderStatus.REJECTED
+    if filled > 0.0 and (amount <= 0.0 or filled < amount):
+        return OrderStatus.PARTIALLY_FILLED
+    if s in ("open", "new", "working"):
+        return OrderStatus.WORKING
+    return OrderStatus.SUBMITTED
+
+
+def position_direction_and_side(
+    pos_obj: dict[str, Any],
+    *,
+    hedged: bool,
+) -> tuple[Literal["LONG", "SHORT"] | None, str, float]:
+    """Normalize (direction, position_side, abs_amount) BEFORE taking abs() (P0.5 fix).
+
+    Reads signed `positionAmt` / `pa` in `info` first so BOTH short positions are never
+    misclassified as LONG.
+    """
+    raw_info = pos_obj.get("info")
+    info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+
+    # Extract signed quantity before abs()
+    signed_amt: float | None = None
+    for key in ("positionAmt", "pa", "posAmt"):
+        val = info.get(key)
+        if val is not None and str(val) != "":
+            try:
+                signed_amt = float(val)
+                break
+            except ValueError:
+                pass
+
+    raw_contracts = pos_obj.get("contracts")
+    if raw_contracts is None:
+        raw_contracts = pos_obj.get("amount")
+    if signed_amt is None and raw_contracts is not None:
+        signed_amt = float(raw_contracts)
+    abs_amt = abs(signed_amt or 0.0)
+
+    raw_ps = str(
+        info.get("positionSide") or info.get("ps") or pos_obj.get("positionSide") or ""
+    ).upper()
+    raw_side = str(pos_obj.get("side") or "").upper()
+
+    direction: Literal["LONG", "SHORT"] | None = None
+    if raw_ps in ("LONG", "SHORT"):
+        direction = "LONG" if raw_ps == "LONG" else "SHORT"
+    elif signed_amt is not None and signed_amt != 0.0:
+        direction = "SHORT" if signed_amt < 0.0 else "LONG"
+    elif raw_side in ("LONG", "SHORT"):
+        direction = "LONG" if raw_side == "LONG" else "SHORT"
+
+    if hedged:
+        pos_side = raw_ps if raw_ps in ("LONG", "SHORT") else (direction or "BOTH")
+    else:
+        pos_side = "BOTH"
+
+    return direction, pos_side, abs_amt
+
+
+def infer_order_meta(
+    ord_obj: dict[str, Any],
+    *,
+    known_bot_coids: set[str] | None = None,
+    hedged: bool = False,
+) -> tuple[OrderOwner, OrderRole, bool, str]:
+    """Infer `(owner, role, reduce_only, position_side)` reading raw BingX `info` first.
+
+    P0.4: `pt_` prefix alone is NOT trusted when `known_bot_coids` is provided; only
+    provably persisted bot clientOrderIds are marked BOT.
+    P0.5: Reads raw `info.type` and `info.ps`/`positionSide` before unified CCXT fields.
+    """
+    raw_info = ord_obj.get("info")
+    info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+    coid = str(ord_obj.get("clientOrderId") or info.get("clientOrderId") or info.get("c") or "")
+
+    if known_bot_coids is not None:
+        owner: OrderOwner = "BOT" if (coid and coid in known_bot_coids) else "EXTERNAL"
+    else:
+        owner = "EXTERNAL"
+
+    # Raw BingX order type has priority over CCXT unified type ("market")
+    raw_type = str(info.get("type") or info.get("o") or ord_obj.get("type") or "").upper()
+    has_sl = ord_obj.get("stopLossPrice") is not None or info.get("stopLoss") is not None
+    has_tp = ord_obj.get("takeProfitPrice") is not None or info.get("takeProfit") is not None
+
+    reduce_only = bool(
+        ord_obj.get("reduceOnly")
+        or info.get("reduceOnly")
+        or info.get("R")
+        or str(info.get("closePosition") or "").lower() == "true"
+    )
+    pos_side = str(
+        info.get("positionSide") or info.get("ps") or ord_obj.get("positionSide") or "BOTH"
+    ).upper()
+    if pos_side not in ("LONG", "SHORT", "BOTH"):
+        pos_side = "BOTH"
+
+    # In Hedge mode, CCXT strips reduceOnly; closing side pair (LONG+SELL or SHORT+BUY) is closing
+    o_side = str(ord_obj.get("side") or info.get("side") or info.get("S") or "").upper()
+    if hedged and pos_side in ("LONG", "SHORT") and (
+        (pos_side == "LONG" and o_side == "SELL") or (pos_side == "SHORT" and o_side == "BUY")
+    ):
+        reduce_only = True
+
+    if "TAKE_PROFIT" in raw_type or (reduce_only and has_tp and not has_sl):
+        role: OrderRole = "TP"
+    elif "STOP" in raw_type or (reduce_only and has_sl and not has_tp):
+        role = "SL"
+    elif reduce_only and "MARKET" in raw_type:
+        role = "EMERGENCY"
+    else:
+        role = "ENTRY"
+    return owner, role, reduce_only, pos_side
+
+
+def insert_queued_order(writer: DBWriter, state: OrderState) -> None:
+    with writer.transaction() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO orders (
+                client_order_id, account_id, mode, exchange_order_id, plan_id, symbol, side,
+                order_type, owner, role, reduce_only, position_side, status,
+                price, amount, filled, avg_price, sl_price, tp_price,
+                expires_at_ms, protection_pending, event_ts_ms,
+                created_at_ms, updated_at_ms, raw_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                state.client_order_id,
+                state.account_id,
+                state.mode,
+                state.exchange_order_id,
+                state.plan_id,
+                state.symbol,
+                state.side,
+                state.order_type,
+                state.owner,
+                state.role,
+                1 if state.reduce_only else 0,
+                state.position_side,
+                state.status.value,
+                state.price,
+                state.amount,
+                state.filled,
+                state.avg_price,
+                state.sl_price,
+                state.tp_price,
+                state.expires_at_ms,
+                1 if state.protection_pending else 0,
+                state.event_ts_ms,
+                state.created_at_ms,
+                state.updated_at_ms,
+                state.raw_error,
+            ),
+        )
+
+
+def load_known_bot_coids(
+    conn: sqlite3.Connection, *, account_id: str, mode: str
+) -> set[str]:
+    rows = conn.execute(
+        "SELECT client_order_id FROM orders WHERE account_id = ? AND mode = ? AND owner = 'BOT';",
+        (account_id, mode),
+    ).fetchall()
+    return {str(r["client_order_id"]) for r in rows}
+
+
+def upsert_order_conn(
+    conn: sqlite3.Connection,
+    ord_obj: dict[str, Any],
+    *,
+    account_id: str = "default",
+    mode: str = "VST",
+    plan_id: str | None = None,
+    now_ms: int,
+    hedged: bool = False,
+) -> tuple[float, float, str]:
+    """Monotonically upsert an order from REST/WS; returns `(prev_filled, new_filled, coid)`."""
+    raw_info = ord_obj.get("info")
+    info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+    coid = str(ord_obj.get("clientOrderId") or info.get("clientOrderId") or info.get("c") or "")
+    ex_id = str(ord_obj.get("id") or info.get("orderId") or info.get("i") or "") or None
+    if not coid and ex_id:
+        # Try matching an existing BOT order by exchange_order_id
+        match = conn.execute(
+            "SELECT client_order_id FROM orders WHERE account_id = ? AND mode = ? "
+            "AND exchange_order_id = ? LIMIT 1;",
+            (account_id, mode, ex_id),
+        ).fetchone()
+        coid = str(match["client_order_id"]) if match is not None else ex_id
+    if not coid:
+        return 0.0, 0.0, ""
+
+    amount = float(ord_obj.get("amount") or 0.0)
+    filled_in = float(ord_obj.get("filled") or 0.0)
+    new_status = map_ccxt_status(ord_obj.get("status"), filled_in, amount).value
+    event_ts = int(ord_obj.get("lastUpdateTimestamp") or ord_obj.get("timestamp") or now_ms)
+
+    existing = conn.execute(
+        """
+        SELECT status, filled, avg_price, owner, role, reduce_only, position_side,
+               plan_id, sl_price, tp_price, expires_at_ms, protection_pending, event_ts_ms
+        FROM orders WHERE client_order_id = ?;
+        """,
+        (coid,),
+    ).fetchone()
+
+    prev_filled = float(existing["filled"]) if existing is not None else 0.0
+    final_filled = max(prev_filled, filled_in)
+    final_status = new_status
+    if existing is not None:
+        old_st = str(existing["status"])
+        if _STATUS_RANK.get(old_st, 0) > _STATUS_RANK.get(new_status, 0):
+            final_status = old_st
+
+    raw_avg = ord_obj.get("average") or ord_obj.get("price")
+    avg_in = float(raw_avg) if raw_avg is not None and float(raw_avg) > 0.0 else None
+    if existing is not None:
+        old_ev_ts = int(existing["event_ts_ms"] or 0)
+        old_avg = float(existing["avg_price"]) if existing["avg_price"] is not None else None
+        # Do not overwrite avg_price with stale lower-filled or older event
+        if filled_in < prev_filled or (event_ts < old_ev_ts and old_avg is not None):
+            avg_price = old_avg
+        else:
+            avg_price = avg_in if avg_in is not None else old_avg
+        final_ev_ts = max(old_ev_ts, event_ts)
+    else:
+        avg_price = avg_in
+        final_ev_ts = event_ts
+
+    known_bot = load_known_bot_coids(conn, account_id=account_id, mode=mode)
+    inf_owner, inf_role, inf_ro, inf_ps = infer_order_meta(
+        ord_obj, known_bot_coids=known_bot, hedged=hedged
+    )
+    owner = str(existing["owner"]) if existing is not None else inf_owner
+    role = str(existing["role"]) if existing is not None else inf_role
+    reduce_only = int(existing["reduce_only"]) if existing is not None else (1 if inf_ro else 0)
+    pos_side = str(existing["position_side"]) if existing is not None else inf_ps
+    eff_plan = str(existing["plan_id"]) if (existing and existing["plan_id"]) else plan_id
+
+    # Mark protection_pending=1 whenever a BOT ENTRY grows its filled quantity (P0.6)
+    prev_prot = int(existing["protection_pending"]) if existing is not None else 0
+    prot_pending = prev_prot
+    if owner == "BOT" and role == "ENTRY" and final_filled > prev_filled + 1e-12:
+        prot_pending = 1
+
+    raw_price = ord_obj.get("price")
+    price_val = float(raw_price) if raw_price is not None else None
+    sl_val = (
+        float(existing["sl_price"])
+        if existing is not None and existing["sl_price"] is not None
+        else (float(ord_obj["stopLossPrice"]) if ord_obj.get("stopLossPrice") else None)
+    )
+    tp_val = (
+        float(existing["tp_price"])
+        if existing is not None and existing["tp_price"] is not None
+        else (float(ord_obj["takeProfitPrice"]) if ord_obj.get("takeProfitPrice") else None)
+    )
+    exp_val = (
+        int(existing["expires_at_ms"])
+        if existing is not None and existing["expires_at_ms"] is not None
+        else None
+    )
+
+    conn.execute(
+        """
+        INSERT INTO orders (
+            client_order_id, account_id, mode, exchange_order_id, plan_id, symbol, side,
+            order_type, owner, role, reduce_only, position_side, status,
+            price, amount, filled, avg_price, sl_price, tp_price,
+            expires_at_ms, protection_pending, event_ts_ms,
+            created_at_ms, updated_at_ms, raw_error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+        ON CONFLICT(client_order_id) DO UPDATE SET
+            exchange_order_id = COALESCE(excluded.exchange_order_id, orders.exchange_order_id),
+            plan_id = COALESCE(orders.plan_id, excluded.plan_id),
+            status = excluded.status,
+            filled = MAX(orders.filled, excluded.filled),
+            avg_price = COALESCE(excluded.avg_price, orders.avg_price),
+            protection_pending = MAX(orders.protection_pending, excluded.protection_pending),
+            event_ts_ms = MAX(orders.event_ts_ms, excluded.event_ts_ms),
+            updated_at_ms = excluded.updated_at_ms;
+        """,
+        (
+            coid,
+            account_id,
+            mode,
+            ex_id,
+            eff_plan,
+            str(ord_obj.get("symbol") or ""),
+            str(ord_obj.get("side") or "buy").upper(),
+            str(info.get("type") or ord_obj.get("type") or "limit").upper(),
+            owner,
+            role,
+            reduce_only,
+            pos_side,
+            final_status,
+            price_val,
+            amount,
+            final_filled,
+            avg_price,
+            sl_val,
+            tp_val,
+            exp_val,
+            prot_pending,
+            final_ev_ts,
+            int(ord_obj.get("timestamp") or now_ms),
+            now_ms,
+        ),
+    )
+    return prev_filled, final_filled, coid
+
+
+def clear_protection_pending(writer: DBWriter, *, client_order_id: str) -> None:
+    with writer.transaction() as conn:
+        conn.execute(
+            "UPDATE orders SET protection_pending = 0 WHERE client_order_id = ?;",
+            (client_order_id,),
+        )
+
+
+def list_protection_pending_entries(
+    writer: DBWriter, *, account_id: str, mode: str
+) -> list[sqlite3.Row]:
+    return writer.fetchall(
+        """
+        SELECT client_order_id, symbol, side, position_side, filled, sl_price, tp_price, plan_id
+        FROM orders
+        WHERE account_id = ? AND mode = ? AND owner = 'BOT' AND role = 'ENTRY'
+          AND protection_pending = 1 AND filled > 0;
+        """,
+        (account_id, mode),
+    )
+
+
+def list_non_terminal_orders(
+    writer: DBWriter, *, account_id: str, mode: str
+) -> list[sqlite3.Row]:
+    """Return ALL non-terminal BOT orders (QUEUED/SUBMITTED/IN_FLIGHT/WORKING/PARTIALLY_FILLED)."""
+    return writer.fetchall(
+        """
+        SELECT client_order_id, exchange_order_id, symbol, status, created_at_ms,
+               filled, amount, side, position_side, sl_price, tp_price, plan_id, role
+        FROM orders
+        WHERE account_id = ? AND mode = ? AND owner = 'BOT'
+          AND status IN ('QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED');
+        """,
+        (account_id, mode),
+    )
+
+
+def list_expired_bot_entries(
+    writer: DBWriter,
+    now_ms: int,
+    *,
+    account_id: str = "default",
+    mode: str = "VST",
+) -> list[tuple[str, str, str, float, str, float | None, float | None, str | None]]:
+    """Return ONLY expired BOT ENTRY orders (never SL/TP/EXTERNAL)."""
+    rows = writer.fetchall(
+        """
+        SELECT client_order_id, exchange_order_id, symbol, filled, side,
+               sl_price, tp_price, plan_id
+        FROM orders
+        WHERE account_id = ? AND mode = ?
+          AND owner = 'BOT' AND role = 'ENTRY' AND reduce_only = 0
+          AND status IN ('WORKING', 'PARTIALLY_FILLED')
+          AND exchange_order_id IS NOT NULL
+          AND expires_at_ms IS NOT NULL
+          AND expires_at_ms <= ?;
+        """,
+        (account_id, mode, now_ms),
+    )
+    return [
+        (
+            str(r["client_order_id"]),
+            str(r["exchange_order_id"]),
+            str(r["symbol"]),
+            float(r["filled"]),
+            str(r["side"]),
+            float(r["sl_price"]) if r["sl_price"] is not None else None,
+            float(r["tp_price"]) if r["tp_price"] is not None else None,
+            str(r["plan_id"]) if r["plan_id"] is not None else None,
+        )
+        for r in rows
+    ]
+
+
+def update_order_status(
+    writer: DBWriter,
+    *,
+    client_order_id: str,
+    status: OrderStatus,
+    now_ms: int,
+    raw_error: str = "",
+) -> None:
+    with writer.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = ?, raw_error = ?, updated_at_ms = ?
+            WHERE client_order_id = ?;
+            """,
+            (status.value, raw_error, now_ms, client_order_id),
+        )
+
+
+def update_consumed_plan(
+    writer: DBWriter,
+    *,
+    plan_id: str,
+    status: str,
+    reason: str,
+    ts_ms: int,
+    account_id: str = "default",
+    mode: str = "VST",
+) -> None:
+    with writer.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO consumed_plans (plan_id, account_id, mode, status, reason, ts_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(plan_id) DO UPDATE SET
+                status = excluded.status,
+                reason = excluded.reason,
+                ts_ms = excluded.ts_ms;
+            """,
+            (plan_id, account_id, mode, status, reason, ts_ms),
+        )
+
+
+def record_fill(
+    writer: DBWriter,
+    *,
+    fill_id: str,
+    client_order_id: str | None,
+    exchange_order_id: str | None,
+    symbol: str,
+    side: str,
+    price: float,
+    amount: float,
+    fee: float,
+    fee_currency: str,
+    ts_ms: int,
+    account_id: str = "default",
+    mode: str = "VST",
+    position_side: str = "BOTH",
+) -> bool:
+    with writer.transaction() as conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO fills (
+                fill_id, account_id, mode, client_order_id, exchange_order_id,
+                symbol, position_side, side, price, amount, fee, fee_currency, ts_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                fill_id,
+                account_id,
+                mode,
+                client_order_id,
+                exchange_order_id,
+                symbol,
+                position_side,
+                side.upper(),
+                price,
+                amount,
+                fee,
+                fee_currency,
+                ts_ms,
+            ),
+        )
+        return cur.rowcount == 1
+
+
+def record_closed_trade_conn(
+    conn: sqlite3.Connection,
+    *,
+    trade_id: str,
+    plan_id: str | None,
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    amount: float,
+    fee_total: float,
+    opened_at_ms: int,
+    closed_at_ms: int,
+    account_id: str = "default",
+    mode: str = "VST",
+    position_side: str = "BOTH",
+) -> bool:
+    gross = (
+        (exit_price - entry_price) * amount
+        if side.upper() in ("LONG", "BUY")
+        else (entry_price - exit_price) * amount
+    )
+    net = gross - fee_total
+    cur = conn.execute(
+        """
+        INSERT OR IGNORE INTO trades_pnl (
+            trade_id, account_id, mode, plan_id, symbol, position_side, side,
+            entry_price, exit_price, amount, gross_pnl, fee_total, net_pnl,
+            opened_at_ms, closed_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """,
+        (
+            trade_id,
+            account_id,
+            mode,
+            plan_id,
+            symbol,
+            position_side,
+            side.upper(),
+            entry_price,
+            exit_price,
+            amount,
+            gross,
+            fee_total,
+            net,
+            opened_at_ms,
+            closed_at_ms,
+        ),
+    )
+    return cur.rowcount == 1
+
+
+def write_executor_heartbeat(
+    writer: DBWriter,
+    *,
+    updated_at_ms: int,
+    mode: str,
+    reconciled: bool,
+    last_reconcile_ms: int,
+    ws_orders_ok: bool,
+    ws_positions_ok: bool,
+    position_mode_synced: bool,
+    free_balance_usdt: float,
+    last_error: str = "",
+    account_id: str = "default",
+    auth_locked: bool = False,
+    balance_updated_ms: int = 0,
+) -> None:
+    with writer.transaction() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO executor_heartbeat (
+                id, account_id, updated_at_ms, mode, reconciled, last_reconcile_ms,
+                ws_orders_ok, ws_positions_ok, position_mode_synced, auth_locked,
+                free_balance_usdt, balance_updated_ms, last_error
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                account_id,
+                updated_at_ms,
+                mode,
+                1 if reconciled else 0,
+                last_reconcile_ms,
+                1 if ws_orders_ok else 0,
+                1 if ws_positions_ok else 0,
+                1 if position_mode_synced else 0,
+                1 if auth_locked else 0,
+                free_balance_usdt,
+                balance_updated_ms,
+                last_error[:500],
+            ),
+        )
+
+
+def record_oms_event(
+    writer: DBWriter,
+    *,
+    severity: str,
+    event_type: str,
+    symbol: str,
+    message: str,
+    now_ms: int,
+    account_id: str = "default",
+    mode: str = "VST",
+) -> None:
+    with writer.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO oms_events (
+                account_id, mode, severity, event_type, symbol, message, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?);
+            """,
+            (account_id, mode, severity, event_type, symbol, message[:1000], now_ms),
+        )

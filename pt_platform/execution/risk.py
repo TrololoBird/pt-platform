@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from pt_platform.config import ExecutionConfig
@@ -15,6 +16,7 @@ class BingXQuote:
     bid: float
     ask: float
     mark: float
+    ts_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,8 +42,12 @@ def evaluate_pre_trade_risk(
     min_qty: float,
     min_notional: float,
     cfg: ExecutionConfig,
+    now_ms: int | None = None,
+    max_quote_age_ms: int = 15_000,
+    step_size: float = 0.0,
+    tick_size: float = 0.0,
 ) -> RiskEvaluation:
-    """Validate plan against kill-switch, BingX quote, stop ceiling, limits, and sizing."""
+    """Validate plan against kill-switch, BingX quote, rounded geometry, limits, and sizing."""
     if cfg.kill_switch:
         return RiskEvaluation(False, "KILL_SWITCH_ACTIVE")
 
@@ -54,23 +60,47 @@ def evaluate_pre_trade_risk(
     if open_positions_count >= cfg.max_open_positions:
         return RiskEvaluation(False, "MAX_OPEN_POSITIONS_REACHED")
 
-    if quote.bid <= 0.0 or quote.ask <= 0.0 or quote.mark <= 0.0:
+    if not (
+        math.isfinite(quote.bid)
+        and math.isfinite(quote.ask)
+        and math.isfinite(quote.mark)
+        and 0.0 < quote.bid <= quote.ask
+        and quote.mark > 0.0
+    ):
         return RiskEvaluation(False, "INVALID_BINGX_QUOTE")
 
-    # Forbid LIMIT / POST_ONLY if entry_price is already crossed on BingX
-    if plan.entry_mode in ("LIMIT", "POST_ONLY"):
-        if plan.direction == "LONG" and plan.entry_price >= quote.ask:
-            return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_ASK")
-        if plan.direction == "SHORT" and plan.entry_price <= quote.bid:
-            return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_BID")
+    if now_ms is not None and quote.ts_ms > 0 and (now_ms - quote.ts_ms) > max_quote_age_ms:
+        return RiskEvaluation(False, "STALE_BINGX_QUOTE")
 
-    ref_entry = plan.entry_price if plan.entry_mode != "MARKET" else (
-        quote.ask if plan.direction == "LONG" else quote.bid
-    )
+    # Apply tick rounding preview if tick_size is known
+    def _round_tick(val: float) -> float:
+        if tick_size > 0.0:
+            return round(round(val / tick_size) * tick_size, 12)
+        return val
+
+    eff_entry = _round_tick(plan.entry_price)
+    eff_sl = _round_tick(plan.sl_price)
+    eff_tp = _round_tick(plan.tp_price)
+
+    if plan.entry_mode in ("LIMIT", "POST_ONLY"):
+        if plan.direction == "LONG" and eff_entry >= quote.ask:
+            return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_ASK")
+        if plan.direction == "SHORT" and eff_entry <= quote.bid:
+            return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_BID")
+        ref_entry = eff_entry
+    else:
+        ref_entry = quote.ask if plan.direction == "LONG" else quote.bid
+
     if ref_entry <= 0.0:
         return RiskEvaluation(False, "INVALID_ENTRY_PRICE")
 
-    stop_dist = abs(ref_entry - plan.sl_price)
+    # Validate final rounded SL/entry/TP ordering (for both LIMIT and MARKET)
+    if plan.direction == "LONG" and not (eff_sl < ref_entry < eff_tp):
+        return RiskEvaluation(False, "INVALID_ROUNDED_GEOMETRY_LONG")
+    if plan.direction == "SHORT" and not (eff_tp < ref_entry < eff_sl):
+        return RiskEvaluation(False, "INVALID_ROUNDED_GEOMETRY_SHORT")
+
+    stop_dist = abs(ref_entry - eff_sl)
     stop_pct = stop_dist / ref_entry
     if stop_pct <= 1e-6:
         return RiskEvaluation(False, "ZERO_STOP_DISTANCE")
@@ -87,6 +117,8 @@ def evaluate_pre_trade_risk(
 
     budget_risk = min(cfg.risk_usdt, free_balance_usdt * cfg.risk_pct) * max(plan.risk_scale, 0.1)
     amount = budget_risk / effective_risk_per_unit
+    if step_size > 0.0:
+        amount = math.floor(amount / step_size) * step_size
     notional = amount * ref_entry
 
     if amount < min_qty or notional < max(min_notional, 5.0):
