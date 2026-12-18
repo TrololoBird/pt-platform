@@ -1,0 +1,143 @@
+"""Unit tests for Stage 3 v2 strategies: P0.3 first-touch vs breakout, per-leg fees, cooldown."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from pt_platform.core.json_codec import loads
+from pt_platform.core.types import TF_MS
+from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
+from pt_platform.strategies.common import (
+    RejectionFunnel,
+    StrategyCooldownTracker,
+    StrategyPolicy,
+    check_stop_and_net_rr,
+    publish_trade_plan_and_alert,
+)
+from pt_platform.strategies.profile_strategy import evaluate_profile_strategy
+
+
+def _make_base_breakout_and_retest() -> OHLCVArrays:
+    """35-bar series: base 0..29, breakout bar 30, hover 31..32, first touch bar 33, post bar 34."""
+    n = 35
+    tf_ms = TF_MS["1h"]
+    open_ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * tf_ms
+    close_ts = open_ts + tf_ms - 1
+    o = np.full(n, 100.0, dtype=np.float64)
+    c = np.full(n, 100.0, dtype=np.float64)
+    h = np.full(n, 100.5, dtype=np.float64)
+    lo = np.full(n, 99.5, dtype=np.float64)
+    for i in range(30):
+        if i % 2 == 0:
+            h[i], lo[i] = 100.5, 99.9
+        else:
+            h[i], lo[i] = 100.1, 99.5
+    # Bar 30: breakout above base
+    o[30], c[30], h[30], lo[30] = 100.0, 101.8, 102.3, 99.9
+    # Bars 31..32: cleanly above base
+    o[31], c[31], h[31], lo[31] = 101.8, 102.1, 102.5, 101.5
+    o[32], c[32], h[32], lo[32] = 102.1, 101.9, 102.3, 101.4
+    # Bar 33: FIRST TOUCH into base top (100.5) with bullish reaction
+    o[33], c[33], h[33], lo[33] = 101.2, 101.8, 102.0, 100.4
+    # Bar 34: subsequent bar after zone became MITIGATED
+    o[34], c[34], h[34], lo[34] = 101.5, 101.6, 101.9, 100.6
+
+    vol = np.full(n, 100.0, dtype=np.float64)
+    return OHLCVArrays(
+        open_ts=open_ts,
+        open=o,
+        high=h,
+        low=lo,
+        close=c,
+        volume=vol,
+        quote_volume=vol * c,
+        taker_buy_quote_volume=vol * c * 0.55,
+        close_ts=close_ts,
+    )
+
+
+def test_p0_3_profile_strategy_first_touch_vs_mitigated() -> None:
+    full = _make_base_breakout_and_retest()
+
+    # On bar 33 (first touch of confirmed bar-30 zone): MUST emit FIRST_TOUCH plan!
+    bar33_ohlcv = full.slice_prefix(34)
+    plan_ft = evaluate_profile_strategy(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=bar33_ohlcv,
+        volume_24h_usdt=500_000_000.0,
+        now_ms=int(bar33_ohlcv.open_ts[-1]) + 3_600_000,
+    )
+    assert plan_ft is not None
+    assert plan_ft.direction == "LONG"
+    meta = loads(plan_ft.meta_json)
+    assert meta["trigger_type"] == "FIRST_TOUCH"
+    assert meta["tp_source"] in ("STRUCTURAL", "HEATMAP", "FALLBACK")
+    assert plan_ft.expires_at_ms == int(full.close_ts[33]) + 3_600_000  # type: ignore[index]
+
+    # On bar 34 (zone is now MITIGATED): MUST NOT emit blind entry on mitigated zone!
+    plan_after = evaluate_profile_strategy(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=full,
+        volume_24h_usdt=500_000_000.0,
+        now_ms=int(full.open_ts[-1]) + 3_600_000,
+    )
+    assert plan_after is None
+
+
+def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
+    pol = StrategyPolicy(maker_fee_rate=0.0002, taker_fee_rate=0.0005, spread_cost_rate=0.0002)
+    ok_maker, _, rr_maker = check_stop_and_net_rr(
+        direction="LONG",
+        entry_price=100.0,
+        sl_price=98.0,
+        tp_price=104.0,
+        is_maker=True,
+        policy=pol,
+    )
+    ok_taker, _, rr_taker = check_stop_and_net_rr(
+        direction="LONG",
+        entry_price=100.0,
+        sl_price=98.0,
+        tp_price=104.0,
+        is_maker=False,
+        policy=pol,
+    )
+    assert ok_maker and ok_taker
+    assert rr_maker > rr_taker
+
+    # Cooldown must NOT trigger before commit, and MUST trigger after publish commit
+    full = _make_base_breakout_and_retest().slice_prefix(34)
+    cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
+    funnel = RejectionFunnel()
+    now_ms = int(full.open_ts[-1]) + 3_600_000
+    plan = evaluate_profile_strategy(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=full,
+        volume_24h_usdt=500_000_000.0,
+        now_ms=now_ms,
+        cooldown=cd,
+        funnel=funnel,
+    )
+    assert plan is not None
+    # Still allowed before COMMIT
+    assert cd.is_allowed(
+        symbol="BTC/USDT:USDT", strategy="profile_strategy", direction="LONG", now_ms=now_ms + 1000
+    )
+
+    with DBWriter(tmp_path / "market.db") as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        p_ok, a_ok = publish_trade_plan_and_alert(
+            writer, plan, title="Profile LONG", now_ms=now_ms, cooldown=cd
+        )
+        assert p_ok is True and a_ok is True
+    # Blocked after COMMIT
+    assert not cd.is_allowed(
+        symbol="BTC/USDT:USDT", strategy="profile_strategy", direction="LONG", now_ms=now_ms + 1000
+    )

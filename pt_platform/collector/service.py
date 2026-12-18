@@ -49,10 +49,15 @@ from pt_platform.storage.market_store import (
     write_force_orders,
     write_instruments,
     write_ticker_snapshots,
-    write_trade_plan_and_alert,
 )
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
-from pt_platform.strategies.common import StrategyCooldownTracker, StrategyPolicy
+from pt_platform.strategies.common import (
+    RejectionFunnel,
+    StrategyCooldownTracker,
+    StrategyPolicy,
+    publish_trade_plan_and_alert,
+    resolve_conflicting_plans,
+)
 from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy
 
@@ -184,6 +189,7 @@ class CollectorService:
             cooldown_ms=config.execution.strategy_cooldown_ms,
         )
         self._cooldown = StrategyCooldownTracker(self._policy.cooldown_ms)
+        self._funnel = RejectionFunnel()
 
         self._ob_worker = OrderBookWorker(
             ws_public_url=config.collector.ws_public_url,
@@ -588,6 +594,7 @@ class CollectorService:
             ohlcv = _snapshot_to_ohlcv(snap)
             vol_24h = self._fresh_volume_24h(c.symbol, now_ms, max_ticker_age_ms)
 
+            bar_plans = []
             if c.tf in ("15m", "1h", "4h"):
                 plan = evaluate_profile_strategy(
                     symbol=c.symbol,
@@ -597,30 +604,10 @@ class CollectorService:
                     now_ms=now_ms,
                     policy=self._policy,
                     cooldown=self._cooldown,
+                    funnel=self._funnel,
                 )
                 if plan is not None:
-                    aid = _alert_id("profile_strategy", c.symbol, c.tf, c.open_ts, plan.direction)
-                    ttl_min = max((plan.expires_at_ms - now_ms) // 60_000, 1)
-                    body = (
-                        f"Entry {plan.entry_price:.6g} | SL {plan.sl_price:.6g} | "
-                        f"TP {plan.tp_price:.6g} | TTL {ttl_min}m ({plan.reason})"
-                    )
-                    p_ok, a_ok = write_trade_plan_and_alert(
-                        self._writer,
-                        plan,
-                        alert_id=aid,
-                        module="signals",
-                        severity="P1",
-                        title=f"Profile {plan.direction} | {c.symbol} ({c.tf})",
-                        body=body,
-                        payload_json=dumps_str(plan),
-                        bar_ts=c.open_ts,
-                        created_at_ms=now_ms,
-                    )
-                    if p_ok:
-                        plans_written += 1
-                    if a_ok:
-                        alerts_written += 1
+                    bar_plans.append(plan)
 
             if c.tf in ("15m", "30m"):
                 pd_plan = evaluate_peak_dump_strategy(
@@ -631,30 +618,25 @@ class CollectorService:
                     now_ms=now_ms,
                     policy=self._policy,
                     cooldown=self._cooldown,
+                    funnel=self._funnel,
                 )
                 if pd_plan is not None:
-                    aid = _alert_id("peak_dump", c.symbol, c.tf, c.open_ts, pd_plan.direction)
-                    ttl_min = max((pd_plan.expires_at_ms - now_ms) // 60_000, 1)
-                    body = (
-                        f"Entry {pd_plan.entry_price:.6g} | SL {pd_plan.sl_price:.6g} | "
-                        f"TP {pd_plan.tp_price:.6g} | TTL {ttl_min}m ({pd_plan.reason})"
-                    )
-                    p_ok, a_ok = write_trade_plan_and_alert(
-                        self._writer,
-                        pd_plan,
-                        alert_id=aid,
-                        module="signals",
-                        severity="P1",
-                        title=f"Peak&Dump {pd_plan.direction} | {c.symbol} ({c.tf})",
-                        body=body,
-                        payload_json=dumps_str(pd_plan),
-                        bar_ts=c.open_ts,
-                        created_at_ms=now_ms,
-                    )
-                    if p_ok:
-                        plans_written += 1
-                    if a_ok:
-                        alerts_written += 1
+                    bar_plans.append(pd_plan)
+
+            chosen = resolve_conflicting_plans(bar_plans)
+            if chosen is not None:
+                prefix = "Profile" if chosen.strategy == "profile_strategy" else "Peak&Dump"
+                p_ok, a_ok = publish_trade_plan_and_alert(
+                    self._writer,
+                    chosen,
+                    title=f"{prefix} {chosen.direction} | {c.symbol} ({c.tf})",
+                    now_ms=now_ms,
+                    cooldown=self._cooldown,
+                )
+                if p_ok:
+                    plans_written += 1
+                if a_ok:
+                    alerts_written += 1
 
             if c.tf in ("15m", "1h", "4h", "1d"):
                 div = compute_divergences(ohlcv)
