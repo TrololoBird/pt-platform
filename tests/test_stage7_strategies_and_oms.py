@@ -15,7 +15,9 @@ from pt_platform.execution.bingx_gateway import (
     classify_ccxt_error,
 )
 from pt_platform.execution.oms import OrderManagementSystem, make_client_order_id
+from pt_platform.execution.pnl import reconstruct_trades_pnl_from_fills
 from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
+from pt_platform.execution.store import list_expired_bot_entries, record_fill
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL
@@ -257,9 +259,13 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
                 tp_price=107.0,
                 created_at_ms=1_700_000_000_000,
                 updated_at_ms=1_700_000_000_000,
+                owner="BOT",
+                role="ENTRY",
+                expires_at_ms=1_700_000_600_000,
             )
         )
-        oms.handle_ws_orders(
+        # Late WS fill triggers protection check and cannot be rolled back by stale update
+        triggers = oms.handle_ws_orders(
             [
                 {
                     "clientOrderId": coid,
@@ -275,6 +281,26 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
                 }
             ]
         )
+        assert len(triggers) == 1
+        assert triggers[0][0] == "BTC/USDT:USDT"
+        assert triggers[0][2] == 1.0
+
+        # Stale REST/WS response must NOT downgrade FILLED or decrease filled
+        oms.handle_ws_orders(
+            [
+                {
+                    "clientOrderId": coid,
+                    "id": "998877",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "price": 100.0,
+                    "amount": 1.0,
+                    "filled": 0.2,
+                }
+            ]
+        )
         row = writer.fetchone(
             "SELECT status, exchange_order_id, filled FROM orders WHERE client_order_id = ?;",
             (coid,),
@@ -284,6 +310,80 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
         assert row["exchange_order_id"] == "998877"
         assert float(row["filled"]) == 1.0
 
+        # P0-3: Auto-cancel selects strictly expired BOT ENTRY orders, never SL/TP/EXTERNAL
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_exp_entry",
+                exchange_order_id="ex1",
+                plan_id="p_exp",
+                symbol="ETH/USDT:USDT",
+                side="BUY",
+                order_type="LIMIT",
+                status=OrderStatus.WORKING,
+                price=2000.0,
+                amount=0.5,
+                filled=0.0,
+                avg_price=None,
+                sl_price=1950.0,
+                tp_price=2150.0,
+                created_at_ms=1_700_000_000_000,
+                updated_at_ms=1_700_000_000_000,
+                owner="BOT",
+                role="ENTRY",
+                reduce_only=False,
+                expires_at_ms=1_700_000_500_000,
+            )
+        )
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_sl_prot",
+                exchange_order_id="ex2",
+                plan_id="p_exp",
+                symbol="ETH/USDT:USDT",
+                side="SELL",
+                order_type="STOP_MARKET",
+                status=OrderStatus.WORKING,
+                price=None,
+                amount=0.5,
+                filled=0.0,
+                avg_price=None,
+                sl_price=1950.0,
+                tp_price=None,
+                created_at_ms=1_700_000_000_000,
+                updated_at_ms=1_700_000_000_000,
+                owner="BOT",
+                role="SL",
+                reduce_only=True,
+                expires_at_ms=1_700_000_500_000,
+            )
+        )
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="manual_ext_1",
+                exchange_order_id="ex3",
+                plan_id=None,
+                symbol="ETH/USDT:USDT",
+                side="BUY",
+                order_type="LIMIT",
+                status=OrderStatus.WORKING,
+                price=1990.0,
+                amount=1.0,
+                filled=0.0,
+                avg_price=None,
+                sl_price=None,
+                tp_price=None,
+                created_at_ms=1_700_000_000_000,
+                updated_at_ms=1_700_000_000_000,
+                owner="EXTERNAL",
+                role="ENTRY",
+                reduce_only=False,
+                expires_at_ms=1_700_000_500_000,
+            )
+        )
+        expired = list_expired_bot_entries(writer, now_ms=1_700_000_600_000)
+        assert [e[0] for e in expired] == ["pt_exp_entry"]
+
+        # P0-4: WS position with markPrice=None preserves NULL (not 0.0)
         oms.handle_ws_positions(
             [
                 {
@@ -291,21 +391,22 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
                     "side": "long",
                     "contracts": 1.0,
                     "entryPrice": 100.0,
-                    "markPrice": 101.0,
+                    "markPrice": None,
                     "unrealizedPnl": 1.0,
                     "leverage": 10.0,
                 }
             ]
         )
         pos_row = writer.fetchone(
-            "SELECT amount, unrealized_pnl FROM positions WHERE symbol = ?;",
+            "SELECT amount, mark_price, unrealized_pnl FROM positions WHERE symbol = ?;",
             ("BTC/USDT:USDT",),
         )
         assert pos_row is not None
         assert float(pos_row["amount"]) == 1.0
+        assert pos_row["mark_price"] is None
 
-        # Closing position via WS records closed trade in trades_pnl
-        oms.handle_ws_positions(
+        # Closing position returns symbol for fill sync (no fake markPrice PnL)
+        closed_syms = oms.handle_ws_positions(
             [
                 {
                     "symbol": "BTC/USDT:USDT",
@@ -317,10 +418,45 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
                 }
             ]
         )
+        assert closed_syms == ["BTC/USDT:USDT"]
+
+        # P0-5: Honest fill-based FIFO PnL reconstruction with real fees and plan_id
+        record_fill(
+            writer,
+            fill_id="f1",
+            client_order_id=coid,
+            exchange_order_id="998877",
+            symbol="BTC/USDT:USDT",
+            side="BUY",
+            price=100.0,
+            amount=1.0,
+            fee=0.04,
+            fee_currency="USDT",
+            ts_ms=1_700_000_010_000,
+        )
+        record_fill(
+            writer,
+            fill_id="f2",
+            client_order_id=None,
+            exchange_order_id="998899",
+            symbol="BTC/USDT:USDT",
+            side="SELL",
+            price=105.0,
+            amount=1.0,
+            fee=0.06,
+            fee_currency="USDT",
+            ts_ms=1_700_000_050_000,
+        )
+        written_pnl = reconstruct_trades_pnl_from_fills(writer, "BTC/USDT:USDT")
+        assert written_pnl == 1
         pnl_row = writer.fetchone(
-            "SELECT net_pnl, gross_pnl FROM trades_pnl WHERE symbol = ?;",
+            "SELECT plan_id, gross_pnl, fee_total, net_pnl, opened_at_ms "
+            "FROM trades_pnl WHERE symbol = ?;",
             ("BTC/USDT:USDT",),
         )
         assert pnl_row is not None
+        assert pnl_row["plan_id"] == "plan1234567890abcdef"
         assert float(pnl_row["gross_pnl"]) == 5.0
-        assert float(pnl_row["net_pnl"]) > 4.5
+        assert abs(float(pnl_row["fee_total"]) - 0.10) < 1e-9
+        assert abs(float(pnl_row["net_pnl"]) - 4.90) < 1e-9
+        assert int(pnl_row["opened_at_ms"]) == 1_700_000_010_000

@@ -40,6 +40,8 @@ class BingXGateway:
     def __init__(self, cfg: ExecutionConfig) -> None:
         self._cfg = cfg
         self.hedged: bool = cfg.hedged
+        self.position_mode_synced: bool = False
+        self.mode_label: str = "VST" if cfg.vst_sandbox else "LIVE"
         ex_cfg: dict[str, Any] = {
             "apiKey": cfg.api_key,
             "secret": cfg.api_secret,
@@ -65,6 +67,8 @@ class BingXGateway:
             assert "vst" in swap_url.lower(), f"Expected BingX VST REST URL, got: {swap_url}"
             assert "vst" in ws_url.lower(), f"Expected BingX VST WS URL, got: {ws_url}"
             LOGGER.info("BingXGateway initialized in VST sandbox mode (%s)", swap_url)
+        else:
+            LOGGER.warning("BingXGateway initialized in LIVE mode")
 
     async def start(self) -> None:
         await self._ex.load_markets()
@@ -79,13 +83,28 @@ class BingXGateway:
                 await self._ex.set_position_mode(desired_hedged)
                 current = desired_hedged
             self.hedged = current
+            self.position_mode_synced = True
+            return self.hedged
         except Exception as exc:
-            LOGGER.warning("Position mode sync fallback to config (%s): %s", desired_hedged, exc)
-            self.hedged = desired_hedged
-        return self.hedged
+            self.position_mode_synced = False
+            LOGGER.error("Position mode sync failed (entries blocked): %s", exc)
+            raise
 
     def market(self, symbol: str) -> dict[str, Any]:
         return dict(self._ex.market(symbol))
+
+    def market_rules(self, symbol: str) -> tuple[float, float, float, float]:
+        """Return `(min_qty, step_size, tick_size, min_notional)` from BingX market metadata."""
+        m = self.market(symbol)
+        precision = m.get("precision") or {}
+        limits = m.get("limits") or {}
+        amt_lim = limits.get("amount") or {}
+        cost_lim = limits.get("cost") or {}
+        min_qty = float(amt_lim.get("min") or 0.0)
+        step_size = float(precision.get("amount") or 0.0)
+        tick_size = float(precision.get("price") or 0.0)
+        min_notional = float(cost_lim.get("min") or 0.0)
+        return min_qty, step_size, tick_size, min_notional
 
     def format_price(self, symbol: str, price: float) -> float:
         return float(self._ex.price_to_precision(symbol, price))
@@ -94,10 +113,12 @@ class BingXGateway:
         return float(self._ex.amount_to_precision(symbol, amount))
 
     async def fetch_quote(self, symbol: str) -> tuple[float, float, float]:
+        """Fetch live BingX bid/ask/mark without substituting last price on missing fields."""
         t = await self._ex.fetch_ticker(symbol)
-        bid = float(t.get("bid") or t.get("last") or 0.0)
-        ask = float(t.get("ask") or t.get("last") or 0.0)
-        mark = float((t.get("info") or {}).get("markPrice") or t.get("last") or 0.0)
+        info = t.get("info") or {}
+        bid = float(t.get("bid") or 0.0)
+        ask = float(t.get("ask") or 0.0)
+        mark = float(info.get("markPrice") or t.get("markPrice") or 0.0)
         return bid, ask, mark
 
     async def fetch_free_balance_usdt(self) -> float:
@@ -126,6 +147,21 @@ class BingXGateway:
         fmt_price = self.format_price(symbol, price) if price is not None else None
         fmt_sl = self.format_price(symbol, sl_price)
         fmt_tp = self.format_price(symbol, tp_price)
+
+        if fmt_price is not None:
+            if side == "buy" and not (fmt_sl < fmt_price < fmt_tp):
+                raise ValueError(
+                    f"Bad rounded LONG {symbol}: sl={fmt_sl} entry={fmt_price} tp={fmt_tp}"
+                )
+            if side == "sell" and not (fmt_tp < fmt_price < fmt_sl):
+                raise ValueError(
+                    f"Bad rounded SHORT {symbol}: tp={fmt_tp} entry={fmt_price} sl={fmt_sl}"
+                )
+        else:
+            if side == "buy" and not (fmt_sl < fmt_tp):
+                raise ValueError(f"Bad rounded LONG SL/TP {symbol}: sl={fmt_sl} tp={fmt_tp}")
+            if side == "sell" and not (fmt_tp < fmt_sl):
+                raise ValueError(f"Bad rounded SHORT SL/TP {symbol}: tp={fmt_tp} sl={fmt_sl}")
 
         params: dict[str, Any] = {
             "clientOrderId": client_order_id,
@@ -187,6 +223,9 @@ class BingXGateway:
     async def fetch_order(self, order_id: str, symbol: str) -> dict[str, Any]:
         return await self._ex.fetch_order(order_id, symbol)
 
+    async def fetch_order_by_client_id(self, coid: str, symbol: str) -> dict[str, Any]:
+        return await self._ex.fetch_order("", symbol, params={"clientOrderId": coid})
+
     async def cancel_order(self, order_id: str, symbol: str) -> dict[str, Any]:
         return await self._ex.cancel_order(order_id, symbol)
 
@@ -197,9 +236,15 @@ class BingXGateway:
         return await self._ex.fetch_positions(symbols)
 
     async def fetch_my_trades(
-        self, symbol: str | None = None, limit: int = 50
+        self,
+        symbol: str,
+        *,
+        since: int | None = None,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
-        return await self._ex.fetch_my_trades(symbol, limit=limit)
+        if not symbol:
+            raise ValueError("BingX fetch_my_trades requires a non-empty symbol")
+        return await self._ex.fetch_my_trades(symbol, since=since, limit=limit)
 
     async def watch_orders(self) -> list[dict[str, Any]]:
         return await self._ex.watch_orders()

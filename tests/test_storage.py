@@ -48,7 +48,10 @@ def test_init_all_three_databases_and_wal_mode(tmp_path: Path) -> None:
             "orders",
             "positions",
             "fills",
+            "fills_cursor",
             "trades_pnl",
+            "executor_heartbeat",
+            "oms_events",
         },
         dbs.delivery_db: {
             "tg_outbox",

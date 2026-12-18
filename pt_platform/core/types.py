@@ -154,6 +154,10 @@ class TradePlan:
         return hashlib.sha256(raw).hexdigest()[:24]
 
 
+OrderOwner = Literal["BOT", "EXTERNAL"]
+OrderRole = Literal["ENTRY", "SL", "TP", "EMERGENCY"]
+
+
 @dataclass(frozen=True, slots=True)
 class OrderState:
     """Snapshot of an OMS order persisted in execution.db."""
@@ -174,6 +178,11 @@ class OrderState:
     created_at_ms: int
     updated_at_ms: int
     raw_error: str = ""
+    owner: OrderOwner = "BOT"
+    role: OrderRole = "ENTRY"
+    reduce_only: bool = False
+    position_side: str = "BOTH"
+    expires_at_ms: int | None = None
 
 
 class CollectorHealthDict(TypedDict):

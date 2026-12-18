@@ -144,7 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_trade_plans_created
 """
 
 EXECUTION_SCHEMA_SQL = """
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE IF NOT EXISTS consumed_plans (
     plan_id TEXT PRIMARY KEY,
@@ -160,6 +160,10 @@ CREATE TABLE IF NOT EXISTS orders (
     symbol TEXT NOT NULL,
     side TEXT NOT NULL,
     order_type TEXT NOT NULL,
+    owner TEXT NOT NULL DEFAULT 'EXTERNAL',
+    role TEXT NOT NULL DEFAULT 'ENTRY',
+    reduce_only INTEGER NOT NULL DEFAULT 0,
+    position_side TEXT NOT NULL DEFAULT 'BOTH',
     status TEXT NOT NULL,
     price REAL,
     amount REAL NOT NULL,
@@ -167,6 +171,7 @@ CREATE TABLE IF NOT EXISTS orders (
     avg_price REAL,
     sl_price REAL,
     tp_price REAL,
+    expires_at_ms INTEGER,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     raw_error TEXT NOT NULL DEFAULT ''
@@ -176,17 +181,20 @@ CREATE INDEX IF NOT EXISTS idx_orders_symbol_status
     ON orders (symbol, status);
 
 CREATE TABLE IF NOT EXISTS positions (
-    symbol TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    position_side TEXT NOT NULL DEFAULT 'BOTH',
     side TEXT NOT NULL,
     amount REAL NOT NULL,
     entry_price REAL NOT NULL,
-    mark_price REAL NOT NULL DEFAULT 0.0,
+    mark_price REAL,
     unrealized_pnl REAL NOT NULL DEFAULT 0.0,
     leverage REAL NOT NULL DEFAULT 1.0,
     sl_price REAL,
     tp_price REAL,
     origin TEXT NOT NULL DEFAULT 'INTERNAL',
-    updated_at_ms INTEGER NOT NULL
+    opened_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (symbol, position_side)
 );
 
 CREATE TABLE IF NOT EXISTS fills (
@@ -205,6 +213,13 @@ CREATE TABLE IF NOT EXISTS fills (
 CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts
     ON fills (symbol, ts_ms DESC);
 
+CREATE TABLE IF NOT EXISTS fills_cursor (
+    symbol TEXT PRIMARY KEY,
+    last_ts_ms INTEGER NOT NULL,
+    last_fill_id TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS trades_pnl (
     trade_id TEXT PRIMARY KEY,
     plan_id TEXT,
@@ -222,6 +237,31 @@ CREATE TABLE IF NOT EXISTS trades_pnl (
 
 CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed
     ON trades_pnl (closed_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS executor_heartbeat (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    updated_at_ms INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    reconciled INTEGER NOT NULL,
+    last_reconcile_ms INTEGER NOT NULL,
+    ws_orders_ok INTEGER NOT NULL,
+    ws_positions_ok INTEGER NOT NULL,
+    position_mode_synced INTEGER NOT NULL,
+    free_balance_usdt REAL NOT NULL,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS oms_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    severity TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    symbol TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oms_events_id
+    ON oms_events (id ASC);
 """
 
 DELIVERY_SCHEMA_SQL = """

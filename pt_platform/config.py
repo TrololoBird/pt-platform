@@ -225,18 +225,23 @@ def load_config(
     )
     ex_toml = toml_data.get("execution")
     ex_cfg = ex_toml if isinstance(ex_toml, dict) else {}
-    api_key = _get_setting("BINGX_VST_API_KEY", env_map, "") or _get_setting(
-        "BINGX_API_KEY", env_map, ""
-    )
-    api_secret = _get_setting("BINGX_VST_API_SECRET", env_map, "") or _get_setting(
-        "BINGX_API_SECRET", env_map, ""
-    )
     vst_raw = _get_setting("PT_BINGX_VST", env_map, str(ex_cfg.get("vst_sandbox", True)))
+    vst_sandbox = vst_raw.strip().lower() not in ("0", "false", "no")
+    if vst_sandbox:
+        api_key = _get_setting("BINGX_VST_API_KEY", env_map, "")
+        api_secret = _get_setting("BINGX_VST_API_SECRET", env_map, "")
+    else:
+        api_key = _get_setting("BINGX_LIVE_API_KEY", env_map, "") or _get_setting(
+            "BINGX_API_KEY", env_map, ""
+        )
+        api_secret = _get_setting("BINGX_LIVE_API_SECRET", env_map, "") or _get_setting(
+            "BINGX_API_SECRET", env_map, ""
+        )
     kill_raw = _get_setting("PT_KILL_SWITCH", env_map, str(ex_cfg.get("kill_switch", False)))
     execution = ExecutionConfig(
         api_key=api_key,
         api_secret=api_secret,
-        vst_sandbox=vst_raw.strip().lower() not in ("0", "false", "no"),
+        vst_sandbox=vst_sandbox,
         hedged=bool(ex_cfg.get("hedged", False)),
         risk_usdt=float(_get_setting("PT_RISK_USDT", env_map, str(ex_cfg.get("risk_usdt", 25.0)))),
         risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
