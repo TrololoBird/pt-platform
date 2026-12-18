@@ -217,9 +217,13 @@ class TradeRowDto(BaseModel):
 
 class TradesSummaryResponse(BaseModel):
     execution_available: bool
+    executor_status: str = "OFFLINE"
+    executor_mode: str = "UNKNOWN"
+    last_reconcile_ms: int = 0
+    heartbeat_updated_ms: int = 0
     total_trades: int
     winrate_pct: float
-    profit_factor: float
+    profit_factor: float | None = None
     max_drawdown_usdt: float
     net_pnl_usdt: float
     trades: list[TradeRowDto]
@@ -247,6 +251,35 @@ class LiveSignalsResponse(BaseModel):
     items: list[LiveSignalDto]
 
 
+class CollectorTelemetryDto(BaseModel):
+    updated_at_ms: int = 0
+    ws_shards_connected: int = 0
+    ws_shards_total: int = 0
+    ws_reconnects: int = 0
+    cpu_pct: float = 0.0
+    loop_lag_p95_ms: float = 0.0
+    loop_lag_max_ms: float = 0.0
+    gc_pause_max_ms: float = 0.0
+    last_exchange_event_ms: int = 0
+    backfill_complete: bool = False
+    degraded: bool = False
+    wal_checkpoint: dict[str, int] = {}
+    runtime_errors: dict[str, int] = {}
+
+
+class ExecutorTelemetryDto(BaseModel):
+    status: str = "OFFLINE"
+    mode: str = "UNKNOWN"
+    reconciled: bool = False
+    last_reconcile_ms: int = 0
+    ws_orders_ok: bool = False
+    ws_positions_ok: bool = False
+    position_mode_synced: bool = False
+    free_balance_usdt: float = 0.0
+    updated_at_ms: int = 0
+    last_error: str = ""
+
+
 class HealthResponse(BaseModel):
     status: str
     market_symbols: int
@@ -254,3 +287,5 @@ class HealthResponse(BaseModel):
     execution_available: bool
     ui_focus: FocusState | None
     db_modes: dict[str, str]
+    collector: CollectorTelemetryDto = CollectorTelemetryDto()
+    executor: ExecutorTelemetryDto = ExecutorTelemetryDto()

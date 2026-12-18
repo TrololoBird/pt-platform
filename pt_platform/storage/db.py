@@ -24,9 +24,11 @@ class DBWriter:
     def __init__(self, path: Path, *, busy_timeout_ms: int = 5_000) -> None:
         self._path = path
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self._path),
             isolation_level=None,
+            check_same_thread=False,
             timeout=busy_timeout_ms / 1000.0,
         )
         self._conn.row_factory = sqlite3.Row
@@ -49,29 +51,33 @@ class DBWriter:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Execute statements atomically inside a BEGIN IMMEDIATE transaction."""
-        self._conn.execute("BEGIN IMMEDIATE;")
-        try:
-            yield self._conn
-        except BaseException:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK;")
-            raise
-        if self._conn.in_transaction:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                self._conn.execute("COMMIT;")
+                yield self._conn
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK;")
                 raise
+            if self._conn.in_transaction:
+                try:
+                    self._conn.execute("COMMIT;")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK;")
+                    raise
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
-        return self._conn.execute(sql, params)
+        with self._lock:
+            return self._conn.execute(sql, params)
 
     def fetchone(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
-        return self._conn.execute(sql, params).fetchone()
+        with self._lock:
+            return self._conn.execute(sql, params).fetchone()
 
     def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
-        return self._conn.execute(sql, params).fetchall()
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
 
     def try_consume_plan(
         self,
@@ -96,7 +102,8 @@ class DBWriter:
             return cur.rowcount == 1
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> DBWriter:
         return self

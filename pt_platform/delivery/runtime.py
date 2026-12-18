@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import time
+from typing import Any
+
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
+from pt_platform.core.json_codec import loads
 from pt_platform.delivery.schemas import (
+    CollectorTelemetryDto,
     DivergenceDto,
     DivergencesScannerResponse,
+    ExecutorTelemetryDto,
     InstrumentItem,
     PeakDumpScannerItemDto,
     PeakDumpScannerResponse,
@@ -30,7 +36,7 @@ class DeliveryRuntime:
 
     def __init__(self, config: PlatformConfig) -> None:
         self.cfg = config
-        self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=4)
+        self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=6)
         self.execution_pool: ReadOnlyPool | None = (
             ReadOnlyPool(config.dbs.execution_db, pool_size=2)
             if config.dbs.execution_db.is_file()
@@ -38,15 +44,83 @@ class DeliveryRuntime:
         )
         self.delivery_writer = DBWriter(config.dbs.delivery_db)
         self.delivery_writer.init_schema(DELIVERY_SCHEMA_SQL)
+        # Scanner caches keyed by TF's latest close_ts (not global data_version!)
         self._div_cache: dict[tuple[int, str, int], DivergencesScannerResponse] = {}
         self._pd_cache: dict[tuple[int, str, int], PeakDumpScannerResponse] = {}
         self._rev_cache: dict[tuple[int, int], ReversalScannerResponse] = {}
+        self._inst_cache: dict[tuple[str, bool, int], tuple[float, list[InstrumentItem]]] = {}
 
     def close(self) -> None:
         self.market_pool.close()
         if self.execution_pool is not None:
             self.execution_pool.close()
         self.delivery_writer.close()
+
+    def _tf_latest_close_ts(self, tf: str) -> int:
+        row = self.market_pool.fetchone(
+            "SELECT MAX(close_ts) AS mx FROM candles WHERE tf = ?;",
+            (tf,),
+        )
+        return int(row["mx"]) if row is not None and row["mx"] is not None else 0
+
+    def load_collector_telemetry(self) -> CollectorTelemetryDto:
+        try:
+            row = self.market_pool.fetchone("SELECT * FROM collector_health WHERE id = 1;")
+        except Exception:
+            return CollectorTelemetryDto()
+        if row is None:
+            return CollectorTelemetryDto()
+        errs: dict[str, int] = {}
+        try:
+            raw_err = loads(str(row["runtime_errors_json"] or "{}"))
+            if isinstance(raw_err, dict):
+                errs = {str(k): int(v) for k, v in raw_err.items()}
+        except Exception:
+            errs = {}
+        return CollectorTelemetryDto(
+            updated_at_ms=int(row["updated_at_ms"]),
+            ws_shards_connected=int(row["ws_shards_connected"]),
+            ws_shards_total=int(row["ws_shards_total"]),
+            ws_reconnects=int(row["ws_reconnects"]),
+            cpu_pct=float(row["cpu_pct"]),
+            loop_lag_p95_ms=float(row["loop_lag_p95_ms"]),
+            loop_lag_max_ms=float(row["loop_lag_max_ms"]),
+            gc_pause_max_ms=float(row["gc_pause_max_ms"]),
+            last_exchange_event_ms=int(row["last_exchange_event_ms"]),
+            backfill_complete=bool(row["backfill_complete"]),
+            degraded=bool(row["degraded"]),
+            wal_checkpoint={
+                "busy": int(row["wal_busy"]),
+                "log": int(row["wal_log"]),
+                "checkpointed": int(row["wal_checkpointed"]),
+            },
+            runtime_errors=errs,
+        )
+
+    def load_executor_telemetry(self) -> ExecutorTelemetryDto:
+        if self.execution_pool is None:
+            return ExecutorTelemetryDto(status="OFFLINE", mode="UNKNOWN")
+        try:
+            row = self.execution_pool.fetchone("SELECT * FROM executor_heartbeat WHERE id = 1;")
+        except Exception:
+            return ExecutorTelemetryDto(status="OFFLINE", mode="UNKNOWN")
+        if row is None:
+            return ExecutorTelemetryDto(status="OFFLINE", mode="UNKNOWN")
+        updated_ms = int(row["updated_at_ms"])
+        now_ms = int(time.time() * 1000)
+        is_online = (now_ms - updated_ms) <= 30_000
+        return ExecutorTelemetryDto(
+            status="ONLINE" if is_online else "OFFLINE",
+            mode=str(row["mode"]),
+            reconciled=bool(row["reconciled"]),
+            last_reconcile_ms=int(row["last_reconcile_ms"]),
+            ws_orders_ok=bool(row["ws_orders_ok"]),
+            ws_positions_ok=bool(row["ws_positions_ok"]),
+            position_mode_synced=bool(row["position_mode_synced"]),
+            free_balance_usdt=float(row["free_balance_usdt"]),
+            updated_at_ms=updated_ms,
+            last_error=str(row["last_error"] or ""),
+        )
 
     def load_instruments(
         self,
@@ -56,6 +130,12 @@ class DeliveryRuntime:
         limit: int,
     ) -> list[InstrumentItem]:
         q_norm = q.strip().upper()
+        cache_key = (q_norm, bingx_only, limit)
+        now_s = time.monotonic()
+        hit = self._inst_cache.get(cache_key)
+        if hit is not None and (now_s - hit[0]) < 5.0:
+            return hit[1]
+
         sql = """
             SELECT i.symbol, i.exchange_id, i.base, i.quote, i.volume_24h_usdt,
                    i.tradable_on_bingx, i.price_precision,
@@ -83,7 +163,7 @@ class DeliveryRuntime:
         sql += " ORDER BY i.tradable_on_bingx DESC, i.volume_24h_usdt DESC LIMIT ?;"
         params.append(limit)
         rows = self.market_pool.fetchall(sql, params)
-        return [
+        result = [
             InstrumentItem(
                 symbol=str(r["symbol"]),
                 exchange_id=str(r["exchange_id"]),
@@ -101,6 +181,10 @@ class DeliveryRuntime:
             )
             for r in rows
         ]
+        if len(self._inst_cache) > 32:
+            self._inst_cache.clear()
+        self._inst_cache[cache_key] = (now_s, result)
+        return result
 
     def load_series(self, symbol: str, tf: str, limit: int) -> MarketSeriesData:
         series = load_market_series(
@@ -117,28 +201,63 @@ class DeliveryRuntime:
         return series
 
     def load_ohlcv(
-        self,
-        symbol: str,
-        tf: str,
-        limit: int,
+        self, symbol: str, tf: str, limit: int
     ) -> tuple[OHLCVArrays, list[tuple[int, float]]]:
         series = self.load_series(symbol, tf, limit)
         return series.ohlcv, series.force_orders
 
+    def load_latest_bar_and_price(self, symbol: str, tf: str) -> dict[str, Any] | None:
+        row = self.market_pool.fetchone(
+            """
+            SELECT open_ts, open, high, low, close, volume
+            FROM candles WHERE symbol = ? AND tf = ?
+            ORDER BY open_ts DESC LIMIT 1;
+            """,
+            (symbol, tf),
+        )
+        if row is None:
+            return None
+        mc = self.market_pool.fetchone(
+            """
+            SELECT last_price, ts_ms FROM market_context
+            WHERE symbol = ? AND last_price IS NOT NULL
+            ORDER BY ts_ms DESC LIMIT 1;
+            """,
+            (symbol,),
+        )
+        last_p = float(mc["last_price"]) if mc is not None else float(row["close"])
+        bar_close = float(row["close"])
+        return {
+            "time": int(row["open_ts"]) // 1000,
+            "open": float(row["open"]),
+            "high": max(float(row["high"]), last_p) if mc is not None else float(row["high"]),
+            "low": min(float(row["low"]), last_p) if mc is not None else float(row["low"]),
+            "close": last_p if mc is not None else bar_close,
+            "volume": float(row["volume"]),
+            "last_price": last_p,
+            "ts_ms": int(mc["ts_ms"]) if mc is not None else int(row["open_ts"]),
+        }
+
+    def _load_scan_bars(
+        self, sym: str, tf: str, limit: int, *, include_oi: bool = False
+    ) -> OHLCVArrays | None:
+        series = load_market_series(
+            self.market_pool, sym, tf, limit=limit, min_bars=40,
+            include_oi=include_oi, include_force_orders=False,
+        )
+        return series.ohlcv if series is not None else None
+
     def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:
-        dv = self.market_pool.data_version()
-        key = (dv, tf, limit)
+        tf_ver = self._tf_latest_close_ts(tf)
+        key = (tf_ver, tf, limit)
         cached = self._div_cache.get(key)
         if cached is not None:
             return cached
 
         inst_rows = self.market_pool.fetchall(
             """
-            SELECT symbol
-            FROM instruments
-            WHERE is_active = 1
-            ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC
-            LIMIT ?;
+            SELECT symbol FROM instruments WHERE is_active = 1
+            ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC LIMIT ?;
             """,
             (limit,),
         )
@@ -146,13 +265,9 @@ class DeliveryRuntime:
         scanned = 0
         for row in inst_rows:
             sym = str(row["symbol"])
-            series = load_market_series(
-                self.market_pool, sym, tf, limit=260, min_bars=40,
-                include_oi=False, include_force_orders=False,
-            )
-            if series is None:
+            ohlcv = self._load_scan_bars(sym, tf, 260)
+            if ohlcv is None:
                 continue
-            ohlcv = series.ohlcv
             scanned += 1
             res = compute_divergences(ohlcv)
             min_confirm = max(0, len(ohlcv) - 35)
@@ -161,17 +276,11 @@ class DeliveryRuntime:
                     continue
                 items.append(
                     DivergenceDto(
-                        symbol=sym,
-                        tf=tf,
-                        kind=sig.kind,
-                        metric=sig.metric,
-                        pivot1_time=sig.pivot1_ts // 1000,
-                        pivot2_time=sig.pivot2_ts // 1000,
+                        symbol=sym, tf=tf, kind=sig.kind, metric=sig.metric,
+                        pivot1_time=sig.pivot1_ts // 1000, pivot2_time=sig.pivot2_ts // 1000,
                         confirmed_time=sig.confirmed_ts // 1000,
-                        price1=sig.price1,
-                        price2=sig.price2,
-                        osc1=round(sig.osc1, 4),
-                        osc2=round(sig.osc2, 4),
+                        price1=sig.price1, price2=sig.price2,
+                        osc1=round(sig.osc1, 4), osc2=round(sig.osc2, 4),
                         strength=sig.strength,
                     )
                 )
@@ -183,18 +292,9 @@ class DeliveryRuntime:
         self._div_cache[key] = resp
         return resp
 
-    def _load_scan_bars(
-        self, sym: str, tf: str, limit: int, *, include_oi: bool = False
-    ) -> OHLCVArrays | None:
-        series = load_market_series(
-            self.market_pool, sym, tf, limit=limit, min_bars=40,
-            include_oi=include_oi, include_force_orders=False,
-        )
-        return series.ohlcv if series is not None else None
-
     def scan_peak_dump(self, tf: str, limit: int) -> PeakDumpScannerResponse:
-        dv = self.market_pool.data_version()
-        key = (dv, tf, limit)
+        tf_ver = self._tf_latest_close_ts(tf)
+        key = (tf_ver, tf, limit)
         cached = self._pd_cache.get(key)
         if cached is not None:
             return cached
@@ -220,16 +320,9 @@ class DeliveryRuntime:
                     break
                 items.append(
                     PeakDumpScannerItemDto(
-                        symbol=sym,
-                        tf=tf,
-                        side=ev.side,
-                        grade=ev.grade,
-                        time=ev.open_ts // 1000,
-                        price=ev.price,
-                        z_dev=ev.z_dev,
-                        rsi7=ev.rsi7,
-                        v_spike=ev.v_spike,
-                        status=res.status,
+                        symbol=sym, tf=tf, side=ev.side, grade=ev.grade,
+                        time=ev.open_ts // 1000, price=ev.price, z_dev=ev.z_dev,
+                        rsi7=ev.rsi7, v_spike=ev.v_spike, status=res.status,
                     )
                 )
                 break
@@ -241,8 +334,8 @@ class DeliveryRuntime:
         return resp
 
     def scan_reversal_zones(self, limit: int) -> ReversalScannerResponse:
-        dv = self.market_pool.data_version()
-        key = (dv, limit)
+        tf_ver = self._tf_latest_close_ts("1d")
+        key = (tf_ver, limit)
         cached = self._rev_cache.get(key)
         if cached is not None:
             return cached
@@ -268,14 +361,11 @@ class DeliveryRuntime:
             if cap >= 45.0 or touch or accum:
                 items.append(
                     ReversalScannerItemDto(
-                        symbol=sym,
-                        close=float(ohlcv.close[-1]),
+                        symbol=sym, close=float(ohlcv.close[-1]),
                         macro_floor=float(res.macro_floor[-1]),
                         drawdown_pct=round(float(res.drawdown_pct[-1]), 2),
                         capitulation=round(cap, 2),
-                        touch=touch,
-                        accumulation=accum,
-                        status=res.status,
+                        touch=touch, accumulation=accum, status=res.status,
                     )
                 )
         items.sort(key=lambda x: (x.accumulation, x.touch, x.capitulation), reverse=True)
@@ -286,17 +376,46 @@ class DeliveryRuntime:
         return resp
 
     def load_trades_summary(self) -> TradesSummaryResponse:
+        ex_tel = self.load_executor_telemetry()
         if self.execution_pool is None:
             return TradesSummaryResponse(
                 execution_available=False,
+                executor_status="OFFLINE",
+                executor_mode="UNKNOWN",
                 total_trades=0,
                 winrate_pct=0.0,
-                profit_factor=0.0,
+                profit_factor=None,
                 max_drawdown_usdt=0.0,
                 net_pnl_usdt=0.0,
                 trades=[],
             )
-        rows = self.execution_pool.fetchall(
+        # Compute aggregates over ALL closed trades (not just the 100-row table page!)
+        all_rows = self.execution_pool.fetchall(
+            "SELECT net_pnl FROM trades_pnl ORDER BY closed_at_ms ASC;"
+        )
+        total = len(all_rows)
+        wins = 0
+        gross_win = 0.0
+        gross_loss = 0.0
+        equity = 0.0
+        peak = 0.0
+        max_dd = 0.0
+        for r in all_rows:
+            pnl = float(r["net_pnl"])
+            if pnl > 0.0:
+                wins += 1
+                gross_win += pnl
+            elif pnl < 0.0:
+                gross_loss += abs(pnl)
+            equity += pnl
+            if equity > peak:
+                peak = equity
+            if peak - equity > max_dd:
+                max_dd = peak - equity
+
+        pf: float | None = round(gross_win / gross_loss, 2) if gross_loss > 0.0 else None
+
+        page_rows = self.execution_pool.fetchall(
             """
             SELECT trade_id, symbol, side, entry_price, exit_price, amount, net_pnl, closed_at_ms
             FROM trades_pnl
@@ -306,39 +425,23 @@ class DeliveryRuntime:
         )
         trades = [
             TradeRowDto(
-                trade_id=str(r["trade_id"]),
-                symbol=str(r["symbol"]),
-                side=str(r["side"]),
-                entry_price=float(r["entry_price"]),
-                exit_price=float(r["exit_price"]),
-                amount=float(r["amount"]),
-                net_pnl=float(r["net_pnl"]),
+                trade_id=str(r["trade_id"]), symbol=str(r["symbol"]), side=str(r["side"]),
+                entry_price=float(r["entry_price"]), exit_price=float(r["exit_price"]),
+                amount=float(r["amount"]), net_pnl=float(r["net_pnl"]),
                 closed_at_ms=int(r["closed_at_ms"]),
             )
-            for r in rows
+            for r in page_rows
         ]
-        total = len(trades)
-        wins = sum(1 for t in trades if t.net_pnl > 0)
-        gross_win = sum(t.net_pnl for t in trades if t.net_pnl > 0)
-        gross_loss = abs(sum(t.net_pnl for t in trades if t.net_pnl < 0))
-        pf = (
-            round(gross_win / gross_loss, 2)
-            if gross_loss > 0
-            else (99.0 if gross_win > 0 else 0.0)
-        )
-        equity = 0.0
-        peak = 0.0
-        max_dd = 0.0
-        for t in reversed(trades):
-            equity += t.net_pnl
-            peak = max(peak, equity)
-            max_dd = max(max_dd, peak - equity)
         return TradesSummaryResponse(
             execution_available=True,
+            executor_status=ex_tel.status,
+            executor_mode=ex_tel.mode,
+            last_reconcile_ms=ex_tel.last_reconcile_ms,
+            heartbeat_updated_ms=ex_tel.updated_at_ms,
             total_trades=total,
             winrate_pct=round((wins / total) * 100.0, 2) if total > 0 else 0.0,
             profit_factor=pf,
             max_drawdown_usdt=round(max_dd, 2),
-            net_pnl_usdt=round(sum(t.net_pnl for t in trades), 2),
+            net_pnl_usdt=round(equity, 2),
             trades=trades,
         )

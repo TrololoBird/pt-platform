@@ -13,12 +13,12 @@
     dark: {
       layout: { background: { type: "solid", color: "#0f131a" }, textColor: "#cfd8e3" },
       grid: { vertLines: { color: "rgba(255,255,255,0.05)" }, horzLines: { color: "rgba(255,255,255,0.05)" } },
-      upColor: "#14b87a",
-      downColor: "#ef4444",
-      wickUpColor: "#14b87a",
-      wickDownColor: "#ef4444",
-      borderUpColor: "#14b87a",
-      borderDownColor: "#ef4444",
+      upColor: "#0f8a5f",
+      downColor: "#dc2626",
+      wickUpColor: "#0f8a5f",
+      wickDownColor: "#dc2626",
+      borderUpColor: "#0f8a5f",
+      borderDownColor: "#dc2626",
     },
   };
 
@@ -27,7 +27,9 @@
     tf: "1h",
     theme: "lightRef",
     instruments: [],
+    instBySymbol: new Map(),
     lastBars: [],
+    barByTime: new Map(),
     layers: {
       liquidity: true,
       heatmap: true,
@@ -38,6 +40,13 @@
       divergences: true,
     },
     lastIndicators: null,
+    loadedLayers: new Set(),
+    requestSeq: 0,
+    chartAbort: null,
+    scannerAbort: null,
+    snapshotTs: 0,
+    ws: null,
+    wsRetryTimer: null,
   };
 
   const chartEl = document.getElementById("chart-container");
@@ -77,12 +86,17 @@
   candleSeries.attachPrimitive(revPrim);
   candleSeries.attachPrimitive(disbMarkerPrim);
 
-  // Dynamic Multi-Pane sub-panes (created ONLY when layer is enabled -> zero blank panes!)
+  // Incremental sub-pane management (never tear down unchanged panes on checkbox toggle)
   let disbSeries = null;
   let capAreaSeries = null;
   let capEmaSeries = null;
+  let panesSig = "";
 
-  function syncSubPanes() {
+  function ensureSubPanes() {
+    const wantSig = `${state.layers.disbalance ? "D" : ""}|${state.layers.reversal ? "R" : ""}`;
+    if (wantSig === panesSig) return;
+    panesSig = wantSig;
+
     if (disbSeries) { chart.removeSeries(disbSeries); disbSeries = null; }
     if (capAreaSeries) { chart.removeSeries(capAreaSeries); capAreaSeries = null; }
     if (capEmaSeries) { chart.removeSeries(capEmaSeries); capEmaSeries = null; }
@@ -112,9 +126,9 @@
       capAreaSeries = chart.addSeries(
         LightweightCharts.AreaSeries,
         {
-          lineColor: "#14b8a6",
-          topColor: "rgba(20,184,166,0.35)",
-          bottomColor: "rgba(20,184,166,0.02)",
+          lineColor: "#0d7c73",
+          topColor: "rgba(13,124,115,0.35)",
+          bottomColor: "rgba(13,124,115,0.02)",
           lineWidth: 1.5,
           autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 105 } }),
         },
@@ -132,6 +146,7 @@
   const dropdown = document.getElementById("symbol-dropdown");
   const bingxFilter = document.getElementById("bingx-only");
   const hud = document.getElementById("chart-hud");
+  const legendEl = document.getElementById("chart-legend");
   const healthPill = document.getElementById("health-pill");
 
   function fmtNum(v, prec = null) {
@@ -147,6 +162,19 @@
     if (a < 10) return n.toFixed(4);
     if (a < 1000) return n.toFixed(3);
     return n.toFixed(2);
+  }
+
+  function shortTicker(sym) {
+    const inst = state.instBySymbol.get(sym);
+    if (inst) return inst.exchange_id;
+    return String(sym || "").replace("/USDT:USDT", "USDT").replace("/", "");
+  }
+
+  function tickerHtml(sym) {
+    const inst = state.instBySymbol.get(sym);
+    const label = shortTicker(sym);
+    const badge = inst && inst.tradable_on_bingx ? '<span class="badge-bingx">BingX</span>' : "";
+    return `<strong>${label}</strong>${badge}`;
   }
 
   function calcPriceFormat(bars, instPrec) {
@@ -180,7 +208,13 @@
   }
 
   function fmtTs(sec) {
+    if (!sec) return "—";
     return new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ");
+  }
+
+  function fmtTimeShort(ms) {
+    if (!ms) return "—";
+    return new Date(ms).toISOString().slice(11, 19) + " UTC";
   }
 
   async function apiJson(url, opts) {
@@ -189,16 +223,40 @@
     return res.json();
   }
 
-  function renderDropdown(filterText = "") {
+  function enabledLayersList() {
+    return Object.entries(state.layers).filter(([, v]) => v).map(([k]) => k);
+  }
+
+  function getFilteredInstruments(filterText = "") {
     const q = filterText.trim().toUpperCase();
     const onlyBingx = bingxFilter.checked;
-    const filtered = state.instruments.filter((item) => {
-      if (onlyBingx && !item.tradable_on_bingx) return false;
-      if (!q) return true;
-      return item.symbol.toUpperCase().includes(q) || item.exchange_id.toUpperCase().includes(q);
-    }).slice(0, 80);
+    const pool = state.instruments.filter((item) => !onlyBingx || item.tradable_on_bingx);
+    if (!q) return pool.slice(0, 80);
 
+    const exact = [];
+    const prefix = [];
+    const sub = [];
+    for (const item of pool) {
+      const sym = item.symbol.toUpperCase();
+      const exId = item.exchange_id.toUpperCase();
+      const base = item.base.toUpperCase();
+      if (sym === q || exId === q || base === q) exact.push(item);
+      else if (sym.startsWith(q) || exId.startsWith(q) || base.startsWith(q)) prefix.push(item);
+      else if (sym.includes(q) || exId.includes(q)) sub.push(item);
+    }
+    return [...exact, ...prefix, ...sub].slice(0, 80);
+  }
+
+  function renderDropdown(filterText = "") {
+    const filtered = getFilteredInstruments(filterText);
     dropdown.innerHTML = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "symbol-empty";
+      empty.textContent = "Ничего не найдено";
+      dropdown.appendChild(empty);
+      return;
+    }
     for (const item of filtered) {
       const row = document.createElement("div");
       row.className = "symbol-item";
@@ -212,7 +270,7 @@
       row.addEventListener("mousedown", (e) => {
         e.preventDefault();
         dropdown.classList.remove("open");
-        selectSymbol(item.symbol);
+        selectView({ symbol: item.symbol });
       });
       dropdown.appendChild(row);
     }
@@ -221,8 +279,10 @@
   function renderZonesTable(zones) {
     const body = document.getElementById("zones-tbody");
     body.innerHTML = "";
-    const recent = zones.slice(-40).reverse();
-    for (const z of recent) {
+    const active = zones.filter((z) => z.state !== "MITIGATED");
+    const mitigated = zones.filter((z) => z.state === "MITIGATED").slice(-20);
+    const ordered = [...active.reverse(), ...mitigated.reverse()];
+    for (const z of ordered) {
       const tr = document.createElement("tr");
       const cls = z.direction === "BULL" ? "tag-bull" : "tag-bear";
       tr.innerHTML = `
@@ -239,18 +299,29 @@
     }
   }
 
+  function updateHud() {
+    const ind = state.lastIndicators;
+    if (!ind) return;
+    const activeZones = (ind.liquidity_zones || []).filter((z) => z.state !== "MITIGATED").length;
+    const totalZones = (ind.liquidity_zones || []).length;
+    const activeHm = (ind.heatmap_bands || []).filter((b) => b.state === "ACTIVE").length;
+    const neonSt = state.layers.neon && ind.neon_channel ? `<span class="hud-chip">${ind.neon_channel.status}</span>` : "";
+    const disbSt = state.layers.disbalance && ind.disbalance ? `<span class="hud-chip">${ind.disbalance.status}</span>` : "";
+    const oiChip = ind.oi_available ? "" : `<span class="hud-chip">OI: нет</span>`;
+    hud.innerHTML = `${tickerHtml(state.symbol)} · ${state.tf}<span class="hud-chip">Зоны: ${activeZones}/${totalZones}</span><span class="hud-chip">Heatmap: ${activeHm}</span><span class="hud-chip">Див: ${(ind.divergences || []).length}</span>${neonSt}${disbSt}${oiChip}`;
+  }
+
   function applyOverlays() {
     const ind = state.lastIndicators;
     if (!ind) return;
-    syncSubPanes();
-    liqPrim.setData(ind.liquidity_zones, state.layers.liquidity);
-    hmPrim.setData(ind.heatmap_bands, state.layers.heatmap);
-    divPrim.setData(ind.divergences, state.layers.divergences);
+    ensureSubPanes();
+    liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity);
+    hmPrim.setData(ind.heatmap_bands || [], state.layers.heatmap);
+    divPrim.setData(ind.divergences || [], state.layers.divergences);
     neonPrim.setData(ind.neon_channel ? ind.neon_channel.points : [], state.layers.neon);
-    pdPrim.setData(ind.peak_dump, state.layers.peak_dump);
+    pdPrim.setData(ind.peak_dump || null, state.layers.peak_dump);
     revPrim.setData(ind.reversal ? ind.reversal.points : [], state.layers.reversal);
 
-    const barMap = new Map(state.lastBars.map((b) => [b.time, b]));
     if (state.layers.disbalance && ind.disbalance && disbSeries) {
       disbSeries.setData(
         ind.disbalance.points.map((p) => ({
@@ -262,7 +333,7 @@
       const markers = [];
       for (const p of ind.disbalance.points) {
         if (p.signal !== 0) {
-          const b = barMap.get(p.time);
+          const b = state.barByTime.get(p.time);
           if (b) markers.push({ time: p.time, signal: p.signal, price: p.signal > 0 ? b.low : b.high });
         }
       }
@@ -275,36 +346,102 @@
       capAreaSeries.setData(ind.reversal.points.map((p) => ({ time: p.time, value: p.capitulation })));
       capEmaSeries.setData(ind.reversal.points.map((p) => ({ time: p.time, value: p.capitulation_ema })));
     }
-    renderZonesTable(ind.liquidity_zones);
+    renderZonesTable(ind.liquidity_zones || []);
+    updateHud();
   }
 
-  async function loadChart() {
-    hud.textContent = `${state.symbol} · ${state.tf} · loading...`;
-    const [candlesData, indData] = await Promise.all([
-      apiJson(`/api/candles?symbol=${encodeURIComponent(state.symbol)}&tf=${state.tf}&limit=500`),
-      apiJson(`/api/indicators?symbol=${encodeURIComponent(state.symbol)}&tf=${state.tf}&limit=500&layers=liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal`),
-    ]);
+  chart.subscribeCrosshairMove((param) => {
+    if (!param || !param.time) {
+      legendEl.classList.remove("visible");
+      return;
+    }
+    const bar = state.barByTime.get(param.time);
+    if (!bar) {
+      legendEl.classList.remove("visible");
+      return;
+    }
+    const parts = [
+      `O:${fmtNum(bar.open)}`,
+      `H:${fmtNum(bar.high)}`,
+      `L:${fmtNum(bar.low)}`,
+      `C:${fmtNum(bar.close)}`,
+      `V:${fmtNum(bar.volume, 2)}`,
+    ];
+    const ind = state.lastIndicators;
+    if (ind) {
+      if (state.layers.disbalance && ind.disbalance) {
+        const pt = ind.disbalance.points.find((p) => p.time === param.time);
+        if (pt) parts.push(`Disb:${pt.score.toFixed(1)}`);
+      }
+      if (state.layers.reversal && ind.reversal) {
+        const pt = ind.reversal.points.find((p) => p.time === param.time);
+        if (pt) parts.push(`Floor:${fmtNum(pt.macro_floor)} Cap:${pt.capitulation.toFixed(1)}`);
+      }
+    }
+    legendEl.textContent = parts.join(" · ");
+    legendEl.classList.add("visible");
+  });
 
-    const inst = state.instruments.find((i) => i.symbol === state.symbol);
+  async function loadChart(seq, sym, tf) {
+    if (state.chartAbort) state.chartAbort.abort();
+    const ac = new AbortController();
+    state.chartAbort = ac;
+
+    const reqLayers = enabledLayersList();
+    if (!reqLayers.includes("liquidity")) reqLayers.push("liquidity");
+    const layersParam = reqLayers.join(",");
+    hud.textContent = `${shortTicker(sym)} · ${tf} · загрузка...`;
+
+    let candlesData;
+    let indData;
+    try {
+      [candlesData, indData] = await Promise.all([
+        apiJson(`/api/candles?symbol=${encodeURIComponent(sym)}&tf=${tf}&limit=500`, { signal: ac.signal }),
+        apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&tf=${tf}&limit=500&layers=${layersParam}`, { signal: ac.signal }),
+      ]);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
+    }
+    if (seq !== state.requestSeq) return;
+
+    const inst = state.instBySymbol.get(sym);
     const priceFmt = calcPriceFormat(candlesData.bars, inst ? inst.price_precision : 4);
     candleSeries.applyOptions({ priceFormat: priceFmt });
     state.lastBars = candlesData.bars;
+    state.barByTime = new Map(candlesData.bars.map((b) => [b.time, b]));
     candleSeries.setData(candlesData.bars);
     state.lastIndicators = indData;
+    state.loadedLayers = new Set(reqLayers);
+    state.snapshotTs = Date.now();
     applyOverlays();
     resetAutoScale(150);
-
-    const activeZones = indData.liquidity_zones.filter((z) => z.state !== "MITIGATED").length;
-    const activeHm = indData.heatmap_bands.filter((b) => b.state === "ACTIVE").length;
-    const neonSt = indData.neon_channel ? `<span class="hud-chip">${indData.neon_channel.status}</span>` : "";
-    const disbSt = indData.disbalance ? `<span class="hud-chip">${indData.disbalance.status}</span>` : "";
-    hud.innerHTML = `<strong>${state.symbol}</strong> · ${state.tf}<span class="hud-chip">Зоны: ${activeZones}</span><span class="hud-chip">Heatmap: ${activeHm}</span><span class="hud-chip">Див: ${indData.divergences.length}</span>${neonSt}${disbSt}`;
+    syncLiveWs();
 
     fetch("/api/focus", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ symbol: state.symbol, tf: state.tf }),
+      body: JSON.stringify({ symbol: sym, tf }),
     }).catch(() => {});
+  }
+
+  async function fetchMissingLayer(layerKey) {
+    const sym = state.symbol;
+    const tf = state.tf;
+    const seq = state.requestSeq;
+    const data = await apiJson(
+      `/api/indicators?symbol=${encodeURIComponent(sym)}&tf=${tf}&limit=500&layers=${layerKey}`
+    );
+    if (seq !== state.requestSeq || !state.lastIndicators) return;
+    if (layerKey === "liquidity") state.lastIndicators.liquidity_zones = data.liquidity_zones;
+    if (layerKey === "heatmap") state.lastIndicators.heatmap_bands = data.heatmap_bands;
+    if (layerKey === "divergences") state.lastIndicators.divergences = data.divergences;
+    if (layerKey === "neon") state.lastIndicators.neon_channel = data.neon_channel;
+    if (layerKey === "disbalance") state.lastIndicators.disbalance = data.disbalance;
+    if (layerKey === "peak_dump") state.lastIndicators.peak_dump = data.peak_dump;
+    if (layerKey === "reversal") state.lastIndicators.reversal = data.reversal;
+    state.loadedLayers.add(layerKey);
+    applyOverlays();
   }
 
   async function loadLiveSignals() {
@@ -315,37 +452,53 @@
       const tr = document.createElement("tr");
       tr.className = "clickable";
       const cls = s.direction === "LONG" ? "tag-bull" : "tag-bear";
+      const statusBadge = s.is_active
+        ? `<span class="badge-active">Активен до ${fmtTs(Math.floor(s.expires_at_ms / 1000)).slice(11)}</span>`
+        : `<span class="badge-expired">Истёк</span>`;
       tr.innerHTML = `
-        <td><strong>${s.symbol}</strong></td>
+        <td>${tickerHtml(s.symbol)}</td>
         <td>${s.tf}</td>
         <td>${s.strategy.replace("_strategy", "")}</td>
         <td class="${cls}">${s.direction}</td>
         <td>${fmtNum(s.entry_price)}</td>
         <td>${fmtNum(s.sl_price)} (${s.stop_pct.toFixed(2)}%)</td>
         <td>${fmtNum(s.tp_price)}</td>
+        <td>${statusBadge}</td>
         <td>${s.reason}</td>
         <td>${fmtTs(Math.floor(s.created_at_ms / 1000))}</td>
       `;
-      tr.addEventListener("click", () => {
-        state.tf = s.tf;
-        document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === s.tf));
-        selectSymbol(s.symbol);
-      });
+      tr.addEventListener("click", () => selectView({ symbol: s.symbol, tf: s.tf }));
       tbody.appendChild(tr);
     }
   }
 
-  async function loadDivergencesScanner() {
-    const tbody = document.getElementById("div-tbody");
-    tbody.innerHTML = "<tr><td colspan='7'>Scanning market...</td></tr>";
-    const data = await apiJson(`/api/divergences?tf=${state.tf}&limit=120`);
-    tbody.innerHTML = "";
-    for (const d of data.items) {
+  async function loadScannersForTf(seq, tf) {
+    if (state.scannerAbort) state.scannerAbort.abort();
+    const ac = new AbortController();
+    state.scannerAbort = ac;
+    const divBody = document.getElementById("div-tbody");
+    const pdBody = document.getElementById("pd-tbody");
+
+    let divData;
+    let pdData;
+    try {
+      [divData, pdData] = await Promise.all([
+        apiJson(`/api/divergences?tf=${tf}&limit=120`, { signal: ac.signal }),
+        apiJson(`/api/scanners/peak-dump?tf=${tf}&limit=120`, { signal: ac.signal }),
+      ]);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
+    }
+    if (seq !== state.requestSeq) return;
+
+    divBody.innerHTML = "";
+    for (const d of divData.items) {
       const tr = document.createElement("tr");
       tr.className = "clickable";
       const cls = d.kind.includes("BULL") ? "tag-bull" : "tag-bear";
       tr.innerHTML = `
-        <td><strong>${d.symbol}</strong></td>
+        <td>${tickerHtml(d.symbol)}</td>
         <td>${d.tf}</td>
         <td class="${cls}">${d.kind}</td>
         <td>${d.metric}</td>
@@ -353,21 +506,17 @@
         <td>${d.strength.toFixed(1)}</td>
         <td>${fmtTs(d.confirmed_time)}</td>
       `;
-      tr.addEventListener("click", () => selectSymbol(d.symbol));
-      tbody.appendChild(tr);
+      tr.addEventListener("click", () => selectView({ symbol: d.symbol, tf: d.tf }));
+      divBody.appendChild(tr);
     }
-  }
 
-  async function loadPeakDumpScanner() {
-    const tbody = document.getElementById("pd-tbody");
-    const data = await apiJson(`/api/scanners/peak-dump?tf=${state.tf}&limit=120`);
-    tbody.innerHTML = "";
-    for (const item of data.items) {
+    pdBody.innerHTML = "";
+    for (const item of pdData.items) {
       const tr = document.createElement("tr");
       tr.className = "clickable";
       const cls = item.side === "DUMP" ? "tag-bull" : "tag-bear";
       tr.innerHTML = `
-        <td><strong>${item.symbol}</strong></td>
+        <td>${tickerHtml(item.symbol)}</td>
         <td>${item.tf}</td>
         <td class="${cls}">${item.side}</td>
         <td>${item.grade}</td>
@@ -376,8 +525,8 @@
         <td>${item.v_spike.toFixed(2)}x</td>
         <td>${fmtTs(item.time)}</td>
       `;
-      tr.addEventListener("click", () => selectSymbol(item.symbol));
-      tbody.appendChild(tr);
+      tr.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf }));
+      pdBody.appendChild(tr);
     }
   }
 
@@ -390,48 +539,57 @@
       tr.className = "clickable";
       const cls = item.accumulation ? "tag-bull" : "";
       tr.innerHTML = `
-        <td><strong>${item.symbol}</strong></td>
+        <td>${tickerHtml(item.symbol)}</td>
         <td>${fmtNum(item.close)}</td>
         <td>${fmtNum(item.macro_floor)}</td>
         <td>-${item.drawdown_pct.toFixed(1)}%</td>
         <td>${item.capitulation.toFixed(1)}</td>
         <td class="${cls}">${item.status}</td>
       `;
-      tr.addEventListener("click", () => {
-        state.tf = "1d";
-        document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === "1d"));
-        selectSymbol(item.symbol);
-      });
+      tr.addEventListener("click", () => selectView({ symbol: item.symbol, tf: "1d" }));
       tbody.appendChild(tr);
     }
   }
 
   async function loadTradesAndHealth() {
     const [h, tr] = await Promise.all([apiJson("/api/health"), apiJson("/api/trades")]);
-    healthPill.innerHTML = `Pairs: <strong>${h.market_symbols}</strong> · Candles: <strong>${h.market_candles.toLocaleString()}</strong> · DB: ${h.db_modes.market}/${h.db_modes.delivery}`;
+    const snapStr = fmtTimeShort(Date.now());
+    const exStatusCls = h.executor && h.executor.status === "ONLINE" ? "status-online" : "status-offline";
+    const exLabel = h.executor ? `${h.executor.status} (${h.executor.mode})` : "OFFLINE";
+    healthPill.innerHTML = `Pairs: <strong>${h.market_symbols}</strong> · Candles: <strong>${h.market_candles.toLocaleString()}</strong> · Exec: <span class="${exStatusCls}">${exLabel}</span> · ${snapStr}`;
+
     const kpiEl = document.getElementById("trades-kpis");
     const summaryEl = document.getElementById("trades-summary");
     const tbody = document.getElementById("trades-tbody");
     const pnlCls = tr.net_pnl_usdt >= 0 ? "tag-bull" : "tag-bear";
+    const pfTxt = tr.profit_factor === null || tr.profit_factor === undefined ? "—" : tr.profit_factor.toFixed(2);
+    const wrTxt = tr.total_trades > 0 ? `${tr.winrate_pct.toFixed(2)}%` : "—";
+
     kpiEl.innerHTML = `
-      <div class="kpi-card"><div class="kpi-label">Сделок (VST)</div><div class="kpi-value">${tr.total_trades}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Winrate</div><div class="kpi-value">${tr.winrate_pct.toFixed(2)}%</div></div>
-      <div class="kpi-card"><div class="kpi-label">Profit Factor</div><div class="kpi-value">${tr.profit_factor.toFixed(2)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Закрытых сделок (всего)</div><div class="kpi-value">${tr.total_trades}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Winrate</div><div class="kpi-value">${wrTxt}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Profit Factor</div><div class="kpi-value">${pfTxt}</div></div>
       <div class="kpi-card"><div class="kpi-label">Max Drawdown</div><div class="kpi-value tag-bear">${tr.max_drawdown_usdt.toFixed(2)}</div></div>
       <div class="kpi-card"><div class="kpi-label">Net PnL</div><div class="kpi-value ${pnlCls}">${tr.net_pnl_usdt >= 0 ? "+" : ""}${tr.net_pnl_usdt.toFixed(2)}</div></div>
     `;
-    summaryEl.textContent = tr.execution_available
-      ? "Режим демо-счёта BingX VST активен (чтение execution.db в mode=ro)."
-      : "База execution.db ожидает запуска pt-executor с ключами BingX VST.";
+    const recTxt = tr.last_reconcile_ms ? fmtTs(Math.floor(tr.last_reconcile_ms / 1000)) + " UTC" : "нет";
+    const dbTxt = tr.execution_available ? "execution.db: доступна (ro)" : "execution.db: отсутствует";
+    const exCls = tr.executor_status === "ONLINE" ? "status-online" : "status-offline";
+    summaryEl.innerHTML = `${dbTxt} · pt-executor: <span class="${exCls}">${tr.executor_status}</span> · Режим: <strong>${tr.executor_mode}</strong> · Сверка: ${recTxt}`;
+
     tbody.innerHTML = "";
-    for (const item of tr.trades || []) {
+    if (!tr.trades || tr.trades.length === 0) {
+      tbody.innerHTML = "<tr><td colspan='8' style='color:var(--muted);text-align:center;'>Нет закрытых сделок</td></tr>";
+      return;
+    }
+    for (const item of tr.trades) {
       const row = document.createElement("tr");
       row.className = "clickable";
       const sideCls = item.side === "LONG" || item.side === "BUY" ? "tag-bull" : "tag-bear";
       const netCls = item.net_pnl >= 0 ? "tag-bull" : "tag-bear";
       row.innerHTML = `
         <td>${item.trade_id.slice(0, 10)}</td>
-        <td><strong>${item.symbol}</strong></td>
+        <td>${tickerHtml(item.symbol)}</td>
         <td class="${sideCls}">${item.side}</td>
         <td>${fmtNum(item.entry_price)}</td>
         <td>${fmtNum(item.exit_price)}</td>
@@ -439,15 +597,65 @@
         <td class="${netCls}">${item.net_pnl >= 0 ? "+" : ""}${item.net_pnl.toFixed(2)}</td>
         <td>${fmtTs(Math.floor(item.closed_at_ms / 1000))}</td>
       `;
-      row.addEventListener("click", () => selectSymbol(item.symbol));
+      row.addEventListener("click", () => selectView({ symbol: item.symbol }));
       tbody.appendChild(row);
     }
   }
 
-  function selectSymbol(symbol) {
+  function selectView({ symbol = state.symbol, tf = state.tf, forceScanners = false } = {}) {
+    const tfChanged = tf !== state.tf;
     state.symbol = symbol;
-    searchInput.value = symbol;
-    loadChart().catch(console.error);
+    state.tf = tf;
+    state.requestSeq += 1;
+    const seq = state.requestSeq;
+
+    searchInput.value = shortTicker(symbol);
+    document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === tf));
+
+    loadChart(seq, symbol, tf).catch((err) => console.error(err));
+    if (tfChanged || forceScanners) {
+      loadScannersForTf(seq, tf).catch((err) => console.error(err));
+    }
+  }
+
+  function syncLiveWs() {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ symbol: state.symbol, tf: state.tf }));
+      return;
+    }
+    if (state.ws && state.ws.readyState === WebSocket.CONNECTING) return;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${location.host}/ws/live?symbol=${encodeURIComponent(state.symbol)}&tf=${state.tf}`;
+    try {
+      const ws = new WebSocket(url);
+      state.ws = ws;
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.symbol !== state.symbol || msg.tf !== state.tf) return;
+          const bar = {
+            time: msg.time,
+            open: msg.open,
+            high: msg.high,
+            low: msg.low,
+            close: msg.close,
+            volume: msg.volume,
+          };
+          candleSeries.update(bar);
+          state.barByTime.set(bar.time, bar);
+          if (state.lastBars.length > 0 && state.lastBars[state.lastBars.length - 1].time === bar.time) {
+            state.lastBars[state.lastBars.length - 1] = bar;
+          }
+          const inst = state.instBySymbol.get(msg.symbol);
+          if (inst && msg.last_price) inst.last_price = msg.last_price;
+        } catch (_e) { /* ignore malformed frame */ }
+      };
+      ws.onclose = () => {
+        state.ws = null;
+        if (state.wsRetryTimer) clearTimeout(state.wsRetryTimer);
+        state.wsRetryTimer = setTimeout(() => syncLiveWs(), 4000);
+      };
+    } catch (_e) { /* WS unavailable */ }
   }
 
   searchInput.addEventListener("focus", () => {
@@ -463,13 +671,13 @@
       dropdown.classList.remove("open");
       searchInput.blur();
     } else if (e.key === "Enter") {
-      const q = searchInput.value.trim().toUpperCase();
-      const match = state.instruments.find(
-        (i) => i.symbol.toUpperCase().includes(q) || i.exchange_id.toUpperCase().includes(q)
-      );
-      if (match) {
+      const filtered = getFilteredInstruments(searchInput.value);
+      if (filtered.length > 0) {
         dropdown.classList.remove("open");
-        selectSymbol(match.symbol);
+        selectView({ symbol: filtered[0].symbol });
+      } else {
+        renderDropdown(searchInput.value);
+        dropdown.classList.add("open");
       }
     }
   });
@@ -479,31 +687,37 @@
   bingxFilter.addEventListener("change", () => renderDropdown(searchInput.value));
 
   document.querySelectorAll(".tf-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tf-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.tf = btn.dataset.tf;
-      loadChart().catch(console.error);
-      loadDivergencesScanner().catch(console.error);
-      loadPeakDumpScanner().catch(console.error);
-    });
+    btn.addEventListener("click", () => selectView({ tf: btn.dataset.tf }));
   });
 
   ["liquidity", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
     const el = document.getElementById(`layer-${key}`);
     el.addEventListener("change", () => {
       state.layers[key] = el.checked;
-      applyOverlays();
+      if (el.checked && !state.loadedLayers.has(key)) {
+        fetchMissingLayer(key).catch(console.error);
+      } else {
+        applyOverlays();
+      }
     });
   });
 
   document.getElementById("autoscale-btn").addEventListener("click", () => resetAutoScale(150));
+  document.getElementById("refresh-btn").addEventListener("click", () => {
+    state.requestSeq += 1;
+    const seq = state.requestSeq;
+    Promise.all([
+      loadChart(seq, state.symbol, state.tf),
+      loadLiveSignals(),
+      loadScannersForTf(seq, state.tf),
+      loadReversalScanner(),
+      loadTradesAndHealth(),
+    ]).catch(console.error);
+  });
   chartEl.addEventListener("dblclick", () => resetAutoScale(150));
   document.addEventListener("keydown", (e) => {
     if (document.activeElement && document.activeElement.tagName === "INPUT") return;
-    if (e.key === "a" || e.key === "A" || e.key === "ф" || e.key === "Ф") {
-      resetAutoScale(150);
-    }
+    if (e.key === "a" || e.key === "A" || e.key === "ф" || e.key === "Ф") resetAutoScale(150);
   });
 
   document.getElementById("theme-toggle").addEventListener("click", (e) => {
@@ -540,15 +754,17 @@
 
   async function init() {
     state.instruments = await apiJson("/api/instruments?limit=800");
-    if (state.instruments.length > 0 && !state.instruments.some((i) => i.symbol === state.symbol)) {
+    state.instBySymbol = new Map(state.instruments.map((i) => [i.symbol, i]));
+    if (state.instruments.length > 0 && !state.instBySymbol.has(state.symbol)) {
       state.symbol = state.instruments[0].symbol;
     }
-    searchInput.value = state.symbol;
+    searchInput.value = shortTicker(state.symbol);
+    state.requestSeq += 1;
+    const seq = state.requestSeq;
     await Promise.all([
-      loadChart(),
+      loadChart(seq, state.symbol, state.tf),
       loadLiveSignals(),
-      loadDivergencesScanner(),
-      loadPeakDumpScanner(),
+      loadScannersForTf(seq, state.tf),
       loadReversalScanner(),
       loadTradesAndHealth(),
     ]);

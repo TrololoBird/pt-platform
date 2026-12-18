@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Prizrak Trade Platform — Analytical Terminal</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -28,6 +28,7 @@
       </div>
 
       <button id="autoscale-btn" class="theme-btn" title="Автомасштаб цены и последних 150 баров (клавиша A)">Auto</button>
+      <button id="refresh-btn" class="theme-btn" title="Принудительно обновить данные">↻</button>
       <button id="theme-toggle" class="theme-btn" title="Переключить тему графика">☀ Light</button>
       <div id="health-pill" class="health-pill">Loading...</div>
     </header>
@@ -45,6 +46,7 @@
     <main class="workspace">
       <section class="chart-wrap">
         <div id="chart-hud" class="chart-hud">Initializing...</div>
+        <div id="chart-legend" class="chart-legend"></div>
         <div id="chart-container"></div>
       </section>
 
@@ -56,7 +58,7 @@
           <button class="tab-btn" data-tab="reversal">Зоны разворота (1D)</button>
           <button class="tab-btn" data-tab="zones">Зоны ликвидности</button>
           <button class="tab-btn" data-tab="trades">Журнал BingX VST</button>
-          <button id="panel-toggle" class="theme-btn" style="margin-left:auto;padding:2px 8px;" title="Свернуть/развернуть панель">▼</button>
+          <button id="panel-toggle" class="theme-btn panel-toggle-btn" title="Свернуть/развернуть панель">▼</button>
         </div>
 
         <div class="tab-body">
@@ -71,6 +73,7 @@
                   <th>Вход</th>
                   <th>SL (Стоп %)</th>
                   <th>TP</th>
+                  <th>Статус / TTL</th>
                   <th>Причина</th>
                   <th>Время (UTC)</th>
                 </tr>
@@ -150,7 +153,7 @@
 
           <div id="tab-trades" class="tab-pane" style="display: none;">
             <div id="trades-kpis" class="kpi-grid"></div>
-            <p id="trades-summary" style="margin: 6px 0; color: var(--muted);"></p>
+            <p id="trades-summary" class="trades-summary"></p>
             <table>
               <thead>
                 <tr>
@@ -173,7 +176,7 @@
   </div>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=3"></script>
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/primitives.js?v=4"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

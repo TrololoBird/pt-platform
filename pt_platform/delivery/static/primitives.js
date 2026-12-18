@@ -22,49 +22,40 @@ class LiquidityDetectorPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._zones = [];
     this._visible = true;
     this._paneView = {
       zOrder: () => "bottom",
-      renderer: () => ({
-        draw: (target) => this._draw(target),
-      }),
+      renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-
   attached(param) {
     this._chart = param.chart;
     this._series = param.series;
+    this._requestUpdate = param.requestUpdate;
   }
-
   detached() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
   }
-
   setData(zones, visible) {
     this._zones = Array.isArray(zones) ? zones : [];
     this._visible = Boolean(visible);
-    if (this._chart) {
-      this._chart.timeScale().applyOptions({});
-    }
+    if (this._requestUpdate) this._requestUpdate();
   }
-
   updateAllViews() {}
-
-  paneViews() {
-    return this._visible ? [this._paneView] : [];
-  }
+  paneViews() { return this._visible ? [this._paneView] : []; }
 
   _draw(target) {
-    if (!this._visible || !this._chart || !this._series || this._zones.length === 0) {
-      return;
-    }
+    if (!this._visible || !this._chart || !this._series || this._zones.length === 0) return;
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
       const hpr = scope.horizontalPixelRatio;
       const vpr = scope.verticalPixelRatio;
       const widthCss = scope.mediaSize.width;
+      const rightPx = scope.bitmapSize.width;
 
       ctx.save();
       for (const z of this._zones) {
@@ -72,17 +63,19 @@ class LiquidityDetectorPrimitive {
         const yBot = this._series.priceToCoordinate(z.bottom);
         if (yTop === null || yBot === null) continue;
 
-        const x1 = toX(this._chart, this._series, z.start_time, widthCss);
-        let x2 = toX(this._chart, this._series, z.end_time, widthCss);
-        if (x1 === null) continue;
-        if (x2 === null) x2 = x1 + 6;
-        if (x2 < x1 + 4) x2 = x1 + 4;
+        const x1Raw = toX(this._chart, this._series, z.start_time, widthCss);
+        let x2Raw = toX(this._chart, this._series, z.end_time, widthCss);
+        if (x1Raw === null && z.state === "MITIGATED") continue;
+
+        const x1 = x1Raw !== null ? x1Raw : 0;
+        if (x2Raw === null) x2Raw = x1 + 6;
+        if (x2Raw < x1 + 4) x2Raw = x1 + 4;
 
         const topPx = Math.min(yTop, yBot) * vpr;
         const botPx = Math.max(yTop, yBot) * vpr;
-        const boxH = Math.max(botPx - topPx, 2 * vpr);
+        const boxH = Math.max(botPx - topPx, 2.5 * vpr);
         const x1Px = x1 * hpr;
-        const x2Px = x2 * hpr;
+        const x2Px = x2Raw * hpr;
 
         const isMicro = z.kind === "MICRO_BASE";
         const isRange = z.kind === "RANGE";
@@ -99,33 +92,30 @@ class LiquidityDetectorPrimitive {
           fill = "rgba(100, 116, 139, 0.16)";
         }
 
-        // Draw structural box around the base / micro-base / PP wick
-        ctx.lineWidth = Math.max(1, hpr);
-        if (z.state === "TRAP") {
-          ctx.setLineDash([4 * hpr, 3 * hpr]);
-        } else if (isPP) {
-          ctx.setLineDash([2 * hpr, 2 * hpr]);
-        } else {
-          ctx.setLineDash([]);
+        // Draw structural box if visible on screen
+        if (x2Px >= 0 && x1Px <= rightPx) {
+          ctx.lineWidth = Math.max(1, hpr);
+          if (z.state === "TRAP") ctx.setLineDash([4 * hpr, 3 * hpr]);
+          else if (isPP) ctx.setLineDash([2 * hpr, 2 * hpr]);
+          else ctx.setLineDash([]);
+          ctx.strokeStyle = stroke;
+          ctx.strokeRect(x1Px, topPx, Math.max(x2Px - x1Px, 3 * hpr), boxH);
         }
-        ctx.strokeStyle = stroke;
-        ctx.strokeRect(x1Px, topPx, Math.max(x2Px - x1Px, 3 * hpr), boxH);
 
-        // Extend semi-transparent band ONLY for unmitigated (ACTIVE / DOUBLE_TRAP / TRAP)
+        // Extend semi-transparent colored band to right edge for ALL unmitigated zones
         if (z.state !== "MITIGATED") {
-          const rightPx = scope.bitmapSize.width;
-          if (rightPx > x2Px) {
+          const bandStartPx = Math.max(x2Px, 0);
+          if (rightPx > bandStartPx) {
             ctx.fillStyle = fill;
-            ctx.fillRect(x2Px, topPx, rightPx - x2Px, boxH);
+            ctx.fillRect(bandStartPx, topPx, rightPx - bandStartPx, boxH);
           }
 
-          // Subtle POC line inside active base
           const yPoc = this._series.priceToCoordinate(z.poc);
-          if (yPoc !== null && !isPP) {
+          if (yPoc !== null && !isPP && x2Px >= 0) {
             ctx.setLineDash([3 * hpr, 4 * hpr]);
             ctx.strokeStyle = stroke;
             ctx.beginPath();
-            ctx.moveTo(x1Px, yPoc * vpr);
+            ctx.moveTo(Math.max(x1Px, 0), yPoc * vpr);
             ctx.lineTo(x2Px, yPoc * vpr);
             ctx.stroke();
           }
@@ -143,7 +133,7 @@ class LiquidityDetectorPrimitive {
             ctx.setLineDash([]);
             ctx.font = `600 ${Math.round(10 * vpr)}px sans-serif`;
             ctx.fillStyle = stroke;
-            ctx.fillText(tag, x2Px + 4 * hpr, topPx + 11 * vpr);
+            ctx.fillText(tag, bandStartPx + 4 * hpr, topPx + 11 * vpr);
           }
         }
       }
@@ -156,44 +146,30 @@ class HeatmapPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._bands = [];
     this._visible = true;
     this._paneView = {
       zOrder: () => "bottom",
-      renderer: () => ({
-        draw: (target) => this._draw(target),
-      }),
+      renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-
   attached(param) {
     this._chart = param.chart;
     this._series = param.series;
+    this._requestUpdate = param.requestUpdate;
   }
-
-  detached() {
-    this._chart = null;
-    this._series = null;
-  }
-
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(bands, visible) {
     this._bands = Array.isArray(bands) ? bands : [];
     this._visible = Boolean(visible);
-    if (this._chart) {
-      this._chart.timeScale().applyOptions({});
-    }
+    if (this._requestUpdate) this._requestUpdate();
   }
-
   updateAllViews() {}
-
-  paneViews() {
-    return this._visible ? [this._paneView] : [];
-  }
+  paneViews() { return this._visible ? [this._paneView] : []; }
 
   _draw(target) {
-    if (!this._visible || !this._chart || !this._series || this._bands.length === 0) {
-      return;
-    }
+    if (!this._visible || !this._chart || !this._series || this._bands.length === 0) return;
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
       const hpr = scope.horizontalPixelRatio;
@@ -201,7 +177,6 @@ class HeatmapPrimitive {
       const widthCss = scope.mediaSize.width;
 
       ctx.save();
-      // Prioritize active + highest-intensity recent bands (max 16) so candles remain legible
       const activeBands = this._bands.filter((b) => b.state === "ACTIVE");
       const sweptBands = this._bands.filter((b) => b.state === "SWEPT").slice(-10);
       const visibleBands = [
@@ -245,44 +220,30 @@ class DivergenceRayPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._signals = [];
     this._visible = true;
     this._paneView = {
       zOrder: () => "top",
-      renderer: () => ({
-        draw: (target) => this._draw(target),
-      }),
+      renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-
   attached(param) {
     this._chart = param.chart;
     this._series = param.series;
+    this._requestUpdate = param.requestUpdate;
   }
-
-  detached() {
-    this._chart = null;
-    this._series = null;
-  }
-
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(signals, visible) {
     this._signals = Array.isArray(signals) ? signals : [];
     this._visible = Boolean(visible);
-    if (this._chart) {
-      this._chart.timeScale().applyOptions({});
-    }
+    if (this._requestUpdate) this._requestUpdate();
   }
-
   updateAllViews() {}
-
-  paneViews() {
-    return this._visible ? [this._paneView] : [];
-  }
+  paneViews() { return this._visible ? [this._paneView] : []; }
 
   _draw(target) {
-    if (!this._visible || !this._chart || !this._series || this._signals.length === 0) {
-      return;
-    }
+    if (!this._visible || !this._chart || !this._series || this._signals.length === 0) return;
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
       const hpr = scope.horizontalPixelRatio;
@@ -335,6 +296,7 @@ class NeonChannelPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._points = [];
     this._visible = false;
     this._paneView = {
@@ -342,12 +304,12 @@ class NeonChannelPrimitive {
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-  attached(p) { this._chart = p.chart; this._series = p.series; }
-  detached() { this._chart = null; this._series = null; }
+  attached(p) { this._chart = p.chart; this._series = p.series; this._requestUpdate = p.requestUpdate; }
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(points, visible) {
     this._points = Array.isArray(points) ? points : [];
     this._visible = Boolean(visible);
-    if (this._chart) this._chart.timeScale().applyOptions({});
+    if (this._requestUpdate) this._requestUpdate();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -408,6 +370,7 @@ class PeakDumpPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._data = null;
     this._visible = false;
     this._paneView = {
@@ -415,12 +378,12 @@ class PeakDumpPrimitive {
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-  attached(p) { this._chart = p.chart; this._series = p.series; }
-  detached() { this._chart = null; this._series = null; }
+  attached(p) { this._chart = p.chart; this._series = p.series; this._requestUpdate = p.requestUpdate; }
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(data, visible) {
     this._data = data || null;
     this._visible = Boolean(visible);
-    if (this._chart) this._chart.timeScale().applyOptions({});
+    if (this._requestUpdate) this._requestUpdate();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -443,11 +406,9 @@ class PeakDumpPrimitive {
         const yPx = y * vpr;
         const isDump = ev.side === "DUMP";
 
-        // Vertical thin blue (DUMP) / red (PEAK) stripe
         ctx.fillStyle = isDump ? "rgba(59, 130, 246, 0.18)" : "rgba(239, 68, 68, 0.18)";
         ctx.fillRect(xPx - 1.5 * hpr, 0, 3 * hpr, hPx);
 
-        // 3 grades: Diamond (cyan/red diamond), Golden (gold circle), Sniper (star badge)
         const r = (ev.grade === "SNIPER" ? 6 : ev.grade === "GOLDEN" ? 5 : 4) * hpr;
         ctx.fillStyle = ev.grade === "SNIPER" ? "#f59e0b" : ev.grade === "GOLDEN" ? "#eab308" : (isDump ? "#22c55e" : "#ef4444");
         ctx.beginPath();
@@ -464,20 +425,29 @@ class PeakDumpPrimitive {
         }
       }
 
-      // Right-edge status badges: Порог ★ / Зона перегрева / Зона интереса
+      // De-overlapped right-edge badges: Порог ★ / Зона перегрева / Зона интереса
       const labels = [
         { p: this._data.threshold_star_high, txt: "Порог ★", bg: "#1f2937", fg: "#fbbf24" },
         { p: this._data.overheat_zone, txt: "Зона перегрева", bg: "#7f1d1d", fg: "#fecaca" },
         { p: this._data.interest_zone, txt: "Зона интереса", bg: "#134e4a", fg: "#99f6e4" },
       ];
       ctx.font = `600 ${Math.round(10 * vpr)}px sans-serif`;
+      const badgeH = 16 * vpr;
+      const minGap = 20 * vpr;
+      const placedY = [];
       for (const item of labels) {
         const y = this._series.priceToCoordinate(item.p);
         if (y === null) continue;
-        const yPx = y * vpr;
+        let yPx = Math.max(badgeH, Math.min(hPx - badgeH, y * vpr));
+        for (const prevY of placedY) {
+          if (Math.abs(yPx - prevY) < minGap) {
+            yPx = prevY + minGap;
+          }
+        }
+        placedY.push(yPx);
         const tw = ctx.measureText(item.txt).width + 10 * hpr;
         ctx.fillStyle = item.bg;
-        ctx.fillRect(wPx - tw - 8 * hpr, yPx - 8 * vpr, tw, 16 * vpr);
+        ctx.fillRect(wPx - tw - 8 * hpr, yPx - badgeH * 0.5, tw, badgeH);
         ctx.fillStyle = item.fg;
         ctx.fillText(item.txt, wPx - tw - 3 * hpr, yPx + 3.5 * vpr);
       }
@@ -490,6 +460,7 @@ class ReversalOverlayPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._points = [];
     this._visible = false;
     this._paneView = {
@@ -497,12 +468,12 @@ class ReversalOverlayPrimitive {
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-  attached(p) { this._chart = p.chart; this._series = p.series; }
-  detached() { this._chart = null; this._series = null; }
+  attached(p) { this._chart = p.chart; this._series = p.series; this._requestUpdate = p.requestUpdate; }
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(points, visible) {
     this._points = Array.isArray(points) ? points : [];
     this._visible = Boolean(visible);
-    if (this._chart) this._chart.timeScale().applyOptions({});
+    if (this._requestUpdate) this._requestUpdate();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -515,9 +486,8 @@ class ReversalOverlayPrimitive {
       const wCss = scope.mediaSize.width;
       ctx.save();
 
-      // Turquoise Macro Floor line
       ctx.beginPath();
-      ctx.strokeStyle = "#14b8a6";
+      ctx.strokeStyle = "#0d9488";
       ctx.lineWidth = 1.6 * hpr;
       let started = false;
       for (const pt of this._points) {
@@ -529,7 +499,6 @@ class ReversalOverlayPrimitive {
       }
       ctx.stroke();
 
-      // Red touch dots + green vertical accumulation bars under Macro Floor
       for (const pt of this._points) {
         if (!pt.touch && !pt.accumulation) continue;
         const x = toX(this._chart, this._series, pt.time, wCss);
@@ -557,6 +526,7 @@ class DisbalanceMarkerPrimitive {
   constructor() {
     this._chart = null;
     this._series = null;
+    this._requestUpdate = null;
     this._markers = [];
     this._visible = true;
     this._paneView = {
@@ -564,12 +534,12 @@ class DisbalanceMarkerPrimitive {
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
-  attached(p) { this._chart = p.chart; this._series = p.series; }
-  detached() { this._chart = null; this._series = null; }
+  attached(p) { this._chart = p.chart; this._series = p.series; this._requestUpdate = p.requestUpdate; }
+  detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(markers, visible) {
     this._markers = Array.isArray(markers) ? markers : [];
     this._visible = Boolean(visible);
-    if (this._chart) this._chart.timeScale().applyOptions({});
+    if (this._requestUpdate) this._requestUpdate();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
