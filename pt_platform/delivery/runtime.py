@@ -168,14 +168,17 @@ class DeliveryRuntime:
             return 0
 
     def load_last_bar_age_ms(self) -> int:
-        row = self.health_pool.fetchone("SELECT MAX(close_ts) AS mx FROM candles WHERE tf = '5m';")
-        mx = int(row["mx"]) if row is not None and row["mx"] is not None else 0
-        if mx <= 0:
-            row = self.health_pool.fetchone("SELECT MAX(close_ts) AS mx FROM candles;")
-            mx = int(row["mx"]) if row is not None and row["mx"] is not None else 0
-        if mx <= 0:
+        # Use indexed MAX(open_ts) on idx_candles_tf_ts (O(log N) < 1ms instead of 200k-row scan)
+        row = self.health_pool.fetchone("SELECT MAX(open_ts) AS mx FROM candles WHERE tf = '5m';")
+        mx_open = int(row["mx"]) if row is not None and row["mx"] is not None else 0
+        if mx_open > 0:
+            mx_close = mx_open + TF_MS["5m"] - 1
+            return max(int(time.time() * 1000) - mx_close, 0)
+        row = self.health_pool.fetchone("SELECT MAX(open_ts) AS mx FROM candles WHERE tf = '1h';")
+        mx_open = int(row["mx"]) if row is not None and row["mx"] is not None else 0
+        if mx_open <= 0:
             return 0
-        return max(int(time.time() * 1000) - mx, 0)
+        return max(int(time.time() * 1000) - (mx_open + TF_MS["1h"] - 1), 0)
 
     def load_collector_telemetry(self) -> CollectorTelemetryDto:
         try:
