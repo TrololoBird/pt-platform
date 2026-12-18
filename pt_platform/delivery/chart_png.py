@@ -1,21 +1,30 @@
-"""Asynchronous Matplotlib (Agg) PNG chart renderer in ProcessPoolExecutor(max_workers=1).
+"""Headless Matplotlib (Agg) PNG chart renderer executed in ProcessPoolExecutor(max_workers=1).
 
-Strict rules (AGENTS.md & docs/MASTER_PLAN.md):
-- Runs exclusively in ProcessPoolExecutor(max_workers=1) so it never blocks uvloop.
-- Uses strictly vector markers (no color emojis in PNG).
-- Supports fast rendering (~250ms) with timeout fallback (<= 2.0s) for Telegram sendPhoto.
+Strict invariants:
+- Pure vector markers only (NO color emojis in PNG).
+- `try / finally: plt.close(fig)` starts immediately after `plt.subplots()`.
+- Uses `layout="constrained"` (zero tight_layout UserWarning).
+- Clips far Heatmap bands to visible candle price range so candles are never squashed.
+- UTC time axis, optional Entry/SL/TP plan levels & plan_id in title.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime
 import io
 import logging
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from typing import Any
 
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.axes import Axes
+from matplotlib.patches import Rectangle
 
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
@@ -29,206 +38,318 @@ LOGGER = logging.getLogger("pt_platform.delivery.chart_png")
 
 @dataclass(frozen=True, slots=True)
 class ChartRenderRequest:
-    """Picklable chart render specification passed to the worker process."""
+    """Self-contained picklable payload sent to the single Matplotlib worker process."""
 
     symbol: str
     tf: str
     title: str
     ohlcv: OHLCVArrays
-    layers: tuple[str, ...] = ("liquidity", "heatmap", "disbalance")
+    theme: str = "light"
+    show_liquidity: bool = True
+    show_heatmap: bool = True
+    show_neon: bool = False
+    show_disbalance: bool = True
+    show_peak_dump: bool = True
+    layers: tuple[str, ...] | None = None
     max_bars: int = 160
+    plan_id: str | None = None
+    entry_price: float | None = None
+    sl_price: float | None = None
+    tp_price: float | None = None
+
+
+def _slice_tail(ohlcv: OHLCVArrays, max_bars: int) -> OHLCVArrays:
+    n = len(ohlcv)
+    if n <= max_bars:
+        return ohlcv
+    start = n - max_bars
+    return OHLCVArrays(
+        open_ts=ohlcv.open_ts[start:],
+        open=ohlcv.open[start:],
+        high=ohlcv.high[start:],
+        low=ohlcv.low[start:],
+        close=ohlcv.close[start:],
+        volume=ohlcv.volume[start:],
+        quote_volume=ohlcv.quote_volume[start:],
+        taker_buy_quote_volume=ohlcv.taker_buy_quote_volume[start:],
+        open_interest=ohlcv.open_interest[start:] if ohlcv.open_interest is not None else None,
+        close_ts=ohlcv.close_ts[start:] if ohlcv.close_ts is not None else None,
+        oi_ts_ms=ohlcv.oi_ts_ms[start:] if ohlcv.oi_ts_ms is not None else None,
+        oi_valid=ohlcv.oi_valid[start:] if ohlcv.oi_valid is not None else None,
+    )
+
+
+def _format_utc_ticks(ax: Axes, open_ts: np.ndarray) -> None:
+    n = int(open_ts.shape[0])
+    if n == 0:
+        return
+    step = max(n // 6, 1)
+    idxs = list(range(0, n, step))
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+    labels = [
+        datetime.datetime.fromtimestamp(int(open_ts[i]) / 1000.0, tz=datetime.UTC).strftime(
+            "%d %b %H:%M"
+        )
+        for i in idxs
+    ]
+    ax.set_xticks(idxs)
+    ax.set_xticklabels(labels, fontsize=7.5)
 
 
 def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
-    """Render a PNG chart synchronously using Matplotlib Agg with strictly vector markers."""
-    import matplotlib
+    """Render full analytical chart PNG in memory (runs inside dedicated worker process)."""
+    full = req.ohlcv
+    total_n = len(full)
+    if total_n == 0:
+        raise ValueError("Cannot render empty OHLCV array")
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Rectangle
+    # Compute indicators on FULL window before slicing tail for display
+    layer_set = set(req.layers) if req.layers is not None else None
+    show_liq = ("liquidity" in layer_set) if layer_set is not None else req.show_liquidity
+    show_hm = ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
+    show_neon = ("neon" in layer_set) if layer_set is not None else req.show_neon
+    show_pd = ("peak_dump" in layer_set) if layer_set is not None else req.show_peak_dump
+    show_disb = ("disbalance" in layer_set) if layer_set is not None else req.show_disbalance
 
-    ohlcv = req.ohlcv
-    n_total = len(ohlcv)
-    if n_total == 0:
-        raise ValueError("Cannot render chart with zero bars")
+    ld_res = compute_liquidity_detector(full) if show_liq else None
+    hm_res = compute_liq_heatmap(full) if show_hm else None
+    nc_res = compute_neon_channel(full) if show_neon else None
+    pd_res = compute_peak_dump(full) if show_pd else None
+    dz_res = compute_disbalance_zones(full) if show_disb else None
 
-    start_i = max(0, n_total - req.max_bars)
-    view = OHLCVArrays(
-        open_ts=ohlcv.open_ts[start_i:],
-        open=ohlcv.open[start_i:],
-        high=ohlcv.high[start_i:],
-        low=ohlcv.low[start_i:],
-        close=ohlcv.close[start_i:],
-        volume=ohlcv.volume[start_i:],
-        quote_volume=ohlcv.quote_volume[start_i:],
-        taker_buy_quote_volume=ohlcv.taker_buy_quote_volume[start_i:],
-        open_interest=ohlcv.open_interest[start_i:] if ohlcv.open_interest is not None else None,
-    )
+    start_off = max(total_n - req.max_bars, 0)
+    view = _slice_tail(full, req.max_bars)
     n = len(view)
     x = np.arange(n, dtype=np.float64)
-    enabled = set(req.layers)
-    has_subpane = "disbalance" in enabled
 
-    bg = "#c4c7cc"
-    fig: Any
-    ax_sub: Any = None
+    is_dark = req.theme == "dark"
+    bg = "#0f131a" if is_dark else "#c4c7cc"
+    fg = "#cfd8e3" if is_dark else "#14181f"
+    up_col = "#0f8a5f" if is_dark else "#1f5f46"
+    dn_col = "#dc2626" if is_dark else "#1b1f26"
+
+    has_subpane = show_disb
     if has_subpane:
-        fig, (ax, ax_sub) = plt.subplots(
+        fig, axes = plt.subplots(
             2,
             1,
-            figsize=(10.0, 6.2),
-            dpi=110,
-            gridspec_kw={"height_ratios": [3.4, 1.0], "hspace": 0.08},
+            figsize=(12.0, 7.2),
+            dpi=115,
+            gridspec_kw={"height_ratios": [3.5, 1.0]},
             sharex=True,
+            layout="constrained",
         )
+        ax: Axes = axes[0]
+        ax_sub: Axes | None = axes[1]
     else:
-        fig, ax = plt.subplots(1, 1, figsize=(10.0, 5.2), dpi=110)
-
-    fig.patch.set_facecolor(bg)
-    ax.set_facecolor(bg)
-
-    # 1. Candlesticks (vector lines + rectangles)
-    up = view.close >= view.open
-    for i in range(n):
-        color = "#1f5f46" if bool(up[i]) else "#1b1f26"
-        ax.vlines(
-            x[i], float(view.low[i]), float(view.high[i]), color=color, linewidth=0.8, zorder=3
-        )
-        body_lo = min(float(view.open[i]), float(view.close[i]))
-        body_h = max(abs(float(view.close[i]) - float(view.open[i])), 1e-9)
-        ax.add_patch(
-            Rectangle(
-                (x[i] - 0.32, body_lo),
-                0.64,
-                body_h,
-                facecolor=color,
-                edgecolor=color,
-                zorder=4,
-            )
-        )
-
-    # 2. PT Liquidity Detector
-    if "liquidity" in enabled:
-        liq = compute_liquidity_detector(view)
-        for z in liq.zones:
-            is_bull = z.direction == "BULL"
-            edge = "#5f6670" if z.kind == "MICRO_BASE" else ("#148c58" if is_bull else "#c43042")
-            fill = "#78808c" if z.kind == "MICRO_BASE" else ("#148c58" if is_bull else "#c43042")
-            w = max(z.end_idx - z.start_idx, 1)
-            ax.add_patch(
-                Rectangle(
-                    (z.start_idx, z.bottom),
-                    w,
-                    z.top - z.bottom,
-                    facecolor="none",
-                    edgecolor=edge,
-                    linewidth=1.0,
-                    linestyle="--" if z.state == "TRAP" else "-",
-                    zorder=2,
-                )
-            )
-            if z.state != "MITIGATED":
-                ax.add_patch(
-                    Rectangle(
-                        (z.end_idx, z.bottom),
-                        max(n - z.end_idx, 1),
-                        z.top - z.bottom,
-                        facecolor=fill,
-                        alpha=0.22,
-                        edgecolor="none",
-                        zorder=1,
-                    )
-                )
-
-    # 3. PT Heatmap (hard SWEPT cut-off)
-    if "heatmap" in enabled:
-        hm = compute_liq_heatmap(view)
-        for b in hm.bands:
-            x_end = b.swept_idx if (b.state == "SWEPT" and b.swept_idx is not None) else n
-            col = "#ef1212" if b.tier == "HIGH" else "#a448b0"
-            ax.hlines(
-                b.price,
-                b.start_idx,
-                max(x_end, b.start_idx + 1),
-                colors=col,
-                linewidth=2.6 if b.tier == "HIGH" else 1.8,
-                alpha=0.85,
-                zorder=2,
-            )
-
-    # 4. PT Neon Channel
-    if "neon" in enabled:
-        nc = compute_neon_channel(view)
-        ax.plot(x, nc.mid, color="#64748b", linestyle="--", linewidth=0.9, zorder=2)
-        ax.fill_between(x, nc.upper_inner, nc.upper_outer, color="#8b5cf6", alpha=0.16, zorder=1)
-        ax.fill_between(x, nc.lower_outer, nc.lower_inner, color="#14b8a6", alpha=0.16, zorder=1)
-        ax.plot(x, nc.upper_inner, color="#7c3aed", linewidth=1.1, zorder=2)
-        ax.plot(x, nc.lower_inner, color="#0d9488", linewidth=1.1, zorder=2)
-
-    # 5. PT Peak & Dump (strictly vector markers: D / ^ / v / *)
-    if "peak_dump" in enabled:
-        pd_res = compute_peak_dump(view)
-        for ev in pd_res.events:
-            is_dump = ev.side == "DUMP"
-            ax.axvline(
-                ev.bar_idx,
-                color="#3b82f6" if is_dump else "#ef4444",
-                alpha=0.22,
-                linewidth=1.5,
-                zorder=1,
-            )
-            if ev.grade == "SNIPER":
-                marker, mcol = "*", "#f59e0b"
-            elif ev.grade == "GOLDEN":
-                marker, mcol = "D", "#f59e0b"
-            else:
-                marker = "^" if is_dump else "v"
-                mcol = "#16a34a" if is_dump else "#dc2626"
-            ax.scatter([ev.bar_idx], [ev.price], marker=marker, color=mcol, s=55, zorder=5)
-
-    # 6. PT Disbalance Zones lower subplot (vector triangle markers, zero emojis)
-    if has_subpane and ax_sub is not None:
-        dz = compute_disbalance_zones(view)
-        ax_sub.set_facecolor(bg)
-        colors = ["#dc4444" if float(v) >= 0 else "#149e63" for v in dz.score]
-        ax_sub.bar(x, dz.score, width=0.8, color=colors, alpha=0.85, zorder=2)
-        ax_sub.axhline(55.0, color="#dc4444", linestyle=":", linewidth=0.8)
-        ax_sub.axhline(-55.0, color="#149e63", linestyle=":", linewidth=0.8)
-        ax_sub.set_ylim(-105.0, 105.0)
-        ax_sub.grid(True, alpha=0.15)
-        bull_idx = np.nonzero(dz.signal > 0)[0]
-        bear_idx = np.nonzero(dz.signal < 0)[0]
-        if bull_idx.size > 0:
-            ax.scatter(
-                bull_idx,
-                view.low[bull_idx] * 0.996,
-                marker="^",
-                color="#0ea5e9",
-                edgecolor="#111827",
-                s=60,
-                zorder=6,
-            )
-        if bear_idx.size > 0:
-            ax.scatter(
-                bear_idx,
-                view.high[bear_idx] * 1.004,
-                marker="v",
-                color="#f43f5e",
-                edgecolor="#111827",
-                s=60,
-                zorder=6,
-            )
+        fig, ax = plt.subplots(figsize=(12.0, 5.8), dpi=115, layout="constrained")
+        ax_sub = None
 
     try:
+        fig.patch.set_facecolor(bg)
+        ax.set_facecolor(bg)
+        ax.tick_params(colors=fg)
+        for spine in ax.spines.values():
+            spine.set_color("#475569" if is_dark else "#64748b")
+
+        p_min = float(np.min(view.low))
+        p_max = float(np.max(view.high))
+        p_span = max(p_max - p_min, p_max * 0.01, 1e-9)
+        y_lo = p_min - 0.12 * p_span
+        y_hi = p_max + 0.12 * p_span
+
+        # 1. Candlesticks
+        for i in range(n):
+            o_i = float(view.open[i])
+            h_i = float(view.high[i])
+            l_i = float(view.low[i])
+            c_i = float(view.close[i])
+            col = up_col if c_i >= o_i else dn_col
+            ax.plot([i, i], [l_i, h_i], color=col, linewidth=0.9, zorder=3)
+            body_bot = min(o_i, c_i)
+            body_h = max(abs(c_i - o_i), p_span * 0.0015)
+            ax.add_patch(
+                Rectangle(
+                    (i - 0.32, body_bot),
+                    0.64,
+                    body_h,
+                    facecolor=col,
+                    edgecolor=col,
+                    linewidth=0.5,
+                    zorder=4,
+                )
+            )
+
+        # 2. PT Liquidity Detector
+        if ld_res is not None:
+            for z in ld_res.zones:
+                if z.end_idx < start_off:
+                    continue
+                if z.state == "MITIGATED" and (z.swept_idx or 0) < start_off:
+                    continue
+                z_start = max(z.start_idx - start_off, 0)
+                z_end = (
+                    min(z.swept_idx - start_off, n - 1)
+                    if z.state == "MITIGATED" and z.swept_idx is not None
+                    else n - 1
+                )
+                w = max(z_end - z_start + 1, 1)
+                if z.state == "MITIGATED":
+                    col, alpha = "#64748b", 0.08
+                elif z.direction == "BULL":
+                    col, alpha = "#149e63", 0.18
+                else:
+                    col, alpha = "#dc4444", 0.18
+                ax.add_patch(
+                    Rectangle(
+                        (z_start - 0.4, z.bottom),
+                        w,
+                        max(z.top - z.bottom, p_span * 0.002),
+                        facecolor=col,
+                        edgecolor=col,
+                        alpha=alpha,
+                        linewidth=0.8,
+                        zorder=2,
+                    )
+                )
+                ax.plot(
+                    [z_start, z_end],
+                    [z.poc, z.poc],
+                    color=col,
+                    linestyle="--",
+                    linewidth=0.8,
+                    alpha=0.7,
+                    zorder=3,
+                )
+
+        # 3. PT Heatmap (clipped strictly to visible candle price scale)
+        if hm_res is not None:
+            for b in hm_res.bands:
+                if b.price < y_lo or b.price > y_hi:
+                    continue
+                b_start = max(b.start_idx - start_off, 0)
+                b_end = (
+                    b.swept_idx - start_off
+                    if b.state == "SWEPT" and b.swept_idx is not None
+                    else n - 1
+                )
+                if b_end < 0:
+                    continue
+                b_end = min(b_end, n - 1)
+                col = "#ef4444" if b.tier == "HIGH" else "#a855f7"
+                alpha = 0.25 if b.state == "SWEPT" else 0.72
+                ax.hlines(
+                    b.price,
+                    b_start,
+                    b_end,
+                    colors=col,
+                    linewidth=2.2 if b.tier == "HIGH" else 1.4,
+                    alpha=alpha,
+                    zorder=2,
+                )
+
+        # 4. PT Neon Channel
+        if nc_res is not None:
+            ax.plot(x, nc_res.mid[start_off:], color="#64748b", linestyle="--", linewidth=0.9)
+            ax.plot(x, nc_res.upper_outer[start_off:], color="#a855f7", linewidth=1.1)
+            ax.plot(x, nc_res.upper_inner[start_off:], color="#a855f7", linewidth=0.8, alpha=0.6)
+            ax.plot(x, nc_res.lower_inner[start_off:], color="#14b8a6", linewidth=0.8, alpha=0.6)
+            ax.plot(x, nc_res.lower_outer[start_off:], color="#14b8a6", linewidth=1.1)
+
+        # 5. PT Peak & Dump
+        if pd_res is not None:
+            for ev in pd_res.events:
+                if ev.bar_idx < start_off:
+                    continue
+                vi = ev.bar_idx - start_off
+                is_dump = ev.side == "DUMP"
+                ax.axvline(
+                    vi,
+                    color="#3b82f6" if is_dump else "#ef4444",
+                    alpha=0.2,
+                    linewidth=1.3,
+                    zorder=1,
+                )
+                if ev.grade == "SNIPER":
+                    marker, mcol = "*", "#f59e0b"
+                elif ev.grade == "GOLDEN":
+                    marker, mcol = "D", "#f59e0b"
+                else:
+                    marker = "^" if is_dump else "v"
+                    mcol = "#16a34a" if is_dump else "#dc2626"
+                ax.scatter([vi], [ev.price], marker=marker, color=mcol, s=55, zorder=5)
+
+        # 6. TradePlan levels (Entry / SL / TP)
+        for lvl, label, col, ls in (
+            (req.entry_price, "ENTRY", "#0ea5e9", "-"),
+            (req.sl_price, "SL", "#ef4444", "--"),
+            (req.tp_price, "TP", "#16a34a", "--"),
+        ):
+            if lvl is not None and lvl > 0:
+                y_lo = min(y_lo, lvl - 0.04 * p_span)
+                y_hi = max(y_hi, lvl + 0.04 * p_span)
+                ax.axhline(lvl, color=col, linestyle=ls, linewidth=1.1, alpha=0.85, zorder=6)
+                ax.text(
+                    n - 0.5,
+                    lvl,
+                    f" {label} {lvl:.6g}",
+                    color=col,
+                    fontsize=7.5,
+                    fontweight="bold",
+                    va="center",
+                    zorder=7,
+                )
+
+        # 7. PT Disbalance Zones lower subplot
+        if has_subpane and ax_sub is not None and dz_res is not None:
+            dz_score = dz_res.score[start_off:]
+            dz_sig = dz_res.signal[start_off:]
+            ax_sub.set_facecolor(bg)
+            ax_sub.tick_params(colors=fg)
+            colors = ["#dc4444" if float(v) >= 0 else "#149e63" for v in dz_score]
+            ax_sub.bar(x, dz_score, width=0.8, color=colors, alpha=0.85, zorder=2)
+            ax_sub.axhline(55.0, color="#dc4444", linestyle=":", linewidth=0.8)
+            ax_sub.axhline(-55.0, color="#149e63", linestyle=":", linewidth=0.8)
+            ax_sub.set_ylim(-105.0, 105.0)
+            ax_sub.grid(True, alpha=0.15)
+            bull_idx = np.nonzero(dz_sig > 0)[0]
+            bear_idx = np.nonzero(dz_sig < 0)[0]
+            if bull_idx.size > 0:
+                ax.scatter(
+                    bull_idx,
+                    view.low[bull_idx] * 0.996,
+                    marker="^",
+                    color="#0ea5e9",
+                    edgecolor="#111827",
+                    s=55,
+                    zorder=6,
+                )
+            if bear_idx.size > 0:
+                ax.scatter(
+                    bear_idx,
+                    view.high[bear_idx] * 1.004,
+                    marker="v",
+                    color="#f43f5e",
+                    edgecolor="#111827",
+                    s=55,
+                    zorder=6,
+                )
+            _format_utc_ticks(ax_sub, view.open_ts)
+        else:
+            _format_utc_ticks(ax, view.open_ts)
+
+        plan_suffix = f" | Plan {req.plan_id[:10]}" if req.plan_id else ""
         ax.set_title(
-            f"{req.title}  ({req.symbol} | {req.tf})",
-            fontsize=11,
+            f"{req.title}  ({req.symbol} | {req.tf}{plan_suffix}) [UTC]",
+            fontsize=10.5,
             fontweight="bold",
+            color=fg,
             loc="left",
         )
         ax.grid(True, alpha=0.15)
-        ax.set_xlim(-1, n + 2)
-        fig.tight_layout()
+        ax.set_xlim(-1, n + 6)
+        ax.set_ylim(y_lo, y_hi)
 
         buf = io.BytesIO()
         fig.savefig(buf, format="png", facecolor=bg)
@@ -247,7 +368,7 @@ class AsyncChartRenderer:
         self,
         request: ChartRenderRequest,
         *,
-        timeout_s: float = 2.0,
+        timeout_s: float = 2.5,
     ) -> bytes | None:
         loop = asyncio.get_running_loop()
         try:
@@ -259,9 +380,6 @@ class AsyncChartRenderer:
             LOGGER.warning(
                 "PNG render timed out (>%.1fs) for %s %s", timeout_s, request.symbol, request.tf
             )
-            return None
-        except Exception as exc:
-            LOGGER.warning("PNG render failed for %s %s: %s", request.symbol, request.tf, exc)
             return None
 
     def close(self) -> None:

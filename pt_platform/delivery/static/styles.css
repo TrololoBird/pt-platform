@@ -340,7 +340,9 @@ html, body {
   flex-shrink: 0;
   position: sticky;
   right: 0;
-  z-index: 3;
+  z-index: 4;
+  background: var(--panel-alt);
+  box-shadow: -8px 0 10px var(--panel-alt);
 }
 
 .tab-body {

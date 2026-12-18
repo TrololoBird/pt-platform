@@ -271,7 +271,7 @@ def create_app(
         _validate_tf(tf)
 
         def _load() -> CandlesResponse:
-            ohlcv, _ = _rt().load_ohlcv(symbol, tf, limit)
+            ohlcv = _rt().load_candles_only(symbol, tf, limit)
             bars = [
                 CandleBar(
                     time=int(ohlcv.open_ts[i]) // 1000,
@@ -413,7 +413,8 @@ def create_app(
                     lambda s=cur_sym, t=cur_tf: _rt().load_latest_bar_and_price(s, t)
                 )
                 if snap is not None:
-                    sig = (int(snap["time"]), float(snap["close"]))
+                    cb = snap["closed_bar"]
+                    sig = (int(cb["time"]), float(snap["last_price"]))
                     if sig != last_sent_sig:
                         seq += 1
                         last_sent_sig = sig

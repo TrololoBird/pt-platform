@@ -42,8 +42,10 @@
     lastIndicators: null,
     loadedLayers: new Set(),
     requestSeq: 0,
+    scannerSeq: 0,
     chartAbort: null,
     scannerAbort: null,
+    livePriceLine: null,
     snapshotTs: 0,
     ws: null,
     wsRetryTimer: null,
@@ -478,6 +480,8 @@
     state.scannerAbort = ac;
     const divBody = document.getElementById("div-tbody");
     const pdBody = document.getElementById("pd-tbody");
+    divBody.innerHTML = "<tr><td colspan='7' style='color:var(--muted);text-align:center;'>Загрузка...</td></tr>";
+    pdBody.innerHTML = "<tr><td colspan='8' style='color:var(--muted);text-align:center;'>Загрузка...</td></tr>";
 
     let divData;
     let pdData;
@@ -490,7 +494,7 @@
       if (err && err.name === "AbortError") return;
       throw err;
     }
-    if (seq !== state.requestSeq) return;
+    if (seq !== state.scannerSeq || tf !== state.tf) return;
 
     divBody.innerHTML = "";
     for (const d of divData.items) {
@@ -607,15 +611,35 @@
     state.symbol = symbol;
     state.tf = tf;
     state.requestSeq += 1;
-    const seq = state.requestSeq;
+    const chartSeq = state.requestSeq;
 
     searchInput.value = shortTicker(symbol);
     document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === tf));
 
-    loadChart(seq, symbol, tf).catch((err) => console.error(err));
+    loadChart(chartSeq, symbol, tf).catch((err) => console.error(err));
     if (tfChanged || forceScanners) {
-      loadScannersForTf(seq, tf).catch((err) => console.error(err));
+      state.scannerSeq += 1;
+      const scanSeq = state.scannerSeq;
+      loadScannersForTf(scanSeq, tf).catch((err) => console.error(err));
     }
+  }
+
+  function updateLivePriceLine(lastPrice, ageMs) {
+    if (!lastPrice || lastPrice <= 0) return;
+    const ageS = Math.max(0, Math.round((ageMs || 0) / 1000));
+    const title = ageS > 60 ? `Last (${ageS}s)` : "Last";
+    if (state.livePriceLine) {
+      try { candleSeries.removePriceLine(state.livePriceLine); } catch (_e) { /* ignore */ }
+      state.livePriceLine = null;
+    }
+    state.livePriceLine = candleSeries.createPriceLine({
+      price: lastPrice,
+      color: "#0ea5e9",
+      lineWidth: 1,
+      lineStyle: LightweightCharts.LineStyle.Dotted,
+      axisLabelVisible: true,
+      title,
+    });
   }
 
   function syncLiveWs() {
@@ -629,33 +653,38 @@
     try {
       const ws = new WebSocket(url);
       state.ws = ws;
+      ws.onopen = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ symbol: state.symbol, tf: state.tf }));
+        }
+      };
       ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.symbol !== state.symbol || msg.tf !== state.tf) return;
-          const bar = {
-            time: msg.time,
-            open: msg.open,
-            high: msg.high,
-            low: msg.low,
-            close: msg.close,
-            volume: msg.volume,
-          };
-          candleSeries.update(bar);
-          state.barByTime.set(bar.time, bar);
-          if (state.lastBars.length > 0 && state.lastBars[state.lastBars.length - 1].time === bar.time) {
-            state.lastBars[state.lastBars.length - 1] = bar;
-          }
+        const msg = JSON.parse(ev.data);
+        if (msg.symbol !== state.symbol || msg.tf !== state.tf) return;
+        // P0.2: NEVER mutate an already-closed bar; show live last_price as separate priceLine
+        if (msg.last_price) {
+          updateLivePriceLine(msg.last_price, msg.price_age_ms);
           const inst = state.instBySymbol.get(msg.symbol);
-          if (inst && msg.last_price) inst.last_price = msg.last_price;
-        } catch (_e) { /* ignore malformed frame */ }
+          if (inst) inst.last_price = msg.last_price;
+        }
+        // Only append when a genuinely NEW closed bar arrives from market.db
+        const cb = msg.closed_bar;
+        if (cb && state.lastBars.length > 0) {
+          const prevLast = state.lastBars[state.lastBars.length - 1];
+          if (cb.time > prevLast.time) {
+            candleSeries.update(cb);
+            state.lastBars.push(cb);
+            state.barByTime.set(cb.time, cb);
+            loadChart(state.requestSeq, state.symbol, state.tf).catch((e) => console.error(e));
+          }
+        }
       };
       ws.onclose = () => {
         state.ws = null;
         if (state.wsRetryTimer) clearTimeout(state.wsRetryTimer);
         state.wsRetryTimer = setTimeout(() => syncLiveWs(), 4000);
       };
-    } catch (_e) { /* WS unavailable */ }
+    } catch (e) { console.error("WS init error:", e); }
   }
 
   searchInput.addEventListener("focus", () => {

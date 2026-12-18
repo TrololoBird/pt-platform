@@ -1,38 +1,33 @@
-"""Telegram 5-topic forum dispatcher with 16 msg/min cap, priorities, and delivery.db outbox.
+"""Telegram Bot API dispatcher with SQLite outbox, P0 reserve quota, TTL check & HTML safety.
 
-Strict protocol & storage rules (docs/MASTER_PLAN.md):
-- Global supergroup cap: <= 16 msg/min (4 msg reserve under 20 msg/min Telegram quota).
-- Respects Telegram HTTP 429 retry_after.
-- Priorities: P0 (BingX VST emergencies) > P1 (signals/Liquidity Radar) > P2 (OrderBook/divs).
-- Batches same-topic P2 alerts over 5-10s window.
-- Single sendPhoto (PNG + caption) when chart attached; falls back to sendMessage on >2s timeout.
-- Persists all outbox state, tg_message_id, and tg_state strictly in data/delivery.db (DBWriter).
+Design invariants:
+- Single-writer ownership: writes exclusively to data/delivery.db (tg_outbox, tg_state).
+- Rate limit: <= 16 msg/min with dedicated P0 reserve slots so OMS emergencies never wait.
+- TTL check: expires_at_ms checked both on enqueue and right before send.
+- Safe HTML escaping & truncation without breaking tags.
+- Transient (429/5xx) vs terminal (400/403) error handling.
 """
 
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import aiohttp
 
 from pt_platform.core.json_codec import loads
 from pt_platform.storage.db import DBWriter
-from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL
+from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
 
 LOGGER = logging.getLogger("pt_platform.delivery.telegram")
 
 TopicName = Literal[
-    "signals",
-    "liquidity_radar",
-    "orderbook",
-    "divergences",
-    "spot_bottom",
-    "system",
+    "signals", "liquidity_radar", "orderbook", "divergences", "spot_bottom", "orders", "system"
 ]
 
 PRIORITY_P0 = 0
@@ -40,19 +35,36 @@ PRIORITY_P1 = 1
 PRIORITY_P2 = 2
 
 
+def escape_html(text: str) -> str:
+    """Escape dynamic text safely for Telegram HTML parse_mode."""
+    return html.escape(text, quote=False)
+
+
+def truncate_safe_html(title: str, body: str, *, max_len: int = 1000) -> str:
+    """Build `<b>escaped_title</b>\\nescaped_body` truncated safely within *max_len*."""
+    safe_title = escape_html(title)
+    safe_body = escape_html(body)
+    prefix = f"<b>{safe_title}</b>\n"
+    avail = max(max_len - len(prefix), 32)
+    if len(safe_body) > avail:
+        safe_body = safe_body[: avail - 1] + "…"
+    return prefix + safe_body
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramConfig:
-    """Bot token, forum chat_id, and 5 thematic thread IDs."""
+    """Bot credentials and optional Supergroup Forum topic thread IDs."""
 
     bot_token: str
     chat_id: str
-    topic_threads: dict[TopicName, int | None]
+    topic_threads: dict[TopicName, int | None] = field(default_factory=dict)
     max_msg_per_min: int = 16
+    p0_reserve_slots: int = 3
 
 
 @dataclass(frozen=True, slots=True)
 class OutboxItem:
-    """Pending Telegram outbox row."""
+    """Row from delivery.db tg_outbox."""
 
     id: int
     dedup_key: str | None
@@ -61,36 +73,49 @@ class OutboxItem:
     text: str
     photo_path: str | None
     attempts: int
+    expires_at_ms: int = 0
 
 
 class SlidingWindowRateLimiter:
-    """Enforces <= 16 messages per 60 seconds plus Telegram 429 retry_after pauses."""
+    """60-second sliding-window limiter with dedicated reserve quota for P0 emergencies."""
 
-    def __init__(self, *, max_per_window: int = 16, window_s: float = 60.0) -> None:
-        if max_per_window < 1 or max_per_window > 20:
-            raise ValueError(f"max_per_window must be in [1, 20], got {max_per_window}")
-        self._max = max_per_window
-        self._window_s = window_s
-        self._sent_ts: deque[float] = deque()
-        self._blocked_until: float = 0.0
+    def __init__(
+        self,
+        *,
+        max_per_window: int = 16,
+        window_s: float = 60.0,
+        p0_reserve: int = 0,
+    ) -> None:
+        self._max = max(max_per_window, 1)
+        self._window_s = float(window_s)
+        self._p0_reserve = min(max(p0_reserve, 0), self._max - 1)
+        self._sent_times: deque[float] = deque()
+        self._retry_after_until: float = 0.0
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._window_s
+        while self._sent_times and self._sent_times[0] <= cutoff:
+            self._sent_times.popleft()
 
     def apply_retry_after(self, retry_after_s: float, *, now_s: float | None = None) -> None:
-        now = time.monotonic() if now_s is None else now_s
-        self._blocked_until = max(self._blocked_until, now + max(retry_after_s, 1.0))
+        t = time.monotonic() if now_s is None else now_s
+        self._retry_after_until = max(self._retry_after_until, t + max(retry_after_s, 1.0))
 
-    def wait_time_s(self, *, now_s: float | None = None) -> float:
-        now = time.monotonic() if now_s is None else now_s
-        if now < self._blocked_until:
-            return self._blocked_until - now
-        while self._sent_ts and (now - self._sent_ts[0]) >= self._window_s:
-            self._sent_ts.popleft()
-        if len(self._sent_ts) < self._max:
-            return 0.0
-        return max(self._window_s - (now - self._sent_ts[0]), 0.05)
+    def wait_time_s(self, *, priority: int = PRIORITY_P1, now_s: float | None = None) -> float:
+        t = time.monotonic() if now_s is None else now_s
+        self._prune(t)
+        wait_ra = max(self._retry_after_until - t, 0.0)
+        cap = self._max if priority == PRIORITY_P0 else max(self._max - self._p0_reserve, 1)
+        if len(self._sent_times) < cap:
+            return wait_ra
+        oldest = self._sent_times[0]
+        wait_win = max((oldest + self._window_s) - t, 0.0)
+        return max(wait_ra, wait_win)
 
     def record_send(self, *, now_s: float | None = None) -> None:
-        now = time.monotonic() if now_s is None else now_s
-        self._sent_ts.append(now)
+        t = time.monotonic() if now_s is None else now_s
+        self._prune(t)
+        self._sent_times.append(t)
 
 
 def batch_p2_messages(
@@ -98,49 +123,48 @@ def batch_p2_messages(
     *,
     max_chars: int = 3600,
 ) -> list[tuple[list[int], str, str, int]]:
-    """Group P2 text-only items by topic into compact batched payloads."""
-    grouped: dict[str, list[OutboxItem]] = {}
-    passthrough: list[tuple[list[int], str, str, int]] = []
+    """Group P2 alerts by topic into batched messages; keep P0/P1 messages unbatched."""
+    ready: list[tuple[list[int], str, str, int]] = []
+    p2_by_topic: dict[str, list[OutboxItem]] = {}
 
     for item in items:
-        if item.priority >= PRIORITY_P2 and item.photo_path is None:
-            grouped.setdefault(item.topic, []).append(item)
+        if item.priority <= PRIORITY_P1 or item.photo_path is not None:
+            ready.append(([item.id], item.topic, item.text, item.priority))
         else:
-            passthrough.append(([item.id], item.topic, item.text, item.priority))
+            p2_by_topic.setdefault(item.topic, []).append(item)
 
-    batched: list[tuple[list[int], str, str, int]] = list(passthrough)
-    for topic, topic_items in grouped.items():
-        if len(topic_items) == 1:
-            it = topic_items[0]
-            batched.append(([it.id], topic, it.text, it.priority))
-            continue
-        ids: list[int] = []
-        chunks: list[str] = []
+    for topic, group in p2_by_topic.items():
+        cur_ids: list[int] = []
+        cur_lines: list[str] = []
         cur_len = 0
-        for it in topic_items:
-            if chunks and cur_len + len(it.text) + 4 > max_chars:
-                batched.append((ids, topic, "\n\n".join(chunks), PRIORITY_P2))
-                ids = []
-                chunks = []
+        for item in group:
+            line = item.text.strip()
+            if cur_lines and cur_len + len(line) + 2 > max_chars:
+                ready.append((cur_ids, topic, "\n\n".join(cur_lines), PRIORITY_P2))
+                cur_ids = []
+                cur_lines = []
                 cur_len = 0
-            ids.append(it.id)
-            chunks.append(it.text)
-            cur_len += len(it.text) + 4
-        if ids:
-            batched.append((ids, topic, "\n\n".join(chunks), PRIORITY_P2))
+            cur_ids.append(item.id)
+            cur_lines.append(line)
+            cur_len += len(line) + 2
+        if cur_ids:
+            ready.append((cur_ids, topic, "\n\n".join(cur_lines), PRIORITY_P2))
 
-    batched.sort(key=lambda x: x[3])
-    return batched
+    ready.sort(key=lambda entry: entry[3])
+    return ready
 
 
 class TelegramDispatcher:
-    """Single-writer delivery.db Telegram outbox & rate-limited Bot API sender."""
+    """Persistent outbox dispatcher (writes strictly to data/delivery.db)."""
 
     def __init__(self, writer: DBWriter, config: TelegramConfig) -> None:
         self._writer = writer
-        self._writer.init_schema(DELIVERY_SCHEMA_SQL)
+        self._writer.init_schema(DELIVERY_SCHEMA_SQL, migrate_fn=migrate_delivery_schema)
         self._cfg = config
-        self._limiter = SlidingWindowRateLimiter(max_per_window=config.max_msg_per_min)
+        self._limiter = SlidingWindowRateLimiter(
+            max_per_window=config.max_msg_per_min,
+            p0_reserve=config.p0_reserve_slots,
+        )
 
     @property
     def rate_limiter(self) -> SlidingWindowRateLimiter:
@@ -154,40 +178,83 @@ class TelegramDispatcher:
         priority: int = PRIORITY_P1,
         dedup_key: str | None = None,
         photo_path: str | None = None,
+        expires_at_ms: int = 0,
         state_key: str | None = None,
         state_value: str | None = None,
     ) -> bool:
         """Insert into tg_outbox (optionally advancing a tg_state cursor atomically)."""
         now_ms = int(time.time() * 1000)
         with self._writer.transaction() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO tg_outbox (
-                    dedup_key, topic, priority, text, photo_path, status,
-                    attempts, next_retry_ms, created_at_ms
-                ) VALUES (?, ?, ?, ?, ?, 'PENDING', 0, 0, ?);
-                """,
-                (dedup_key, topic, int(priority), text, photo_path, now_ms),
-            )
+            inserted = False
+            # Do not enqueue already-expired non-P0 items (still advance cursor atomically)
+            is_expired = priority > PRIORITY_P0 and expires_at_ms > 0 and expires_at_ms <= now_ms
+            if not is_expired:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tg_outbox (
+                        dedup_key, topic, priority, text, photo_path, expires_at_ms,
+                        status, attempts, next_retry_ms, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, ?);
+                    """,
+                    (
+                        dedup_key,
+                        topic,
+                        int(priority),
+                        text,
+                        photo_path,
+                        int(expires_at_ms),
+                        now_ms,
+                    ),
+                )
+                inserted = cur.rowcount == 1
             if state_key is not None and state_value is not None:
                 conn.execute(
                     "INSERT OR REPLACE INTO tg_state (key, value, updated_at_ms) VALUES (?, ?, ?);",
                     (state_key, state_value, now_ms),
                 )
-            return cur.rowcount == 1
+            return inserted
 
-    def fetch_due_outbox(self, *, limit: int = 20) -> list[OutboxItem]:
+    def expire_stale_outbox(self, now_ms: int) -> int:
+        """Mark expired pending non-P0 messages as EXPIRED before sending."""
+        with self._writer.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tg_outbox
+                SET status = 'EXPIRED'
+                WHERE status = 'PENDING' AND priority > ? AND expires_at_ms > 0
+                  AND expires_at_ms <= ?;
+                """,
+                (PRIORITY_P0, now_ms),
+            )
+            return cur.rowcount if cur.rowcount > 0 else 0
+
+    def fetch_due_outbox(
+        self, *, limit: int = 20, max_priority: int | None = None
+    ) -> list[OutboxItem]:
         now_ms = int(time.time() * 1000)
-        rows = self._writer.fetchall(
-            """
-            SELECT id, dedup_key, topic, priority, text, photo_path, attempts
-            FROM tg_outbox
-            WHERE status = 'PENDING' AND next_retry_ms <= ?
-            ORDER BY priority ASC, id ASC
-            LIMIT ?;
-            """,
-            (now_ms, limit),
-        )
+        self.expire_stale_outbox(now_ms)
+        if max_priority is not None:
+            rows = self._writer.fetchall(
+                """
+                SELECT id, dedup_key, topic, priority, text, photo_path, attempts, expires_at_ms
+                FROM tg_outbox
+                WHERE status = 'PENDING' AND next_retry_ms <= ? AND priority <= ?
+                ORDER BY priority ASC, id ASC
+                LIMIT ?;
+                """,
+                (now_ms, max_priority, limit),
+            )
+        else:
+            rows = self._writer.fetchall(
+                """
+                SELECT id, dedup_key, topic, priority, text, photo_path, attempts, expires_at_ms
+                FROM tg_outbox
+                WHERE status = 'PENDING' AND next_retry_ms <= ?
+                ORDER BY priority ASC, id ASC
+                LIMIT ?;
+                """,
+                (now_ms, limit),
+            )
         return [
             OutboxItem(
                 id=int(r["id"]),
@@ -197,6 +264,7 @@ class TelegramDispatcher:
                 text=str(r["text"]),
                 photo_path=str(r["photo_path"]) if r["photo_path"] is not None else None,
                 attempts=int(r["attempts"]),
+                expires_at_ms=int(r["expires_at_ms"] or 0),
             )
             for r in rows
         ]
@@ -225,14 +293,18 @@ class TelegramDispatcher:
                 [(next_ms, i) for i in ids],
             )
 
+    def mark_failed(self, ids: list[int]) -> None:
+        with self._writer.transaction() as conn:
+            conn.executemany(
+                "UPDATE tg_outbox SET status = 'FAILED', attempts = attempts + 1 WHERE id = ?;",
+                [(i,) for i in ids],
+            )
+
     def set_state(self, key: str, value: str) -> None:
         now_ms = int(time.time() * 1000)
         with self._writer.transaction() as conn:
             conn.execute(
-                """
-                INSERT OR REPLACE INTO tg_state (key, value, updated_at_ms)
-                VALUES (?, ?, ?);
-                """,
+                "INSERT OR REPLACE INTO tg_state (key, value, updated_at_ms) VALUES (?, ?, ?);",
                 (key, value, now_ms),
             )
 
@@ -246,10 +318,14 @@ class TelegramDispatcher:
         *,
         topic: TopicName,
         text: str,
+        priority: int = PRIORITY_P1,
         png_bytes: bytes | None = None,
-    ) -> int | None:
-        """Send one message (or single sendPhoto with PNG + caption) via Telegram Bot API."""
-        wait_s = self._limiter.wait_time_s()
+    ) -> tuple[int | None, bool]:
+        """Send one message/photo via Telegram Bot API.
+
+        Returns `(tg_message_id, is_terminal_error)`.
+        """
+        wait_s = self._limiter.wait_time_s(priority=priority)
         if wait_s > 0:
             await asyncio.sleep(wait_s)
 
@@ -288,10 +364,14 @@ class TelegramDispatcher:
                 )
                 self._limiter.apply_retry_after(retry_after)
                 LOGGER.warning("Telegram 429 retry_after=%.1fs", retry_after)
-                return None
-            if resp.status >= 400 or not isinstance(data, dict) or not data.get("ok"):
-                LOGGER.warning("Telegram API error status=%d body=%s", resp.status, data)
-                return None
+                return None, False
+            if resp.status in (400, 401, 403, 404):
+                LOGGER.error("Telegram terminal HTTP %d: %s", resp.status, data)
+                return None, True
+            if resp.status >= 500 or not isinstance(data, dict) or not data.get("ok"):
+                LOGGER.warning("Telegram transient HTTP %d: %s", resp.status, data)
+                return None, False
             self._limiter.record_send()
-            result = data.get("result") or {}
-            return int(result.get("message_id", 0))
+            res = data.get("result") or {}
+            msg_id = int(res.get("message_id", 0)) if isinstance(res, dict) else 0
+            return msg_id, False

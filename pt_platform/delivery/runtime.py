@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -52,6 +53,18 @@ class DeliveryRuntime:
         self._rev_cache: dict[tuple[int, int], ReversalScannerResponse] = {}
         self._inst_cache: dict[tuple[str, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
+        self._div_lock = threading.Lock()
+        self._pd_lock = threading.Lock()
+        self._rev_lock = threading.Lock()
+        self._exec_lock = threading.Lock()
+
+    def ensure_execution_pool(self) -> None:
+        """Lazily open execution.db RO pool if the file appeared after startup."""
+        if self.execution_pool is not None:
+            return
+        with self._exec_lock:
+            if self.execution_pool is None and self.cfg.dbs.execution_db.is_file():
+                self.execution_pool = ReadOnlyPool(self.cfg.dbs.execution_db, pool_size=2)
 
     def close(self) -> None:
         self.market_pool.close()
@@ -113,6 +126,7 @@ class DeliveryRuntime:
         )
 
     def load_executor_telemetry(self) -> ExecutorTelemetryDto:
+        self.ensure_execution_pool()
         if self.execution_pool is None:
             return ExecutorTelemetryDto(status="OFFLINE", mode="UNKNOWN")
         try:
@@ -235,10 +249,32 @@ class DeliveryRuntime:
         ohlcv, force_orders, _ = self.load_snapshot(symbol, tf, limit)
         return ohlcv, force_orders
 
+    def load_candles_only(self, symbol: str, tf: str, limit: int) -> OHLCVArrays:
+        """Fast path for /api/candles (skips OI & force_orders queries)."""
+        tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+        snap = load_market_snapshot(
+            self.market_pool, symbol, tf_lit, limit=limit,
+            include_oi=False, include_force_orders=False,
+        )
+        if snap is None:
+            raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
+        return OHLCVArrays(
+            open_ts=snap.open_ts,
+            open=snap.open,
+            high=snap.high,
+            low=snap.low,
+            close=snap.close,
+            volume=snap.volume,
+            quote_volume=snap.quote_volume,
+            taker_buy_quote_volume=snap.taker_buy_quote_volume,
+            close_ts=snap.close_ts,
+        )
+
     def load_latest_bar_and_price(self, symbol: str, tf: str) -> dict[str, Any] | None:
+        """Return unmodified last closed bar + separate live last_price & age (P0.2 fix)."""
         row = self.market_pool.fetchone(
             """
-            SELECT open_ts, open, high, low, close, volume
+            SELECT open_ts, close_ts, open, high, low, close, volume
             FROM candles WHERE symbol = ? AND tf = ?
             ORDER BY open_ts DESC LIMIT 1;
             """,
@@ -248,23 +284,31 @@ class DeliveryRuntime:
             return None
         mc = self.market_pool.fetchone(
             """
-            SELECT last_price, ts_ms FROM market_context
+            SELECT last_price, ts_ms, ts_ticker_ms FROM market_context
             WHERE symbol = ? AND last_price IS NOT NULL
             ORDER BY ts_ms DESC LIMIT 1;
             """,
             (symbol,),
         )
+        now_ms = int(time.time() * 1000)
         last_p = float(mc["last_price"]) if mc is not None else float(row["close"])
-        bar_close = float(row["close"])
+        price_ts = (
+            int(mc["ts_ticker_ms"] or mc["ts_ms"])
+            if mc is not None
+            else int(row["close_ts"])
+        )
         return {
-            "time": int(row["open_ts"]) // 1000,
-            "open": float(row["open"]),
-            "high": max(float(row["high"]), last_p) if mc is not None else float(row["high"]),
-            "low": min(float(row["low"]), last_p) if mc is not None else float(row["low"]),
-            "close": last_p if mc is not None else bar_close,
-            "volume": float(row["volume"]),
+            "closed_bar": {
+                "time": int(row["open_ts"]) // 1000,
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]),
+            },
             "last_price": last_p,
-            "ts_ms": int(mc["ts_ms"]) if mc is not None else int(row["open_ts"]),
+            "price_ts_ms": price_ts,
+            "price_age_ms": max(now_ms - price_ts, 0),
         }
 
     def _load_scan_bars(
@@ -299,44 +343,47 @@ class DeliveryRuntime:
         cached = self._div_cache.get(key)
         if cached is not None:
             return cached
-
-        inst_rows = self.market_pool.fetchall(
-            """
-            SELECT symbol FROM instruments WHERE is_active = 1
-            ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC LIMIT ?;
-            """,
-            (limit,),
-        )
-        items: list[DivergenceDto] = []
-        scanned = 0
-        for row in inst_rows:
-            sym = str(row["symbol"])
-            ohlcv = self._load_scan_bars(sym, tf, 260)
-            if ohlcv is None:
-                continue
-            scanned += 1
-            res = compute_divergences(ohlcv)
-            min_confirm = max(0, len(ohlcv) - 35)
-            for sig in res.signals:
-                if sig.confirmed_idx < min_confirm:
+        with self._div_lock:
+            cached = self._div_cache.get(key)
+            if cached is not None:
+                return cached
+            inst_rows = self.market_pool.fetchall(
+                """
+                SELECT symbol FROM instruments WHERE is_active = 1
+                ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC LIMIT ?;
+                """,
+                (limit,),
+            )
+            items: list[DivergenceDto] = []
+            scanned = 0
+            for row in inst_rows:
+                sym = str(row["symbol"])
+                ohlcv = self._load_scan_bars(sym, tf, 260)
+                if ohlcv is None:
                     continue
-                items.append(
-                    DivergenceDto(
-                        symbol=sym, tf=tf, kind=sig.kind, metric=sig.metric,
-                        pivot1_time=sig.pivot1_ts // 1000, pivot2_time=sig.pivot2_ts // 1000,
-                        confirmed_time=sig.confirmed_ts // 1000,
-                        price1=sig.price1, price2=sig.price2,
-                        osc1=round(sig.osc1, 4), osc2=round(sig.osc2, 4),
-                        strength=sig.strength,
+                scanned += 1
+                res = compute_divergences(ohlcv)
+                min_confirm = max(0, len(ohlcv) - 35)
+                for sig in res.signals:
+                    if sig.confirmed_idx < min_confirm:
+                        continue
+                    items.append(
+                        DivergenceDto(
+                            symbol=sym, tf=tf, kind=sig.kind, metric=sig.metric,
+                            pivot1_time=sig.pivot1_ts // 1000, pivot2_time=sig.pivot2_ts // 1000,
+                            confirmed_time=sig.confirmed_ts // 1000,
+                            price1=sig.price1, price2=sig.price2,
+                            osc1=round(sig.osc1, 4), osc2=round(sig.osc2, 4),
+                            strength=sig.strength,
+                        )
                     )
-                )
 
-        items.sort(key=lambda d: (d.confirmed_time, d.strength), reverse=True)
-        resp = DivergencesScannerResponse(tf=tf, scanned_symbols=scanned, items=items[:200])
-        if len(self._div_cache) > 16:
-            self._div_cache.clear()
-        self._div_cache[key] = resp
-        return resp
+            items.sort(key=lambda d: (d.confirmed_time, d.strength), reverse=True)
+            resp = DivergencesScannerResponse(tf=tf, scanned_symbols=scanned, items=items[:200])
+            if len(self._div_cache) > 16:
+                self._div_cache.clear()
+            self._div_cache[key] = resp
+            return resp
 
     def scan_peak_dump(self, tf: str, limit: int) -> PeakDumpScannerResponse:
         tf_ver = self._tf_latest_open_ts(tf)
