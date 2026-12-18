@@ -7,18 +7,22 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.types import COLLECTOR_TFS
+from pt_platform.core.json_codec import loads
+from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
+from pt_platform.delivery.decision_trace import build_decision_trace
 from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.delivery.schemas import (
+    API_BUILD,
     CandleBar,
     CandlesResponse,
+    DecisionTraceResponse,
     DisbalanceDto,
     DisbalancePointDto,
     DivergenceDto,
@@ -42,13 +46,7 @@ from pt_platform.delivery.schemas import (
     ReversalScannerResponse,
     TradesSummaryResponse,
 )
-from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
-from pt_platform.indicators.divergences import compute_divergences
-from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
-from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
-from pt_platform.indicators.neon_channel import compute_neon_channel
-from pt_platform.indicators.peak_dump import compute_peak_dump
-from pt_platform.indicators.reversal_zones import compute_reversal_zones
+from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _T = TypeVar("_T")
@@ -60,15 +58,30 @@ def _validate_tf(tf: str) -> str:
     return tf
 
 
+def _validate_market(market: str) -> MarketKind:
+    m = market.strip().lower()
+    if m == "spot":
+        return "spot"
+    if m == "futures":
+        return "futures"
+    raise HTTPException(status_code=400, detail=f"Unsupported market: {market}")
+
+
 def _compute_indicators_sync(
-    rt: DeliveryRuntime, symbol: str, tf: str, limit: int, layers: str
+    rt: DeliveryRuntime,
+    symbol: str,
+    tf: str,
+    limit: int,
+    layers: str,
+    market: MarketKind = "futures",
 ) -> IndicatorsResponse:
-    ohlcv, force_orders, oi_available = rt.load_snapshot(symbol, tf, limit)
+    bundle = rt.get_or_compute_indicators(symbol, tf, market=market, limit=limit)
+    ohlcv = bundle.ohlcv
     enabled = {item.strip().lower() for item in layers.split(",") if item.strip()}
 
     liq_dtos: list[LiquidityZoneDto] = []
     if "liquidity" in enabled:
-        for z in compute_liquidity_detector(ohlcv).zones:
+        for z in bundle.liq.zones:
             liq_dtos.append(
                 LiquidityZoneDto(
                     zone_id=z.zone_id, kind=z.kind, structure=z.construct,
@@ -82,7 +95,7 @@ def _compute_indicators_sync(
 
     hm_dtos: list[HeatmapBandDto] = []
     if "heatmap" in enabled:
-        for b in compute_liq_heatmap(ohlcv, force_orders=force_orders).bands:
+        for b in bundle.hm.bands:
             hm_dtos.append(
                 HeatmapBandDto(
                     band_id=b.band_id, side=b.side, leverage=b.leverage, tier=b.tier,
@@ -96,10 +109,10 @@ def _compute_indicators_sync(
 
     div_dtos: list[DivergenceDto] = []
     if "divergences" in enabled:
-        for sig in compute_divergences(ohlcv).signals:
+        for sig in bundle.div.signals:
             div_dtos.append(
                 DivergenceDto(
-                    symbol=symbol, tf=tf, kind=sig.kind, metric=sig.metric,
+                    symbol=bundle.symbol, tf=bundle.tf, kind=sig.kind, metric=sig.metric,
                     pivot1_time=sig.pivot1_ts // 1000, pivot2_time=sig.pivot2_ts // 1000,
                     confirmed_time=sig.confirmed_ts // 1000,
                     price1=sig.price1, price2=sig.price2,
@@ -110,7 +123,7 @@ def _compute_indicators_sync(
 
     neon_dto: NeonChannelDto | None = None
     if "neon" in enabled:
-        nc = compute_neon_channel(ohlcv)
+        nc = bundle.neon
         neon_dto = NeonChannelDto(
             status=nc.status,
             points=[
@@ -125,7 +138,7 @@ def _compute_indicators_sync(
 
     disb_dto: DisbalanceDto | None = None
     if "disbalance" in enabled:
-        dz = compute_disbalance_zones(ohlcv)
+        dz = bundle.disb
         disb_dto = DisbalanceDto(
             status=dz.status,
             points=[
@@ -140,7 +153,7 @@ def _compute_indicators_sync(
 
     pd_dto: PeakDumpDto | None = None
     if "peak_dump" in enabled:
-        pd_res = compute_peak_dump(ohlcv)
+        pd_res = bundle.pd_res
         pd_dto = PeakDumpDto(
             status=pd_res.status,
             threshold_star_high=round(pd_res.threshold_star_high, 8),
@@ -159,7 +172,11 @@ def _compute_indicators_sync(
 
     rev_dto: ReversalDto | None = None
     if "reversal" in enabled:
-        rv = compute_reversal_zones(ohlcv)
+        rv = bundle.rev
+        if rv is None:
+            from pt_platform.indicators.reversal_zones import compute_reversal_zones
+
+            rv = compute_reversal_zones(ohlcv)
         rev_dto = ReversalDto(
             status=rv.status,
             points=[
@@ -176,9 +193,21 @@ def _compute_indicators_sync(
         )
 
     return IndicatorsResponse(
-        symbol=symbol, tf=tf, oi_available=oi_available,
-        liquidity_zones=liq_dtos, heatmap_bands=hm_dtos, divergences=div_dtos,
-        neon_channel=neon_dto, disbalance=disb_dto, peak_dump=pd_dto, reversal=rev_dto,
+        symbol=bundle.symbol,
+        market=bundle.market,
+        tf=bundle.tf,
+        bar_open_ts=bundle.bar_open_ts,
+        bar_close_ts=bundle.bar_close_ts,
+        calc_window=bundle.calc_window,
+        oi_available=bundle.oi_available,
+        oi_valid=bundle.oi_available,
+        liquidity_zones=liq_dtos,
+        heatmap_bands=hm_dtos,
+        divergences=div_dtos,
+        neon_channel=neon_dto,
+        disbalance=disb_dto,
+        peak_dump=pd_dto,
+        reversal=rev_dto,
     )
 
 
@@ -220,9 +249,11 @@ def create_app(
 
     @app.get("/api/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
+        # Decoupled from work_sem so heavy scanners NEVER block /api/health (<30ms target)
         def _build() -> HealthResponse:
             rt = _rt()
             syms_cnt, cans_cnt = rt.load_market_counts()
+            tg_pending, tg_failed = rt.load_telegram_queue_counts()
             focus_row = rt.delivery_writer.fetchone(
                 "SELECT symbol, tf, updated_at_ms FROM ui_focus WHERE slot = 'primary';"
             )
@@ -237,8 +268,10 @@ def create_app(
             )
             return HealthResponse(
                 status="ok",
+                api_build=API_BUILD,
                 market_symbols=syms_cnt,
                 market_candles=cans_cnt,
+                last_bar_age_ms=rt.load_last_bar_age_ms(),
                 execution_available=rt.execution_pool is not None,
                 ui_focus=focus,
                 db_modes={
@@ -248,30 +281,37 @@ def create_app(
                 },
                 collector=rt.load_collector_telemetry(),
                 executor=rt.load_executor_telemetry(),
+                telegram_pending=tg_pending,
+                telegram_failed=tg_failed,
             )
 
-        return await _run_offloaded(_build)
+        return await asyncio.to_thread(_build)
 
     @app.get("/api/instruments", response_model=list[InstrumentItem])
     async def get_instruments(
         q: str = Query(default=""),
         bingx_only: bool = Query(default=False),
+        vst_only: bool = Query(default=False),
         limit: int = Query(default=550, ge=1, le=1000),
     ) -> list[InstrumentItem]:
         return await _run_offloaded(
-            lambda: _rt().load_instruments(q=q, bingx_only=bingx_only, limit=limit)
+            lambda: _rt().load_instruments(
+                q=q, bingx_only=bingx_only, vst_only=vst_only, limit=limit
+            )
         )
 
     @app.get("/api/candles", response_model=CandlesResponse)
     async def get_candles(
         symbol: str = Query(...),
         tf: str = Query(default="1h"),
-        limit: int = Query(default=500, ge=10, le=1000),
+        market: str = Query(default="futures"),
+        limit: int = Query(default=CANONICAL_CALC_WINDOW, ge=10, le=1000),
     ) -> CandlesResponse:
-        _validate_tf(tf)
+        m_lit = _validate_market(market)
+        eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
 
         def _load() -> CandlesResponse:
-            ohlcv = _rt().load_candles_only(symbol, tf, limit)
+            ohlcv = _rt().load_candles_only(symbol, eff_tf, limit, market=m_lit)
             bars = [
                 CandleBar(
                     time=int(ohlcv.open_ts[i]) // 1000,
@@ -285,7 +325,23 @@ def create_app(
                 )
                 for i in range(len(ohlcv))
             ]
-            return CandlesResponse(symbol=symbol, tf=tf, bars=bars)
+            last_idx = len(ohlcv) - 1
+            b_open = int(ohlcv.open_ts[last_idx]) if last_idx >= 0 else 0
+            tf_lit: Timeframe = eff_tf if eff_tf in TF_MS else "1h"  # type: ignore[assignment]
+            b_close = (
+                int(ohlcv.close_ts[last_idx])
+                if (last_idx >= 0 and ohlcv.close_ts is not None)
+                else (b_open + TF_MS[tf_lit] - 1 if b_open > 0 else 0)
+            )
+            return CandlesResponse(
+                symbol=symbol,
+                market=m_lit,
+                tf=eff_tf,
+                bar_open_ts=b_open,
+                bar_close_ts=b_close,
+                calc_window=limit,
+                bars=bars,
+            )
 
         return await _run_offloaded(_load)
 
@@ -293,14 +349,38 @@ def create_app(
     async def get_indicators(
         symbol: str = Query(...),
         tf: str = Query(default="1h"),
-        limit: int = Query(default=500, ge=20, le=1000),
+        market: str = Query(default="futures"),
+        limit: int = Query(default=CANONICAL_CALC_WINDOW, ge=20, le=1000),
         layers: str = Query(
             default="liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal"
         ),
     ) -> IndicatorsResponse:
-        _validate_tf(tf)
+        m_lit = _validate_market(market)
+        eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
         return await _run_offloaded(
-            lambda: _compute_indicators_sync(_rt(), symbol, tf, limit, layers)
+            lambda: _compute_indicators_sync(_rt(), symbol, eff_tf, limit, layers, market=m_lit)
+        )
+
+    @app.get("/api/decision-trace", response_model=DecisionTraceResponse)
+    async def get_decision_trace(
+        symbol: str | None = Query(default=None),
+        tf: str = Query(default="1h"),
+        market: str = Query(default="futures"),
+        plan_id: str | None = Query(default=None),
+        bar_ts: int | None = Query(default=None),
+    ) -> DecisionTraceResponse:
+        m_lit = _validate_market(market)
+        if not plan_id:
+            _validate_tf(tf)
+        return await _run_offloaded(
+            lambda: build_decision_trace(
+                _rt(),
+                symbol=symbol,
+                market=m_lit,
+                tf=tf,
+                plan_id=plan_id,
+                bar_ts=bar_ts,
+            )
         )
 
     @app.get("/api/divergences", response_model=DivergencesScannerResponse)
@@ -330,34 +410,54 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=300),
     ) -> LiveSignalsResponse:
         def _load() -> LiveSignalsResponse:
+            rt = _rt()
             now_ms = int(time.time() * 1000)
-            rows = _rt().market_pool.fetchall(
+            rows = rt.market_pool.fetchall(
                 """
-                SELECT plan_id, symbol, tf, strategy, direction, entry_mode,
-                       entry_price, sl_price, tp_price, created_at_ms, expires_at_ms, reason
+                SELECT plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
+                       entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
+                       reason, meta_json
                 FROM trade_plans
                 ORDER BY created_at_ms DESC
                 LIMIT ?;
                 """,
                 (limit,),
             )
-            items = [
-                LiveSignalDto(
-                    plan_id=str(r["plan_id"]), symbol=str(r["symbol"]), tf=str(r["tf"]),
-                    strategy=str(r["strategy"]), direction=str(r["direction"]),
-                    entry_mode=str(r["entry_mode"]), entry_price=float(r["entry_price"]),
-                    sl_price=float(r["sl_price"]), tp_price=float(r["tp_price"]),
-                    stop_pct=round(
-                        abs(float(r["entry_price"]) - float(r["sl_price"]))
-                        / max(float(r["entry_price"]), 1e-12) * 100.0, 2,
-                    ),
-                    created_at_ms=int(r["created_at_ms"]),
-                    expires_at_ms=int(r["expires_at_ms"]),
-                    is_active=int(r["expires_at_ms"]) > now_ms,
-                    reason=str(r["reason"]),
+            items: list[LiveSignalDto] = []
+            for r in rows:
+                pid = str(r["plan_id"])
+                meta_d: dict[str, object] = {}
+                try:
+                    raw_m = loads(str(r["meta_json"] or "{}"))
+                    if isinstance(raw_m, dict):
+                        meta_d = raw_m
+                except Exception:
+                    meta_d = {}
+                exec_st = rt.get_plan_execution_status(pid)
+                items.append(
+                    LiveSignalDto(
+                        plan_id=pid,
+                        symbol=str(r["symbol"]),
+                        tf=str(r["tf"]),
+                        strategy=str(r["strategy"]),
+                        strategy_bar_ts=int(r["strategy_bar_ts"]),
+                        direction=str(r["direction"]),
+                        entry_mode=str(r["entry_mode"]),
+                        entry_price=float(r["entry_price"]),
+                        sl_price=float(r["sl_price"]),
+                        tp_price=float(r["tp_price"]),
+                        stop_pct=round(
+                            abs(float(r["entry_price"]) - float(r["sl_price"]))
+                            / max(float(r["entry_price"]), 1e-12) * 100.0, 2,
+                        ),
+                        created_at_ms=int(r["created_at_ms"]),
+                        expires_at_ms=int(r["expires_at_ms"]),
+                        is_active=(exec_st is None and int(r["expires_at_ms"]) > now_ms),
+                        execution_status=exec_st,
+                        reason=str(r["reason"]),
+                        meta=meta_d,
+                    )
                 )
-                for r in rows
-            ]
             return LiveSignalsResponse(total=len(items), items=items)
 
         return await _run_offloaded(_load)
@@ -388,12 +488,15 @@ def create_app(
         ws: WebSocket,
         symbol: str = Query(default="BTC/USDT:USDT"),
         tf: str = Query(default="1h"),
+        market: str = Query(default="futures"),
     ) -> None:
         await ws.accept()
         cur_sym = symbol
         cur_tf = tf if tf in COLLECTOR_TFS or tf == "1m" else "1h"
+        cur_market: MarketKind = "spot" if market == "spot" else "futures"
         seq = 0
-        last_sent_sig: tuple[int, float] | None = None
+        last_sent_sig: tuple[int, float | None, int | None] | None = None
+        last_tf_closes: dict[str, int] = {}
         try:
             while True:
                 try:
@@ -407,18 +510,41 @@ def create_app(
                         ):
                             cur_tf = msg["tf"]
                             last_sent_sig = None
+                        if msg.get("market") in ("futures", "spot"):
+                            cur_market = msg["market"]
+                            last_sent_sig = None
                 except TimeoutError:
                     pass
-                snap = await _run_offloaded(
-                    lambda s=cur_sym, t=cur_tf: _rt().load_latest_bar_and_price(s, t)
-                )
+                def _load_ws_snap(
+                    s: str = cur_sym, t: str = cur_tf, m: MarketKind = cur_market
+                ) -> dict[str, Any] | None:
+                    return _rt().load_latest_bar_and_price(s, t, market=m)
+
+                snap = await asyncio.to_thread(_load_ws_snap)
                 if snap is not None:
                     cb = snap["closed_bar"]
-                    sig = (int(cb["time"]), float(snap["last_price"]))
+                    sig = (int(cb["time"]), snap["last_price"], snap["price_ts_ms"])
                     if sig != last_sent_sig:
                         seq += 1
                         last_sent_sig = sig
                         await ws.send_json({"seq": seq, "symbol": cur_sym, "tf": cur_tf, **snap})
+
+                # Emit explicit bar_closed events when collector finishes a TF batch
+                tel = await asyncio.to_thread(lambda: _rt().load_collector_telemetry())
+                for tf_k, close_ts_v in tel.tf_last_close_ms.items():
+                    prev_v = last_tf_closes.get(tf_k, 0)
+                    if close_ts_v > prev_v:
+                        last_tf_closes[tf_k] = close_ts_v
+                        if prev_v > 0:
+                            seq += 1
+                            await ws.send_json(
+                                {
+                                    "seq": seq,
+                                    "event": "bar_closed",
+                                    "tf": tf_k,
+                                    "bar_close_ts": close_ts_v,
+                                }
+                            )
         except WebSocketDisconnect:
             return
         except Exception:

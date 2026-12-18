@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel
+
+API_BUILD = "v3.1"
 
 
 class InstrumentItem(BaseModel):
@@ -12,6 +16,9 @@ class InstrumentItem(BaseModel):
     quote: str
     volume_24h_usdt: float
     tradable_on_bingx: bool
+    tradable_on_bingx_live: bool = False
+    tradable_on_bingx_vst: bool = False
+    has_spot_1d: bool = False
     price_precision: int
     last_price: float | None = None
     price_change_pct_24h: float | None = None
@@ -30,7 +37,11 @@ class CandleBar(BaseModel):
 
 class CandlesResponse(BaseModel):
     symbol: str
+    market: str = "futures"
     tf: str
+    bar_open_ts: int = 0
+    bar_close_ts: int = 0
+    calc_window: int = 500
     bars: list[CandleBar]
 
 
@@ -141,8 +152,13 @@ class ReversalDto(BaseModel):
 
 class IndicatorsResponse(BaseModel):
     symbol: str
+    market: str = "futures"
     tf: str
+    bar_open_ts: int = 0
+    bar_close_ts: int = 0
+    calc_window: int = 500
     oi_available: bool = False
+    oi_valid: bool = False
     liquidity_zones: list[LiquidityZoneDto]
     heatmap_bands: list[HeatmapBandDto]
     divergences: list[DivergenceDto]
@@ -154,7 +170,11 @@ class IndicatorsResponse(BaseModel):
 
 class DivergencesScannerResponse(BaseModel):
     tf: str
+    market: str = "futures"
     scanned_symbols: int
+    total_symbols: int = 0
+    closed_bar_ts: int = 0
+    computed_at_ms: int = 0
     items: list[DivergenceDto]
 
 
@@ -173,23 +193,34 @@ class PeakDumpScannerItemDto(BaseModel):
 
 class PeakDumpScannerResponse(BaseModel):
     tf: str
+    market: str = "futures"
     scanned_symbols: int
+    total_symbols: int = 0
+    closed_bar_ts: int = 0
+    computed_at_ms: int = 0
     items: list[PeakDumpScannerItemDto]
 
 
 class ReversalScannerItemDto(BaseModel):
     symbol: str
+    futures_symbol: str | None = None
     close: float
     macro_floor: float
     drawdown_pct: float
+    distance_atr: float = 0.0
     capitulation: float
     touch: bool
     accumulation: bool
+    regime: str = "NEUTRAL"
     status: str
 
 
 class ReversalScannerResponse(BaseModel):
+    market: str = "spot"
     scanned_symbols: int
+    total_symbols: int = 0
+    closed_bar_ts: int = 0
+    computed_at_ms: int = 0
     items: list[ReversalScannerItemDto]
 
 
@@ -234,6 +265,7 @@ class LiveSignalDto(BaseModel):
     symbol: str
     tf: str
     strategy: str
+    strategy_bar_ts: int = 0
     direction: str
     entry_mode: str
     entry_price: float
@@ -243,7 +275,9 @@ class LiveSignalDto(BaseModel):
     created_at_ms: int
     expires_at_ms: int = 0
     is_active: bool = True
+    execution_status: str | None = None
     reason: str
+    meta: dict[str, Any] = {}
 
 
 class LiveSignalsResponse(BaseModel):
@@ -265,6 +299,9 @@ class CollectorTelemetryDto(BaseModel):
     degraded: bool = False
     wal_checkpoint: dict[str, int] = {}
     runtime_errors: dict[str, int] = {}
+    spot_1d_ready: bool = False
+    spot_symbols_total: int = 0
+    tf_last_close_ms: dict[str, int] = {}
 
 
 class ExecutorTelemetryDto(BaseModel):
@@ -282,10 +319,75 @@ class ExecutorTelemetryDto(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+    api_build: str = API_BUILD
     market_symbols: int
     market_candles: int
+    last_bar_age_ms: int = 0
     execution_available: bool
     ui_focus: FocusState | None
     db_modes: dict[str, str]
     collector: CollectorTelemetryDto = CollectorTelemetryDto()
     executor: ExecutorTelemetryDto = ExecutorTelemetryDto()
+    telegram_pending: int = 0
+    telegram_failed: int = 0
+
+
+class DecisionFactDto(BaseModel):
+    module: str
+    label: str
+    detail: str
+    tone: str = "neutral"
+
+
+class StrategyDecisionDto(BaseModel):
+    strategy: str
+    label: str
+    status: str
+    direction: str | None = None
+    reason_code: str
+    reason_text: str
+    entry_price: float | None = None
+    sl_price: float | None = None
+    tp_price: float | None = None
+    net_rr: float | None = None
+
+
+class MarketContextDto(BaseModel):
+    symbol: str
+    last_price: float | None = None
+    last_price_ts_ms: int = 0
+    price_change_pct_24h: float | None = None
+    volume_24h_usdt: float = 0.0
+    volume_age_ms: int = 0
+    open_interest: float | None = None
+    open_interest_usdt: float | None = None
+    oi_delta_pct: float | None = None
+    funding_rate: float | None = None
+    next_funding_ts_ms: int | None = None
+    short_allowed: bool = True
+    short_min_volume_usdt: float = 25_000_000.0
+    tradable_on_bingx: bool = False
+    tradable_on_bingx_live: bool = False
+    tradable_on_bingx_vst: bool = False
+
+
+class DecisionTraceResponse(BaseModel):
+    symbol: str
+    market: str = "futures"
+    tf: str
+    mode: str = "latest"
+    source: str = "collector"
+    bar_time: int
+    bar_close_time: int
+    evaluated_at_ms: int = 0
+    calc_window: int = 500
+    verdict: str
+    verdict_label: str
+    plan_id: str | None = None
+    plan_status: str | None = None
+    expires_at_ms: int = 0
+    facts: list[DecisionFactDto]
+    strategies: list[StrategyDecisionDto]
+    active_plan: LiveSignalDto | None = None
+    metrics: dict[str, Any] = {}
+    market_context: MarketContextDto

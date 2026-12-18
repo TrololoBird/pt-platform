@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -11,7 +12,7 @@ from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import loads
-from pt_platform.core.types import TF_MS, Timeframe
+from pt_platform.core.types import TF_MS, MarketKind, Timeframe
 from pt_platform.delivery.schemas import (
     CollectorTelemetryDto,
     DivergenceDto,
@@ -26,12 +27,44 @@ from pt_platform.delivery.schemas import (
     TradesSummaryResponse,
 )
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.divergences import compute_divergences
-from pt_platform.indicators.peak_dump import compute_peak_dump
-from pt_platform.indicators.reversal_zones import compute_reversal_zones
+from pt_platform.indicators.disbalance_zones import DisbalanceResult, compute_disbalance_zones
+from pt_platform.indicators.divergences import DivergenceResult, compute_divergences
+from pt_platform.indicators.liq_heatmap import HeatmapResult, compute_liq_heatmap
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityDetectorResult,
+    compute_liquidity_detector,
+)
+from pt_platform.indicators.neon_channel import NeonChannelResult, compute_neon_channel
+from pt_platform.indicators.peak_dump import PeakDumpResult, compute_peak_dump
+from pt_platform.indicators.reversal_zones import ReversalZonesResult, compute_reversal_zones
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
-from pt_platform.storage.market_store import load_market_snapshot
+from pt_platform.storage.market_store import (
+    CANONICAL_CALC_WINDOW,
+    load_market_snapshot,
+    load_spot_market_snapshot,
+)
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
+
+
+@dataclass(slots=True)
+class IndicatorBundle:
+    """Shared canonical 500-bar indicator computation cached by (symbol, market, tf, close_ts)."""
+
+    symbol: str
+    market: MarketKind
+    tf: str
+    bar_open_ts: int
+    bar_close_ts: int
+    calc_window: int
+    ohlcv: OHLCVArrays
+    oi_available: bool
+    liq: LiquidityDetectorResult
+    hm: HeatmapResult
+    neon: NeonChannelResult
+    disb: DisbalanceResult
+    div: DivergenceResult
+    pd_res: PeakDumpResult
+    rev: ReversalZonesResult | None = None
 
 
 class DeliveryRuntime:
@@ -40,6 +73,8 @@ class DeliveryRuntime:
     def __init__(self, config: PlatformConfig) -> None:
         self.cfg = config
         self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=6)
+        # Dedicated fast RO pool for /api/health so heavy scanners never delay health checks
+        self.health_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
         self.execution_pool: ReadOnlyPool | None = (
             ReadOnlyPool(config.dbs.execution_db, pool_size=2)
             if config.dbs.execution_db.is_file()
@@ -51,11 +86,13 @@ class DeliveryRuntime:
         self._div_cache: dict[tuple[int, str, int], DivergencesScannerResponse] = {}
         self._pd_cache: dict[tuple[int, str, int], PeakDumpScannerResponse] = {}
         self._rev_cache: dict[tuple[int, int], ReversalScannerResponse] = {}
-        self._inst_cache: dict[tuple[str, bool, int], tuple[float, list[InstrumentItem]]] = {}
+        self._ind_cache: dict[tuple[str, str, str, int, int], IndicatorBundle] = {}
+        self._inst_cache: dict[tuple[str, bool, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
         self._div_lock = threading.Lock()
         self._pd_lock = threading.Lock()
         self._rev_lock = threading.Lock()
+        self._ind_lock = threading.Lock()
         self._exec_lock = threading.Lock()
 
     def ensure_execution_pool(self) -> None:
@@ -68,6 +105,7 @@ class DeliveryRuntime:
 
     def close(self) -> None:
         self.market_pool.close()
+        self.health_pool.close()
         if self.execution_pool is not None:
             self.execution_pool.close()
         self.delivery_writer.close()
@@ -77,12 +115,43 @@ class DeliveryRuntime:
         now_s = time.monotonic()
         if (now_s - self._counts_cache[0]) < 15.0 and self._counts_cache[0] > 0.0:
             return self._counts_cache[1], self._counts_cache[2]
-        sym_row = self.market_pool.fetchone("SELECT COUNT(*) AS cnt FROM instruments;")
-        can_row = self.market_pool.fetchone("SELECT COUNT(*) AS cnt FROM candles;")
+        sym_row = self.health_pool.fetchone("SELECT COUNT(*) AS cnt FROM instruments;")
+        can_row = self.health_pool.fetchone("SELECT COUNT(*) AS cnt FROM candles;")
         syms = int(sym_row["cnt"]) if sym_row is not None else 0
         cans = int(can_row["cnt"]) if can_row is not None else 0
         self._counts_cache = (now_s, syms, cans)
         return syms, cans
+
+    def load_telegram_queue_counts(self) -> tuple[int, int]:
+        """Return `(pending, failed)` counts from delivery.db tg_outbox."""
+        try:
+            row = self.delivery_writer.fetchone(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS p_cnt,
+                    SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS f_cnt
+                FROM tg_outbox;
+                """
+            )
+            if row is None:
+                return 0, 0
+            return int(row["p_cnt"] or 0), int(row["f_cnt"] or 0)
+        except Exception:
+            return 0, 0
+
+    def get_plan_execution_status(self, plan_id: str) -> str | None:
+        """Look up consumed status of *plan_id* in execution.db (RO)."""
+        self.ensure_execution_pool()
+        if self.execution_pool is None:
+            return None
+        try:
+            row = self.execution_pool.fetchone(
+                "SELECT status FROM consumed_plans WHERE plan_id = ? LIMIT 1;",
+                (plan_id,),
+            )
+            return str(row["status"]) if row is not None else None
+        except Exception:
+            return None
 
     def _tf_latest_open_ts(self, tf: str) -> int:
         row = self.market_pool.fetchone(
@@ -91,13 +160,31 @@ class DeliveryRuntime:
         )
         return int(row["mx"]) if row is not None and row["mx"] is not None else 0
 
+    def _spot_1d_latest_open_ts(self) -> int:
+        try:
+            row = self.market_pool.fetchone("SELECT MAX(open_ts) AS mx FROM spot_candles_1d;")
+            return int(row["mx"]) if row is not None and row["mx"] is not None else 0
+        except Exception:
+            return 0
+
+    def load_last_bar_age_ms(self) -> int:
+        row = self.health_pool.fetchone("SELECT MAX(close_ts) AS mx FROM candles WHERE tf = '5m';")
+        mx = int(row["mx"]) if row is not None and row["mx"] is not None else 0
+        if mx <= 0:
+            row = self.health_pool.fetchone("SELECT MAX(close_ts) AS mx FROM candles;")
+            mx = int(row["mx"]) if row is not None and row["mx"] is not None else 0
+        if mx <= 0:
+            return 0
+        return max(int(time.time() * 1000) - mx, 0)
+
     def load_collector_telemetry(self) -> CollectorTelemetryDto:
         try:
-            row = self.market_pool.fetchone("SELECT * FROM collector_health WHERE id = 1;")
+            row = self.health_pool.fetchone("SELECT * FROM collector_health WHERE id = 1;")
         except Exception:
             return CollectorTelemetryDto()
         if row is None:
             return CollectorTelemetryDto()
+        keys = set(row.keys())
         errs: dict[str, int] = {}
         try:
             raw_err = loads(str(row["runtime_errors_json"] or "{}"))
@@ -105,6 +192,14 @@ class DeliveryRuntime:
                 errs = {str(k): int(v) for k, v in raw_err.items()}
         except Exception:
             errs = {}
+        tf_closes: dict[str, int] = {}
+        if "tf_last_close_json" in keys:
+            try:
+                raw_tf = loads(str(row["tf_last_close_json"] or "{}"))
+                if isinstance(raw_tf, dict):
+                    tf_closes = {str(k): int(v) for k, v in raw_tf.items()}
+            except Exception:
+                tf_closes = {}
         return CollectorTelemetryDto(
             updated_at_ms=int(row["updated_at_ms"]),
             ws_shards_connected=int(row["ws_shards_connected"]),
@@ -123,6 +218,11 @@ class DeliveryRuntime:
                 "checkpointed": int(row["wal_checkpointed"]),
             },
             runtime_errors=errs,
+            spot_1d_ready=bool(row["spot_1d_ready"]) if "spot_1d_ready" in keys else False,
+            spot_symbols_total=(
+                int(row["spot_symbols_total"]) if "spot_symbols_total" in keys else 0
+            ),
+            tf_last_close_ms=tf_closes,
         )
 
     def load_executor_telemetry(self) -> ExecutorTelemetryDto:
@@ -157,18 +257,29 @@ class DeliveryRuntime:
         q: str,
         bingx_only: bool,
         limit: int,
+        vst_only: bool = False,
     ) -> list[InstrumentItem]:
         q_norm = q.strip().upper()
-        cache_key = (q_norm, bingx_only, limit)
+        cache_key = (q_norm, bingx_only, vst_only, limit)
         now_s = time.monotonic()
         hit = self._inst_cache.get(cache_key)
         if hit is not None and (now_s - hit[0]) < 5.0:
             return hit[1]
 
+        spot_set: set[str] = set()
+        try:
+            s_rows = self.market_pool.fetchall(
+                "SELECT futures_symbol FROM spot_instruments WHERE is_active = 1 "
+                "AND futures_symbol IS NOT NULL;"
+            )
+            spot_set = {str(r["futures_symbol"]) for r in s_rows}
+        except Exception:
+            spot_set = set()
+
         sql = """
             SELECT i.symbol, i.exchange_id, i.base, i.quote, i.volume_24h_usdt,
-                   i.tradable_on_bingx, i.price_precision,
-                   mc.last_price, mc.price_change_pct_24h
+                   i.tradable_on_bingx, i.tradable_on_bingx_live, i.tradable_on_bingx_vst,
+                   i.price_precision, mc.last_price, mc.price_change_pct_24h
             FROM instruments i
             LEFT JOIN (
                 SELECT m1.symbol, m1.last_price, m1.price_change_pct_24h
@@ -183,13 +294,15 @@ class DeliveryRuntime:
             WHERE i.is_active = 1
         """
         params: list[object] = []
-        if bingx_only:
+        if vst_only:
+            sql += " AND i.tradable_on_bingx_vst = 1"
+        elif bingx_only:
             sql += " AND i.tradable_on_bingx = 1"
         if q_norm:
             sql += " AND (UPPER(i.symbol) LIKE ? OR UPPER(i.exchange_id) LIKE ?)"
             like = f"%{q_norm}%"
             params.extend([like, like])
-        sql += " ORDER BY i.tradable_on_bingx DESC, i.volume_24h_usdt DESC LIMIT ?;"
+        sql += " ORDER BY i.tradable_on_bingx_vst DESC, i.volume_24h_usdt DESC LIMIT ?;"
         params.append(limit)
         rows = self.market_pool.fetchall(sql, params)
         result = [
@@ -200,6 +313,9 @@ class DeliveryRuntime:
                 quote=str(r["quote"]),
                 volume_24h_usdt=float(r["volume_24h_usdt"]),
                 tradable_on_bingx=bool(r["tradable_on_bingx"]),
+                tradable_on_bingx_live=bool(r["tradable_on_bingx_live"]),
+                tradable_on_bingx_vst=bool(r["tradable_on_bingx_vst"]),
+                has_spot_1d=str(r["symbol"]) in spot_set,
                 price_precision=int(r["price_precision"]),
                 last_price=float(r["last_price"]) if r["last_price"] is not None else None,
                 price_change_pct_24h=(
@@ -216,15 +332,35 @@ class DeliveryRuntime:
         return result
 
     def load_snapshot(
-        self, symbol: str, tf: str, limit: int
+        self,
+        symbol: str,
+        tf: str,
+        limit: int = CANONICAL_CALC_WINDOW,
+        *,
+        market: MarketKind = "futures",
+        as_of_open_ts: int | None = None,
     ) -> tuple[OHLCVArrays, list[tuple[int, float]], bool]:
-        tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
-        snap = load_market_snapshot(
-            self.market_pool, symbol, tf_lit, limit=limit,
-            include_oi=True, include_force_orders=True,
-        )
-        if snap is None:
-            raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
+        if market == "spot":
+            snap = load_spot_market_snapshot(
+                self.market_pool, symbol, limit=limit, as_of_open_ts=as_of_open_ts
+            )
+            if snap is None:
+                raise HTTPException(
+                    status_code=404, detail=f"No Binance Spot 1D candles for {symbol}"
+                )
+        else:
+            tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+            snap = load_market_snapshot(
+                self.market_pool,
+                symbol,
+                tf_lit,
+                limit=limit,
+                include_oi=True,
+                include_force_orders=True,
+                as_of_open_ts=as_of_open_ts,
+            )
+            if snap is None:
+                raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
         oi_arr = snap.oi_value if bool(np.any(snap.oi_valid)) else None
         ohlcv = OHLCVArrays(
             open_ts=snap.open_ts,
@@ -243,21 +379,98 @@ class DeliveryRuntime:
         force_orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
         return ohlcv, force_orders, snap.oi_available
 
+    def get_or_compute_indicators(
+        self,
+        symbol: str,
+        tf: str,
+        *,
+        market: MarketKind = "futures",
+        limit: int = CANONICAL_CALC_WINDOW,
+        as_of_open_ts: int | None = None,
+    ) -> IndicatorBundle:
+        """Compute canonical indicators ONCE per (symbol, market, tf, last_close_ts, limit)."""
+        ohlcv, force_orders, oi_available = self.load_snapshot(
+            symbol, tf, limit, market=market, as_of_open_ts=as_of_open_ts
+        )
+        last_idx = len(ohlcv) - 1
+        bar_open_ts = int(ohlcv.open_ts[last_idx])
+        tf_lit: Timeframe = "1d" if market == "spot" else (tf if tf in TF_MS else "1h")  # type: ignore[assignment]
+        bar_close_ts = (
+            int(ohlcv.close_ts[last_idx])
+            if ohlcv.close_ts is not None
+            else bar_open_ts + TF_MS[tf_lit] - 1
+        )
+        cache_key = (symbol, market, tf_lit, bar_close_ts, limit)
+        cached = self._ind_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        with self._ind_lock:
+            cached = self._ind_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            liq = compute_liquidity_detector(ohlcv)
+            hm = compute_liq_heatmap(ohlcv, force_orders=force_orders)
+            neon = compute_neon_channel(ohlcv)
+            disb = compute_disbalance_zones(ohlcv)
+            div = compute_divergences(ohlcv)
+            pd_res = compute_peak_dump(ohlcv, oi_fresh=oi_available)
+            rev = compute_reversal_zones(ohlcv) if (tf_lit == "1d" or market == "spot") else None
+            bundle = IndicatorBundle(
+                symbol=symbol,
+                market=market,
+                tf=tf_lit,
+                bar_open_ts=bar_open_ts,
+                bar_close_ts=bar_close_ts,
+                calc_window=limit,
+                ohlcv=ohlcv,
+                oi_available=oi_available,
+                liq=liq,
+                hm=hm,
+                neon=neon,
+                disb=disb,
+                div=div,
+                pd_res=pd_res,
+                rev=rev,
+            )
+            if len(self._ind_cache) >= 64:
+                self._ind_cache.clear()
+            self._ind_cache[cache_key] = bundle
+            return bundle
+
     def load_ohlcv(
         self, symbol: str, tf: str, limit: int
     ) -> tuple[OHLCVArrays, list[tuple[int, float]]]:
         ohlcv, force_orders, _ = self.load_snapshot(symbol, tf, limit)
         return ohlcv, force_orders
 
-    def load_candles_only(self, symbol: str, tf: str, limit: int) -> OHLCVArrays:
+    def load_candles_only(
+        self,
+        symbol: str,
+        tf: str,
+        limit: int = CANONICAL_CALC_WINDOW,
+        *,
+        market: MarketKind = "futures",
+    ) -> OHLCVArrays:
         """Fast path for /api/candles (skips OI & force_orders queries)."""
-        tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
-        snap = load_market_snapshot(
-            self.market_pool, symbol, tf_lit, limit=limit,
-            include_oi=False, include_force_orders=False,
-        )
-        if snap is None:
-            raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
+        if market == "spot":
+            snap = load_spot_market_snapshot(self.market_pool, symbol, limit=limit)
+            if snap is None:
+                raise HTTPException(
+                    status_code=404, detail=f"No Binance Spot 1D candles for {symbol}"
+                )
+        else:
+            tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+            snap = load_market_snapshot(
+                self.market_pool,
+                symbol,
+                tf_lit,
+                limit=limit,
+                include_oi=False,
+                include_force_orders=False,
+            )
+            if snap is None:
+                raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
         return OHLCVArrays(
             open_ts=snap.open_ts,
             open=snap.open,
@@ -270,8 +483,30 @@ class DeliveryRuntime:
             close_ts=snap.close_ts,
         )
 
-    def load_latest_bar_and_price(self, symbol: str, tf: str) -> dict[str, Any] | None:
-        """Return unmodified last closed bar + separate live last_price & age (P0.2 fix)."""
+    def load_latest_bar_and_price(
+        self, symbol: str, tf: str, *, market: MarketKind = "futures"
+    ) -> dict[str, Any] | None:
+        """Return unmodified last closed bar + honest live last_price (never substitutes close)."""
+        if market == "spot":
+            snap = load_spot_market_snapshot(self.market_pool, symbol, limit=1)
+            if snap is None or snap.n_bars == 0:
+                return None
+            return {
+                "market": "spot",
+                "closed_bar": {
+                    "time": int(snap.open_ts[-1]) // 1000,
+                    "close_ts_ms": int(snap.close_ts[-1]),
+                    "open": float(snap.open[-1]),
+                    "high": float(snap.high[-1]),
+                    "low": float(snap.low[-1]),
+                    "close": float(snap.close[-1]),
+                    "volume": float(snap.volume[-1]),
+                },
+                "last_price": None,
+                "price_ts_ms": None,
+                "price_age_ms": None,
+            }
+
         row = self.market_pool.fetchone(
             """
             SELECT open_ts, close_ts, open, high, low, close, volume
@@ -291,15 +526,18 @@ class DeliveryRuntime:
             (symbol,),
         )
         now_ms = int(time.time() * 1000)
-        last_p = float(mc["last_price"]) if mc is not None else float(row["close"])
-        price_ts = (
-            int(mc["ts_ticker_ms"] or mc["ts_ms"])
-            if mc is not None
-            else int(row["close_ts"])
+        last_p: float | None = float(mc["last_price"]) if mc is not None else None
+        price_ts: int | None = (
+            int(mc["ts_ticker_ms"] or mc["ts_ms"]) if mc is not None else None
+        )
+        price_age: int | None = (
+            max(now_ms - price_ts, 0) if price_ts is not None and price_ts > 0 else None
         )
         return {
+            "market": "futures",
             "closed_bar": {
                 "time": int(row["open_ts"]) // 1000,
+                "close_ts_ms": int(row["close_ts"]),
                 "open": float(row["open"]),
                 "high": float(row["high"]),
                 "low": float(row["low"]),
@@ -308,7 +546,7 @@ class DeliveryRuntime:
             },
             "last_price": last_p,
             "price_ts_ms": price_ts,
-            "price_age_ms": max(now_ms - price_ts, 0),
+            "price_age_ms": price_age,
         }
 
     def _load_scan_bars(
@@ -347,10 +585,14 @@ class DeliveryRuntime:
             cached = self._div_cache.get(key)
             if cached is not None:
                 return cached
+            tot_row = self.market_pool.fetchone(
+                "SELECT COUNT(*) AS cnt FROM instruments WHERE is_active = 1;"
+            )
+            total_syms = int(tot_row["cnt"]) if tot_row is not None else 0
             inst_rows = self.market_pool.fetchall(
                 """
                 SELECT symbol FROM instruments WHERE is_active = 1
-                ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC LIMIT ?;
+                ORDER BY tradable_on_bingx_vst DESC, volume_24h_usdt DESC LIMIT ?;
                 """,
                 (limit,),
             )
@@ -358,7 +600,7 @@ class DeliveryRuntime:
             scanned = 0
             for row in inst_rows:
                 sym = str(row["symbol"])
-                ohlcv = self._load_scan_bars(sym, tf, 260)
+                ohlcv = self._load_scan_bars(sym, tf, CANONICAL_CALC_WINDOW, include_oi=True)
                 if ohlcv is None:
                     continue
                 scanned += 1
@@ -379,7 +621,15 @@ class DeliveryRuntime:
                     )
 
             items.sort(key=lambda d: (d.confirmed_time, d.strength), reverse=True)
-            resp = DivergencesScannerResponse(tf=tf, scanned_symbols=scanned, items=items[:200])
+            resp = DivergencesScannerResponse(
+                tf=tf,
+                market="futures",
+                scanned_symbols=scanned,
+                total_symbols=total_syms,
+                closed_bar_ts=tf_ver,
+                computed_at_ms=int(time.time() * 1000),
+                items=items[:200],
+            )
             if len(self._div_cache) > 16:
                 self._div_cache.clear()
             self._div_cache[key] = resp
@@ -391,82 +641,143 @@ class DeliveryRuntime:
         cached = self._pd_cache.get(key)
         if cached is not None:
             return cached
-        inst_rows = self.market_pool.fetchall(
-            """
-            SELECT symbol FROM instruments WHERE is_active = 1
-            ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC LIMIT ?;
-            """,
-            (limit,),
-        )
-        items: list[PeakDumpScannerItemDto] = []
-        scanned = 0
-        for row in inst_rows:
-            sym = str(row["symbol"])
-            ohlcv = self._load_scan_bars(sym, tf, 260, include_oi=True)
-            if ohlcv is None:
-                continue
-            scanned += 1
-            res = compute_peak_dump(ohlcv)
-            min_idx = max(0, len(ohlcv) - 12)
-            for ev in reversed(res.events):
-                if ev.bar_idx < min_idx:
-                    break
-                items.append(
-                    PeakDumpScannerItemDto(
-                        symbol=sym, tf=tf, side=ev.side, grade=ev.grade,
-                        time=ev.open_ts // 1000, price=ev.price, z_dev=ev.z_dev,
-                        rsi7=ev.rsi7, v_spike=ev.v_spike, status=res.status,
+        with self._pd_lock:
+            cached = self._pd_cache.get(key)
+            if cached is not None:
+                return cached
+            tot_row = self.market_pool.fetchone(
+                "SELECT COUNT(*) AS cnt FROM instruments WHERE is_active = 1;"
+            )
+            total_syms = int(tot_row["cnt"]) if tot_row is not None else 0
+            inst_rows = self.market_pool.fetchall(
+                """
+                SELECT symbol FROM instruments WHERE is_active = 1
+                ORDER BY tradable_on_bingx_vst DESC, volume_24h_usdt DESC LIMIT ?;
+                """,
+                (limit,),
+            )
+            items: list[PeakDumpScannerItemDto] = []
+            scanned = 0
+            for row in inst_rows:
+                sym = str(row["symbol"])
+                ohlcv = self._load_scan_bars(sym, tf, CANONICAL_CALC_WINDOW, include_oi=True)
+                if ohlcv is None:
+                    continue
+                scanned += 1
+                res = compute_peak_dump(ohlcv)
+                min_idx = max(0, len(ohlcv) - 12)
+                for ev in reversed(res.events):
+                    if ev.bar_idx < min_idx:
+                        break
+                    items.append(
+                        PeakDumpScannerItemDto(
+                            symbol=sym, tf=tf, side=ev.side, grade=ev.grade,
+                            time=ev.open_ts // 1000, price=ev.price, z_dev=ev.z_dev,
+                            rsi7=ev.rsi7, v_spike=ev.v_spike, status=res.status,
+                        )
                     )
-                )
-                break
-        items.sort(key=lambda x: (x.time, abs(x.z_dev)), reverse=True)
-        resp = PeakDumpScannerResponse(tf=tf, scanned_symbols=scanned, items=items[:150])
-        if len(self._pd_cache) > 16:
-            self._pd_cache.clear()
-        self._pd_cache[key] = resp
-        return resp
+                    break
+            items.sort(key=lambda x: (x.time, abs(x.z_dev)), reverse=True)
+            resp = PeakDumpScannerResponse(
+                tf=tf,
+                market="futures",
+                scanned_symbols=scanned,
+                total_symbols=total_syms,
+                closed_bar_ts=tf_ver,
+                computed_at_ms=int(time.time() * 1000),
+                items=items[:150],
+            )
+            if len(self._pd_cache) > 16:
+                self._pd_cache.clear()
+            self._pd_cache[key] = resp
+            return resp
 
     def scan_reversal_zones(self, limit: int) -> ReversalScannerResponse:
-        tf_ver = self._tf_latest_open_ts("1d")
+        """Scan PT Зоны разворота strictly on real Binance Spot 1D candles (>= 180 bars)."""
+        tf_ver = self._spot_1d_latest_open_ts()
         key = (tf_ver, limit)
         cached = self._rev_cache.get(key)
         if cached is not None:
             return cached
-        inst_rows = self.market_pool.fetchall(
-            """
-            SELECT symbol FROM instruments WHERE is_active = 1
-            ORDER BY tradable_on_bingx DESC, volume_24h_usdt DESC LIMIT ?;
-            """,
-            (limit,),
-        )
-        items: list[ReversalScannerItemDto] = []
-        scanned = 0
-        for row in inst_rows:
-            sym = str(row["symbol"])
-            ohlcv = self._load_scan_bars(sym, "1d", 365)
-            if ohlcv is None:
-                continue
-            scanned += 1
-            res = compute_reversal_zones(ohlcv)
-            cap = float(res.capitulation_index[-1])
-            touch = bool(res.touch_signal[-1])
-            accum = bool(res.accumulation_bar[-1])
-            if cap >= 45.0 or touch or accum:
-                items.append(
-                    ReversalScannerItemDto(
-                        symbol=sym, close=float(ohlcv.close[-1]),
-                        macro_floor=float(res.macro_floor[-1]),
-                        drawdown_pct=round(float(res.drawdown_pct[-1]), 2),
-                        capitulation=round(cap, 2),
-                        touch=touch, accumulation=accum, status=res.status,
-                    )
+        with self._rev_lock:
+            cached = self._rev_cache.get(key)
+            if cached is not None:
+                return cached
+            try:
+                tot_row = self.market_pool.fetchone(
+                    "SELECT COUNT(*) AS cnt FROM spot_instruments WHERE is_active = 1;"
                 )
-        items.sort(key=lambda x: (x.accumulation, x.touch, x.capitulation), reverse=True)
-        resp = ReversalScannerResponse(scanned_symbols=scanned, items=items[:150])
-        if len(self._rev_cache) > 8:
-            self._rev_cache.clear()
-        self._rev_cache[key] = resp
-        return resp
+                total_syms = int(tot_row["cnt"]) if tot_row is not None else 0
+                spot_rows = self.market_pool.fetchall(
+                    """
+                    SELECT s.symbol, s.futures_symbol
+                    FROM spot_instruments s
+                    LEFT JOIN instruments i ON i.symbol = s.futures_symbol
+                    WHERE s.is_active = 1
+                    ORDER BY COALESCE(i.volume_24h_usdt, 0.0) DESC
+                    LIMIT ?;
+                    """,
+                    (limit,),
+                )
+            except Exception:
+                total_syms = 0
+                spot_rows = []
+            items: list[ReversalScannerItemDto] = []
+            scanned = 0
+            for row in spot_rows:
+                spot_sym = str(row["symbol"])
+                fut_sym = str(row["futures_symbol"]) if row["futures_symbol"] is not None else None
+                snap = load_spot_market_snapshot(
+                    self.market_pool, spot_sym, limit=CANONICAL_CALC_WINDOW
+                )
+                if snap is None or snap.n_bars < 180:
+                    continue
+                scanned += 1
+                ohlcv = OHLCVArrays(
+                    open_ts=snap.open_ts,
+                    open=snap.open,
+                    high=snap.high,
+                    low=snap.low,
+                    close=snap.close,
+                    volume=snap.volume,
+                    quote_volume=snap.quote_volume,
+                    taker_buy_quote_volume=snap.taker_buy_quote_volume,
+                    close_ts=snap.close_ts,
+                )
+                res = compute_reversal_zones(ohlcv)
+                cap = float(res.capitulation_index[-1])
+                touch = bool(res.touch_signal[-1])
+                accum = bool(res.accumulation_bar[-1])
+                interesting = res.regime in ("NEAR_FLOOR", "BELOW_FLOOR", "RECLAIM")
+                if cap >= 45.0 or touch or accum or interesting:
+                    items.append(
+                        ReversalScannerItemDto(
+                            symbol=spot_sym,
+                            futures_symbol=fut_sym,
+                            close=float(ohlcv.close[-1]),
+                            macro_floor=float(res.macro_floor[-1]),
+                            drawdown_pct=round(float(res.drawdown_pct[-1]), 2),
+                            distance_atr=round(float(res.distance_atr[-1]), 2),
+                            capitulation=round(cap, 2),
+                            touch=touch,
+                            accumulation=accum,
+                            regime=res.regime,
+                            status=res.status,
+                        )
+                    )
+            items.sort(key=lambda x: (x.accumulation, x.touch, x.capitulation), reverse=True)
+            resp = ReversalScannerResponse(
+                market="spot",
+                scanned_symbols=scanned,
+                total_symbols=total_syms,
+                closed_bar_ts=tf_ver,
+                computed_at_ms=int(time.time() * 1000),
+                items=items[:150],
+            )
+            if len(self._rev_cache) > 8:
+                self._rev_cache.clear()
+            self._rev_cache[key] = resp
+            return resp
 
     def load_trades_summary(self) -> TradesSummaryResponse:
         ex_tel = self.load_executor_telemetry()

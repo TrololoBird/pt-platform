@@ -110,6 +110,9 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert r.status == 200
                     body = await r.text()
                     assert "lightweight-charts.standalone.production.js" in body
+                    assert 'data-theme="dark"' in body
+                    assert "decision-bar" in body
+                    assert "right-sidebar" in body
 
                 async with session.get(
                     f"{base_url}/static/vendor/lightweight-charts.standalone.production.js"
@@ -120,6 +123,7 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert r.status == 200
                     h = await r.json()
                     assert h["status"] == "ok"
+                    assert h["api_build"] == "v3.1"
                     assert h["market_symbols"] == 1
                     assert h["market_candles"] == 120
                     assert h["db_modes"] == {
@@ -138,7 +142,16 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     f"{base_url}/api/candles?symbol=BTC/USDT:USDT&tf=1h&limit=120"
                 ) as r:
                     assert r.status == 200
-                    assert len((await r.json())["bars"]) == 120
+                    c_resp = await r.json()
+                    assert len(c_resp["bars"]) == 120
+                    assert c_resp["market"] == "futures"
+                    assert c_resp["bar_close_ts"] > c_resp["bar_open_ts"]
+
+                # Spot 1D must NOT fall back to Futures candles -> 404 when no spot_candles_1d
+                async with session.get(
+                    f"{base_url}/api/candles?symbol=BTC/USDT:USDT&market=spot&tf=1d"
+                ) as r:
+                    assert r.status == 404
 
                 async with session.get(
                     f"{base_url}/api/indicators?symbol=BTC/USDT:USDT&tf=1h&limit=120"
@@ -146,6 +159,7 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                 ) as r:
                     assert r.status == 200
                     ind = await r.json()
+                    assert ind["market"] == "futures"
                     assert "liquidity_zones" in ind
                     assert "heatmap_bands" in ind
                     assert "divergences" in ind
@@ -154,17 +168,39 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert ind["peak_dump"] is not None
                     assert ind["reversal"] is not None
 
+                # Without a collector trace/plan, delivery must NEVER invent PLAN_FORMED
+                async with session.get(
+                    f"{base_url}/api/decision-trace?symbol=BTC/USDT:USDT&tf=1h"
+                ) as r:
+                    assert r.status == 200
+                    dt = await r.json()
+                    assert dt["symbol"] == "BTC/USDT:USDT"
+                    assert dt["tf"] == "1h"
+                    assert dt["verdict"] == "NO_DATA"
+                    assert dt["plan_id"] is None
+                    assert dt["active_plan"] is None
+                    assert len(dt["strategies"]) == 2
+                    assert dt["market_context"]["short_allowed"] is True
+                    assert dt["market_context"]["volume_24h_usdt"] == 2_500_000_000.0
+
                 async with session.get(f"{base_url}/api/divergences?tf=1h&limit=20") as r:
                     assert r.status == 200
-                    assert (await r.json())["scanned_symbols"] == 1
+                    div_sc = await r.json()
+                    assert div_sc["scanned_symbols"] == 1
+                    assert div_sc["total_symbols"] == 1
+                    assert div_sc["computed_at_ms"] > 0
 
                 async with session.get(f"{base_url}/api/scanners/peak-dump?tf=1h&limit=20") as r:
                     assert r.status == 200
-                    assert (await r.json())["scanned_symbols"] == 1
+                    pd_sc = await r.json()
+                    assert pd_sc["scanned_symbols"] == 1
+                    assert pd_sc["total_symbols"] == 1
 
                 async with session.get(f"{base_url}/api/scanners/reversal?limit=20") as r:
                     assert r.status == 200
-                    assert "items" in await r.json()
+                    rev_sc = await r.json()
+                    assert rev_sc["market"] == "spot"
+                    assert "items" in rev_sc
 
                 async with session.get(f"{base_url}/api/trades") as r:
                     assert r.status == 200
