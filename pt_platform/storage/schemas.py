@@ -138,9 +138,6 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS idx_alerts_created
     ON alerts (created_at_ms DESC);
 
-CREATE INDEX IF NOT EXISTS idx_alerts_seq
-    ON alerts (seq_id ASC);
-
 CREATE TABLE IF NOT EXISTS trade_plans (
     plan_id TEXT PRIMARY KEY,
     symbol TEXT NOT NULL,
@@ -203,9 +200,6 @@ CREATE TABLE IF NOT EXISTS orders (
     raw_error TEXT NOT NULL DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_orders_symbol_status
-    ON orders (account_id, mode, symbol, status);
-
 CREATE TABLE IF NOT EXISTS positions (
     account_id TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'VST',
@@ -242,9 +236,6 @@ CREATE TABLE IF NOT EXISTS fills (
     ts_ms INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts
-    ON fills (account_id, mode, symbol, ts_ms DESC);
-
 CREATE TABLE IF NOT EXISTS fills_cursor (
     account_id TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'VST',
@@ -272,9 +263,6 @@ CREATE TABLE IF NOT EXISTS trades_pnl (
     opened_at_ms INTEGER NOT NULL,
     closed_at_ms INTEGER NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed
-    ON trades_pnl (account_id, mode, closed_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS executor_heartbeat (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -426,7 +414,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at_ms DESC);"
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts (seq_id ASC);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts (seq_id ASC);")
 
 
 def migrate_execution_schema(conn: sqlite3.Connection) -> None:
@@ -520,6 +508,18 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
             """
         )
         conn.execute("DROP TABLE fills_cursor_v2;")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_symbol_status "
+        "ON orders (account_id, mode, symbol, status);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts "
+        "ON fills (account_id, mode, symbol, ts_ms DESC);"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed "
+        "ON trades_pnl (account_id, mode, closed_at_ms DESC);"
+    )
 
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:
