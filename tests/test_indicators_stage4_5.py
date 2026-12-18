@@ -21,11 +21,12 @@ def test_zero_repainting_neon_channel() -> None:
 
     for t in (30, 75, 130, 185, 219):
         pref_res = compute_neon_channel(full.slice_prefix(t + 1))
-        assert np.allclose(pref_res.mid, full_res.mid[: t + 1], atol=1e-12)
-        assert np.allclose(pref_res.upper_inner, full_res.upper_inner[: t + 1], atol=1e-12)
-        assert np.allclose(pref_res.upper_outer, full_res.upper_outer[: t + 1], atol=1e-12)
-        assert np.allclose(pref_res.lower_inner, full_res.lower_inner[: t + 1], atol=1e-12)
-        assert np.allclose(pref_res.lower_outer, full_res.lower_outer[: t + 1], atol=1e-12)
+        sl = slice(None, t + 1)
+        assert np.allclose(pref_res.mid, full_res.mid[sl], rtol=0.0, atol=1e-12)
+        assert np.allclose(pref_res.upper_inner, full_res.upper_inner[sl], rtol=0.0, atol=1e-12)
+        assert np.allclose(pref_res.upper_outer, full_res.upper_outer[sl], rtol=0.0, atol=1e-12)
+        assert np.allclose(pref_res.lower_inner, full_res.lower_inner[sl], rtol=0.0, atol=1e-12)
+        assert np.allclose(pref_res.lower_outer, full_res.lower_outer[sl], rtol=0.0, atol=1e-12)
 
 
 def test_zero_repainting_disbalance_zones() -> None:
@@ -35,7 +36,7 @@ def test_zero_repainting_disbalance_zones() -> None:
 
     for t in (35, 85, 140, 219):
         pref_res = compute_disbalance_zones(full.slice_prefix(t + 1))
-        assert np.allclose(pref_res.score, full_res.score[: t + 1], atol=1e-12)
+        assert np.allclose(pref_res.score, full_res.score[: t + 1], rtol=0.0, atol=1e-12)
         assert np.array_equal(pref_res.in_attention, full_res.in_attention[: t + 1])
         assert np.array_equal(pref_res.signal, full_res.signal[: t + 1])
 
@@ -47,7 +48,7 @@ def test_zero_repainting_peak_dump_and_grades() -> None:
     for t in (40, 95, 150, 219):
         pref_res = compute_peak_dump(full.slice_prefix(t + 1))
         assert np.array_equal(pref_res.grade_code, full_res.grade_code[: t + 1])
-        assert np.allclose(pref_res.z_dev, full_res.z_dev[: t + 1], atol=1e-12)
+        assert np.allclose(pref_res.z_dev, full_res.z_dev[: t + 1], rtol=0.0, atol=1e-12)
         full_events_t = tuple(e for e in full_res.events if e.bar_idx <= t)
         assert pref_res.events == full_events_t
 
@@ -102,10 +103,13 @@ def test_zero_repainting_reversal_zones_and_macro_floor() -> None:
 
     for t in (50, 120, 190, 259):
         pref_res = compute_reversal_zones(full.slice_prefix(t + 1))
-        assert np.allclose(pref_res.macro_floor, full_res.macro_floor[: t + 1], atol=1e-12)
+        assert np.allclose(
+            pref_res.macro_floor, full_res.macro_floor[: t + 1], rtol=0.0, atol=1e-12
+        )
         assert np.allclose(
             pref_res.capitulation_index,
             full_res.capitulation_index[: t + 1],
+            rtol=0.0,
             atol=1e-12,
         )
         assert np.array_equal(pref_res.touch_signal, full_res.touch_signal[: t + 1])

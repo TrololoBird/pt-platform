@@ -154,8 +154,10 @@ class TelegramDispatcher:
         priority: int = PRIORITY_P1,
         dedup_key: str | None = None,
         photo_path: str | None = None,
+        state_key: str | None = None,
+        state_value: str | None = None,
     ) -> bool:
-        """Insert a message into delivery.db tg_outbox (deduplicated by dedup_key)."""
+        """Insert into tg_outbox (optionally advancing a tg_state cursor atomically)."""
         now_ms = int(time.time() * 1000)
         with self._writer.transaction() as conn:
             cur = conn.execute(
@@ -167,6 +169,11 @@ class TelegramDispatcher:
                 """,
                 (dedup_key, topic, int(priority), text, photo_path, now_ms),
             )
+            if state_key is not None and state_value is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO tg_state (key, value, updated_at_ms) VALUES (?, ?, ?);",
+                    (state_key, state_value, now_ms),
+                )
             return cur.rowcount == 1
 
     def fetch_due_outbox(self, *, limit: int = 20) -> list[OutboxItem]:

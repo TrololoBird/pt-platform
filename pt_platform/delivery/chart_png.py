@@ -219,20 +219,22 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 zorder=6,
             )
 
-    ax.set_title(
-        f"{req.title}  ({req.symbol} | {req.tf})",
-        fontsize=11,
-        fontweight="bold",
-        loc="left",
-    )
-    ax.grid(True, alpha=0.15)
-    ax.set_xlim(-1, n + 2)
-    fig.tight_layout()
+    try:
+        ax.set_title(
+            f"{req.title}  ({req.symbol} | {req.tf})",
+            fontsize=11,
+            fontweight="bold",
+            loc="left",
+        )
+        ax.grid(True, alpha=0.15)
+        ax.set_xlim(-1, n + 2)
+        fig.tight_layout()
 
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", facecolor=bg)
-    plt.close(fig)
-    return buf.getvalue()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=bg)
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
 
 
 class AsyncChartRenderer:

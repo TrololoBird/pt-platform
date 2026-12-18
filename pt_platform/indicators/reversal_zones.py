@@ -10,6 +10,7 @@ Methodology (docs/MASTER_PLAN.md & docs/references/03_pt_reversal_zones.jpg):
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -37,13 +38,20 @@ class ReversalZonesResult:
 
 
 def _causal_rolling_max(arr: FloatArr, window: int) -> FloatArr:
+    """O(N) strictly causal sliding-window maximum via monotonic deque."""
     n = arr.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
     out = np.empty(n, dtype=np.float64)
+    dq: deque[int] = deque()
     for i in range(n):
-        start = max(0, i - window + 1)
-        out[i] = float(np.max(arr[start : i + 1]))
+        val = float(arr[i])
+        while dq and dq[0] <= i - window:
+            dq.popleft()
+        while dq and float(arr[dq[-1]]) <= val:
+            dq.pop()
+        dq.append(i)
+        out[i] = float(arr[dq[0]])
     return out
 
 
@@ -71,9 +79,13 @@ def compute_reversal_zones(
         )
 
     ema_low = ema(ohlcv.low, period=floor_ema_period)
+    ema_fast_low = ema(ohlcv.low, period=21)
     atr50 = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=floor_atr_period)
     atr14 = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
-    macro_floor = np.maximum(ema_low - floor_k * atr50, 1e-12)
+    # Adaptive causal floor: tracks below price even during prolonged downtrends
+    slow_floor = ema_low - floor_k * atr50
+    fast_floor = ema_fast_low - 0.65 * atr14
+    macro_floor = np.maximum(np.minimum(slow_floor, fast_floor), 1e-12)
 
     roll_high = np.maximum(_causal_rolling_max(ohlcv.high, window=high_lookback), 1e-12)
     drawdown_pct = np.clip((roll_high - ohlcv.close) / roll_high * 100.0, 0.0, 100.0)
@@ -96,13 +108,25 @@ def compute_reversal_zones(
     capitulation_index = np.clip(raw_cap, 0.0, 100.0)
     capitulation_ema = ema(capitulation_index, period=14)
 
-    touch_signal = (ohlcv.low <= 1.05 * macro_floor) & (drawdown_pct >= 25.0)
-    accumulation_bar = touch_signal & fading_sell & (capitulation_index >= 55.0)
-
-    # Warmup guard (first 20 bars)
+    raw_touch = (ohlcv.low <= 1.03 * macro_floor) & (drawdown_pct >= 25.0)
     warmup = min(20, n)
-    touch_signal[:warmup] = False
-    accumulation_bar[:warmup] = False
+    raw_touch[:warmup] = False
+
+    # Causal episode deduplication: avoid solid walls of red dots on prolonged dumps
+    touch_signal = np.zeros(n, dtype=np.bool_)
+    last_touch_idx = -100
+    last_touch_low = float("inf")
+    for i in range(warmup, n):
+        if not bool(raw_touch[i]):
+            continue
+        low_i = float(ohlcv.low[i])
+        new_extreme = low_i < last_touch_low * 0.96
+        if (i - last_touch_idx) >= 5 or new_extreme:
+            touch_signal[i] = True
+            last_touch_idx = i
+            last_touch_low = low_i
+
+    accumulation_bar = touch_signal & fading_sell & (capitulation_index >= 55.0)
 
     last_cap = float(capitulation_index[-1])
     if bool(accumulation_bar[-1]):

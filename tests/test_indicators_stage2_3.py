@@ -104,6 +104,7 @@ def test_zero_repainting_liq_heatmap() -> None:
         assert np.allclose(
             pref_res.max_active_intensity,
             full_res.max_active_intensity[: t + 1],
+            rtol=0.0,
             atol=1e-12,
         )
 
@@ -130,8 +131,8 @@ def test_zero_repainting_divergences() -> None:
 
         assert np.array_equal(pref_res.bull_signal, full_res.bull_signal[: t + 1])
         assert np.array_equal(pref_res.bear_signal, full_res.bear_signal[: t + 1])
-        assert np.allclose(pref_res.rsi, full_res.rsi[: t + 1], atol=1e-12)
-        assert np.allclose(pref_res.cvd, full_res.cvd[: t + 1], atol=1e-12)
+        assert np.allclose(pref_res.rsi, full_res.rsi[: t + 1], rtol=0.0, atol=1e-12)
+        assert np.allclose(pref_res.cvd, full_res.cvd[: t + 1], rtol=0.0, atol=1e-12)
 
         full_sigs_t = [s for s in full_res.signals if s.confirmed_idx <= t]
         assert pref_res.signals == tuple(full_sigs_t)

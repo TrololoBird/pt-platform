@@ -123,8 +123,8 @@ def test_profile_and_peak_dump_strategies_signal_rules() -> None:
         c[idx] = 104.6 - step
         h[idx] = o[idx] + 0.4
         lo[idx] = c[idx] - 0.4
-    # Last bar (n-1) delivers 1st touch into base [99.3..100.7] with bullish reaction close
-    o[-1], h[-1], lo[-1], c[-1] = 101.4, 101.8, 100.4, 101.5
+    # Last bar (n-1) approaches fresh ACTIVE base [99.3..100.7] without mitigating it
+    o[-1], h[-1], lo[-1], c[-1] = 101.4, 101.8, 100.9, 101.5
 
     ohlcv = OHLCVArrays(
         open_ts=open_ts,

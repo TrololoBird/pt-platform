@@ -22,7 +22,6 @@ from pt_platform.delivery.telegram import (
     batch_p2_messages,
 )
 from pt_platform.delivery.web_api import create_app
-from pt_platform.storage.db import DBWriter, ReadOnlyPool
 
 LOGGER = logging.getLogger("pt_platform.delivery.service")
 
@@ -63,54 +62,114 @@ def _load_telegram_config() -> TelegramConfig | None:
     return TelegramConfig(bot_token=token, chat_id=chat_id, topic_threads=threads)
 
 
+def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
+    """Drain all new alerts from market.db by monotonic rowid > cursor (zero lost tails)."""
+    cursor = int(tg.get_state("last_alert_rowid") or "0")
+    enqueued = 0
+    while True:
+        rows = runtime.market_pool.fetchall(
+            """
+            SELECT rowid AS rid, alert_id, symbol, tf, module, severity, title, body
+            FROM alerts
+            WHERE rowid > ?
+            ORDER BY rowid ASC
+            LIMIT 100;
+            """,
+            (cursor,),
+        )
+        if not rows:
+            break
+        for r in rows:
+            rid = int(r["rid"])
+            mod = str(r["module"])
+            topic: TopicName = mod if mod in _VALID_TOPICS else "signals"  # type: ignore[assignment]
+            prio = _SEVERITY_MAP.get(str(r["severity"]), PRIORITY_P1)
+            text = f"<b>{r['title']}</b>\n{r['body']}"
+            photo_tag = f"{r['symbol']}|{r['tf']}" if prio == PRIORITY_P1 else None
+            if tg.enqueue(
+                topic=topic,
+                text=text,
+                priority=prio,
+                dedup_key=str(r["alert_id"]),
+                photo_path=photo_tag,
+                state_key="last_alert_rowid",
+                state_value=str(rid),
+            ):
+                enqueued += 1
+            cursor = rid
+        if len(rows) < 100:
+            break
+    return enqueued
+
+
+def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
+    """Drain P0/P1 OMS events from execution.db (mode=ro) into Telegram priority queue."""
+    if runtime.execution_pool is None:
+        return 0
+    cursor = int(tg.get_state("last_oms_event_id") or "0")
+    enqueued = 0
+    while True:
+        try:
+            rows = runtime.execution_pool.fetchall(
+                """
+                SELECT id, severity, event_type, symbol, message
+                FROM oms_events
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT 100;
+                """,
+                (cursor,),
+            )
+        except Exception:
+            break
+        if not rows:
+            break
+        for r in rows:
+            eid = int(r["id"])
+            sev = str(r["severity"])
+            prio = _SEVERITY_MAP.get(sev, PRIORITY_P0)
+            sym = str(r["symbol"] or "")
+            header = f"🚨 {sev} {r['event_type']}" + (f" | {sym}" if sym else "")
+            if tg.enqueue(
+                topic="system",
+                text=f"<b>{header}</b>\n{r['message']}",
+                priority=prio,
+                dedup_key=f"oms_event_{eid}",
+                state_key="last_oms_event_id",
+                state_value=str(eid),
+            ):
+                enqueued += 1
+            cursor = eid
+        if len(rows) < 100:
+            break
+    return enqueued
+
+
 async def _telegram_alert_loop(
-    config: PlatformConfig,
+    runtime: DeliveryRuntime,
     tg_cfg: TelegramConfig,
     stop_evt: asyncio.Event,
 ) -> None:
-    """Poll new alerts from market.db (mode=ro), render PNGs, and dispatch via delivery.db."""
-    market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=1)
-    writer = DBWriter(config.dbs.delivery_db)
-    tg = TelegramDispatcher(writer, tg_cfg)
+    """Share the single delivery.db DBWriter to drain market alerts + execution P0 events."""
+    tg = TelegramDispatcher(runtime.delivery_writer, tg_cfg)
     renderer = AsyncChartRenderer()
-    runtime = DeliveryRuntime(config)
-    last_dv = -1
-    last_alert_ms = int(tg.get_state("last_alert_ms") or "0")
+    last_mkt_dv = -1
+    last_ex_dv = -1
 
     try:
         async with aiohttp.ClientSession() as session:
             while not stop_evt.is_set():
                 try:
-                    dv = market_pool.data_version()
-                    if dv != last_dv:
-                        last_dv = dv
-                        rows = market_pool.fetchall(
-                            """
-                            SELECT alert_id, symbol, tf, module, severity, title, body,
-                                   created_at_ms
-                            FROM alerts
-                            WHERE created_at_ms > ?
-                            ORDER BY created_at_ms ASC
-                            LIMIT 50;
-                            """,
-                            (last_alert_ms,),
-                        )
-                        for r in rows:
-                            mod = str(r["module"])
-                            topic: TopicName = mod if mod in _VALID_TOPICS else "signals"  # type: ignore[assignment]
-                            prio = _SEVERITY_MAP.get(str(r["severity"]), PRIORITY_P1)
-                            text = f"<b>{r['title']}</b>\n{r['body']}"
-                            photo_tag = f"{r['symbol']}|{r['tf']}" if prio == PRIORITY_P1 else None
-                            tg.enqueue(
-                                topic=topic,
-                                text=text,
-                                priority=prio,
-                                dedup_key=str(r["alert_id"]),
-                                photo_path=photo_tag,
-                            )
-                            last_alert_ms = max(last_alert_ms, int(r["created_at_ms"]))
-                        if rows:
-                            tg.set_state("last_alert_ms", str(last_alert_ms))
+                    mkt_dv = runtime.market_pool.data_version()
+                    if mkt_dv != last_mkt_dv:
+                        last_mkt_dv = mkt_dv
+                        _drain_market_alerts(runtime, tg)
+
+                    if runtime.execution_pool is not None:
+                        ex_dv = runtime.execution_pool.data_version()
+                        if ex_dv != last_ex_dv:
+                            last_ex_dv = ex_dv
+                            _drain_oms_p0_events(runtime, tg)
 
                     due = tg.fetch_due_outbox(limit=20)
                     if due:
@@ -128,12 +187,12 @@ async def _telegram_alert_loop(
                             ):
                                 sym, tf = first_item.photo_path.split("|", 1)
                                 try:
-                                    ohlcv, _ = runtime.load_ohlcv(sym, tf, 160)
+                                    series = runtime.load_series(sym, tf, 260)
                                     req = ChartRenderRequest(
                                         symbol=sym,
                                         tf=tf,
                                         title=f"PT {topic_str}",
-                                        ohlcv=ohlcv,
+                                        ohlcv=series.ohlcv,
                                     )
                                     png_bytes = await renderer.render_png(req, timeout_s=2.0)
                                 except Exception as exc:
@@ -156,14 +215,12 @@ async def _telegram_alert_loop(
                 await asyncio.sleep(5.0)
     finally:
         renderer.close()
-        runtime.close()
-        market_pool.close()
-        writer.close()
 
 
 async def run_delivery_service(config: PlatformConfig) -> None:
-    """Start Uvicorn serving pt-delivery FastAPI app + optional Telegram worker over uvloop."""
-    app = create_app(config)
+    """Start Uvicorn serving pt-delivery FastAPI app + optional Telegram worker (1 DBWriter)."""
+    runtime = DeliveryRuntime(config)
+    app = create_app(config, runtime=runtime)
     uv_cfg = uvicorn.Config(
         app,
         host=config.delivery.host,
@@ -179,7 +236,7 @@ async def run_delivery_service(config: PlatformConfig) -> None:
     tg_cfg = _load_telegram_config()
     if tg_cfg is not None:
         tg_task = asyncio.create_task(
-            _telegram_alert_loop(config, tg_cfg, stop_evt),
+            _telegram_alert_loop(runtime, tg_cfg, stop_evt),
             name="telegram-alerts",
         )
         LOGGER.info("Telegram alert worker enabled for chat_id=%s", tg_cfg.chat_id)
@@ -198,3 +255,4 @@ async def run_delivery_service(config: PlatformConfig) -> None:
         if tg_task is not None:
             tg_task.cancel()
             await asyncio.gather(tg_task, return_exceptions=True)
+        runtime.close()

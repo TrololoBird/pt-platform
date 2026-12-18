@@ -17,7 +17,6 @@ from pt_platform.core.types import (
     Timeframe,
     TradePlan,
 )
-from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.storage.db import DBWriter
 
 
@@ -218,39 +217,51 @@ def get_candle_series_state(writer: DBWriter) -> dict[tuple[str, str], tuple[int
     }
 
 
-def load_recent_ohlcv(
+def write_trade_plan_and_alert(
     writer: DBWriter,
-    symbol: str,
-    tf: str,
-    limit: int = 260,
-) -> OHLCVArrays | None:
-    """Load up to *limit* latest closed candles for `(symbol, tf)` as OHLCVArrays."""
-    rows = writer.fetchall(
-        """
-        SELECT open_ts, open, high, low, close, volume, quote_volume, taker_buy_quote_volume
-        FROM candles
-        WHERE symbol = ? AND tf = ?
-        ORDER BY open_ts DESC
-        LIMIT ?;
-        """,
-        (symbol, tf, limit),
-    )
-    if len(rows) < 30:
-        return None
-    rows.reverse()
-    return OHLCVArrays(
-        open_ts=np.array([int(r["open_ts"]) for r in rows], dtype=np.int64),
-        open=np.array([float(r["open"]) for r in rows], dtype=np.float64),
-        high=np.array([float(r["high"]) for r in rows], dtype=np.float64),
-        low=np.array([float(r["low"]) for r in rows], dtype=np.float64),
-        close=np.array([float(r["close"]) for r in rows], dtype=np.float64),
-        volume=np.array([float(r["volume"]) for r in rows], dtype=np.float64),
-        quote_volume=np.array([float(r["quote_volume"]) for r in rows], dtype=np.float64),
-        taker_buy_quote_volume=np.array(
-            [float(r["taker_buy_quote_volume"]) for r in rows],
-            dtype=np.float64,
-        ),
-    )
+    plan: TradePlan,
+    *,
+    alert_id: str,
+    module: str,
+    severity: str,
+    title: str,
+    body: str,
+    payload_json: str,
+    bar_ts: int,
+    created_at_ms: int,
+) -> tuple[bool, bool]:
+    """Atomically persist TradePlan and its alert in a single market.db transaction."""
+    with writer.transaction() as conn:
+        p_cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO trade_plans (
+                plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
+                entry_price, sl_price, tp_price, created_at_ms, expires_at_ms, risk_scale, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                plan.plan_id, plan.symbol, plan.tf, plan.strategy, plan.strategy_bar_ts,
+                plan.direction, plan.entry_mode, plan.entry_price, plan.sl_price, plan.tp_price,
+                plan.created_at_ms, plan.expires_at_ms, plan.risk_scale, plan.reason,
+            ),
+        )
+        plan_inserted = p_cur.rowcount == 1
+        alert_inserted = False
+        if plan_inserted:
+            a_cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO alerts (
+                    alert_id, symbol, tf, module, severity, title, body,
+                    payload_json, bar_ts, created_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    alert_id, plan.symbol, plan.tf, module, severity, title, body,
+                    payload_json, bar_ts, created_at_ms,
+                ),
+            )
+            alert_inserted = a_cur.rowcount == 1
+        return plan_inserted, alert_inserted
 
 
 def write_trade_plan(writer: DBWriter, plan: TradePlan) -> bool:

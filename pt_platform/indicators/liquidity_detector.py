@@ -21,7 +21,7 @@ import numpy as np
 from pt_platform.indicators.common import BoolArr, FloatArr, IntArr, OHLCVArrays, atr_wilder
 
 ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP"]
-ZoneConstruct = Literal["PURE_BASE", "BASE_PLUS_BASE", "BASE_ON_BASE", "BASE_IN_BASE"]
+ZoneConstruct = Literal["PURE_BASE", "BASE_PLUS_BASE", "BASE_ON_BASE", "BASE_IN_BASE", "PP_WICK"]
 ZoneState = Literal["ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP"]
 ZoneDirection = Literal["BULL", "BEAR"]
 
@@ -305,7 +305,7 @@ def _detect_pp_at_bar(
     return LiquidityZone(
         zone_id=f"PP_{direction}_{ts_p}_{t}",
         kind="PP",
-        construct="PURE_BASE",
+        construct="PP_WICK",
         direction=direction,
         state="ACTIVE",
         start_idx=p,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
@@ -22,6 +21,7 @@ from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.market_data import MarketSeriesData, load_market_series
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL
 
 
@@ -102,77 +102,28 @@ class DeliveryRuntime:
             for r in rows
         ]
 
+    def load_series(self, symbol: str, tf: str, limit: int) -> MarketSeriesData:
+        series = load_market_series(
+            self.market_pool,
+            symbol,
+            tf,
+            limit=limit,
+            min_bars=1,
+            include_oi=True,
+            include_force_orders=True,
+        )
+        if series is None:
+            raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
+        return series
+
     def load_ohlcv(
         self,
         symbol: str,
         tf: str,
         limit: int,
     ) -> tuple[OHLCVArrays, list[tuple[int, float]]]:
-        rows = self.market_pool.fetchall(
-            """
-            SELECT open_ts, open, high, low, close, volume, quote_volume, taker_buy_quote_volume
-            FROM candles
-            WHERE symbol = ? AND tf = ?
-            ORDER BY open_ts DESC
-            LIMIT ?;
-            """,
-            (symbol, tf, limit),
-        )
-        if not rows:
-            raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
-        rows.reverse()
-
-        open_ts = np.array([int(r["open_ts"]) for r in rows], dtype=np.int64)
-        open_p = np.array([float(r["open"]) for r in rows], dtype=np.float64)
-        high = np.array([float(r["high"]) for r in rows], dtype=np.float64)
-        low = np.array([float(r["low"]) for r in rows], dtype=np.float64)
-        close = np.array([float(r["close"]) for r in rows], dtype=np.float64)
-        volume = np.array([float(r["volume"]) for r in rows], dtype=np.float64)
-        q_vol = np.array([float(r["quote_volume"]) for r in rows], dtype=np.float64)
-        tb_qv = np.array([float(r["taker_buy_quote_volume"]) for r in rows], dtype=np.float64)
-
-        min_ts = int(open_ts[0])
-        oi_rows = self.market_pool.fetchall(
-            """
-            SELECT ts_ms, open_interest
-            FROM market_context
-            WHERE symbol = ? AND ts_ms >= ? AND open_interest IS NOT NULL AND open_interest > 0
-            ORDER BY ts_ms ASC;
-            """,
-            (symbol, min_ts),
-        )
-        oi_arr: np.ndarray | None = None
-        if oi_rows:
-            oi_ts = np.array([int(r["ts_ms"]) for r in oi_rows], dtype=np.int64)
-            oi_vals = np.array([float(r["open_interest"]) for r in oi_rows], dtype=np.float64)
-            idx = np.searchsorted(oi_ts, open_ts, side="right") - 1
-            mapped = np.where(idx >= 0, oi_vals[np.maximum(idx, 0)], 0.0)
-            if bool(np.any(mapped > 0)):
-                oi_arr = mapped
-
-        fo_rows = self.market_pool.fetchall(
-            """
-            SELECT ts_ms, quote_qty
-            FROM force_orders
-            WHERE symbol = ? AND ts_ms >= ?
-            ORDER BY ts_ms ASC;
-            """,
-            (symbol, min_ts),
-        )
-        force_orders = [(int(r["ts_ms"]), float(r["quote_qty"])) for r in fo_rows]
-
-        ohlcv = OHLCVArrays(
-            open_ts=open_ts,
-            open=open_p,
-            high=high,
-            low=low,
-            close=close,
-            volume=volume,
-            quote_volume=q_vol,
-            taker_buy_quote_volume=tb_qv,
-            open_interest=oi_arr,
-        )
-        return ohlcv, force_orders
+        series = self.load_series(symbol, tf, limit)
+        return series.ohlcv, series.force_orders
 
     def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:
         dv = self.market_pool.data_version()
@@ -195,35 +146,16 @@ class DeliveryRuntime:
         scanned = 0
         for row in inst_rows:
             sym = str(row["symbol"])
-            bars = self.market_pool.fetchall(
-                """
-                SELECT open_ts, open, high, low, close, volume, quote_volume, taker_buy_quote_volume
-                FROM candles
-                WHERE symbol = ? AND tf = ?
-                ORDER BY open_ts DESC
-                LIMIT 260;
-                """,
-                (sym, tf),
+            series = load_market_series(
+                self.market_pool, sym, tf, limit=260, min_bars=40,
+                include_oi=False, include_force_orders=False,
             )
-            if len(bars) < 40:
+            if series is None:
                 continue
+            ohlcv = series.ohlcv
             scanned += 1
-            bars.reverse()
-            ohlcv = OHLCVArrays(
-                open_ts=np.array([int(r["open_ts"]) for r in bars], dtype=np.int64),
-                open=np.array([float(r["open"]) for r in bars], dtype=np.float64),
-                high=np.array([float(r["high"]) for r in bars], dtype=np.float64),
-                low=np.array([float(r["low"]) for r in bars], dtype=np.float64),
-                close=np.array([float(r["close"]) for r in bars], dtype=np.float64),
-                volume=np.array([float(r["volume"]) for r in bars], dtype=np.float64),
-                quote_volume=np.array([float(r["quote_volume"]) for r in bars], dtype=np.float64),
-                taker_buy_quote_volume=np.array(
-                    [float(r["taker_buy_quote_volume"]) for r in bars],
-                    dtype=np.float64,
-                ),
-            )
             res = compute_divergences(ohlcv)
-            min_confirm = max(0, len(bars) - 35)
+            min_confirm = max(0, len(ohlcv) - 35)
             for sig in res.signals:
                 if sig.confirmed_idx < min_confirm:
                     continue
@@ -251,33 +183,14 @@ class DeliveryRuntime:
         self._div_cache[key] = resp
         return resp
 
-    def _load_scan_bars(self, sym: str, tf: str, limit: int) -> OHLCVArrays | None:
-        bars = self.market_pool.fetchall(
-            """
-            SELECT open_ts, open, high, low, close, volume, quote_volume, taker_buy_quote_volume
-            FROM candles
-            WHERE symbol = ? AND tf = ?
-            ORDER BY open_ts DESC
-            LIMIT ?;
-            """,
-            (sym, tf, limit),
+    def _load_scan_bars(
+        self, sym: str, tf: str, limit: int, *, include_oi: bool = False
+    ) -> OHLCVArrays | None:
+        series = load_market_series(
+            self.market_pool, sym, tf, limit=limit, min_bars=40,
+            include_oi=include_oi, include_force_orders=False,
         )
-        if len(bars) < 40:
-            return None
-        bars.reverse()
-        return OHLCVArrays(
-            open_ts=np.array([int(r["open_ts"]) for r in bars], dtype=np.int64),
-            open=np.array([float(r["open"]) for r in bars], dtype=np.float64),
-            high=np.array([float(r["high"]) for r in bars], dtype=np.float64),
-            low=np.array([float(r["low"]) for r in bars], dtype=np.float64),
-            close=np.array([float(r["close"]) for r in bars], dtype=np.float64),
-            volume=np.array([float(r["volume"]) for r in bars], dtype=np.float64),
-            quote_volume=np.array([float(r["quote_volume"]) for r in bars], dtype=np.float64),
-            taker_buy_quote_volume=np.array(
-                [float(r["taker_buy_quote_volume"]) for r in bars],
-                dtype=np.float64,
-            ),
-        )
+        return series.ohlcv if series is not None else None
 
     def scan_peak_dump(self, tf: str, limit: int) -> PeakDumpScannerResponse:
         dv = self.market_pool.data_version()
@@ -296,7 +209,7 @@ class DeliveryRuntime:
         scanned = 0
         for row in inst_rows:
             sym = str(row["symbol"])
-            ohlcv = self._load_scan_bars(sym, tf, 180)
+            ohlcv = self._load_scan_bars(sym, tf, 260, include_oi=True)
             if ohlcv is None:
                 continue
             scanned += 1

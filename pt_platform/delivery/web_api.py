@@ -57,18 +57,24 @@ def _validate_tf(tf: str) -> str:
     return tf
 
 
-def create_app(config: PlatformConfig) -> FastAPI:
+def create_app(
+    config: PlatformConfig,
+    *,
+    runtime: DeliveryRuntime | None = None,
+) -> FastAPI:
     """Create configured FastAPI application for pt-delivery."""
     state: dict[str, DeliveryRuntime] = {}
+    owns_runtime = runtime is None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        rt = DeliveryRuntime(config)
+        rt = runtime if runtime is not None else DeliveryRuntime(config)
         state["rt"] = rt
         try:
             yield
         finally:
-            rt.close()
+            if owns_runtime:
+                rt.close()
             state.clear()
 
     app = FastAPI(title="Prizrak Trade Platform", version="0.1.0", lifespan=lifespan)
@@ -153,7 +159,9 @@ def create_app(config: PlatformConfig) -> FastAPI:
         ),
     ) -> IndicatorsResponse:
         _validate_tf(tf)
-        ohlcv, force_orders = _rt().load_ohlcv(symbol, tf, limit)
+        series = _rt().load_series(symbol, tf, limit)
+        ohlcv = series.ohlcv
+        force_orders = series.force_orders
         enabled = {item.strip().lower() for item in layers.split(",") if item.strip()}
 
         liq_dtos: list[LiquidityZoneDto] = []
@@ -298,6 +306,7 @@ def create_app(config: PlatformConfig) -> FastAPI:
         return IndicatorsResponse(
             symbol=symbol,
             tf=tf,
+            oi_available=series.oi_available,
             liquidity_zones=liq_dtos,
             heatmap_bands=hm_dtos,
             divergences=div_dtos,
@@ -333,10 +342,11 @@ def create_app(config: PlatformConfig) -> FastAPI:
     async def get_live_signals(
         limit: int = Query(default=100, ge=1, le=300),
     ) -> LiveSignalsResponse:
+        now_ms = int(time.time() * 1000)
         rows = _rt().market_pool.fetchall(
             """
             SELECT plan_id, symbol, tf, strategy, direction, entry_mode,
-                   entry_price, sl_price, tp_price, created_at_ms, reason
+                   entry_price, sl_price, tp_price, created_at_ms, expires_at_ms, reason
             FROM trade_plans
             ORDER BY created_at_ms DESC
             LIMIT ?;
@@ -361,6 +371,8 @@ def create_app(config: PlatformConfig) -> FastAPI:
                     2,
                 ),
                 created_at_ms=int(r["created_at_ms"]),
+                expires_at_ms=int(r["expires_at_ms"]),
+                is_active=int(r["expires_at_ms"]) > now_ms,
                 reason=str(r["reason"]),
             )
             for r in rows

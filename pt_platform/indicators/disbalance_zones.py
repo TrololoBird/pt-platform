@@ -78,11 +78,35 @@ def compute_disbalance_zones(
     in_attention = np.abs(score) >= attention_level
     signal = np.zeros(n, dtype=np.int64)
     if n >= 2:
-        prev = score[:-1]
-        curr = score[1:]
-        bull_turn = (prev <= -signal_level) & (curr > prev)
-        bear_turn = (prev >= signal_level) & (curr < prev)
-        signal[1:] = np.where(bull_turn, 1, np.where(bear_turn, -1, 0))
+        reset_level = attention_level * 0.7
+        cooldown_bars = 8
+        bull_armed = True
+        bear_armed = True
+        last_bull_idx = -cooldown_bars
+        last_bear_idx = -cooldown_bars
+        for i in range(1, n):
+            prev_v = float(score[i - 1])
+            curr_v = float(score[i])
+            if curr_v > -reset_level:
+                bull_armed = True
+            if curr_v < reset_level:
+                bear_armed = True
+            if (
+                prev_v <= -signal_level
+                and curr_v > prev_v
+                and (bull_armed or (i - last_bull_idx) >= cooldown_bars)
+            ):
+                signal[i] = 1
+                bull_armed = False
+                last_bull_idx = i
+            elif (
+                prev_v >= signal_level
+                and curr_v < prev_v
+                and (bear_armed or (i - last_bear_idx) >= cooldown_bars)
+            ):
+                signal[i] = -1
+                bear_armed = False
+                last_bear_idx = i
 
     last_val = float(score[-1])
     if last_val <= -attention_level:

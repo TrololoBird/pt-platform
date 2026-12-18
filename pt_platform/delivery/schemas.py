@@ -142,6 +142,7 @@ class ReversalDto(BaseModel):
 class IndicatorsResponse(BaseModel):
     symbol: str
     tf: str
+    oi_available: bool = False
     liquidity_zones: list[LiquidityZoneDto]
     heatmap_bands: list[HeatmapBandDto]
     divergences: list[DivergenceDto]
@@ -236,6 +237,8 @@ class LiveSignalDto(BaseModel):
     tp_price: float
     stop_pct: float
     created_at_ms: int
+    expires_at_ms: int = 0
+    is_active: bool = True
     reason: str
 
 

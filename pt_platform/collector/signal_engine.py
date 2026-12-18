@@ -11,7 +11,8 @@ from pt_platform.core.types import Candle, Instrument, TickerSnapshot
 from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter
-from pt_platform.storage.market_store import load_recent_ohlcv, write_alert, write_trade_plan
+from pt_platform.storage.market_data import load_market_series
+from pt_platform.storage.market_store import write_alert, write_trade_plan_and_alert
 from pt_platform.strategies.common import StrategyCooldownTracker, StrategyPolicy
 from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy
@@ -77,9 +78,12 @@ class SignalEngine:
                     and (now_ms - inst.updated_at_ms) <= max_ticker_age_ms
                 ):
                     vol_24h = inst.volume_24h_usdt
-            ohlcv = load_recent_ohlcv(self._writer, c.symbol, c.tf, limit=260)
-            if ohlcv is None:
+            series = load_market_series(
+                self._writer, c.symbol, c.tf, limit=260, min_bars=30, include_force_orders=False
+            )
+            if series is None:
                 continue
+            ohlcv = series.ohlcv
 
             # 1. Strategy 1: Profile Strategy (15m / 1h / 4h)
             if c.tf in ("15m", "1h", "4h"):
@@ -92,18 +96,17 @@ class SignalEngine:
                     policy=self._policy,
                     cooldown=self._cooldown,
                 )
-                if plan is not None and write_trade_plan(self._writer, plan):
-                    plans_written += 1
+                if plan is not None:
                     aid = _alert_id("profile_strategy", c.symbol, c.tf, c.open_ts, plan.direction)
+                    ttl_min = max((plan.expires_at_ms - now_ms) // 60_000, 1)
                     body = (
                         f"Entry {plan.entry_price:.6g} | SL {plan.sl_price:.6g} | "
-                        f"TP {plan.tp_price:.6g} ({plan.reason})"
+                        f"TP {plan.tp_price:.6g} | TTL {ttl_min}m ({plan.reason})"
                     )
-                    if write_alert(
+                    p_ok, a_ok = write_trade_plan_and_alert(
                         self._writer,
+                        plan,
                         alert_id=aid,
-                        symbol=c.symbol,
-                        tf=c.tf,
                         module="signals",
                         severity="P1",
                         title=f"Profile {plan.direction} | {c.symbol} ({c.tf})",
@@ -111,7 +114,10 @@ class SignalEngine:
                         payload_json=dumps_str(plan),
                         bar_ts=c.open_ts,
                         created_at_ms=now_ms,
-                    ):
+                    )
+                    if p_ok:
+                        plans_written += 1
+                    if a_ok:
                         alerts_written += 1
 
             # 2. Strategy 2: Peak & Dump (15m / 30m)
@@ -125,18 +131,17 @@ class SignalEngine:
                     policy=self._policy,
                     cooldown=self._cooldown,
                 )
-                if pd_plan is not None and write_trade_plan(self._writer, pd_plan):
-                    plans_written += 1
+                if pd_plan is not None:
                     aid = _alert_id("peak_dump", c.symbol, c.tf, c.open_ts, pd_plan.direction)
+                    ttl_min = max((pd_plan.expires_at_ms - now_ms) // 60_000, 1)
                     body = (
                         f"Entry {pd_plan.entry_price:.6g} | SL {pd_plan.sl_price:.6g} | "
-                        f"TP {pd_plan.tp_price:.6g} ({pd_plan.reason})"
+                        f"TP {pd_plan.tp_price:.6g} | TTL {ttl_min}m ({pd_plan.reason})"
                     )
-                    if write_alert(
+                    p_ok, a_ok = write_trade_plan_and_alert(
                         self._writer,
+                        pd_plan,
                         alert_id=aid,
-                        symbol=c.symbol,
-                        tf=c.tf,
                         module="signals",
                         severity="P1",
                         title=f"Peak&Dump {pd_plan.direction} | {c.symbol} ({c.tf})",
@@ -144,7 +149,10 @@ class SignalEngine:
                         payload_json=dumps_str(pd_plan),
                         bar_ts=c.open_ts,
                         created_at_ms=now_ms,
-                    ):
+                    )
+                    if p_ok:
+                        plans_written += 1
+                    if a_ok:
                         alerts_written += 1
 
             # 3. Divergences alert on confirmed last bar (15m / 1h / 4h / 1d)

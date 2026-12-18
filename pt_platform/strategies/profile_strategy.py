@@ -98,7 +98,6 @@ def evaluate_profile_strategy(
     neon = compute_neon_channel(ohlcv)
     disb = compute_disbalance_zones(ohlcv)
 
-    last_idx = len(ohlcv) - 1
     last_bar_ts = int(ohlcv.open_ts[-1])
     last_close = float(ohlcv.close[-1])
     last_low = float(ohlcv.low[-1])
@@ -106,12 +105,9 @@ def evaluate_profile_strategy(
 
     hm_targets = [b.price for b in hm.bands if b.state == "ACTIVE"]
 
-    # Eligible zones: fresh unmitigated zones OR a zone whose 1st touch with reaction just closed
+    # Strictly unmitigated zones only (forbid blind entries on already MITIGATED zones)
     eligible_zones = [
-        z
-        for z in liq.zones
-        if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
-        or (z.state == "MITIGATED" and z.swept_idx == last_idx)
+        z for z in liq.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
     ]
     for z in reversed(eligible_zones):
         # Standalone MICRO_BASE is visual context only; only nested BASE_IN_BASE trades
