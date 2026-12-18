@@ -1202,3 +1202,7 @@ tr.clickable:hover td { background: var(--accent-dim); }
   color: var(--accent);
   border-color: rgba(20, 184, 166, 0.35);
 }
+
+@media (max-width: 640px) {
+  .mobile-nav { display: flex; }
+}
