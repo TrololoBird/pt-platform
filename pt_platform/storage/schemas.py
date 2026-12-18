@@ -572,14 +572,29 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA user_version = 3;")
 
 
+def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:
+    rows = conn.execute(f"PRAGMA index_info({index_name});").fetchall()
+    if not rows:
+        return False
+    return str(rows[0][2]) == first_col
+
+
 def migrate_execution_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently migrate existing execution.db tables to v3 columns."""
+    """Idempotently migrate existing execution.db tables from v1 or v2 to v3."""
     _add_column_if_missing(conn, "consumed_plans", "account_id", "TEXT NOT NULL DEFAULT 'default'")
     _add_column_if_missing(conn, "consumed_plans", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+
+    # Support v1 -> v3 orders table upgrade (v1 lacked owner/role/reduce_only/position_side/expires)
     _add_column_if_missing(conn, "orders", "account_id", "TEXT NOT NULL DEFAULT 'default'")
     _add_column_if_missing(conn, "orders", "mode", "TEXT NOT NULL DEFAULT 'VST'")
+    _add_column_if_missing(conn, "orders", "owner", "TEXT NOT NULL DEFAULT 'EXTERNAL'")
+    _add_column_if_missing(conn, "orders", "role", "TEXT NOT NULL DEFAULT 'ENTRY'")
+    _add_column_if_missing(conn, "orders", "reduce_only", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "orders", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
+    _add_column_if_missing(conn, "orders", "expires_at_ms", "INTEGER")
     _add_column_if_missing(conn, "orders", "protection_pending", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "orders", "event_ts_ms", "INTEGER NOT NULL DEFAULT 0")
+
     _add_column_if_missing(conn, "fills", "account_id", "TEXT NOT NULL DEFAULT 'default'")
     _add_column_if_missing(conn, "fills", "mode", "TEXT NOT NULL DEFAULT 'VST'")
     _add_column_if_missing(conn, "fills", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
@@ -598,7 +613,7 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
 
     pos_cols = _table_columns(conn, "positions")
     if "account_id" not in pos_cols:
-        conn.execute("ALTER TABLE positions RENAME TO positions_v2;")
+        conn.execute("ALTER TABLE positions RENAME TO positions_old;")
         conn.execute(
             """
             CREATE TABLE positions (
@@ -622,24 +637,29 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
             );
             """
         )
+        ps_expr = "position_side" if "position_side" in pos_cols else "'BOTH'"
+        sl_expr = "sl_price" if "sl_price" in pos_cols else "NULL"
+        tp_expr = "tp_price" if "tp_price" in pos_cols else "NULL"
+        orig_expr = "origin" if "origin" in pos_cols else "'UNKNOWN'"
+        open_expr = "opened_at_ms" if "opened_at_ms" in pos_cols else "0"
         conn.execute(
-            """
+            f"""
             INSERT INTO positions (
                 account_id, mode, symbol, position_side, side, amount, entry_price,
                 mark_price, unrealized_pnl, leverage, sl_price, tp_price, origin,
                 opened_at_ms, event_ts_ms, updated_at_ms
             )
-            SELECT 'default', 'VST', symbol, position_side, side, amount, entry_price,
-                   mark_price, unrealized_pnl, leverage, sl_price, tp_price, origin,
-                   opened_at_ms, 0, updated_at_ms
-            FROM positions_v2;
+            SELECT 'default', 'VST', symbol, {ps_expr}, side, amount, entry_price,
+                   mark_price, unrealized_pnl, leverage, {sl_expr}, {tp_expr}, {orig_expr},
+                   {open_expr}, 0, updated_at_ms
+            FROM positions_old;
             """
         )
-        conn.execute("DROP TABLE positions_v2;")
+        conn.execute("DROP TABLE positions_old;")
 
     cur_cols = _table_columns(conn, "fills_cursor")
     if "account_id" not in cur_cols:
-        conn.execute("ALTER TABLE fills_cursor RENAME TO fills_cursor_v2;")
+        conn.execute("ALTER TABLE fills_cursor RENAME TO fills_cursor_old;")
         conn.execute(
             """
             CREATE TABLE fills_cursor (
@@ -659,22 +679,31 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
                 account_id, mode, symbol, last_ts_ms, last_fill_id, updated_at_ms
             )
             SELECT 'default', 'VST', symbol, last_ts_ms, last_fill_id, updated_at_ms
-            FROM fills_cursor_v2;
+            FROM fills_cursor_old;
             """
         )
-        conn.execute("DROP TABLE fills_cursor_v2;")
+        conn.execute("DROP TABLE fills_cursor_old;")
+
+    # Recreate v3 composite indexes if legacy v1/v2 indexes exist without account_id prefix
+    if not _index_starts_with(conn, "idx_orders_symbol_status", "account_id"):
+        conn.execute("DROP INDEX IF EXISTS idx_orders_symbol_status;")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_orders_symbol_status "
         "ON orders (account_id, mode, symbol, status);"
     )
+    if not _index_starts_with(conn, "idx_fills_symbol_ts", "account_id"):
+        conn.execute("DROP INDEX IF EXISTS idx_fills_symbol_ts;")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_fills_symbol_ts "
         "ON fills (account_id, mode, symbol, ts_ms DESC);"
     )
+    if not _index_starts_with(conn, "idx_trades_pnl_closed", "account_id"):
+        conn.execute("DROP INDEX IF EXISTS idx_trades_pnl_closed;")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed "
         "ON trades_pnl (account_id, mode, closed_at_ms DESC);"
     )
+    conn.execute("PRAGMA user_version = 3;")
 
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:

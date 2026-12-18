@@ -41,14 +41,22 @@ def escape_html(text: str) -> str:
 
 
 def truncate_safe_html(title: str, body: str, *, max_len: int = 1000) -> str:
-    """Build `<b>escaped_title</b>\\nescaped_body` truncated safely within *max_len*."""
+    """Build `<b>title</b>\\nbody` safely truncated without splitting HTML entities."""
     safe_title = escape_html(title)
-    safe_body = escape_html(body)
     prefix = f"<b>{safe_title}</b>\n"
     avail = max(max_len - len(prefix), 32)
-    if len(safe_body) > avail:
-        safe_body = safe_body[: avail - 1] + "…"
-    return prefix + safe_body
+    safe_body = escape_html(body)
+    if len(safe_body) <= avail:
+        return prefix + safe_body
+    # Shrink raw body until escaped version fits cleanly within avail (zero broken &amp; entities)
+    lo, hi = 0, len(body)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(escape_html(body[:mid])) + 1 <= avail:
+            lo = mid
+        else:
+            hi = mid - 1
+    return prefix + escape_html(body[:lo]) + "…"
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,8 +116,9 @@ class SlidingWindowRateLimiter:
         cap = self._max if priority == PRIORITY_P0 else max(self._max - self._p0_reserve, 1)
         if len(self._sent_times) < cap:
             return wait_ra
-        oldest = self._sent_times[0]
-        wait_win = max((oldest + self._window_s) - t, 0.0)
+        # Wait until enough timestamps expire so len(self._sent_times) < cap
+        idx = len(self._sent_times) - cap
+        wait_win = max((self._sent_times[idx] + self._window_s) - t, 0.0)
         return max(wait_ra, wait_win)
 
     def record_send(self, *, now_s: float | None = None) -> None:
@@ -320,14 +329,22 @@ class TelegramDispatcher:
         text: str,
         priority: int = PRIORITY_P1,
         png_bytes: bytes | None = None,
+        expires_at_ms: int = 0,
     ) -> tuple[int | None, bool]:
         """Send one message/photo via Telegram Bot API.
 
+        Re-checks rate-limit in a loop and verifies TTL strictly BEFORE calling Telegram API.
         Returns `(tg_message_id, is_terminal_error)`.
         """
-        wait_s = self._limiter.wait_time_s(priority=priority)
-        if wait_s > 0:
+        while True:
+            wait_s = self._limiter.wait_time_s(priority=priority)
+            if wait_s <= 0.0:
+                break
             await asyncio.sleep(wait_s)
+
+        if expires_at_ms > 0 and int(time.time() * 1000) >= expires_at_ms:
+            LOGGER.info("Skipping expired Telegram message right before send (topic=%s)", topic)
+            return None, True
 
         base = f"https://api.telegram.org/bot{self._cfg.bot_token}"
         thread_id = self._cfg.topic_threads.get(topic)

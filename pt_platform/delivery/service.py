@@ -225,7 +225,7 @@ async def _telegram_alert_loop(
                                 plan_id = parts[2] if len(parts) > 2 and parts[2] else None
                                 try:
                                     ohlcv, _, _ = await asyncio.to_thread(
-                                        runtime.load_snapshot, sym, tf, 260
+                                        runtime.load_snapshot, sym, tf, 500
                                     )
                                     entry_p = sl_p = tp_p = None
                                     if plan_id:
@@ -259,6 +259,7 @@ async def _telegram_alert_loop(
                                 text=text,
                                 priority=prio,
                                 png_bytes=png_bytes,
+                                expires_at_ms=first_item.expires_at_ms if first_item else 0,
                             )
                             if msg_id is not None:
                                 await asyncio.to_thread(tg.mark_sent, ids, msg_id)

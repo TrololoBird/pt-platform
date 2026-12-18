@@ -387,6 +387,7 @@ class OrderManagementSystem:
         internal_to_verify: list[
             tuple[str, Literal["LONG", "SHORT"], float, str, str, float, float, str]
         ] = []
+        deferred_p0: list[tuple[str, str, str]] = []
         with self._writer.transaction() as conn:
             conn.execute(
                 "DELETE FROM positions WHERE account_id = ? AND mode = ?;",
@@ -400,10 +401,12 @@ class OrderManagementSystem:
                     continue
                 sym = str(pos.get("symbol") or "")
                 if not sym or direction is None:
-                    self._safe_emit_p0(
-                        f"Ambiguous position direction on {sym}; blocking auto-management",
-                        event_type="AMBIGUOUS_POSITION_SIDE",
-                        symbol=sym,
+                    deferred_p0.append(
+                        (
+                            f"Ambiguous position direction on {sym}; blocking auto-management",
+                            "AMBIGUOUS_POSITION_SIDE",
+                            sym,
+                        )
                     )
                     continue
                 origin, bot_meta = self._prove_position_ownership(
@@ -413,11 +416,13 @@ class OrderManagementSystem:
                     contracts=contracts,
                 )
                 if origin == "UNKNOWN":
-                    self._safe_emit_p0(
-                        f"Mixed/unknown ownership on {sym} ({pos_side} qty={contracts}); "
-                        "auto-management blocked",
-                        event_type="MIXED_OWNERSHIP",
-                        symbol=sym,
+                    deferred_p0.append(
+                        (
+                            f"Mixed/unknown ownership on {sym} ({pos_side} qty={contracts}); "
+                            "auto-management blocked",
+                            "MIXED_OWNERSHIP",
+                            sym,
+                        )
                     )
                 raw_mark = pos.get("markPrice")
                 mark_val = float(raw_mark) if raw_mark is not None and float(raw_mark) > 0 else None
@@ -452,6 +457,10 @@ class OrderManagementSystem:
                     internal_to_verify.append(
                         (sym, direction, contracts, pos_side, plan_id, sl_p, tp_p, coid)
                     )
+
+        # Emit deferred P0 alerts AFTER positions transaction commits (prevents nested txn crash)
+        for p0_msg, p0_type, p0_sym in deferred_p0:
+            self._safe_emit_p0(p0_msg, event_type=p0_type, symbol=p0_sym)
 
         # 4. Verify/repair protection for every INTERNAL position & pending entries
         all_ok = True
@@ -1107,12 +1116,18 @@ class OrderManagementSystem:
                             hedged=self._gw.hedged,
                         )
                 except Exception as f_exc:
-                    LOGGER.debug("Post-cancel fetch_order failed for %s: %s", coid, f_exc)
+                    LOGGER.warning(
+                        "Post-cancel fetch failed for %s (%s); keeping IN_FLIGHT: %s",
+                        coid,
+                        sym,
+                        f_exc,
+                    )
                     update_order_status(
                         self._writer,
                         client_order_id=coid,
-                        status=OrderStatus.EXPIRED,
+                        status=OrderStatus.IN_FLIGHT,
                         now_ms=int(time.time() * 1000),
+                        raw_error=f"cancel_fetch_uncertain: {f_exc}",
                     )
                 if final_filled > 0.0 and sl_p is not None and tp_p is not None:
                     direction: Literal["LONG", "SHORT"] = "LONG" if side_str == "BUY" else "SHORT"
@@ -1153,10 +1168,14 @@ class OrderManagementSystem:
             SELECT symbol, position_side, amount, filled, price, avg_price, status, owner
             FROM orders
             WHERE account_id = ? AND mode = ? AND role = 'ENTRY'
-              AND status IN (
-                  'QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED', 'FILLED'
-              )
-              AND updated_at_ms >= ?;
+              AND (
+                  status IN ('QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED')
+                  OR (
+                      status IN ('FILLED', 'CANCELLED')
+                      AND filled > 0
+                      AND updated_at_ms >= ?
+                  )
+              );
             """,
             (self.account_id, self.mode, int(time.time() * 1000) - 300_000),
         )
@@ -1190,7 +1209,7 @@ class OrderManagementSystem:
             filled = float(r["filled"])
             px = float(r["avg_price"] or r["price"] or (quote_mark if s == symbol else 0.0))
 
-            if st != "FILLED":
+            if st not in ("FILLED", "CANCELLED"):
                 occupied_slots.add(slot_key)
                 rem = max(amt - filled, 0.0)
                 if rem > 0.0:

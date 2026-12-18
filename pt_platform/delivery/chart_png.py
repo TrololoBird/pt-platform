@@ -86,7 +86,11 @@ def _format_utc_ticks(ax: Axes, open_ts: np.ndarray) -> None:
     step = max(n // 6, 1)
     idxs = list(range(0, n, step))
     if idxs[-1] != n - 1:
-        idxs.append(n - 1)
+        # Drop penultimate tick if too close to final bar to prevent overlapping UTC labels
+        if len(idxs) > 1 and (n - 1 - idxs[-1]) < max(step // 2, 2):
+            idxs[-1] = n - 1
+        else:
+            idxs.append(n - 1)
     labels = [
         datetime.datetime.fromtimestamp(int(open_ts[i]) / 1000.0, tz=datetime.UTC).strftime(
             "%d %b %H:%M"

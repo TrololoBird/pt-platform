@@ -383,3 +383,81 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
         assert row is not None
         assert float(row["net_pnl"]) == 98.6
         assert row["plan_id"] == "p_bot"
+
+
+def test_execution_v1_to_v3_migration_and_host_guard(tmp_path: Path) -> None:
+    """Verify v1 execution.db upgrades cleanly to v3 and VST host guard rejects invalid hosts."""
+    import sqlite3
+
+    import pytest
+
+    from pt_platform.delivery.telegram import truncate_safe_html
+    from pt_platform.execution.bingx_gateway import _verify_vst_host
+    from pt_platform.storage.execution_store import infer_order_meta, position_direction_and_side
+    from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
+
+    # 1. Exact VST allowlist host guard
+    _verify_vst_host("swap", "https://open-api-vst.{hostname}/openApi", "bingx.com")
+    _verify_vst_host("ws", "wss://vst-open-api-ws.bingx.com/swap-market", "bingx.com")
+    with pytest.raises(RuntimeError):
+        _verify_vst_host("bad", "https://vst.invalid/openApi", "bingx.com")
+
+    # 2. v1 execution.db schema (missing position_side, opened_at_ms, owner, role, reduce_only)
+    db_path = tmp_path / "exec_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        PRAGMA user_version = 1;
+        CREATE TABLE consumed_plans (plan_id TEXT PRIMARY KEY, status TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '', ts_ms INTEGER NOT NULL);
+        CREATE TABLE orders (client_order_id TEXT PRIMARY KEY, exchange_order_id TEXT,
+            plan_id TEXT, symbol TEXT NOT NULL, side TEXT NOT NULL, order_type TEXT NOT NULL,
+            status TEXT NOT NULL, price REAL, amount REAL NOT NULL, filled REAL NOT NULL DEFAULT 0,
+            avg_price REAL, sl_price REAL, tp_price REAL, created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL, raw_error TEXT NOT NULL DEFAULT '');
+        CREATE TABLE positions (symbol TEXT PRIMARY KEY, side TEXT NOT NULL, amount REAL NOT NULL,
+            entry_price REAL NOT NULL, mark_price REAL, unrealized_pnl REAL NOT NULL DEFAULT 0,
+            leverage REAL NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE fills (fill_id TEXT PRIMARY KEY, client_order_id TEXT, exchange_order_id TEXT,
+            symbol TEXT NOT NULL, side TEXT NOT NULL, price REAL NOT NULL, amount REAL NOT NULL,
+            fee REAL NOT NULL DEFAULT 0, fee_currency TEXT NOT NULL DEFAULT 'USDT',
+            ts_ms INTEGER NOT NULL);
+        CREATE TABLE fills_cursor (symbol TEXT PRIMARY KEY, last_ts_ms INTEGER NOT NULL,
+            last_fill_id TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE trades_pnl (trade_id TEXT PRIMARY KEY, plan_id TEXT, symbol TEXT NOT NULL,
+            side TEXT NOT NULL, entry_price REAL NOT NULL, exit_price REAL NOT NULL,
+            amount REAL NOT NULL, gross_pnl REAL NOT NULL, fee_total REAL NOT NULL,
+            net_pnl REAL NOT NULL, opened_at_ms INTEGER NOT NULL, closed_at_ms INTEGER NOT NULL);
+        CREATE TABLE executor_heartbeat (id INTEGER PRIMARY KEY CHECK (id = 1),
+            updated_at_ms INTEGER NOT NULL, mode TEXT NOT NULL, reconciled INTEGER NOT NULL,
+            last_reconcile_ms INTEGER NOT NULL, ws_orders_ok INTEGER NOT NULL,
+            ws_positions_ok INTEGER NOT NULL, position_mode_synced INTEGER NOT NULL,
+            free_balance_usdt REAL NOT NULL, last_error TEXT NOT NULL DEFAULT '');
+        CREATE TABLE oms_events (id INTEGER PRIMARY KEY AUTOINCREMENT, severity TEXT NOT NULL,
+            event_type TEXT NOT NULL, symbol TEXT NOT NULL DEFAULT '', message TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL);
+        CREATE INDEX idx_orders_symbol_status ON orders (symbol, status);
+        """
+    )
+    conn.close()
+
+    with DBWriter(db_path) as writer:
+        writer.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
+        idx_info = writer.fetchall("PRAGMA index_info(idx_orders_symbol_status);")
+        assert idx_info and str(idx_info[0][2]) == "account_id"
+
+    # 3. Position side fallback & string reduceOnly="false"
+    direction, _ps, amt = position_direction_and_side(
+        {"side": "short", "contracts": 2.0, "info": {}}, hedged=False
+    )
+    assert direction == "SHORT" and amt == 2.0
+    _own, _role, ro, _ops = infer_order_meta(
+        {"side": "buy", "info": {"reduceOnly": "false", "type": "LIMIT"}},
+        known_bot_coids=set(),
+        hedged=False,
+    )
+    assert ro is False
+
+    # 4. Safe HTML truncation never cuts &amp; entity
+    res_html = truncate_safe_html("Title", "A & B & C & D & E & F & G", max_len=45)
+    assert "&amp" not in res_html.replace("&amp;", "")

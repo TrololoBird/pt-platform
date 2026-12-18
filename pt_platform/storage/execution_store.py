@@ -72,6 +72,7 @@ def position_direction_and_side(
     raw_contracts = pos_obj.get("contracts")
     if raw_contracts is None:
         raw_contracts = pos_obj.get("amount")
+    has_raw_signed = signed_amt is not None
     if signed_amt is None and raw_contracts is not None:
         signed_amt = float(raw_contracts)
     abs_amt = abs(signed_amt or 0.0)
@@ -84,10 +85,12 @@ def position_direction_and_side(
     direction: Literal["LONG", "SHORT"] | None = None
     if raw_ps in ("LONG", "SHORT"):
         direction = "LONG" if raw_ps == "LONG" else "SHORT"
-    elif signed_amt is not None and signed_amt != 0.0:
+    elif has_raw_signed and signed_amt is not None and signed_amt != 0.0:
         direction = "SHORT" if signed_amt < 0.0 else "LONG"
     elif raw_side in ("LONG", "SHORT"):
         direction = "LONG" if raw_side == "LONG" else "SHORT"
+    elif signed_amt is not None and signed_amt != 0.0:
+        direction = "SHORT" if signed_amt < 0.0 else "LONG"
 
     if hedged:
         pos_side = raw_ps if raw_ps in ("LONG", "SHORT") else (direction or "BOTH")
@@ -123,11 +126,20 @@ def infer_order_meta(
     has_sl = ord_obj.get("stopLossPrice") is not None or info.get("stopLoss") is not None
     has_tp = ord_obj.get("takeProfitPrice") is not None or info.get("takeProfit") is not None
 
-    reduce_only = bool(
-        ord_obj.get("reduceOnly")
-        or info.get("reduceOnly")
-        or info.get("R")
-        or str(info.get("closePosition") or "").lower() == "true"
+    def _truthy_flag(val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes")
+        return False
+
+    reduce_only = (
+        _truthy_flag(ord_obj.get("reduceOnly"))
+        or _truthy_flag(info.get("reduceOnly"))
+        or _truthy_flag(info.get("R"))
+        or _truthy_flag(info.get("closePosition"))
     )
     pos_side = str(
         info.get("positionSide") or info.get("ps") or ord_obj.get("positionSide") or "BOTH"

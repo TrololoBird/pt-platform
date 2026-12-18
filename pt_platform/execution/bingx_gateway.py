@@ -7,7 +7,6 @@ import math
 import time
 from enum import StrEnum
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import ccxt
 import ccxt.pro as ccxtpro
@@ -39,12 +38,25 @@ def classify_ccxt_error(exc: BaseException) -> GatewayErrorKind:
     return GatewayErrorKind.IN_FLIGHT
 
 
-def _verify_vst_host(label: str, raw_url: str) -> None:
-    """Unconditional VST host verification (never disabled under python -O)."""
+def _extract_host(raw_url: str, hostname_override: str = "bingx.com") -> str:
+    """Pure-string hostname extraction (no urllib) supporting CCXT `{hostname}` templates."""
+    resolved = raw_url.replace("{hostname}", hostname_override).strip()
+    if "://" not in resolved:
+        return ""
+    scheme, rest = resolved.split("://", 1)
+    if scheme.lower() not in ("https", "wss"):
+        return ""
+    authority = rest.split("/", 1)[0].split("?", 1)[0]
+    host = authority.rsplit("@", 1)[-1].split(":", 1)[0]
+    return host.lower()
+
+
+def _verify_vst_host(label: str, raw_url: str, hostname_override: str = "bingx.com") -> None:
+    """Unconditional exact-allowlist VST host verification (never disabled under python -O)."""
     if not raw_url:
         raise RuntimeError(f"Missing BingX VST URL for {label}")
-    host = (urlparse(raw_url).hostname or "").lower()
-    if host not in _VST_ALLOWED_HOSTS and "vst" not in host:
+    host = _extract_host(raw_url, hostname_override)
+    if host not in _VST_ALLOWED_HOSTS:
         raise RuntimeError(f"Unsafe non-VST host for {label}: {raw_url!r} (host={host!r})")
 
 
@@ -77,12 +89,13 @@ class BingXGateway:
         if cfg.vst_sandbox:
             self._ex.set_sandbox_mode(True)
             api_urls = self._ex.urls.get("api") or {}
+            hostname_val = str(getattr(self._ex, "hostname", "bingx.com") or "bingx.com")
             swap_url = str(api_urls.get("swap", ""))
             user_url = str(api_urls.get("user", swap_url))
             ws_url = str((api_urls.get("ws") or {}).get("linear", ""))
-            _verify_vst_host("swap", swap_url)
-            _verify_vst_host("user", user_url)
-            _verify_vst_host("ws.linear", ws_url)
+            _verify_vst_host("swap", swap_url, hostname_val)
+            _verify_vst_host("user", user_url, hostname_val)
+            _verify_vst_host("ws.linear", ws_url, hostname_val)
             LOGGER.info("BingXGateway initialized in VST sandbox mode (%s)", swap_url)
         else:
             LOGGER.warning("BingXGateway initialized in LIVE mode")
@@ -113,7 +126,12 @@ class BingXGateway:
             raise
 
     def has_market(self, symbol: str) -> bool:
-        return symbol in (self._ex.markets or {})
+        m = (self._ex.markets or {}).get(symbol)
+        if not isinstance(m, dict):
+            return False
+        return bool(
+            m.get("active") and m.get("swap") and m.get("linear") and m.get("quote") == "USDT"
+        )
 
     def market(self, symbol: str) -> dict[str, Any]:
         return dict(self._ex.market(symbol))
