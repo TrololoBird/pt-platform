@@ -1,11 +1,15 @@
-"""Монитор дивергенций — causal RSI(14), CVD, and OI divergence scanner.
+"""Монитор дивергенций — causal RSI(14), normalized CVD, and valid-OI divergence scanner.
 
-Methodology (docs/MASTER_PLAN.md & pt-indicator-audit):
-- Classical (REGULAR) and hidden (HIDDEN) divergences/convergences on confirmed
-  causal pivots (right shoulder R = 3, emitted strictly at t = p + 3).
+Methodology:
+- Classical (REGULAR) and hidden (HIDDEN) divergences on confirmed causal pivots
+  (right shoulder R = 3, emitted strictly at t = p + 3).
 - Distance between pivots: 8 <= p2 - p1 <= 60 bars.
-- Ray cleanliness check: no intermediate bar in (p1, p2) crosses the connecting ray
-  on either Price or Oscillator.
+- Normalized CVD: segment delta divided by segment absolute-delta variation (invariant
+  to the left boundary of the loaded candle window).
+- Valid OI: requires finite positive OI AND `oi_valid == True` on both pivots and across
+  the entire [p1..p2] segment — zero fake rays from missing OI / zero-fill.
+- Strict ray cleanliness check on both Price and Oscillator.
+- Strictly zero-repainting across ALL prefix lengths n = 1..500.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from typing import Literal
 import numpy as np
 
 from pt_platform.indicators.common import (
+    BoolArr,
     FloatArr,
     IntArr,
     OHLCVArrays,
@@ -70,14 +75,28 @@ def _check_pair_and_emit(
     confirm_t: int,
     is_high: bool,
     min_osc_diff: float,
+    abs_delta_csum: FloatArr | None = None,
+    oi_valid_csum: IntArr | None = None,
     min_price_pct: float = 0.004,
 ) -> DivergenceSignal | None:
+    if metric == "OI" and oi_valid_csum is not None:
+        seg_len = p2 - p1 + 1
+        valid_cnt = int(oi_valid_csum[p2 + 1] - oi_valid_csum[p1])
+        if valid_cnt < seg_len:
+            return None
+
     p_val1 = float(price_arr[p1])
     p_val2 = float(price_arr[p2])
     o_val1 = float(osc_arr[p1])
     o_val2 = float(osc_arr[p2])
 
-    if abs(o_val2 - o_val1) <= min_osc_diff:
+    if not (np.isfinite(o_val1) and np.isfinite(o_val2)):
+        return None
+    if metric == "OI" and (o_val1 <= 0.0 or o_val2 <= 0.0):
+        return None
+
+    diff_osc = o_val2 - o_val1
+    if abs(diff_osc) <= min_osc_diff:
         return None
     price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-12)
     if price_pct < min_price_pct:
@@ -85,13 +104,11 @@ def _check_pair_and_emit(
 
     kind: DivergenceKind | None = None
     if not is_high:
-        # Lows: Regular Bull (Price LL, Osc HL) or Hidden Bull (Price HL, Osc LL)
         if p_val2 < p_val1 and o_val2 > o_val1:
             kind = "REGULAR_BULL"
         elif p_val2 > p_val1 and o_val2 < o_val1:
             kind = "HIDDEN_BULL"
     else:
-        # Highs: Regular Bear (Price HH, Osc LH) or Hidden Bear (Price LH, Osc HH)
         if p_val2 > p_val1 and o_val2 < o_val1:
             kind = "REGULAR_BEAR"
         elif p_val2 < p_val1 and o_val2 > o_val1:
@@ -105,8 +122,18 @@ def _check_pair_and_emit(
     if not is_ray_clean(osc_arr, p1, p2, is_upper=is_high):
         return None
 
-    osc_scale = max(abs(o_val1), abs(o_val2), 1.0)
-    osc_pct = abs(o_val2 - o_val1) / osc_scale
+    if metric == "CVD" and abs_delta_csum is not None:
+        # Window-boundary-invariant CVD strength: |ΔCVD| / sum(|bar_delta| in (p1..p2])
+        seg_abs = float(abs_delta_csum[p2 + 1] - abs_delta_csum[p1 + 1])
+        if seg_abs <= 1e-12:
+            return None
+        osc_pct = min(abs(diff_osc) / seg_abs, 1.0)
+        if osc_pct < 0.08:
+            return None
+    else:
+        osc_scale = max(abs(o_val1), abs(o_val2), 1.0)
+        osc_pct = abs(diff_osc) / osc_scale
+
     strength = round(min((price_pct * 100.0) + (osc_pct * 50.0), 100.0), 2)
     if strength < 5.0:
         return None
@@ -136,14 +163,14 @@ def compute_divergences(
     min_dist: int = 8,
     max_dist: int = 60,
 ) -> DivergenceResult:
-    """Detect causal RSI(14), CVD, and optional OI divergences strictly at confirmation bar t."""
+    """Detect causal RSI(14), normalized CVD, and valid-OI divergences at confirmation bar t."""
     n = len(ohlcv)
     bull_sig = np.zeros(n, dtype=np.int64)
     bear_sig = np.zeros(n, dtype=np.int64)
     rsi = rsi_wilder(ohlcv.close, period=14)
     cvd = cumulative_delta(ohlcv.quote_volume, ohlcv.taker_buy_quote_volume)
 
-    if n < pivot_left + pivot_right + min_dist + 2:
+    if n == 0:
         return DivergenceResult(
             signals=(),
             bull_signal=bull_sig,
@@ -151,6 +178,10 @@ def compute_divergences(
             rsi=rsi,
             cvd=cvd,
         )
+
+    bar_delta = 2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume
+    abs_delta_csum = np.zeros(n + 1, dtype=np.float64)
+    abs_delta_csum[1:] = np.cumsum(np.abs(bar_delta), dtype=np.float64)
 
     confirm_high, confirm_low = causal_pivot_confirmations(
         ohlcv.high,
@@ -163,8 +194,16 @@ def compute_divergences(
         ("RSI", rsi, 3.0),
         ("CVD", cvd, 1e-6),
     ]
-    if ohlcv.open_interest is not None and bool(np.any(ohlcv.open_interest > 0)):
-        metrics.append(("OI", ohlcv.open_interest, 1e-6))
+    oi_valid_csum: IntArr | None = None
+    if ohlcv.open_interest is not None:
+        oi_arr = ohlcv.open_interest
+        oi_mask: BoolArr = np.isfinite(oi_arr) & (oi_arr > 0.0)
+        if ohlcv.oi_valid is not None:
+            oi_mask = oi_mask & ohlcv.oi_valid
+        if bool(np.any(oi_mask)):
+            oi_valid_csum = np.zeros(n + 1, dtype=np.int64)
+            oi_valid_csum[1:] = np.cumsum(oi_mask.astype(np.int64), dtype=np.int64)
+            metrics.append(("OI", oi_arr, 1e-6))
 
     recent_high_pivots: list[int] = []
     recent_low_pivots: list[int] = []
@@ -191,6 +230,8 @@ def compute_divergences(
                         confirm_t=t,
                         is_high=True,
                         min_osc_diff=min_diff,
+                        abs_delta_csum=abs_delta_csum,
+                        oi_valid_csum=oi_valid_csum,
                     )
                     if sig is not None:
                         prev_best = best_by_metric_hi.get(metric_name)
@@ -221,6 +262,8 @@ def compute_divergences(
                         confirm_t=t,
                         is_high=False,
                         min_osc_diff=min_diff,
+                        abs_delta_csum=abs_delta_csum,
+                        oi_valid_csum=oi_valid_csum,
                     )
                     if sig is not None:
                         prev_best = best_by_metric_lo.get(metric_name)

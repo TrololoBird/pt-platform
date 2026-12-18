@@ -1,14 +1,14 @@
-"""PT Heatmap — causal leverage liquidation cluster projector with hard SWEPT cut-off.
+"""PT Heatmap — causal leverage liquidation cluster projector with bin aggregation & hard SWEPT.
 
-Methodology (docs/MASTER_PLAN.md & pt-indicator-audit):
-- Uses fixed standard Binance leverage tiers L in {10, 25, 50, 100} with MMR_L.
-- Projects liquidation levels from causally confirmed swings (confirmed at t = p + R)
-  and positive OI / volume impulse into 0.25 * ATR_14 price bins.
-- Exponential decay on aging unswept pools.
-- Hard SWEPT cut-off: when any bar t intersects [price_low, price_high], the band
-  immediately terminates at bar t (`swept_idx = t`).
-- Percentile tier (`HIGH` >80th pct bright red, `MEDIUM` 50-80th pct purple) is
-  computed causally against historical intensities <= t so prefix[t] == full[t].
+Methodology:
+- Fixed Binance leverage tiers L in {10, 25, 50, 100} with MMR_L.
+- Projects liquidation levels from causally confirmed swings (t = p + R) and positive
+  valid ΔOI (checked via per-bar `oi_valid`) into adaptive 0.25 * ATR_14 bins.
+- Aggregates (sums) density when a new candidate falls within 0.6 * ATR_14 of an
+  existing same-side active band instead of discarding it.
+- Hard SWEPT cut-off: terminates immediately on first bar intersecting [price_low, price_high].
+- Validates `@forceOrder` strictly up to bar close_ts with proximity check.
+- Strictly zero-repainting across ALL prefix lengths n = 1..500.
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from pt_platform.indicators.common import (
 HeatmapTier = Literal["HIGH", "MEDIUM"]
 HeatmapSide = Literal["LONG_LIQ", "SHORT_LIQ"]
 
-# Standard (leverage, maintenance_margin_rate) tiers
 LEVERAGE_TIERS: tuple[tuple[int, float], ...] = (
     (10, 0.010),
     (25, 0.005),
@@ -111,13 +110,13 @@ def compute_liq_heatmap(
     swing_right: int = 4,
     decay_half_life_bars: float = 160.0,
 ) -> HeatmapResult:
-    """Run strictly causal PT Heatmap on OHLCV (+ optional OI and forceOrders)."""
+    """Run strictly causal PT Heatmap on OHLCV (+ valid OI mask and forceOrders)."""
     n = len(ohlcv)
     active_count = np.zeros(n, dtype=np.int64)
     swept_at_bar = np.zeros(n, dtype=np.int64)
     max_intensity = np.zeros(n, dtype=np.float64)
 
-    if n < swing_left + swing_right + 2:
+    if n == 0:
         return HeatmapResult(
             bands=(),
             active_count=active_count,
@@ -135,10 +134,11 @@ def compute_liq_heatmap(
     )
 
     oi_arr = ohlcv.open_interest
+    oi_valid = ohlcv.oi_valid
+    bar_end_ts = ohlcv.close_ts if ohlcv.close_ts is not None else ohlcv.open_ts
     fo_ts_list = sorted(force_orders, key=lambda item: item[0]) if force_orders else []
     fo_cursor = 0
-    recent_fo_notional = 0.0
-    last_fo_ts = -1
+    recent_fo_prices: list[tuple[int, float]] = []
 
     bands: list[HeatmapBand] = []
     active_band_indices: list[int] = []
@@ -153,18 +153,18 @@ def compute_liq_heatmap(
 
     for t in range(n):
         ts_t = int(open_ts[t])
+        end_ts_t = int(bar_end_ts[t])
         h_t = float(highs[t])
         l_t = float(lows[t])
         atr_t = float(atr[t])
 
-        # Advance causal forceOrder accumulator strictly up to ts_t
-        while fo_cursor < len(fo_ts_list) and fo_ts_list[fo_cursor][0] <= ts_t:
-            fo_t, fo_q = fo_ts_list[fo_cursor]
-            if last_fo_ts >= 0 and fo_t - last_fo_ts > 3_600_000:
-                recent_fo_notional *= 0.25
-            recent_fo_notional += max(float(fo_q), 0.0)
-            last_fo_ts = fo_t
+        # Advance causal forceOrder window strictly up to bar close_ts
+        while fo_cursor < len(fo_ts_list) and fo_ts_list[fo_cursor][0] <= end_ts_t:
+            recent_fo_prices.append(fo_ts_list[fo_cursor])
             fo_cursor += 1
+        cutoff_fo = end_ts_t - 3_600_000
+        if recent_fo_prices and recent_fo_prices[0][0] < cutoff_fo:
+            recent_fo_prices = [item for item in recent_fo_prices if item[0] >= cutoff_fo]
 
         # 1. Hard SWEPT cut-off on active bands intersecting [l_t, h_t]
         swept_here = 0
@@ -172,21 +172,16 @@ def compute_liq_heatmap(
         for idx in active_band_indices:
             b = bands[idx]
             if l_t <= b.price_high and h_t >= b.price_low:
-                bands[idx] = replace(
-                    b,
-                    state="SWEPT",
-                    swept_idx=t,
-                    swept_ts=ts_t,
-                )
+                bands[idx] = replace(b, state="SWEPT", swept_idx=t, swept_ts=ts_t)
                 swept_here += 1
             else:
                 still_active.append(idx)
         active_band_indices = still_active
         swept_at_bar[t] = swept_here
 
-        # 2. Check causal swing confirmation at bar t (pivot p = t - swing_right)
+        # 2. Swing confirmation at bar t (pivot p = t - swing_right)
         if atr_t > 1e-12:
-            half_bin = 0.125 * atr_t  # total bin height = 0.25 * ATR_14
+            half_bin = 0.125 * atr_t  # 0.25 * ATR_14 total height
             p_hi = int(confirm_high[t])
             p_lo = int(confirm_low[t])
             if p_hi >= 0 or p_lo >= 0:
@@ -202,15 +197,22 @@ def compute_liq_heatmap(
                     if vol_ratio < 0.95:
                         continue
                     oi_boost = 0.0
-                    if oi_arr is not None and p_idx > 0 and oi_arr[p_idx - 1] > 0:
-                        delta_oi = (float(oi_arr[p_idx]) - float(oi_arr[p_idx - 1])) / float(
-                            oi_arr[p_idx - 1]
+                    if oi_arr is not None and p_idx > 0:
+                        valid_pair = (
+                            (bool(oi_valid[p_idx]) and bool(oi_valid[p_idx - 1]))
+                            if oi_valid is not None
+                            else (
+                                np.isfinite(oi_arr[p_idx])
+                                and np.isfinite(oi_arr[p_idx - 1])
+                                and float(oi_arr[p_idx - 1]) > 0.0
+                            )
                         )
-                        if delta_oi > 0:
-                            oi_boost = min(delta_oi * 25.0, 2.0)
-
-                    cascade_ok = recent_fo_notional > 0.0 and (ts_t - last_fo_ts) <= 3_600_000
-                    fo_boost = 0.25 if cascade_ok else 0.0
+                        if valid_pair and float(oi_arr[p_idx - 1]) > 0.0:
+                            delta_oi = (float(oi_arr[p_idx]) - float(oi_arr[p_idx - 1])) / float(
+                                oi_arr[p_idx - 1]
+                            )
+                            if delta_oi > 0.0:
+                                oi_boost = min(delta_oi * 25.0, 2.0)
 
                     for lev, mmr in LEVERAGE_TIERS:
                         if side == "LONG_LIQ":
@@ -223,7 +225,6 @@ def compute_liq_heatmap(
                         p_low = liq_price - half_bin
                         p_high = liq_price + half_bin
 
-                        # Ensure projected level was not already swept inside [p_idx + 1 .. t]
                         already_swept = bool(
                             np.any(
                                 (lows[p_idx + 1 : t + 1] <= p_high)
@@ -233,19 +234,38 @@ def compute_liq_heatmap(
                         if already_swept:
                             continue
 
+                        # Proximity-aware forceOrder validation within 2 ATR
+                        cascade_ok = any(
+                            abs(fo_p - liq_price) <= 2.0 * atr_t for _, fo_p in recent_fo_prices
+                        )
+                        fo_boost = 0.25 if cascade_ok else 0.0
+
                         raw_score = vol_ratio * _LEV_WEIGHT[lev] * (1.0 + oi_boost + fo_boost)
                         tier = _causal_tier(raw_score, score_history)
                         insort(score_history, raw_score)
                         if tier is None:
                             continue
 
-                        # Avoid clutter when a same-side active band exists within 0.6 ATR
+                        # Bin aggregation: sum density into nearby same-side active band
                         merge_dist = 0.6 * atr_t
-                        if any(
-                            bands[a_idx].side == side
-                            and abs(bands[a_idx].price - liq_price) <= merge_dist
-                            for a_idx in active_band_indices
-                        ):
+                        merged_idx: int | None = None
+                        for a_idx in active_band_indices:
+                            ab = bands[a_idx]
+                            if ab.side == side and abs(ab.price - liq_price) <= merge_dist:
+                                merged_idx = a_idx
+                                break
+
+                        if merged_idx is not None:
+                            existing_b = bands[merged_idx]
+                            new_int = existing_b.intensity + raw_score
+                            is_high_t = existing_b.tier == "HIGH" or tier == "HIGH"
+                            new_tier: HeatmapTier = "HIGH" if is_high_t else "MEDIUM"
+                            bands[merged_idx] = replace(
+                                existing_b,
+                                intensity=new_int,
+                                tier=new_tier,
+                                cascade_validated=existing_b.cascade_validated or cascade_ok,
+                            )
                             continue
 
                         band_idx = len(bands)
@@ -280,7 +300,6 @@ def compute_liq_heatmap(
         active_count[t] = len(active_band_indices)
         max_intensity[t] = max_sc
 
-    # Update final decayed_intensity for active bands at the end of the array
     last_idx = n - 1
     final_bands = tuple(
         replace(

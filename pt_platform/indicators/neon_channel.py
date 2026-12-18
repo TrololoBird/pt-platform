@@ -1,10 +1,11 @@
 """PT Neon Channel — strictly causal one-sided Nadaraya-Watson envelope.
 
-Methodology (docs/MASTER_PLAN.md & docs/references/05_pt_neon_channel.jpg):
+Methodology:
 - One-sided Gaussian kernel strictly over past lags k in [0, W - 1] (W=60, h=14).
 - Adaptive spread: sigma_t = 0.5 * MAE_t + 0.5 * ATR_14.
 - Inner band: m_hat +/- 2.0 * sigma_t; Outer band: m_hat +/- 3.0 * sigma_t.
-- Strictly zero-repainting: compute(candles[:t+1])[t] == compute(candles[:T])[t].
+- Flat / zero-range guard returns neutral status instead of false breakout.
+- Strictly zero-repainting across all prefix lengths n = 1..500.
 """
 
 from __future__ import annotations
@@ -39,7 +40,6 @@ def _causal_nadaraya_watson(close: FloatArr, window: int, bandwidth: float) -> F
     lags = np.arange(w, dtype=np.float64)
     weights = np.exp(-0.5 * (lags / max(bandwidth, 1e-6)) ** 2)
 
-    # Full causal convolution: index t uses weights[0]*close[t] + weights[1]*close[t-1] + ...
     num = np.convolve(close, weights, mode="full")[:n]
     ones = np.ones(n, dtype=np.float64)
     den = np.convolve(ones, weights, mode="full")[:n]
@@ -48,11 +48,15 @@ def _causal_nadaraya_watson(close: FloatArr, window: int, bandwidth: float) -> F
 
 def _channel_status(
     close_last: float,
+    sigma_last: float,
     upper_in: float,
     upper_out: float,
     lower_in: float,
     lower_out: float,
 ) -> str:
+    eps = max(1e-12, abs(close_last) * 1e-8)
+    if sigma_last <= eps:
+        return "Цена внутри канала"
     if close_last >= upper_out:
         return "Пробой верхней внешней границы"
     if close_last >= upper_in:
@@ -98,6 +102,7 @@ def compute_neon_channel(
 
     status = _channel_status(
         float(ohlcv.close[-1]),
+        float(sigma[-1]),
         float(upper_inner[-1]),
         float(upper_outer[-1]),
         float(lower_inner[-1]),

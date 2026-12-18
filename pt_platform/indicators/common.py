@@ -31,6 +31,9 @@ class OHLCVArrays:
     quote_volume: FloatArr
     taker_buy_quote_volume: FloatArr
     open_interest: FloatArr | None = None
+    close_ts: IntArr | None = None
+    oi_ts_ms: IntArr | None = None
+    oi_valid: BoolArr | None = None
 
     def __len__(self) -> int:
         return int(self.close.shape[0])
@@ -47,6 +50,9 @@ class OHLCVArrays:
             quote_volume=self.quote_volume[:end],
             taker_buy_quote_volume=self.taker_buy_quote_volume[:end],
             open_interest=self.open_interest[:end] if self.open_interest is not None else None,
+            close_ts=self.close_ts[:end] if self.close_ts is not None else None,
+            oi_ts_ms=self.oi_ts_ms[:end] if self.oi_ts_ms is not None else None,
+            oi_valid=self.oi_valid[:end] if self.oi_valid is not None else None,
         )
 
 

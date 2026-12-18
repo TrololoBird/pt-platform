@@ -222,6 +222,9 @@ class DeliveryRuntime:
             quote_volume=snap.quote_volume,
             taker_buy_quote_volume=snap.taker_buy_quote_volume,
             open_interest=oi_arr,
+            close_ts=snap.close_ts,
+            oi_ts_ms=snap.oi_ts_ms,
+            oi_valid=snap.oi_valid,
         )
         force_orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
         return ohlcv, force_orders, snap.oi_available
@@ -285,6 +288,9 @@ class DeliveryRuntime:
             quote_volume=snap.quote_volume,
             taker_buy_quote_volume=snap.taker_buy_quote_volume,
             open_interest=oi_arr,
+            close_ts=snap.close_ts,
+            oi_ts_ms=snap.oi_ts_ms,
+            oi_valid=snap.oi_valid,
         )
 
     def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:

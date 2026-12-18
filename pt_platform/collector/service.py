@@ -82,6 +82,9 @@ def _snapshot_to_ohlcv(snap: MarketSnapshot) -> OHLCVArrays:
         quote_volume=snap.quote_volume,
         taker_buy_quote_volume=snap.taker_buy_quote_volume,
         open_interest=oi_arr,
+        close_ts=snap.close_ts,
+        oi_ts_ms=snap.oi_ts_ms,
+        oi_valid=snap.oi_valid,
     )
 
 

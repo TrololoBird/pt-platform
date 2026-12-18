@@ -1,11 +1,13 @@
 """PT Peak & Dump — causal mean-reversion overheat/capitulation detector (3 grades).
 
-Methodology (docs/MASTER_PLAN.md & docs/references/01_pt_peak_and_dump.jpg):
+Methodology:
 - Z_dev = (C - EMA_20) / ATR_14, V_spike = V / SMA_50(V), RSI_7.
-- Diamond (Ромб):  |Z_dev| > 2.5 and RSI_7 (> 78 PEAK / < 22 DUMP).
-- Golden (Золотой): Diamond + V_spike > 2.2 + rejection wick >= 35% of candle range.
-- Sniper (Снайпер): Golden + |Z_dev| > 3.2 (Порог ★) + (OI drop if fresh, OR candle delta div).
-- Strictly causal on closed candles (k.x == True).
+- Diamond: |Z_dev| > 2.5 and RSI_7 (> 78 PEAK / < 22 DUMP).
+- Golden:  Diamond + V_spike > 2.2 + rejection wick >= 35% of candle range.
+- Sniper:  Golden + |Z_dev| > 3.2 (Порог ★) + (per-bar fresh OI drop <= 600s OR delta div).
+- Episode & grade-upgrade deduplication: emits once on episode start and on grade
+  upgrade (DIAMOND -> GOLDEN -> SNIPER), re-arming when |Z_dev| returns inside 1.5.
+- Marks incomplete SMA_50 volume window (`vol_window_complete`).
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ from pt_platform.indicators.common import (
 PeakDumpGrade = Literal["DIAMOND", "GOLDEN", "SNIPER"]
 PeakDumpSide = Literal["PEAK", "DUMP"]
 
+OI_MAX_AGE_MS = 600_000
+
 
 @dataclass(frozen=True, slots=True)
 class PeakDumpEvent:
@@ -49,7 +53,7 @@ class PeakDumpResult:
     """Complete causal output of PT Peak & Dump."""
 
     events: tuple[PeakDumpEvent, ...]
-    grade_code: IntArr  # 0=none, +1/+2/+3 = DUMP (LONG) diamond/golden/sniper, -1/-2/-3 = PEAK
+    grade_code: IntArr  # 0=none, +1/+2/+3 = DUMP (LONG), -1/-2/-3 = PEAK (SHORT)
     z_dev: FloatArr
     v_spike: FloatArr
     threshold_star_high: float
@@ -57,6 +61,7 @@ class PeakDumpResult:
     interest_zone: float
     threshold_star_low: float
     status: str
+    vol_window_complete: bool = True
 
 
 def compute_peak_dump(
@@ -68,7 +73,7 @@ def compute_peak_dump(
     v_spike_golden: float = 2.2,
     wick_min_ratio: float = 0.35,
 ) -> PeakDumpResult:
-    """Compute strictly causal PT Peak & Dump signals."""
+    """Compute strictly causal PT Peak & Dump signals with per-bar OI freshness & episode dedup."""
     n = len(ohlcv)
     if n == 0:
         empty_f = np.empty(0, dtype=np.float64)
@@ -82,6 +87,7 @@ def compute_peak_dump(
             interest_zone=0.0,
             threshold_star_low=0.0,
             status="Нейтрально",
+            vol_window_complete=False,
         )
 
     ema20 = ema(ohlcv.close, period=20)
@@ -98,14 +104,20 @@ def compute_peak_dump(
     upper_wick_ratio = (ohlcv.high - body_top) / bar_range
     lower_wick_ratio = (body_bot - ohlcv.low) / bar_range
 
-    # Candle taker delta direction: > 0 net buying, < 0 net selling
     bar_delta = 2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume
 
+    # Per-bar OI drop requiring two valid points AND OI age <= 600s on the event bar
     oi_drop = np.zeros(n, dtype=np.bool_)
     if oi_fresh and ohlcv.open_interest is not None and n >= 2:
-        oi_drop[1:] = (ohlcv.open_interest[1:] > 0) & (
-            ohlcv.open_interest[1:] < ohlcv.open_interest[:-1]
-        )
+        oi = ohlcv.open_interest
+        valid_pair = np.isfinite(oi[1:]) & np.isfinite(oi[:-1]) & (oi[1:] > 0.0) & (oi[:-1] > 0.0)
+        if ohlcv.oi_valid is not None:
+            valid_pair = valid_pair & ohlcv.oi_valid[1:] & ohlcv.oi_valid[:-1]
+        if ohlcv.oi_ts_ms is not None:
+            ref_ts = ohlcv.close_ts if ohlcv.close_ts is not None else ohlcv.open_ts
+            age_ms = ref_ts[1:] - ohlcv.oi_ts_ms[1:]
+            valid_pair = valid_pair & (age_ms >= 0) & (age_ms <= OI_MAX_AGE_MS)
+        oi_drop[1:] = valid_pair & (oi[1:] < oi[:-1])
 
     peak_diamond = (z_dev > z_diamond) & (rsi7 > 78.0)
     dump_diamond = (z_dev < -z_diamond) & (rsi7 < 22.0)
@@ -113,21 +125,36 @@ def compute_peak_dump(
     peak_golden = peak_diamond & (v_spike > v_spike_golden) & (upper_wick_ratio >= wick_min_ratio)
     dump_golden = dump_diamond & (v_spike > v_spike_golden) & (lower_wick_ratio >= wick_min_ratio)
 
-    # Sniper: Golden + |Z_dev| > 3.2 + (OI drop OR candle delta divergence)
     peak_sniper = peak_golden & (z_dev > z_sniper) & (oi_drop | (bar_delta < 0.0))
     dump_sniper = dump_golden & (z_dev < -z_sniper) & (oi_drop | (bar_delta > 0.0))
 
-    grade_code = np.zeros(n, dtype=np.int64)
-    grade_code = np.where(dump_diamond, 1, grade_code)
-    grade_code = np.where(dump_golden, 2, grade_code)
-    grade_code = np.where(dump_sniper, 3, grade_code)
-    grade_code = np.where(peak_diamond, -1, grade_code)
-    grade_code = np.where(peak_golden, -2, grade_code)
-    grade_code = np.where(peak_sniper, -3, grade_code)
+    raw_grade = np.zeros(n, dtype=np.int64)
+    raw_grade = np.where(dump_diamond, 1, raw_grade)
+    raw_grade = np.where(dump_golden, 2, raw_grade)
+    raw_grade = np.where(dump_sniper, 3, raw_grade)
+    raw_grade = np.where(peak_diamond, -1, raw_grade)
+    raw_grade = np.where(peak_golden, -2, raw_grade)
+    raw_grade = np.where(peak_sniper, -3, raw_grade)
+    raw_grade[: min(14, n)] = 0
 
-    # Require warmup (>= 14 bars) before emitting events
-    if n > 0:
-        grade_code[: min(14, n)] = 0
+    # Episode & grade-upgrade deduplication (eliminates consecutive DIAMOND spam in trends)
+    grade_code = np.zeros(n, dtype=np.int64)
+    peak_best = 0
+    dump_best = 0
+    reset_z = 1.5
+    for i in range(14, n):
+        zi = float(z_dev[i])
+        if zi < reset_z:
+            peak_best = 0
+        if zi > -reset_z:
+            dump_best = 0
+        code = int(raw_grade[i])
+        if code > 0 and code > dump_best:
+            grade_code[i] = code
+            dump_best = code
+        elif code < 0 and (-code) > peak_best:
+            grade_code[i] = code
+            peak_best = -code
 
     events: list[PeakDumpEvent] = []
     event_indices = np.nonzero(grade_code != 0)[0]
@@ -177,4 +204,5 @@ def compute_peak_dump(
         interest_zone=last_ema - z_diamond * last_atr,
         threshold_star_low=last_ema - z_sniper * last_atr,
         status=status,
+        vol_window_complete=n >= 50,
     )

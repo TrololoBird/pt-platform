@@ -1,12 +1,14 @@
-"""PT Disbalance Zones — causal [-100; +100] multi-factor oscillator and reversal signals.
+"""PT Disbalance Zones — causal [-100; +100] multi-factor oscillator with strict episode dedup.
 
-Methodology (docs/MASTER_PLAN.md & docs/references/04_pt_disbalance_zones.jpg):
+Methodology:
 - D_t = 100 * tanh((w1 * Z_price + w2 * Z_rsi + w3 * Z_delta) / s)
   where Z_price = (C - EMA_50) / ATR_14,
         Z_rsi   = (RSI_14 - 50) / 15,
-        Z_delta = smoothed normalized taker delta from native candle taker_buy_quote_volume.
+        Z_delta = EMA_8(normalized taker delta) * 4.
 - Attention zone: |D_t| >= 55.
-- Signal: |D_{t-1}| > 65 and oscillator turns back toward zero on closed bar t.
+- Strict episode deduplication: a signal fires ONLY when armed, |D_{t-1}| >= 65,
+  and oscillator turns back toward zero. Re-arming requires exiting the extreme
+  zone (|D_t| < reset_level) — no cooldown bypass spam.
 """
 
 from __future__ import annotations
@@ -63,7 +65,6 @@ def compute_disbalance_zones(
     z_price = np.clip((ohlcv.close - ema50) / atr14, -6.0, 6.0)
     z_rsi = (rsi14 - 50.0) / 15.0
 
-    # Normalized candle taker delta in [-1, +1], smoothed with EMA_8 and scaled to z-score range
     q_vol = np.maximum(ohlcv.quote_volume, 1e-12)
     raw_delta_ratio = np.clip(
         (2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume) / q_vol,
@@ -77,36 +78,27 @@ def compute_disbalance_zones(
 
     in_attention = np.abs(score) >= attention_level
     signal = np.zeros(n, dtype=np.int64)
-    if n >= 2:
-        reset_level = attention_level * 0.7
-        cooldown_bars = 8
-        bull_armed = True
-        bear_armed = True
-        last_bull_idx = -cooldown_bars
-        last_bear_idx = -cooldown_bars
-        for i in range(1, n):
-            prev_v = float(score[i - 1])
-            curr_v = float(score[i])
-            if curr_v > -reset_level:
-                bull_armed = True
-            if curr_v < reset_level:
-                bear_armed = True
-            if (
-                prev_v <= -signal_level
-                and curr_v > prev_v
-                and (bull_armed or (i - last_bull_idx) >= cooldown_bars)
-            ):
-                signal[i] = 1
-                bull_armed = False
-                last_bull_idx = i
-            elif (
-                prev_v >= signal_level
-                and curr_v < prev_v
-                and (bear_armed or (i - last_bear_idx) >= cooldown_bars)
-            ):
-                signal[i] = -1
-                bear_armed = False
-                last_bear_idx = i
+
+    # Strict episode state machine: re-arms only after exiting extreme zone
+    reset_level = attention_level * 0.65
+    warmup = 14
+    bull_armed = True
+    bear_armed = True
+    for i in range(1, n):
+        prev_v = float(score[i - 1])
+        curr_v = float(score[i])
+        if curr_v > -reset_level:
+            bull_armed = True
+        if curr_v < reset_level:
+            bear_armed = True
+        if i < warmup:
+            continue
+        if bull_armed and prev_v <= -signal_level and curr_v > prev_v:
+            signal[i] = 1
+            bull_armed = False
+        elif bear_armed and prev_v >= signal_level and curr_v < prev_v:
+            signal[i] = -1
+            bear_armed = False
 
     last_val = float(score[-1])
     if last_val <= -attention_level:

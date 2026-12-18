@@ -1,17 +1,18 @@
 """PT Зоны разворота — causal 1D spot macro-bottom and capitulation monitor.
 
-Methodology (docs/MASTER_PLAN.md & docs/references/03_pt_reversal_zones.jpg):
-- Macro Floor = EMA_100(low) - k * ATR_50 (turquoise line under price).
-- Capitulation index in [0, 100]: drawdown from causal 180-365d rolling high,
-  volatility compression (ATR_14 / ATR_50), and test L_t <= 1.05 * Floor_t
-  with fading selling pressure.
-- Emits causal touch_signal (red dots) and accumulation_bar (green vertical bars).
+Methodology:
+- Adaptive Macro Floor = min(EMA_100(low) - k * ATR_50, EMA_21(low) - 0.65 * ATR_14).
+- Regimes: NEAR_FLOOR, BELOW_FLOOR (breakdown below floor), RECLAIM (close back above floor).
+- Signed distance to Macro Floor in ATR_14 units.
+- Measurable fading selling pressure & strict episode re-arming (no solid walls of red dots).
+- Zero-range / zero-volume guard returns neutral status.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -22,6 +23,8 @@ from pt_platform.indicators.common import (
     atr_wilder,
     ema,
 )
+
+ReversalRegime = Literal["ABOVE_FLOOR", "NEAR_FLOOR", "BELOW_FLOOR", "RECLAIM", "NEUTRAL"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +37,8 @@ class ReversalZonesResult:
     touch_signal: BoolArr
     accumulation_bar: BoolArr
     drawdown_pct: FloatArr
+    distance_atr: FloatArr
+    regime: ReversalRegime
     status: str
 
 
@@ -75,6 +80,8 @@ def compute_reversal_zones(
             touch_signal=empty_b,
             accumulation_bar=empty_b,
             drawdown_pct=empty_f,
+            distance_atr=empty_f,
+            regime="NEUTRAL",
             status="Нет данных",
         )
 
@@ -82,61 +89,94 @@ def compute_reversal_zones(
     ema_fast_low = ema(ohlcv.low, period=21)
     atr50 = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=floor_atr_period)
     atr14 = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
-    # Adaptive causal floor: tracks below price even during prolonged downtrends
     slow_floor = ema_low - floor_k * atr50
     fast_floor = ema_fast_low - 0.65 * atr14
     macro_floor = np.maximum(np.minimum(slow_floor, fast_floor), 1e-12)
 
     roll_high = np.maximum(_causal_rolling_max(ohlcv.high, window=high_lookback), 1e-12)
     drawdown_pct = np.clip((roll_high - ohlcv.close) / roll_high * 100.0, 0.0, 100.0)
+    safe_atr14 = np.maximum(atr14, 1e-12)
+    distance_atr = (ohlcv.close - macro_floor) / safe_atr14
 
-    # Volatility compression: lower ATR_14 / ATR_50 near lows indicates seller exhaustion
     vol_ratio = atr14 / np.maximum(atr50, 1e-12)
     compression_score = np.clip((1.15 - vol_ratio) / 0.75, 0.0, 1.0)
 
-    # Proximity to Macro Floor: 1.0 at or below 1.05 * floor, decaying above
     dist_ratio = ohlcv.low / macro_floor
     floor_proximity = np.clip((1.30 - dist_ratio) / 0.30, 0.0, 1.0)
 
-    # Fading selling pressure: taker buy share >= 0.45 or green close
+    # Measurable fading selling pressure: requires positive volume & buyer step-in
+    has_vol = ohlcv.quote_volume > 1e-12
     q_vol = np.maximum(ohlcv.quote_volume, 1e-12)
-    buy_share = np.clip(ohlcv.taker_buy_quote_volume / q_vol, 0.0, 1.0)
-    fading_sell = (buy_share >= 0.45) | (ohlcv.close >= ohlcv.open)
+    buy_share = np.where(
+        has_vol, np.clip(ohlcv.taker_buy_quote_volume / q_vol, 0.0, 1.0), 0.0
+    )
+    red_body = np.maximum(ohlcv.open - ohlcv.close, 0.0)
+    prev_red_body = np.empty(n, dtype=np.float64)
+    prev_red_body[0] = red_body[0]
+    if n > 1:
+        prev_red_body[1:] = red_body[:-1]
+    shrinking_sell = (ohlcv.close > ohlcv.open) | (
+        red_body < 0.65 * np.maximum(prev_red_body, 1e-12)
+    )
+    fading_sell = has_vol & (buy_share >= 0.45) & shrinking_sell
 
     dd_component = np.clip(drawdown_pct / 85.0, 0.0, 1.0)
     raw_cap = (0.45 * dd_component + 0.30 * floor_proximity + 0.25 * compression_score) * 100.0
-    capitulation_index = np.clip(raw_cap, 0.0, 100.0)
+    capitulation_index = np.where(atr14 > 1e-12, np.clip(raw_cap, 0.0, 100.0), 0.0)
     capitulation_ema = ema(capitulation_index, period=14)
 
-    raw_touch = (ohlcv.low <= 1.03 * macro_floor) & (drawdown_pct >= 25.0)
-    warmup = min(20, n)
-    raw_touch[:warmup] = False
+    # Zero-range / zero-volume bars cannot trigger touch or accumulation
+    raw_touch = (
+        has_vol
+        & (atr14 > 1e-12)
+        & (ohlcv.low <= 1.03 * macro_floor)
+        & (drawdown_pct >= 25.0)
+    )
+    warmup = 20
 
-    # Causal episode deduplication: avoid solid walls of red dots on prolonged dumps
+    # Strict episode deduplication: re-arms when price recovers above floor + 0.5 ATR or new -6% low
     touch_signal = np.zeros(n, dtype=np.bool_)
-    last_touch_idx = -100
+    armed = True
     last_touch_low = float("inf")
-    for i in range(warmup, n):
+    for i in range(n):
+        if i < warmup:
+            continue
+        if float(distance_atr[i]) >= 0.5:
+            armed = True
+            last_touch_low = float("inf")
         if not bool(raw_touch[i]):
             continue
         low_i = float(ohlcv.low[i])
-        new_extreme = low_i < last_touch_low * 0.96
-        if (i - last_touch_idx) >= 5 or new_extreme:
+        if armed or low_i < last_touch_low * 0.94:
             touch_signal[i] = True
-            last_touch_idx = i
+            armed = False
             last_touch_low = low_i
 
     accumulation_bar = touch_signal & fading_sell & (capitulation_index >= 55.0)
 
-    last_cap = float(capitulation_index[-1])
-    if bool(accumulation_bar[-1]):
-        status = "Зона набора дна"
-    elif bool(touch_signal[-1]):
-        status = "Касание Macro Floor"
-    elif last_cap >= 55.0:
-        status = "Высокая капитуляция"
-    else:
+    # Determine final regime & status
+    last_atr = float(atr14[-1])
+    last_vol = float(ohlcv.quote_volume[-1])
+    last_close = float(ohlcv.close[-1])
+    last_floor = float(macro_floor[-1])
+    last_dist_atr = float(distance_atr[-1])
+    prev_below = n >= 2 and float(ohlcv.close[-2]) < float(macro_floor[-2])
+
+    if last_atr <= 1e-12 or last_vol <= 1e-12:
+        regime: ReversalRegime = "NEUTRAL"
         status = "Вне зоны дна"
+    elif prev_below and last_close >= last_floor:
+        regime = "RECLAIM"
+        status = "Возврат выше Macro Floor"
+    elif last_close < last_floor:
+        regime = "BELOW_FLOOR"
+        status = "Провал ниже Macro Floor"
+    elif last_dist_atr <= 0.6 or float(ohlcv.low[-1]) <= 1.03 * last_floor:
+        regime = "NEAR_FLOOR"
+        status = "Зона набора дна" if bool(accumulation_bar[-1]) else "Касание Macro Floor"
+    else:
+        regime = "ABOVE_FLOOR"
+        status = "Высокая капитуляция" if float(capitulation_index[-1]) >= 55.0 else "Вне зоны дна"
 
     return ReversalZonesResult(
         macro_floor=macro_floor,
@@ -145,5 +185,7 @@ def compute_reversal_zones(
         touch_signal=touch_signal,
         accumulation_bar=accumulation_bar,
         drawdown_pct=drawdown_pct,
+        distance_atr=distance_atr,
+        regime=regime,
         status=status,
     )
