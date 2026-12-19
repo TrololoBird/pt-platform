@@ -141,7 +141,7 @@
 ## 6. Проверенный стек (`/opt/pt-platform/.venv`), структура и инженерные правила
 
 * **Окружение (уже установлено и проверено):** `Python 3.14.8`, `uvloop 0.22.1`, `picows 2.3.1`, `ccxt 4.5.97` (пин коммита `88567eda42d16eeb9a9d8a92575afb6d94d39367`), `numpy 2.5.4`, `aiohttp 3.14.5`, `meteorjson 3.13.0`, `sqlite3 3.53.1`, `fastapi 0.168.1`, `uvicorn 0.58.0`, `pydantic 2.14.4`, `matplotlib 3.11.2`, `pillow 13.0.0`, `pyright 1.1.414`, `ruff 0.17.7`, `pytest 9.2.0`, локальный `lightweight-charts 5.4.0`.
-* **Чёрный список (строго запрещено):** `ParquetRecorder`, микрофайлы на диск, `Polars`, `pandas`, `numba`, `ClickHouse`, `PostgreSQL`, `Redis`, `RabbitMQ`, самописные клиенты BingX, бэктест-лаборатории/мок-биржи, `httpx`, `requests`, `urllib`, миксины-комбайны, `TYPE_CHECKING __getattr__`, файлы длиннее **450 строк**, тихие `except Exception: pass`.
+* **Чёрный список (строго запрещено):** `ParquetRecorder`, микрофайлы на диск, `Polars`, `pandas`, `numba`, `ClickHouse`, `PostgreSQL`, `Redis`, `RabbitMQ`, самописные клиенты BingX, бэктест-лаборатории/мок-биржи, `httpx`, `requests`, `urllib`, миксины-комбайны, `TYPE_CHECKING __getattr__`, искусственное дробление на *_helper.py (ориентир для связной подсистемы до 900–1000 строк, функции до 50–80), тихие `except Exception: pass`.
 * **Качество кода:** `.venv/bin/pyright` = **0 errors**, `.venv/bin/ruff check .` = **0 errors**, `compileall`, `pytest -q`, `git diff --check`. Права файлов — `0644`, секреты только в `/etc/pt-platform.env` (никогда в git).
 
 ### Целевая структура `/opt/pt-platform`

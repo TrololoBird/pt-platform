@@ -16,7 +16,21 @@ class Accumulation:
     touches: int
 
 
+@dataclass(frozen=True, slots=True)
+class FixedRangeProfile:
+    poc: float
+    val: float
+    vah: float
+
+
 def fixed_range_poc(data: OHLCVArrays, box: Accumulation, rows: int = 64) -> float | None:
+    profile = fixed_range_profile(data, box, rows)
+    return profile.poc if profile else None
+
+
+def fixed_range_profile(
+    data: OHLCVArrays, box: Accumulation, rows: int = 64
+) -> FixedRangeProfile | None:
     """Allocate volume by exact overlap with price rows, excluding the exit bar.
 
     OHLCV gives no intrabar trades. Assume uniform density between the low and high
@@ -38,7 +52,19 @@ def fixed_range_poc(data: OHLCVArrays, box: Accumulation, rows: int = 64) -> flo
     # Floating row-width noise must not choose an arbitrary end of a flat maximum.
     modes = np.flatnonzero(np.isclose(profile, profile.max(), rtol=1e-10, atol=0))
     row = modes[np.argmin(np.abs(modes - (rows - 1) / 2))]
-    return float((edges[row] + edges[row + 1]) / 2)
+    left = right = int(row)
+    covered = profile[row]
+    target = 0.7 * profile.sum()
+    while covered < target:
+        if right == rows - 1 or (left and profile[left - 1] >= profile[right + 1]):
+            left -= 1
+            covered += profile[left]
+        else:
+            right += 1
+            covered += profile[right]
+    return FixedRangeProfile(
+        float((edges[row] + edges[row + 1]) / 2), float(edges[left]), float(edges[right + 1])
+    )
 
 
 def find_accumulation(
@@ -63,7 +89,7 @@ def find_accumulation(
         min(lows[end - 4 : end]) - 0.5 * atr < exit_close < max(highs[end - 4 : end]) + 0.5 * atr
     ):
         return None
-    for width in (10, 14, 7, 22, 9, 8, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 6, 5, 4):
+    for width in range(min(22, end - floor), 3, -1):
         start = end - width
         if start < floor:
             continue
@@ -77,15 +103,27 @@ def find_accumulation(
         tol = min(0.25 * height, max(0.18 * height, 0.15 * atr))
         while start > floor and highs[start - 1] <= top and lows[start - 1] >= bottom:
             start -= 1
+        # A single overshoot must not erase repeated visits to the same edge.
+        # Keep the full extremes for profile, exit and stop calculations.
+        upper = sorted(highs[start:end])[-2]
+        lower = sorted(lows[start:end])[1]
+        if upper <= lower:
+            continue
+        tol = min(tol, (upper - lower) * 0.25)
+        first = -1
         last = touches = 0
         for i in range(start, end):
-            up, down = top - highs[i], lows[i] - bottom
+            up, down = upper - highs[i], lows[i] - lower
             if min(up, down) > tol:
                 continue
             side = 1 if up <= down else -1
+            if first < 0:
+                first = i
             if side != last:
                 touches += 1
                 last = side
         if touches >= 4:
-            return Accumulation(start, end - 1, bottom, top, touches)
+            return Accumulation(
+                first, end - 1, min(lows[first:end]), max(highs[first:end]), touches
+            )
     return None

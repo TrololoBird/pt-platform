@@ -372,8 +372,11 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
             _format_utc_ticks(ax, view.open_ts)
 
         plan_suffix = f" | Plan {req.plan_id[:10]}" if req.plan_id else ""
+        title = req.title.replace("FRVP", "POC и зоны")
+        if show_liq and "POC и зоны" not in title:
+            title += " · POC и зоны"
         ax.set_title(
-            f"{req.title}  ({req.symbol} | {req.tf}{plan_suffix}) [UTC]",
+            f"{title}  ({req.symbol} | {req.tf}{plan_suffix}) [UTC]",
             fontsize=10.5,
             fontweight="bold",
             color=fg,

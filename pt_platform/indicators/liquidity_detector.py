@@ -7,7 +7,7 @@ from typing import Literal
 
 import numpy as np
 
-from pt_platform.indicators.accumulation import Accumulation, find_accumulation, fixed_range_poc
+from pt_platform.indicators.accumulation import Accumulation, find_accumulation, fixed_range_profile
 from pt_platform.indicators.common import (
     BoolArr,
     IntArr,
@@ -23,8 +23,8 @@ ZoneConstruct = Literal[
     "BASE_ON_BASE",
     "BASE_IN_BASE",
     "RANGE_BOX",
-    "SWING_BREAK",
-    "EARLY_PP",
+    "PP_TRUE",
+    "PP_EARLY",
     "WICK_REJECTION",
 ]
 ZoneState = Literal["ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP", "CHOPPED", "INVALIDATED"]
@@ -59,6 +59,10 @@ class LiquidityZone:
     structure_high: float | None = None
     first_touch_idx: int | None = None
     impulsive_break: bool = False
+    val: float | None = None
+    vah: float | None = None
+    wick_poke_idx: int | None = None
+    deepest_contact: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +86,7 @@ class LiquidityDetectorResult:
     trap_signal: IntArr
     double_trap_signal: IntArr
     mitigated_signal: BoolArr
+    wick_poke_signal: IntArr
     first_touch_events: tuple[FirstTouchEvent, ...] = ()
 
 
@@ -150,12 +155,23 @@ def _advance(
     top, bottom = zone.top, zone.bottom
     crossed = o >= top and c < bottom if bull else o <= bottom and c > top
     impulsive = crossed and abs(o - c) >= 0.5 * atr
-    # A gap or a close just past the edge requires a following full body.
-    held = (
-        closes[t - 1] < bottom and max(o, c) < bottom
+    # A full body beyond the far value edge cancels the old polarity.
+    # A gap without a traded crossing invalidates, but cannot prove a trap.
+    far = (
+        (zone.val if zone.val is not None else bottom)
         if bull
-        else closes[t - 1] > top and min(o, c) > top
+        else (zone.vah if zone.vah is not None else top)
     )
+    held = max(o, c) < far if bull else min(o, c) > far
+    if (
+        held
+        and not impulsive
+        and (
+            zone.deepest_contact is None
+            or (zone.deepest_contact > far if bull else zone.deepest_contact < far)
+        )
+    ):
+        return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
     if impulsive or held:
         flipped: ZoneDirection = "BEAR" if bull else "BULL"
         if (
@@ -180,20 +196,45 @@ def _advance(
             trap_idx=t,
             flipped_direction=flipped,
             first_touch_idx=None,
+            deepest_contact=None,
             original_direction=zone.direction,
             impulsive_break=impulsive,
         ), None
 
-    if (
-        t >= zone.confirmed_idx + 3
-        and bottom < c < top
-        and (bottom < closes[t - 1] < top and bottom < closes[t - 2] < top)
-    ):
-        return replace(zone, state="CHOPPED", swept_idx=t, swept_ts=ts), None
+    if t >= max(zone.confirmed_idx, zone.trap_idx or 0) + 3:
+        a, b = closes[t - 2], closes[t - 1]
+        inside = bottom < a < top and bottom < b < top and bottom < c < top
+        alternating = (a < bottom and b > top and c < bottom) or (
+            a > top and b < bottom and c > top
+        )
+        if inside or (alternating and max(abs(a - b), abs(b - c)) < atr):
+            return replace(zone, state="CHOPPED", swept_idx=t, swept_ts=ts), None
 
     contacted = low <= top and h >= bottom
     # A rejection must close clear of the tested range. Wick colour is immaterial.
-    reaction = (c > top if bull else c < bottom) and (contacted or zone.first_touch_idx is not None)
+    poke = low < bottom <= min(o, c) if bull else h > top >= max(o, c)
+    depth = zone.deepest_contact
+    if contacted:
+        price = max(low, bottom) if bull else min(h, top)
+        if depth is None or (price < depth if bull else price > depth):
+            depth = price
+            zone = replace(zone, deepest_contact=depth)
+        returned = (
+            zone.first_touch_idx is not None
+            and t <= zone.first_touch_idx + 2
+            and (
+                (closes[t - 1] < bottom and c > top)
+                if bull
+                else (closes[t - 1] > top and c < bottom)
+            )
+        )
+        if poke or returned:
+            zone = replace(zone, wick_poke_idx=t)
+    reaction = (
+        depth is not None
+        and (c > top if bull else c < bottom)
+        and (c - depth if bull else depth - c) >= min(atr, top - bottom)
+    )
     event = None
     if contacted and zone.first_touch_idx is None:
         event = FirstTouchEvent(zone, t, ts, reaction)
@@ -211,6 +252,7 @@ def compute_liquidity_detector(
     active_bull = np.zeros(n, dtype=np.int64)
     active_bear = np.zeros(n, dtype=np.int64)
     pp_sig = np.zeros(n, dtype=np.int64)
+    poke_sig = np.zeros(n, dtype=np.int64)
     trap_sig = np.zeros(n, dtype=np.int64)
     double_trap_sig = np.zeros(n, dtype=np.int64)
     mitigated_sig = np.zeros(n, dtype=np.bool_)
@@ -241,12 +283,14 @@ def compute_liquidity_detector(
                 continue
             updated, event = _advance(z, t, ts[t], o, h, low, c, closes, atr[t])
             zones[idx] = updated
+            if updated.wick_poke_idx == t:
+                poke_sig[t] = 1 if z.direction == "BULL" else -1
             if event is not None:
                 events.append(event)
             if updated.state == "MITIGATED":
                 mitigated_sig[t] = True
                 continue
-            if updated.state == "CHOPPED":
+            if updated.state in ("CHOPPED", "INVALIDATED"):
                 continue
             if updated.trap_idx == t:
                 trap_sig[t] = 1 if updated.direction == "BULL" else -1
@@ -257,7 +301,7 @@ def compute_liquidity_detector(
 
         if abs(c - o) >= 0.45 * atr[t]:
             box = find_accumulation(highs, lows, t, atr[t], floor=floor, exit_close=c)
-            if box is not None and (poc := fixed_range_poc(ohlcv, box)) is not None:
+            if box is not None and (profile := fixed_range_profile(ohlcv, box)) is not None:
                 start = box.start_idx
                 kind: ZoneKind = (
                     "RANGE"
@@ -281,8 +325,10 @@ def compute_liquidity_detector(
                     ts[t],
                     box.top,
                     box.bottom,
-                    poc,
+                    profile.poc,
                     box.touches,
+                    val=profile.val,
+                    vah=profile.vah,
                     original_direction=direction,
                 )
                 zone = _combine(zone, zones, atr[t])
@@ -294,12 +340,22 @@ def compute_liquidity_detector(
         while pending is not None and pending[0] == t:
             turn = pending[1]
             p = turn.pivot
+            # A local break inside an unbroken range is not a reversal.
+            pending = next(breaks, None)
+            forming = find_accumulation(highs, lows, t + 1, atr[t], floor=floor)
+            if (
+                forming is not None and forming.bottom <= turn.bottom <= turn.top <= forming.top
+            ) or any(
+                zones[i].kind != "PP" and zones[i].bottom <= turn.bottom <= turn.top <= zones[i].top
+                for i in active
+            ):
+                continue
             direction = "BULL" if turn.bull else "BEAR"
             add(
                 LiquidityZone(
                     "",
                     "PP",
-                    "EARLY_PP" if turn.early else "SWING_BREAK",
+                    "PP_EARLY" if turn.early else "PP_TRUE",
                     direction,
                     "ACTIVE",
                     p,
@@ -316,7 +372,6 @@ def compute_liquidity_detector(
                 )
             )
             pp_sig[t] = 1 if turn.bull else -1
-            pending = next(breaks, None)
 
         bulls = sum(zones[i].direction == "BULL" for i in active)
         active_bull[t], active_bear[t] = bulls, len(active) - bulls
@@ -328,5 +383,6 @@ def compute_liquidity_detector(
         trap_sig,
         double_trap_sig,
         mitigated_sig,
+        poke_sig,
         tuple(events),
     )

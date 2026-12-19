@@ -23,7 +23,24 @@ def test_factors_and_macd_are_prefix_invariant() -> None:
             s for s in signals if s.confirmed_idx < end
         )
     assert np.isnan(full.ma200[198]) and np.isfinite(full.ema200[199])
-    assert course_factors(np.r_[np.arange(100.0, 130), np.full(24, 130.0)]).squeeze[-1]
+    assert np.isnan(full.width_percentile[:118]).all() and not full.squeeze[:118].any()
+    for t in (118, 152, 399):
+        window = bars.close[t - 19:t + 1]
+        np.testing.assert_allclose(full.width[t], 4 * np.std(window) / window.mean())
+        rank = np.count_nonzero(full.width[t - 99:t + 1] <= full.width[t])
+        assert full.width_percentile[t] == rank
+        assert full.squeeze[t] == (rank <= 20)
+    assert course_factors(np.r_[np.arange(100.0, 230), np.full(24, 230.0)]).squeeze[-1]
+
+
+def test_ma_confluence_requires_warmup_and_at_most_half_atr() -> None:
+    from pt_platform.indicators.profile_context import ma_confluence
+
+    factors = course_factors(np.full(200, 100.0))
+    assert ma_confluence(factors, 198, 100, 101, None, 2) == ()
+    assert ma_confluence(factors, 199, 101, 102, None, 2) == ("MA200", "EMA200")
+    assert ma_confluence(factors, 199, 103, 104, 99, 2) == ("MA200", "EMA200")
+    assert ma_confluence(factors, 199, 103, 104, 98.99, 2) == ()
 
 
 def test_week_requires_seven_contiguous_closed_utc_days() -> None:
@@ -55,29 +72,25 @@ def test_wld_like_short_blocked_by_each_independent_factor() -> None:
     impulse = frame("WLD/USDT:USDT", "1h", bars)
     assert impulse.trend == 1
     div = replace(compute_divergences(bars), signals=())
-    neutral = ("NONE",) * 50
-    assert _trend_block("SHORT", "15m", Context(), div, bars, 0, neutral) is None
-    block = _trend_block("SHORT", "15m", Context((impulse,)), div, bars, 0, neutral)
-    assert block and block[0] == "HTF_IMPULSE"
+    assert _trend_block("SHORT", "15m", Context(), div, bars) is None
+    block = _trend_block("SHORT", "15m", Context((impulse,)), div, bars)
+    assert block and block[0] == "HTF_COUNTER_IMPULSE"
     signal = DivergenceSignal("HIDDEN_BULL", "CVD", 10, 45, 48, 10, 45, 48, 90, 99, 120, 80, 65)
     block = _trend_block(
-        "SHORT", "15m", Context(), replace(div, signals=(signal,)), bars, 0, neutral
+        "SHORT", "15m", Context(), replace(div, signals=(signal,)), bars
     )
     assert block and block[0] == "HIDDEN_DIVERGENCE"
-    down = (*neutral[:40], "RSI_TRENDLINE_BREAK_DOWN", *neutral[41:])
-    block = _trend_block("LONG", "15m", Context(), div, bars, 35, down)
-    assert block and block[0] == "RSI_TRENDLINE_BREAK_DOWN"
-    assert _trend_block("LONG", "15m", Context(), div, bars, 41, down) is None
+    macro = Context((replace(impulse, tf="1d"), replace(impulse, tf="1w")))
+    assert _trend_block("SHORT", "15m", macro, div, bars) is None
     daily = Context((Frame("1d", 1, 0, new_lows=True),))
-    block = _trend_block("LONG", "4h", daily, div, bars, 0, neutral)
-    assert block and block[0] == "DAILY_RECORD_LOW"
+    block = _trend_block("LONG", "4h", daily, div, bars)
+    assert block and block[0] == "ATL_FALLING_KNIFE"
 
 
 def test_outer_stops_and_range_middle() -> None:
     from dataclasses import replace
 
     from pt_platform.indicators.liquidity_detector import LiquidityZone
-    from pt_platform.strategies.common import StrategyPolicy
     from pt_platform.strategies.profile_strategy import (
         evaluate_profile_strategy_detailed,
         structural_stop,
@@ -103,8 +116,8 @@ def test_outer_stops_and_range_middle() -> None:
         structure_low=96,
         structure_high=104,
     )
-    assert structural_stop(zone, 100, StrategyPolicy()) == 94.8
-    assert structural_stop(replace(zone, direction="BEAR"), 100, StrategyPolicy()) == 105.2
+    assert structural_stop(zone) == 94.8
+    assert structural_stop(replace(zone, direction="BEAR")) == 105.2
     bars = _make_base_breakout_and_retest().slice_prefix(30)
     result = evaluate_profile_strategy_detailed(
         symbol="X", tf="15m", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1, context=_context()

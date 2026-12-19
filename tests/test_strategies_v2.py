@@ -103,6 +103,8 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
 
     # Cooldown must NOT trigger before commit, and MUST trigger after publish commit
     full = _make_base_breakout_and_retest().slice_prefix(31)
+    # Genuine outer wick gives the 1h setup sufficient risk without a stop floor.
+    full.low[9] = 99.15
     cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
     funnel = RejectionFunnel()
     now_ms = int(full.open_ts[-1]) + 3_600_000
@@ -203,4 +205,4 @@ def test_crash_breakout_is_watch_only() -> None:
     )
     assert result.plan is None
     assert result.setup_class == "WATCH_REACTION"
-    assert result.reason_code == "FALLING_KNIFE"
+    assert result.reason_code == "ATL_FALLING_KNIFE"

@@ -317,13 +317,37 @@ def test_q6_reversal_zones_reclaim_requires_prev_and_curr_floor() -> None:
 
 
 def test_rsi_break_uses_confirmed_line_and_price_direction() -> None:
-    from pt_platform.indicators.divergences import rsi_trendline
+    from pt_platform.indicators.divergences import rsi_trendline, rsi_trendline_last
 
-    rsi = np.array([40, 50, 60, 70, 60, 50, 40, 45, 55, 60, 50, 40, 45, 58, 59.])
-    close = np.arange(len(rsi), dtype=np.float64)
-    result = rsi_trendline(rsi, close)
-    assert result[13] == "RSI_TRENDLINE_BREAK_UP"
-    assert rsi_trendline(100 - rsi, -close)[13] == "RSI_TRENDLINE_BREAK_DOWN"
-    assert rsi_trendline(rsi, close * 0)[13] == "SIDEWAYS"
+    rsi = np.interp(
+        np.arange(42), [0, 14, 17, 21, 25, 29, 33, 36, 37, 38, 41],
+        [40, 40, 70, 40, 66, 40, 62, 50, 55, 63, 65],
+    )
+    close = 100 + np.arange(len(rsi), dtype=np.float64)
+    result = rsi_trendline(rsi, close, "1h")
+    assert result[37].event == "NONE"
+    assert (result[37].line_value, result[37].touches) == (60, 3)
+    event = result[38]
+    assert event.event == "RSI_TRENDLINE_BREAK_UP"
+    assert (event.touches, event.line_value, event.rsi_value) == (3, 59.5, 63)
+    assert event.break_side == "UP" and not event.is_flat_cooling
+    assert rsi_trendline(100 - rsi, 300 - close, "4h")[38].event == "RSI_TRENDLINE_BREAK_DOWN"
+    flat = rsi_trendline(rsi, 100 + close * 1e-7, "1d")[38]
+    assert flat.event == "SIDEWAYS" and flat.is_flat_cooling
+    for tf in ("5m", "15m", "30m", "1w"):
+        assert all(x.event == "NONE" for x in rsi_trendline(rsi, close, tf))
     for end in range(1, len(close) + 1):
-        assert rsi_trendline(rsi[:end], close[:end]) == result[:end]
+        assert rsi_trendline(rsi[:end], close[:end], "1h") == result[:end]
+        assert rsi_trendline_last(rsi[:end], close[:end], "1h") == result[end - 1]
+    for index, value in ((17, 40), (25, 69), (25, 72), (38, 56)):
+        bad = rsi.copy()
+        bad[index] = value
+        assert rsi_trendline(bad, close, "1h")[38].event == "NONE"
+    small = rsi.copy()
+    small[37:39] = [55, 61]
+    assert rsi_trendline(small, close, "1h")[38].event == "NONE"
+    small[38] = 61.5
+    assert rsi_trendline(small, close, "1h")[38].event == "RSI_TRENDLINE_BREAK_UP"
+    short = np.interp(np.arange(42), [0, 19, 22, 26, 29, 33, 36, 38, 41],
+                      [40, 69, 40, 65.5, 40, 62, 50, 63, 65])
+    assert rsi_trendline(short, close, "1h")[38].event == "NONE"

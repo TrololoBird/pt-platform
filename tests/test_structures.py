@@ -22,21 +22,35 @@ BREAK: Bar = (100, 104, 99.9, 103)
 @pytest.mark.parametrize("early", [True, False])
 @pytest.mark.parametrize("mirror", [True, False])
 def test_pp_requires_two_full_bodies_after_swing_sequence(early: bool, mirror: bool) -> None:
-    seq: list[Bar] = [(100, 101, 99, 100.5)] * 24
-    seq[4] = (102, 105, 100, 104)
-    seq[9] = (99, 100, 96, 98)
-    seq[14] = (101, 104 if early else 108, 100, 102)
-    seq[18:21] = [(99, 100, 94, 95), (95, 96, 92, 93), (93, 94, 90, 91)]
+    # L, H, HL, HH establishes the uptrend. Another HL, HH adds a second
+    # protected wick. A subsequent lower high can only arm the early break.
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 36
+    seq[3] = (96, 100, 90, 94)
+    seq[7] = (102, 105, 100, 104)
+    seq[11] = (97, 100, 92, 94)
+    seq[15] = (102, 108, 100, 104)
+    seq[19] = (99, 100, 96, 98)
+    seq[23] = (101, 106 if early else 110, 100, 102)
+    seq[27:32] = [
+        (99, 100, 94, 95),
+        (95, 96, 92, 93),
+        (93, 94, 90, 91),
+        (91, 92, 88, 89),
+        (89, 90, 86, 87),
+    ]
     if mirror:
         seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
     data = bars(seq)
     result = compute_liquidity_detector(data)
-    assert not result.pp_signal[:20].any()
-    assert result.pp_signal[20] == (1 if mirror else -1)
+    assert not result.pp_signal[:29].any()
+    assert result.pp_signal[29] == (1 if mirror else -1)
     zone = next(z for z in result.zones if z.kind == "PP")
-    assert zone.start_idx == 9
+    assert zone.start_idx == 19
     assert (zone.bottom, zone.top) == ((102, 104) if mirror else (96, 98))
-    assert zone.construct == ("EARLY_PP" if early else "SWING_BREAK")
+    assert zone.construct == ("PP_EARLY" if early else "PP_TRUE")
+    assert [(z.start_idx, z.construct) for z in result.zones if z.kind == "PP"][1:] == [
+        (11, "PP_TRUE")
+    ]
     for end in range(1, len(data) + 1):
         pref = compute_liquidity_detector(data.slice_prefix(end))
         assert pref.pp_signal[-1] == result.pp_signal[end - 1]
@@ -56,6 +70,7 @@ def test_pierce_does_not_flip_or_refresh() -> None:
     data = bars([*BASE, BREAK, (102, 104, 97, 103)])
     result = compute_liquidity_detector(data)
     assert not result.trap_signal.any() and not result.double_trap_signal.any()
+    assert result.wick_poke_signal[-1] == 1
     assert result.zones[0].state == "MITIGATED"
 
 
@@ -184,3 +199,81 @@ def test_volume_is_weighted_by_overlap_and_flat_candles_keep_their_row() -> None
     assert fixed_range_poc(data, box, rows=4) == 1.5
     data.volume[1] = 5
     assert fixed_range_poc(data, box, rows=4) == 2.5
+
+
+def test_wld_hourly_continuation_is_not_a_reversal() -> None:
+    # WLD/USDT:USDT hourly, 2026-12-16 08 UTC. The rally takes 0.2034.
+    data = bars(
+        [
+            (0.1882, 0.1899, 0.1879, 0.1889),
+            (0.1889, 0.1893, 0.1844, 0.1865),
+            (0.1865, 0.189, 0.1863, 0.1879),
+            (0.1878, 0.189, 0.1861, 0.1863),
+            (0.1863, 0.1886, 0.1852, 0.187),
+            (0.187, 0.1886, 0.1869, 0.1886),
+            (0.1886, 0.1889, 0.1853, 0.1864),
+            (0.1864, 0.1874, 0.1847, 0.1849),
+            (0.1848, 0.193, 0.1819, 0.1924),
+            (0.1924, 0.2007, 0.1917, 0.1999),
+            (0.1999, 0.2034, 0.1955, 0.2003),
+            (0.2003, 0.202, 0.191, 0.1917),
+            (0.1916, 0.1925, 0.1898, 0.1915),
+            (0.1915, 0.1916, 0.1866, 0.1886),
+            (0.1885, 0.1921, 0.1884, 0.1905),
+            (0.1904, 0.1927, 0.1899, 0.1917),
+            (0.1916, 0.1935, 0.1903, 0.1909),
+            (0.1908, 0.1942, 0.1898, 0.1941),
+            (0.194, 0.1955, 0.1932, 0.1937),
+            (0.1937, 0.1948, 0.1931, 0.1944),
+            (0.1944, 0.196, 0.1943, 0.1953),
+            (0.1954, 0.1966, 0.195, 0.1958),
+            (0.1958, 0.2005, 0.1954, 0.1984),
+            (0.1984, 0.2003, 0.1983, 0.1993),
+            (0.1993, 0.2009, 0.1983, 0.2003),
+            (0.2003, 0.2021, 0.1988, 0.2015),
+            (0.2015, 0.2096, 0.2014, 0.2036),
+            (0.2037, 0.2065, 0.2025, 0.2045),
+            (0.2045, 0.2078, 0.2036, 0.207),
+            (0.2071, 0.216, 0.2071, 0.2131),
+            (0.2132, 0.2289, 0.2126, 0.2262),
+            (0.2263, 0.2393, 0.2224, 0.2369),
+        ]
+    )
+    assert not compute_liquidity_detector(data).pp_signal.any()
+
+
+def test_range_without_prior_trend_cannot_arm_pp() -> None:
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 24
+    seq[4] = (102, 105, 100, 104)
+    seq[9] = (99, 100, 96, 98)
+    seq[14] = (101, 105, 100, 102)
+    seq[18:21] = [(99, 100, 94, 95), (95, 96, 92, 93), (93, 94, 90, 91)]
+    assert not compute_liquidity_detector(bars(seq)).pp_signal.any()
+
+
+def test_base_starts_on_first_visit_and_counts_spike_in_profile() -> None:
+    neutral: Bar = (100, 100.2, 99.8, 100)
+    data = bars(
+        [neutral] * 3 + [*BASE[:4], (100, 102.5, 99.9, 100), *BASE[1:4], (100, 106, 100, 105)]
+    )
+    (zone,) = compute_liquidity_detector(data).zones
+    assert (zone.start_idx, zone.end_idx, zone.top, zone.bottom) == (3, 10, 102.5, 99)
+    assert zone.val is not None and zone.vah is not None
+    assert zone.bottom <= zone.val <= zone.poc <= zone.vah <= zone.top
+
+
+def test_value_area_expands_from_peak_to_seventy_percent() -> None:
+    from pt_platform.indicators.accumulation import Accumulation, fixed_range_profile
+
+    data = bars([(x, x, x, x) for x in (0.5, 1.5, 2.5, 3.5)])
+    data.volume[:] = [1, 4, 3, 2]
+    result = fixed_range_profile(data, Accumulation(0, 3, 0, 4, 4), rows=4)
+    assert result is not None
+    assert (result.poc, result.val, result.vah) == (1.5, 1, 3)
+
+
+def test_small_reaction_is_not_mitigation_and_gap_is_not_traversal() -> None:
+    data = bars([*BASE, BREAK, (102, 103, 100.9, 101.1), (97, 98, 96, 97), (97, 98, 96, 96.5)])
+    result = compute_liquidity_detector(data)
+    assert not result.mitigated_signal.any()
+    assert not result.trap_signal.any()

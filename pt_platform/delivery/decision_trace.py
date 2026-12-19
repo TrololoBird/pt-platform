@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import HTTPException
 
@@ -38,6 +38,7 @@ from pt_platform.strategies.common import (
     build_indicator_facts_and_metrics,
     is_direction_allowed,
 )
+from pt_platform.strategies.higher_timeframes import HigherTimeframes
 
 if TYPE_CHECKING:
     from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle
@@ -261,6 +262,7 @@ def _facts_from_bundle(bundle: IndicatorBundle) -> tuple[list[DecisionFactDto], 
         oi_valid_last=bool(bundle.oi_available),
         rev=bundle.rev,
         market=bundle.market,
+        tf=bundle.tf,
     )
     facts = [
         DecisionFactDto(
@@ -541,6 +543,11 @@ def build_decision_trace(
         mctx.btc = btc_context(rt.market_pool, bar_close_ms)
     bundle_facts, bundle_metrics = _facts_from_bundle(bundle)
 
+    if market == "futures" and eff_tf in TF_MS and eff_tf not in TRADING_TFS:
+        bundle_metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
+            symbol, cast(Timeframe, eff_tf), bar_close_ms
+        ).summary()
+
     # Non-trading TFs (5m, 30m) or Spot market: never form plans
     if market == "spot" or eff_tf not in TRADING_TFS:
         return DecisionTraceResponse(
@@ -596,7 +603,14 @@ def build_decision_trace(
                 expires_at_ms = 0
         facts = _parse_facts(str(trace_row["observations_json"])) or bundle_facts
         reasons = _parse_reasons(str(trace_row["reasons_json"]))
-        metrics = _parse_metrics(str(trace_row["metrics_json"])) or bundle_metrics
+        metrics = _parse_metrics(str(trace_row["metrics_json"]))
+        if "bb_percentile" not in metrics:
+            # Preserve the recorded verdict. Enrich legacy bars from closed data as of that bar.
+            metrics = {**metrics, **bundle_metrics}
+            facts = bundle_facts
+            metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
+                symbol, cast(Timeframe, eff_tf), bar_close_ms
+            ).summary()
         return DecisionTraceResponse(
             symbol=symbol,
             market="futures",
@@ -621,6 +635,9 @@ def build_decision_trace(
             market_context=mctx,
         )
 
+    bundle_metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
+        symbol, cast(Timeframe, eff_tf), bar_close_ms
+    ).summary()
     # Check if a real persisted trade_plan exists for this exact bar (pre-upgrade plan)
     plan_row = rt.market_pool.fetchone(
         """

@@ -1,0 +1,34 @@
+symbol          tf   direction  entry_price         sl_price     stop_pct  tp1_price  tp_price     net_rr  reason
+--------------  ---  ---------  ------------------  -----------  --------  ---------  -----------  ------  ------------------------------------------------------
+LSK/USDT:USDT   15m  LONG       0.1222658125        0.121326     0.768663  NULL       0.12883      6.147   FRVP_POC · PURE_BASE · цель 1h · стоп 0.77% · R:R 6.15
+MEW/USDT:USDT   15m  LONG       0.0002700908203125  0.000268125  0.727837  NULL       0.0002786    3.742   FRVP_POC · PURE_BASE · цель 4h · стоп 0.73% · R:R 3.74
+NEAR/USDT:USDT  15m  LONG       2.384783984375      2.36195      0.957486  2.467      2.513703125  5.075   FRVP_POC · PURE_BASE · цель 1h · стоп 0.96% · R:R 5.07
+plans  bad_sl  outside_corridor  exact_1pct  with_tp1  bad_tp1  exact_1r  heatmap
+-----  ------  ----------------  ----------  --------  -------  --------  -------
+3      0       0                 0           1         0        0         0
+symbols  traces  empty_reasons  new_metrics  rsi_break_symbols  last_evaluation_utc
+-------  ------  -------------  -----------  -----------------  -------------------
+517      517     0              517          16                 2026-12-19 22:30:25
+reason                 verdict      n    pct
+---------------------  -----------  ---  -----
+ZONE_TOO_FAR           WATCH        201  38.88
+SHORT_LOW_VOLUME       REJECTED     81   15.67
+RANGE_MIDDLE           WATCH        69   13.35
+WAIT_REACTION          WATCH        43   8.32
+HTF_STRUCTURE          WATCH        32   6.19
+STOP_TOO_TIGHT         REJECTED     28   5.42
+CHOPPED                WATCH        26   5.03
+TARGET_OUT_OF_RANGE    WATCH        19   3.68
+COUNTER_DIVERGENCE     WATCH        7    1.35
+PLAN_FORMED            PLAN_FORMED  3    0.58
+HIDDEN_DIVERGENCE      WATCH        2    0.39
+LOCAL_COUNTER_IMPULSE  WATCH        2    0.39
+COOLDOWN               COOLDOWN     1    0.19
+HTF_COUNTER_IMPULSE    WATCH        1    0.19
+NO_STRUCTURAL_TP       WATCH        1    0.19
+STOP_TOO_WIDE          REJECTED     1    0.19
+scanner           rows
+----------------  ----
+divergences 15m   517
+peak_dump 15m     517
+reversal Spot 1D  353

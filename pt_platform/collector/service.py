@@ -26,7 +26,7 @@ from pt_platform.collector.binance_ws import BinanceMarketWS
 from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_futures, publish_spot, refresh_futures
 from pt_platform.config import PlatformConfig
-from pt_platform.core.json_codec import dumps_str
+from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import (
     TF_MS,
     Candle,
@@ -194,7 +194,6 @@ class CollectorService:
 
         self._policy = StrategyPolicy(
             min_short_volume_24h_usdt=config.execution.min_short_volume_24h_usdt,
-            max_stop_pct=config.execution.max_stop_pct,
             cooldown_ms=config.execution.strategy_cooldown_ms,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
@@ -761,6 +760,8 @@ class CollectorService:
             context=context,
             precomputed_liq=liq,
             precomputed_div=div,
+            disbalance=float(disb.score[-1]),
+            lower_zones=lambda: self._higher.intermediate(c.symbol, c.tf, c.close_ts),
         )
         for k, cnt in bar_funnel.counts.items():
             self._funnel.counts[k] = self._funnel.counts.get(k, 0) + cnt
@@ -775,6 +776,11 @@ class CollectorService:
             div=div,
             pd_res=pd_res,
             oi_valid_last=bool(snap.oi_available),
+            tf=c.tf,
+            candidate_id=prof_eval.best_candidate_zone_id,
+            target_price=(
+                prof_eval.plan.tp_price if prof_eval.plan else prof_eval.nearest_obstacle_price
+            ),
             market="futures",
             volume_24h_usdt=vol_24h,
         )
@@ -787,6 +793,12 @@ class CollectorService:
 
         metrics["higher_timeframes"] = context.summary()
         chosen = prof_eval.plan
+        ticker = self._latest_tickers.get(c.symbol)
+        metrics["ticker_age_ms"] = now_ms - ticker.ts_ticker_ms if ticker else None
+        if chosen:
+            meta = loads(chosen.meta_json)
+            metrics["ma_confluence"] = meta["ma_confluence"]
+            metrics["risk_scale"] = chosen.risk_scale
         reasons: list[dict[str, Any]] = [prof_eval.to_reason_dict()]
         trace_id = DecisionTraceRecord.make_trace_id(
             symbol=c.symbol, market="futures", tf=c.tf, bar_open_ts=bar_open_ts

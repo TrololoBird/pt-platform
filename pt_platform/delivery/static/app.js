@@ -102,7 +102,7 @@
     BASE: "База",
     MICRO_BASE: "Микро-база",
     RANGE: "Диапазон",
-    PP: "ПереПриор",
+    PP: "ПереПриор", PP_TRUE: "ПП", PP_EARLY: "Ранний ПП",
     PURE_BASE: "Чистая база",
     BASE_IN_BASE: "База в базе",
     BASE_ON_BASE: "База на базе",
@@ -133,7 +133,7 @@
   }
 
   function translateFact(text) {
-    return String(text).split(/([A-Z][A-Z_]+)/).map(token => ENUM_RU[token] || token).join("");
+    return String(text).replace("WICK_REJECTION (WICK_REJECTION, ", "WICK_REJECTION (").split(/([A-Z][A-Z_]+)/).map(token => ENUM_RU[token] || token).join("");
   }
 
   function formatExecutionBadge(execStatus, expiresAtMs, filled = 0) {
@@ -280,7 +280,7 @@
     rightPriceScale: {
       borderColor: t0.borderColor,
       autoScale: true,
-      scaleMargins: { top: 0.10, bottom: 0.14 },
+      entireTextOnly: true, scaleMargins: { top: 0.13, bottom: 0.15 },
     },
     timeScale: {
       borderColor: t0.borderColor,
@@ -291,6 +291,16 @@
   });
 
   const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
+    autoscaleInfoProvider(original) {
+      const info = original();
+      if (!info?.priceRange || !state.planLines.planId) return info;
+      const levels = ["entry", "sl", "tp", "tp1"]
+        .map(key => state.planLines[key]?.options().price).filter(Number.isFinite);
+      const { minValue, maxValue } = info.priceRange;
+      return { ...info, priceRange: {
+        minValue: Math.min(minValue, ...levels), maxValue: Math.max(maxValue, ...levels),
+      } };
+    },
     upColor: t0.upColor,
     downColor: t0.downColor,
     wickUpColor: t0.wickUpColor,
@@ -328,7 +338,8 @@
       if (ps) {
         ps.applyOptions({
           borderColor: THEMES[state.theme].borderColor,
-          scaleMargins: { top: 0.18, bottom: 0.14 },
+          entireTextOnly: true,
+          scaleMargins: { top: 0.22, bottom: 0.22 },
         });
       }
     } catch (_e) { /* ignore */ }
@@ -509,7 +520,7 @@
   }
 
   function syncPlanPriceLines(plan, planStatus) {
-    if (!plan || planStatus === "ARCHIVED" || plan.expires_at_ms <= Date.now() || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
+    if (!plan || (plan.plan_id !== state.historicalPlanId && (planStatus === "ARCHIVED" || plan.expires_at_ms <= Date.now())) || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
       clearPlanLines();
       return;
     }
@@ -531,6 +542,7 @@
     } else {
       clearPlanLines();
       state.planLines.planId = plan.plan_id;
+      chart.priceScale("right").setAutoScale(true);
       for (const s of specs) {
         state.planLines[s.key] = candleSeries.createPriceLine({
           price: s.price,
@@ -575,27 +587,14 @@
     return `<strong>${label}</strong>${badge}`;
   }
 
-  function calcPriceFormat(bars, instPrec) {
-    let minP = Infinity;
-    for (const b of bars) {
-      if (b.low > 0 && b.low < minP) minP = b.low;
-    }
-    let prec = Number.isFinite(instPrec) ? instPrec : 4;
-    if (minP < 0.00001) prec = Math.max(prec, 8);
-    else if (minP < 0.0001) prec = Math.max(prec, 7);
-    else if (minP < 0.001) prec = Math.max(prec, 6);
-    else if (minP < 0.1) prec = Math.max(prec, 5);
-    else if (minP < 10) prec = Math.max(prec, 4);
-    else if (minP < 1000) prec = Math.max(prec, 3);
-    else prec = Math.max(prec, 2);
-    prec = Math.min(Math.max(prec, 2), 8);
-    return { type: "price", precision: prec, minMove: Number(Math.pow(10, -prec).toFixed(prec)) };
+  function calcPriceFormat(precision) {
+    return { type: "price", precision, minMove: 10 ** -precision };
   }
 
   function resetAutoScale(visibleBars = 150) {
     const rightScale = chart.priceScale("right");
     if (rightScale.setAutoScale) rightScale.setAutoScale(true);
-    rightScale.applyOptions({ autoScale: true, scaleMargins: { top: 0.10, bottom: 0.14 } });
+    rightScale.applyOptions({ autoScale: true, entireTextOnly: true, scaleMargins: { top: 0.13, bottom: 0.15 } });
     const n = state.lastBars.length;
     if (n > 0) {
       const from = Math.max(0, n - visibleBars);
@@ -909,13 +908,12 @@
     state.lastDecisionTrace = null;
     clearPlanLines();
     const decBar = document.getElementById("decision-bar");
-    const barTsEl = document.getElementById("decision-bar-ts");
     const factsEl = document.getElementById("decision-facts");
     const verdictEl = document.getElementById("decision-verdict");
     const mobVerdictEl = document.getElementById("decision-mobile-verdict");
     const reasonsEl = document.getElementById("decision-reasons");
     decBar.classList.add("state-error");
-    barTsEl.textContent = "Ошибка";
+    document.getElementById("decision-bar-ts").textContent = "Ошибка";
     verdictEl.className = "verdict-badge verdict-error";
     verdictEl.textContent = "Анализ недоступен";
     mobVerdictEl.className = "verdict-badge verdict-error";
@@ -934,12 +932,46 @@
     reasonsEl.appendChild(row);
   }
 
+  function renderBarTime(trace) {
+    const archived = Date.now() > trace.archive_after_ms;
+    const label = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time);
+    document.getElementById("decision-bar-ts").textContent = (archived ? "Архив · " : "") + "Свеча " + label;
+  }
+
+  function renderTraceFactors(container, metrics) {
+    if (!metrics) return;
+    function chip(label, value) {
+      const el = document.createElement("span");
+      el.className = "fact-chip trace-factor";
+      el.textContent = label + " · " + value;
+      container.appendChild(el);
+    }
+    for (const frame of metrics.higher_timeframes?.frames || []) {
+      const r = frame.rsi;
+      if (!r) continue;
+      chip(frame.tf.toUpperCase() + " RSI", [
+        fmtNum(r.rsi_value, 2), "линия " + fmtNum(r.line_value, 2), "касаний " + r.touches,
+        r.is_flat_cooling ? "Боковое остывание" : r.break_side === "UP" ? "Пробой вверх"
+          : r.break_side === "DOWN" ? "Пробой вниз" : "Нет пробоя",
+      ].filter(Boolean).join(" · "));
+    }
+    if (metrics.ma200 != null || metrics.ema200 != null)
+      chip("MA / EMA 200", fmtNum(metrics.ma200) + " / " + fmtNum(metrics.ema200) +
+        " · совпадения " + (metrics.ma_confluence?.join(", ") || "—"));
+    if (metrics.bb_squeeze != null)
+      chip("BB", (metrics.bb_squeeze ? "Сжатие" : "Без сжатия") +
+        " · ширина " + fmtNum(metrics.bb_width) + " · перцентиль " + fmtNum(metrics.bb_percentile, 2));
+    if (metrics.macd_div) chip("MACD (12, 26, 9)", [
+      fmtNum(metrics.macd), fmtNum(metrics.macd_signal),
+      metrics.macd_div.map(trEnum).join(", ") || "Нет дивергенций",
+    ].join(" · "));
+  }
+
   function renderDecisionTrace(trace) {
     state.lastDecisionTrace = trace;
     const decBar = document.getElementById("decision-bar");
     const histBanner = document.getElementById("decision-hist-banner");
     const histTitle = document.getElementById("decision-hist-title");
-    const barTsEl = document.getElementById("decision-bar-ts");
     const factsEl = document.getElementById("decision-facts");
     const verdictEl = document.getElementById("decision-verdict");
     const mobVerdictEl = document.getElementById("decision-mobile-verdict");
@@ -947,8 +979,7 @@
     decBar.classList.remove("state-error");
 
     const rangeTxt = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time);
-    const oldPolicy = trace.source === "collector" && !trace.metrics?.higher_timeframes;
-    barTsEl.textContent = (oldPolicy ? "Архив · " : "") + `Свеча ${rangeTxt}`;
+    renderBarTime(trace);
 
     if (trace.mode === "historical") {
       histBanner.style.display = "flex";
@@ -977,6 +1008,7 @@
       }).join("");
     }
 
+    renderTraceFactors(factsEl, trace.metrics);
     const rowsHtml = [];
     if (trace.verdict === "PLAN_FORMED" && trace.active_plan) {
       const p = trace.active_plan;
@@ -1041,11 +1073,14 @@
 
     const metrics = state.lastDecisionTrace?.metrics;
     const frames = metrics?.higher_timeframes?.frames || [];
-    const trend = frames.map(f => f.tf.toUpperCase() + (f.trend > 0 ? " ↑" : f.trend < 0 ? " ↓" : " ·")).join("  ");
+    const trend = frames.map(f => {
+      const tone = f.trend > 0 ? "tag-bull" : f.trend < 0 ? "tag-bear" : "ms-k";
+      return `<span class="${tone}">${f.tf.toUpperCase()} ${f.trend > 0 ? "▲" : f.trend < 0 ? "▼" : "—"}</span>`;
+    }).join(" ");
     body.innerHTML = `
       <div class="ms-row"><strong>Контекст BTC · RSI(14)</strong></div>
       ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] ? mc.btc[tf].rsi.toFixed(1) + " · " + trEnum(mc.btc[tf].trend) : "Нет данных"}</span></div>`).join("")}
-      ${trend ? `<div class="ms-row" title="Импульс монеты на момент закрытия. Точка означает отсутствие сильного импульса"><span class="ms-k">Импульс СТФ</span><span class="ms-v">${trend}</span></div>` : ""}
+      ${trend ? `<div class="ms-row" title="Импульс монеты на момент закрытия. Тире означает отсутствие сильного импульса"><span class="ms-k">Импульс СТФ</span><span class="ms-v impulse">${trend}</span></div>` : ""}
       <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">${fmtCompactUsd(mc.volume_24h_usdt)}${volAge}</span></div>
       <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">${oiTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">${fundTxt}</span></div>
@@ -1080,7 +1115,7 @@
       const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · 2x Ловушка" : "";
       items.push({
         kind: `${z.tf === "1d" ? "1D · " : ""}${trEnum(z.kind)}${structLbl}${stateLbl}`,
-        range: `${fmtNum(z.bottom)} – ${fmtNum(z.top)}` + (z.kind === "PP" ? "" : " · POC " + fmtNum(z.poc)),
+        range: `${fmtNum(z.bottom)} – ${fmtNum(z.top)}` + (z.kind === "PP" ? "" : " · POC " + candleSeries.priceFormatter().format(z.poc)),
         structural: true,
         price: mid,
         distPct,
@@ -1156,7 +1191,7 @@
       disbSeries.setData(
         ind.disbalance.points.map((p) => ({
           time: p.time,
-          value: p.score,
+          value: Number(p.score.toFixed(1)),
           color: p.score >= 0 ? "rgba(209, 59, 76, 0.85)" : "rgba(13, 131, 116, 0.85)",
         }))
       );
@@ -1223,16 +1258,25 @@
       if (err && err.name === "AbortError") return;
       if (seq !== state.chartSeq || ac.signal.aborted) return;
       clearChartScene();
-      setDecisionError("Нет данных по этой паре", () => selectView());
       updateChartHeader();
       if (err && err.status === 404 && market === "spot") {
-        crosshairHud.textContent = `${shortTicker(sym)} · Пара недоступна на Binance Spot 1D`;
+        const message = "Нет дневной истории Binance Spot";
+        document.getElementById("decision-bar").classList.remove("state-error");
+        for (const id of ["decision-verdict", "decision-mobile-verdict"]) {
+          const badge = document.getElementById(id);
+          badge.className = "verdict-badge verdict-watch";
+          badge.textContent = "Нет данных";
+        }
+        document.getElementById("decision-facts").textContent = message;
+        document.getElementById("decision-reasons").textContent = "";
+        crosshairHud.textContent = "";
         showChartEmptyState(
-          `${shortTicker(sym)} — недоступна на Binance Spot 1D`,
+          message,
           "Для этой монеты нет дневной спотовой серии на Binance. Вы можете открыть её фьючерсный график.",
           { showFuturesBtn: true }
         );
       } else {
+        setDecisionError("Нет данных по этой паре", () => selectView());
         crosshairHud.textContent = `Ошибка загрузки графика: ${err ? err.message : "network"}`;
         showChartEmptyState(
           "Не удалось загрузить график",
@@ -1252,7 +1296,7 @@
     state.committed = true;
     hideChartEmptyState();
     const inst = state.instBySymbol.get(sym);
-    const priceFmt = calcPriceFormat(candlesData.bars, inst ? inst.price_precision : 4);
+    const priceFmt = calcPriceFormat(inst?.price_precision ?? 4);
     candleSeries.applyOptions({ priceFormat: priceFmt });
     state.lastBars = candlesData.bars;
     state.barByTime = new Map(candlesData.bars.map((b) => [b.time, b]));
@@ -1666,7 +1710,7 @@
         <td class="${cls}">${z.direction}</td>
         <td>${trEnum(z.state)}</td>
         <td>${fmtNum(z.bottom)} – ${fmtNum(z.top)}</td>
-        <td>${fmtNum(z.poc)}</td>
+        <td>${candleSeries.priceFormatter().format(z.poc)}</td>
         <td>${z.touches}</td>
         <td>${fmtTs(z.confirmed_time)}</td>
       `;
@@ -1683,7 +1727,7 @@
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Границы</span>${fmtNum(z.bottom)}–${fmtNum(z.top)}</div>
-            <div class="m-card-kv"><span>POC</span>${fmtNum(z.poc)}</div>
+            <div class="m-card-kv"><span>POC</span>${candleSeries.priceFormatter().format(z.poc)}</div>
             <div class="m-card-kv"><span>Касаний</span>${z.touches}</div>
           </div>
           <div class="m-card-foot"><span>${z.structure}</span><span>${fmtTs(z.confirmed_time)}</span></div>
@@ -2556,7 +2600,8 @@
       const ageMs = Math.max(0, Date.now() - state.lastPriceTsMs);
       applyLiveFreshness(ageMs);
     }
-    if (state.planLines.planId && state.lastDecisionTrace?.active_plan?.expires_at_ms <= Date.now()) clearPlanLines();
+    if (!state.historicalPlanId && state.planLines.planId && state.lastDecisionTrace?.active_plan?.expires_at_ms <= Date.now()) clearPlanLines();
+    if (state.lastDecisionTrace) renderBarTime(state.lastDecisionTrace);
     if (state.lastDecisionTrace?.market_context) renderMarketState(state.lastDecisionTrace.market_context);
     if (state.lastHealth) renderStatusPills();
   }, 1000);

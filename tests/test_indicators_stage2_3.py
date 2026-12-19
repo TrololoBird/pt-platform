@@ -198,12 +198,9 @@ def test_liquidity_detector_methodology_lifecycle_and_pp() -> None:
     assert bool(res.mitigated_signal[35]) is True
 
     pp_zones = [z for z in res.zones if z.kind == "PP" and z.direction == "BEAR"]
-    assert len(pp_zones) >= 1
-    # The failed high at 44 has a three-bar right shoulder.
-    assert pp_zones[0].construct == "EARLY_PP"
-    assert pp_zones[0].confirmed_idx == 47
-    assert int(res.pp_signal[46]) == 0
-    assert int(res.pp_signal[47]) == -1
+    # One failed high after a range cannot establish a prior HH + HL trend.
+    assert not pp_zones
+    assert not res.pp_signal.any()
     assert not any(z.kind == "WICK_REJECTION" for z in res.zones)
     assert int(res.pp_signal[50]) == 0
 

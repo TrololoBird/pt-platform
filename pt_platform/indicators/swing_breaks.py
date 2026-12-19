@@ -18,43 +18,71 @@ class SwingBreak:
 
 
 def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
-    """Keep the last true swing armed while an earlier reversal is possible."""
+    """Arm only the wick that launched a confirmed trend extreme.
+
+    For a bearish reversal the sequence is L H HL HH. An optional subsequent
+    HL and failed high protect an additional, early level. Mirror for bulls.
+    The stack retains older protected swings for a cascading reversal.
+    """
     ph, pl = causal_pivot_confirmations(data.high, data.low)
     upper = np.maximum(data.open, data.close).tolist()
     lower = np.minimum(data.open, data.close).tolist()
     highs, lows = data.high.tolist(), data.low.tolist()
-    last_high = last_low = -1
-    armed: dict[tuple[bool, bool], SwingBreak] = {}
+    pivots: list[int] = []
+    last_high = False
+    protected: dict[bool, list[SwingBreak]] = {False: [], True: []}
+    failed: dict[bool, tuple[SwingBreak, float]] = {}
     for t, (h, low) in enumerate(zip(ph.tolist(), pl.tolist(), strict=True)):
-        # An outside candle cannot establish an order between its own extremes.
-        if h >= 0 and low < 0:
-            if 0 <= last_high < last_low < h:
-                early = highs[h] <= highs[last_high]
-                if not early:
-                    armed.pop((False, True), None)
-                if lower[last_low] > lows[last_low]:
-                    armed[False, early] = SwingBreak(
-                        last_low, False, early, lows[last_low], lower[last_low]
-                    )
-            last_high = h
-        elif low >= 0 and h < 0:
-            if 0 <= last_low < last_high < low:
-                early = lows[low] >= lows[last_low]
-                if not early:
-                    armed.pop((True, True), None)
-                if highs[last_high] > upper[last_high]:
-                    armed[True, early] = SwingBreak(
-                        last_high, True, early, upper[last_high], highs[last_high]
-                    )
-            last_low = low
-        if not armed or lower[t] == upper[t] or lower[t - 1] == upper[t - 1]:
-            continue
-        for key, candidate in tuple(armed.items()):
-            beyond = (
-                min(lower[t], lower[t - 1]) > candidate.top
-                if candidate.bull
-                else max(upper[t], upper[t - 1]) < candidate.bottom
-            )
-            if beyond:
-                del armed[key]
-                yield t, candidate
+        # An outside bar cannot establish an order between its own extremes.
+        if (h >= 0) != (low >= 0):
+            high = h >= 0
+            p = h if high else low
+            extrema = highs if high else lows
+            origins = lows if high else highs
+            sign = 1 if high else -1
+            if pivots and high == last_high:
+                if sign * (extrema[p] - extrema[pivots[-1]]) > 0:
+                    pivots[-1] = p
+            else:
+                pivots = [*pivots[-5:], p]
+                last_high = high
+            if len(pivots) >= 4 and pivots[-1] == p:
+                a, b, origin, extreme = pivots[-4:]
+                bull = not high
+                trend_leg = sign * (origins[origin] - origins[a]) > 0
+                continuation = sign * (extrema[extreme] - extrema[b]) > 0
+                bottom, top = (
+                    (upper[origin], highs[origin]) if bull else (lows[origin], lower[origin])
+                )
+                if trend_leg and continuation:
+                    failed.clear()
+                    protected[not bull].clear()
+                    stack = protected[bull]
+                    if top > bottom and (not stack or stack[-1].pivot != origin):
+                        stack.append(SwingBreak(origin, bull, False, bottom, top))
+                elif (
+                    trend_leg
+                    and not continuation
+                    and len(pivots) == 6
+                    and sign * (origins[a] - origins[pivots[0]]) > 0
+                    and sign * (extrema[b] - extrema[pivots[1]]) > 0
+                    and top > bottom
+                ):
+                    failed[bull] = SwingBreak(origin, bull, True, bottom, top), extrema[b]
+
+        for bull in (False, True):
+            if bull in failed:
+                _, limit = failed[bull]
+                if lows[t] < limit if bull else highs[t] > limit:
+                    del failed[bull]
+            if t == 0 or lower[t] == upper[t] or lower[t - 1] == upper[t - 1]:
+                continue
+            edge = min(lower[t], lower[t - 1]) if bull else max(upper[t], upper[t - 1])
+            if bull in failed:
+                candidate, _ = failed[bull]
+                if edge > candidate.top if bull else edge < candidate.bottom:
+                    del failed[bull]
+                    yield t, candidate
+            stack = protected[bull]
+            while stack and (edge > stack[-1].top if bull else edge < stack[-1].bottom):
+                yield t, stack.pop()

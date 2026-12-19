@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, computed_field
 
 API_BUILD = "v3.1"
 
@@ -59,6 +59,8 @@ class LiquidityZoneDto(BaseModel):
     bottom: float
     poc: float
     touches: int
+    val: float | None = None
+    vah: float | None = None
     tf: str | None = None
 
 
@@ -415,6 +417,13 @@ class MarketContextDto(BaseModel):
     tradable_on_bingx_vst: bool = False
 
 
+def archive_after_ms(bar_time: int, bar_close_time: int, grace_ms: int = 60_000) -> int:
+    """UI times are inclusive seconds, exchange closes end on millisecond 999."""
+    close_ms = (bar_close_time + 1) * 1000 - 1
+    duration_ms = (bar_close_time - bar_time + 1) * 1000
+    return close_ms + duration_ms + grace_ms
+
+
 class DecisionTraceResponse(BaseModel):
     symbol: str
     market: str = "futures"
@@ -435,3 +444,8 @@ class DecisionTraceResponse(BaseModel):
     active_plan: LiveSignalDto | None = None
     metrics: dict[str, Any] = {}
     market_context: MarketContextDto
+
+    @computed_field
+    @property
+    def archive_after_ms(self) -> int:
+        return archive_after_ms(self.bar_time, self.bar_close_time)

@@ -13,19 +13,43 @@ class CourseFactors(NamedTuple):
     upper: FloatArr
     lower: FloatArr
     squeeze: BoolArr
+    width: FloatArr
+    width_percentile: FloatArr
 
 
 def course_factors(close: FloatArr) -> CourseFactors:
-    """BB(20,2) contracts below 70% of its trailing 30-bar mean width."""
+    """BB(20,2) using population deviation and inclusive trailing 100-width rank."""
     ma, exp = rolling_mean(close, 200), ema(close, 200)
     ma[:199] = exp[:199] = np.nan
-    mid = rolling_mean(close, 20)
-    half = 2 * np.sqrt(np.maximum(0, rolling_mean(close**2, 20) - mid**2))
-    width = 2 * half / np.maximum(mid, 1e-16)
-    squeeze = width < 0.7 * rolling_mean(width, 30)
-    squeeze[:48] = False
-    half[:19] = np.nan
-    return CourseFactors(ma, exp, mid + half, mid - half, squeeze)
+    mid = np.full(len(close), np.nan)
+    half = np.full_like(mid, np.nan)
+    percentile = np.full_like(mid, np.nan)
+    if len(close) >= 20:
+        windows = np.lib.stride_tricks.sliding_window_view(close, 20)
+        mid[19:] = windows.mean(axis=1)
+        half[19:] = 2 * windows.std(axis=1)
+    width = np.divide(2 * half, mid, out=np.full_like(mid, np.nan), where=mid > 0)
+    if len(close) >= 119:
+        widths = np.lib.stride_tricks.sliding_window_view(width[19:], 100)
+        valid = np.isfinite(widths).all(axis=1)
+        ranks = np.count_nonzero(widths <= widths[:, -1:], axis=1)
+        percentile[118:] = np.where(valid, ranks, np.nan)
+    return CourseFactors(ma, exp, mid + half, mid - half, percentile <= 20, width, percentile)
+
+
+def ma_confluence(
+    factors: CourseFactors, t: int, zone_low: float, zone_high: float,
+    target: float | None, atr: float,
+) -> tuple[str, ...]:
+    """List warmed-up averages inside or within half an ATR of the zone or target."""
+    if not np.isfinite(atr) or atr <= 0:
+        return ()
+    radius = 0.5 * atr
+    return tuple(
+        name for name, value in (("MA200", factors.ma200[t]), ("EMA200", factors.ema200[t]))
+        if zone_low - radius <= value <= zone_high + radius
+        or (target is not None and abs(value - target) <= radius)
+    )
 
 
 def successive_lows(low: FloatArr) -> bool:

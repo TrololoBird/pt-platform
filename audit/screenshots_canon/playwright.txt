@@ -1,0 +1,91 @@
+390 WLDUSDT-15m [ 390, 390, 390 ] []
+HTF [
+  [ '1W —', 'rgb(127, 145, 174)' ],
+  [ '1D —', 'rgb(127, 145, 174)' ],
+  [ '4H —', 'rgb(127, 145, 174)' ],
+  [ '1H —', 'rgb(127, 145, 174)' ]
+]
+WLD PP [
+  'PP_TRUE BEAR',
+  'PP_TRUE BEAR',
+  'PP_TRUE BULL',
+  'PP_TRUE BEAR',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL'
+]
+390 details [ 390, 390, 390 ] []
+390 UNIUSDT-4h [ 390, 390, 390 ] []
+UNI labels [ 'Ловушка · POC 4.015', 'База · POC 4.899', 'База · POC 3.984' ]
+390 exhaustion [ 390, 390, 390 ] []
+390 1000PEPEUSDT-spot [ 390, 390, 390 ] []
+390 selected-plan [ 390, 390, 390 ] []
+NEAR/USDT:USDT [ 'Entry LONG', 'SL', 'TP', 'TP1' ] {
+  'Entry LONG': [ 184.1875, 290 ],
+  SL: [ 210.6875, 290 ],
+  TP: [ 39.6875, 290 ],
+  TP1: [ 92.6875, 290 ]
+}
+1366 WLDUSDT-15m [ 1366, 1366, 1070 ] []
+HTF [
+  [ '1W —', 'rgb(127, 145, 174)' ],
+  [ '1D —', 'rgb(127, 145, 174)' ],
+  [ '4H —', 'rgb(127, 145, 174)' ],
+  [ '1H —', 'rgb(127, 145, 174)' ]
+]
+WLD PP [
+  'PP_TRUE BEAR',
+  'PP_TRUE BEAR',
+  'PP_TRUE BULL',
+  'PP_TRUE BEAR',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL'
+]
+row bottom 742.6875
+1366 details [ 1366, 1366, 1070 ] []
+1366 BIRBUSDT-impulse [ 1366, 1366, 1070 ] []
+BIRB impulse rgb(45, 212, 191)
+1366 UNIUSDT-4h [ 1366, 1366, 1070 ] []
+UNI labels [ 'Ловушка · POC 4.015', 'База · POC 4.899', 'База · POC 3.984' ]
+1366 exhaustion [ 1366, 1366, 1070 ] []
+1366 1000PEPEUSDT-spot [ 1366, 1366, 1070 ] []
+1366 selected-plan [ 1366, 1366, 1070 ] []
+NEAR/USDT:USDT [ 'Entry LONG', 'SL', 'TP', 'TP1' ] {
+  'Entry LONG': [ 170.1875, 268 ],
+  SL: [ 194.6875, 268 ],
+  TP: [ 36.6875, 268 ],
+  TP1: [ 85.6875, 268 ]
+}
+1920 WLDUSDT-15m [ 1920, 1920, 1624 ] []
+HTF [
+  [ '1W —', 'rgb(127, 145, 174)' ],
+  [ '1D —', 'rgb(127, 145, 174)' ],
+  [ '4H —', 'rgb(127, 145, 174)' ],
+  [ '1H —', 'rgb(127, 145, 174)' ]
+]
+WLD PP [
+  'PP_TRUE BEAR',
+  'PP_TRUE BEAR',
+  'PP_TRUE BULL',
+  'PP_TRUE BEAR',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL',
+  'PP_TRUE BULL'
+]
+row bottom 967.6875
+1920 details [ 1920, 1920, 1624 ] []
+1920 UNIUSDT-4h [ 1920, 1920, 1624 ] []
+UNI labels [ 'Ловушка · POC 4.015', 'База · POC 4.899', 'База · POC 3.984' ]
+1920 exhaustion [ 1920, 1920, 1624 ] []
+1920 1000PEPEUSDT-spot [ 1920, 1920, 1624 ] []
+1920 selected-plan [ 1920, 1920, 1624 ] []
+NEAR/USDT:USDT [ 'Entry LONG', 'SL', 'TP', 'TP1' ] {
+  'Entry LONG': [ 280.1875, 442 ],
+  SL: [ 321.6875, 442 ],
+  TP: [ 58.6875, 442 ],
+  TP1: [ 139.6875, 442 ]
+}

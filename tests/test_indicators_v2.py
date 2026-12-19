@@ -54,7 +54,7 @@ def _make_rich_ohlcv(n: int = 160, seed: int = 7) -> OHLCVArrays:
 
 def test_exact_prefix_equality_including_warmup_boundaries() -> None:
     """Every indicator must satisfy exact prefix[t] == full[t] on warmup 1..30 and beyond."""
-    full = _make_rich_ohlcv(120, seed=11)
+    full = _make_rich_ohlcv(500, seed=11)
     # Verify empty input doesn't crash
     empty = full.slice_prefix(0)
     assert len(compute_liquidity_detector(empty).zones) == 0
@@ -73,8 +73,7 @@ def test_exact_prefix_equality_including_warmup_boundaries() -> None:
     full_rz = compute_reversal_zones(full)
     full_dv = compute_divergences(full)
 
-    # Exhaustively check every warmup boundary n = 1..30 plus later points
-    check_lengths = [*range(1, 31), 45, 60, 85, 119]
+    check_lengths = range(1, 501)
     for length in check_lengths:
         t = length - 1
         pref = full.slice_prefix(length)
@@ -82,6 +81,7 @@ def test_exact_prefix_equality_including_warmup_boundaries() -> None:
         ld = compute_liquidity_detector(pref)
         assert int(ld.active_bull_count[t]) == int(full_ld.active_bull_count[t])
         assert int(ld.active_bear_count[t]) == int(full_ld.active_bear_count[t])
+        assert ld.wick_poke_signal[t] == full_ld.wick_poke_signal[t]
         assert int(ld.pp_signal[t]) == int(full_ld.pp_signal[t])
         assert int(ld.trap_signal[t]) == int(full_ld.trap_signal[t])
         assert int(ld.double_trap_signal[t]) == int(full_ld.double_trap_signal[t])
@@ -112,6 +112,8 @@ def test_exact_prefix_equality_including_warmup_boundaries() -> None:
         assert bool(rz.accumulation_bar[t]) == bool(full_rz.accumulation_bar[t])
 
         dv = compute_divergences(pref)
+        np.testing.assert_equal(dv.macd_signal[t], full_dv.macd_signal[t])
+        np.testing.assert_equal(dv.macd[t], full_dv.macd[t])
         assert int(dv.bull_signal[t]) == int(full_dv.bull_signal[t])
         assert int(dv.bear_signal[t]) == int(full_dv.bear_signal[t])
 
@@ -225,3 +227,37 @@ def test_disbalance_no_consecutive_double_firing_seed7() -> None:
     for i in range(1, len(sig)):
         if sig[i] != 0:
             assert sig[i - 1] != sig[i], f"Consecutive double-firing at bar {i}"
+
+
+def test_divergence_metrics_use_clean_rays_and_explicit_oi_mask() -> None:
+    from dataclasses import replace
+
+    from pt_platform.indicators.common import ema
+
+    observed: set[tuple[str, str]] = set()
+    for seed in range(10):
+        bars = _make_rich_ohlcv(500, seed=seed)
+        result = compute_divergences(bars)
+        assert bars.open_interest is not None
+        oscillators = {
+            "RSI": result.rsi, "CVD": result.cvd, "OI": bars.open_interest,
+            "MACD": ema(bars.close, 12) - ema(bars.close, 26),
+        }
+        for signal in result.signals:
+            observed.add((signal.metric, signal.kind))
+            p, q = signal.pivot1_idx, signal.pivot2_idx
+            assert signal.confirmed_idx == q + 3
+            if signal.metric == "RSI":
+                assert p >= 14
+            sign = 1 if signal.kind.endswith("BEAR") else -1
+            price = bars.high if sign == 1 else bars.low
+            for series in (price, oscillators[signal.metric]):
+                ray = np.linspace(series[p], series[q], q - p + 1)
+                assert np.all(sign * (series[p:q + 1] - ray) <= 1e-8)
+            if signal.metric == "OI":
+                mask = np.ones(len(bars), dtype=np.bool_)
+                mask[(p + q) // 2] = False
+                assert signal not in compute_divergences(replace(bars, oi_valid=mask)).signals
+        unmasked = compute_divergences(replace(bars, oi_valid=None))
+        assert all(s.metric != "OI" for s in unmasked.signals)
+    assert len(observed) == 16

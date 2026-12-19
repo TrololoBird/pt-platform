@@ -19,10 +19,7 @@ Run all checks from `/opt/pt-platform`:
    All commands must exit `0` (`pyright` = 0 errors).
 
 2. **Architecture & blacklist audit:**
-   - Verify no `.py` file under `pt_platform/` exceeds **450 lines**:
-     ```bash
-     find pt_platform -name '*.py' -exec wc -l {} + 2>/dev/null | awk '$1 > 450 && $2 != "total" {print "OVER_LIMIT:", $0; err=1} END {exit err}'
-     ```
+   - Review cohesion. Guidelines are ~900–1000 lines per subsystem and ~50–80 per function. Avoid artificial *_helper.py splits and mixins.
    - Verify zero forbidden imports (`pandas`, `polars`, `numba`, `httpx`, `requests`, `ParquetRecorder`) in `pt_platform/`:
      ```bash
      ! rg -n '\b(import|from)\s+(pandas|polars|numba|httpx|requests)\b|ParquetRecorder' pt_platform/

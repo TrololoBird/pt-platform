@@ -89,6 +89,7 @@ def _compute_indicators_sync(
                     confirmed_time=z.confirmed_ts // 1000,
                     swept_time=z.swept_ts // 1000 if z.swept_ts is not None else None,
                     top=z.top, bottom=z.bottom, poc=z.poc, touches=z.touches, tf=bundle.tf,
+                    val=z.val, vah=z.vah,
                 )
             )
 
@@ -117,7 +118,7 @@ def _compute_indicators_sync(
                             swept_time=z.swept_ts // 1000 if z.swept_ts is not None else None,
                             top=z.top,
                             bottom=z.bottom,
-                            poc=z.poc,
+                            poc=z.poc, val=z.val, vah=z.vah,
                             touches=z.touches,
                             tf="1d",
                         )
@@ -176,7 +177,7 @@ def _compute_indicators_sync(
             points=[
                 DisbalancePointDto(
                     time=int(ohlcv.open_ts[i]) // 1000,
-                    score=round(float(dz.score[i]), 2),
+                    score=round(float(dz.score[i]), 1),
                     signal=int(dz.signal[i]),
                 )
                 for i in range(len(ohlcv))

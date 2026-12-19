@@ -143,6 +143,7 @@ class LiquidityDetectorPrimitive {
         ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
         for (const t of placedH) {
           const tw = ctx.measureText(t.tag).width + 8 * hpr;
+          t.x = Math.max(2 * hpr, Math.min(t.x, rightPx - Math.min(rightPx * .22, 156 * hpr) - tw - 5 * hpr));
           const bh = 14 * vpr;
           drawRoundedPill(ctx, t.x, t.y - bh * 0.5, tw, bh, 3 * vpr);
           ctx.fillStyle = "rgba(11, 18, 32, 0.80)";
@@ -219,7 +220,7 @@ class LiquidityDetectorPrimitive {
           }
 
           let tag = "";
-          if (isPP) tag = z.structure === "EARLY_PP" ? "Ранний ПП" : "ПП";
+          if (isPP) tag = z.structure === "PP_EARLY" ? "Ранний ПП" : "ПП";
           else if (z.kind === "WICK_REJECTION") tag = "Фитиль";
           else if (isRange) tag = "Рейндж";
           else if (z.state === "TRAP") tag = "Ловушка";
@@ -228,7 +229,7 @@ class LiquidityDetectorPrimitive {
           else if (z.structure === "BASE_ON_BASE") tag = "БнБ";
           else if (z.structure === "BASE_PLUS_BASE") tag = "Б+Б";
 
-          if (!isPP && !isMicro) tag = (tag || "База") + " · POC " + Number(z.poc.toPrecision(6));
+          if (!isPP && !isMicro) tag = (tag || "База") + " · POC " + this._series.priceFormatter().format(z.poc);
           if (tag && bandStartPx < rightPx && botPx >= 0 && topPx <= hPx) {
             pendingTags.push({
               rawY: !isPP && yPoc !== null ? yPoc * vpr : topPx + boxH * 0.5,
@@ -246,6 +247,7 @@ class LiquidityDetectorPrimitive {
       ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
       for (const t of placed) {
         const tw = ctx.measureText(t.tag).width + 8 * hpr;
+          t.x = Math.max(2 * hpr, Math.min(t.x, rightPx - Math.min(rightPx * .22, 156 * hpr) - tw - 5 * hpr));
         const bh = 14 * vpr;
         drawRoundedPill(ctx, t.x, t.y - bh * 0.5, tw, bh, 3 * vpr);
         ctx.fillStyle = "rgba(11, 18, 32, 0.80)";
@@ -401,7 +403,9 @@ class DivergenceRayPrimitive {
         ctx.arc(x2 * hpr, y2 * vpr, 3 * hpr, 0, Math.PI * 2);
         ctx.fill();
 
+        if (x2 < 0 || x2 > widthCss || y2 < 0 || y2 * vpr > hPx) continue;
         labelItems.push({
+          anchorX: x2 * hpr, anchorY: y2 * vpr,
           rawY: (isBull ? y2 + 12 : y2 - 12) * vpr,
           x: x2 * hpr + 5 * hpr,
           label: `${isHidden ? "H-" : ""}${s.metric}`,
@@ -414,6 +418,13 @@ class DivergenceRayPrimitive {
       for (const it of placed) {
         const tw = ctx.measureText(it.label).width + 8 * hpr;
         const bh = 14 * vpr;
+        it.x = Math.max(0, Math.min(it.x, widthCss * hpr - tw - 3 * hpr));
+        ctx.strokeStyle = it.color;
+        ctx.lineWidth = hpr;
+        ctx.beginPath();
+        ctx.moveTo(it.anchorX, it.anchorY);
+        ctx.lineTo(it.x + 4 * hpr, it.y);
+        ctx.stroke();
         drawRoundedPill(ctx, it.x, it.y - bh * 0.5, tw, bh, 3 * vpr);
         ctx.fillStyle = "rgba(11, 18, 32, 0.88)";
         ctx.fill();

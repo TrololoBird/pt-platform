@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import TF_MS, DecisionTraceRecord, Direction, Timeframe, TradePlan
-from pt_platform.indicators.divergences import rsi_trendline
-from pt_platform.indicators.profile_context import course_factors
+from pt_platform.indicators.common import atr_wilder
+from pt_platform.indicators.divergences import rsi_trendline_last
+from pt_platform.indicators.profile_context import course_factors, ma_confluence
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import write_trade_plan_and_alert
 
@@ -391,6 +392,9 @@ def build_indicator_facts_and_metrics(
     oi_valid_last: bool,
     rev: ReversalZonesResult | None = None,
     market: str = "futures",
+    tf: str,
+    candidate_id: str | None = None,
+    target_price: float | None = None,
     volume_24h_usdt: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Single canonical projection of indicator facts & metrics shared by collector and delivery."""
@@ -398,7 +402,7 @@ def build_indicator_facts_and_metrics(
     active_zones = [z for z in liq.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")]
     ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
     active_hm = [b for b in hm.bands if b.state == "ACTIVE"]
-    disb_val = round(float(disb.score[last_idx]), 2)
+    disb_val = round(float(disb.score[last_idx]), 1)
     disb_sig = int(disb.signal[last_idx])
     pd_code = int(pd_res.grade_code[last_idx])
     div_last = [s for s in div.signals if s.confirmed_idx == last_idx]
@@ -411,18 +415,27 @@ def build_indicator_facts_and_metrics(
                     "module": "Liquidity",
                     "label": zone.state,
                     "tone": "neutral",
-                    "detail": ("Уровень распиливается — вход рискован, "
-                               "для открытой позиции перевод в БУ"),
+                    "detail": (
+                        "Уровень распиливается, ждём выхода из нового накопления"
+                        if zone.state == "CHOPPED" else "Исходная полярность отменена"
+                    ),
                     "zone_id": zone.zone_id,
                 }
             )
+    if liq.wick_poke_signal[last_idx]:
+        facts.append(dict(module="Liquidity", label="WICK_POKE",
+                          detail="Прокол с возвратом без закрепления", tone="neutral"))
     if ft_last:
         ft0 = ft_last[-1]
         facts.append(
             {
                 "module": "Liquidity",
                 "label": "Первое касание зоны",
-                "detail": f"{ft0.zone.kind} ({ft0.zone.construct}, {ft0.zone.direction})",
+                "detail": (
+                    f"{ft0.zone.kind} · {ft0.zone.direction}"
+                    if ft0.zone.kind == ft0.zone.construct
+                    else f"{ft0.zone.kind} ({ft0.zone.construct}, {ft0.zone.direction})"
+                ),
                 "tone": "bull" if ft0.zone.direction == "BULL" else "bear",
             }
         )
@@ -469,25 +482,46 @@ def build_indicator_facts_and_metrics(
     )
 
     factors = course_factors(ohlcv.close)
-    if len(ohlcv) >= 49:
-        facts.append(dict(module="BB(20,2)", label="Сжатие" if factors.squeeze[-1]
-                          else "Без сжатия", tone="neutral",
-                          detail=f"{factors.lower[-1]:.7g} – {factors.upper[-1]:.7g}"))
+    if len(ohlcv) >= 119:
+        facts.append(
+            dict(
+                module="BB(20,2)",
+                label="Сжатие" if factors.squeeze[-1] else "Без сжатия",
+                tone="neutral",
+                detail=f"{factors.lower[-1]:.7g} – {factors.upper[-1]:.7g}",
+            )
+        )
     if len(ohlcv) >= 200:
-        facts.append(dict(module="MA / EMA 200", label="Скользящие средние", tone="neutral",
-                          detail=f"{factors.ma200[-1]:.7g} / {factors.ema200[-1]:.7g}"))
-    trend = rsi_trendline(div.rsi, ohlcv.close)[last_idx]
+        facts.append(
+            dict(
+                module="MA / EMA 200",
+                label="Скользящие средние",
+                tone="neutral",
+                detail=f"{factors.ma200[-1]:.7g} / {factors.ema200[-1]:.7g}",
+            )
+        )
+    line = rsi_trendline_last(div.rsi, ohlcv.close, tf) if tf in ("1h", "4h", "1d") else None
+    trend = line.event if line else "NONE"
+    zone = next((z for z in active_zones if z.zone_id == candidate_id), None)
+    matches: tuple[str, ...] = ()
+    if zone:
+        atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close)
+        matches = ma_confluence(
+            factors, last_idx, zone.bottom, zone.top, target_price, float(atr[-1])
+        )
     if trend != "NONE":
-        facts.append({
-            "module": "RSI(14)",
-            "label": trend,
-            "detail": {
-                "SIDEWAYS": "Боковое остывание без подтверждения ценой",
-                "RSI_TRENDLINE_BREAK_UP": "Пробой сопротивления RSI с ростом цены",
-                "RSI_TRENDLINE_BREAK_DOWN": "Пробой поддержки RSI со снижением цены",
-            }[trend],
-            "tone": {"UP": "bull", "DOWN": "bear"}.get(trend.split("_")[-1], "neutral"),
-        })
+        facts.append(
+            {
+                "module": "RSI(14)",
+                "label": trend,
+                "detail": {
+                    "SIDEWAYS": "Боковое остывание без подтверждения ценой",
+                    "RSI_TRENDLINE_BREAK_UP": "Пробой сопротивления RSI с ростом цены",
+                    "RSI_TRENDLINE_BREAK_DOWN": "Пробой поддержки RSI со снижением цены",
+                }[trend],
+                "tone": {"UP": "bull", "DOWN": "bear"}.get(trend.split("_")[-1], "neutral"),
+            }
+        )
     for d0 in div_last:
         facts.append(
             {
@@ -530,8 +564,16 @@ def build_indicator_facts_and_metrics(
         "close": float(ohlcv.close[last_idx]),
         "disbalance": disb_val,
         "rsi": round(float(div.rsi[last_idx]), 2),
-        "rsi_trendline": trend,
-        "bb_squeeze": bool(factors.squeeze[-1]) if len(ohlcv) >= 49 else None,
+        "rsi_trendline": asdict(line) if line else None,
+        "ma_confluence": list(matches),
+        "bb_width": float(factors.width[-1]) if len(ohlcv) >= 20 else None,
+        "bb_percentile": float(factors.width_percentile[-1]) if len(ohlcv) >= 119 else None,
+        "macd": float(div.macd[-1]) if len(ohlcv) >= 26 else None,
+        "macd_signal": float(div.macd_signal[-1]) if len(ohlcv) >= 34 else None,
+        "macd_div": [
+            s.kind for s in div.signals if s.metric == "MACD" and s.confirmed_idx > last_idx - 8
+        ],
+        "bb_squeeze": bool(factors.squeeze[-1]) if len(ohlcv) >= 119 else None,
         "ma200": float(factors.ma200[-1]) if len(ohlcv) >= 200 else None,
         "ema200": float(factors.ema200[-1]) if len(ohlcv) >= 200 else None,
         "neon_mid": round(float(neon.mid[last_idx]), 6),

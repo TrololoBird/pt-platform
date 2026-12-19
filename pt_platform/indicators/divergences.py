@@ -1,4 +1,4 @@
-"""Монитор дивергенций — causal RSI(14), MACD(12,26), CVD, and valid-OI divergence scanner.
+"""Монитор дивергенций — causal RSI(14), MACD(12,26,9), CVD, and valid-OI divergence scanner.
 
 Methodology:
 - Classical (REGULAR) and hidden (HIDDEN) divergences on confirmed causal pivots
@@ -63,6 +63,8 @@ class DivergenceResult:
     bear_signal: IntArr
     rsi: FloatArr
     cvd: FloatArr
+    macd: FloatArr
+    macd_signal: FloatArr
 
 
 def _is_ray_clean_list(
@@ -105,6 +107,9 @@ def _check_osc_and_emit(
         and oi_valid_csum is not None
         and oi_valid_csum[p2 + 1] - oi_valid_csum[p1] < (p2 - p1 + 1)
     ):
+        return None
+
+    if metric == "RSI" and p1 < 14:
         return None
 
     o_val1 = osc_list[p1]
@@ -176,7 +181,7 @@ def compute_divergences(
     min_dist: int = 8,
     max_dist: int = 60,
 ) -> DivergenceResult:
-    """Detect causal RSI(14), MACD(12,26), CVD, and OI divergences at confirmation bar t."""
+    """Detect causal RSI(14), MACD(12,26,9), CVD, and OI divergences at confirmation bar t."""
     n = len(ohlcv)
     bull_sig = np.zeros(n, dtype=np.int64)
     bear_sig = np.zeros(n, dtype=np.int64)
@@ -190,6 +195,7 @@ def compute_divergences(
             bear_signal=bear_sig,
             rsi=rsi,
             cvd=cvd,
+            macd=np.empty(0), macd_signal=np.empty(0),
         )
 
     bar_delta = 2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume
@@ -204,6 +210,8 @@ def compute_divergences(
     )
 
     macd = ema(ohlcv.close, 12) - ema(ohlcv.close, 26)
+    macd_signal = ema(macd, 9)
+    macd_signal[:33] = np.nan
     macd[:25] = np.nan
     metrics: list[tuple[DivergenceMetric, list[float], float]] = [
         ("RSI", rsi.tolist(), 3.0),
@@ -211,11 +219,10 @@ def compute_divergences(
         ("CVD", cvd.tolist(), 1e-6),
     ]
     oi_valid_csum_l: list[int] | None = None
-    if ohlcv.open_interest is not None:
+    if ohlcv.open_interest is not None and ohlcv.oi_valid is not None:
         oi_arr = ohlcv.open_interest
         oi_mask: BoolArr = np.isfinite(oi_arr) & (oi_arr > 0.0)
-        if ohlcv.oi_valid is not None:
-            oi_mask = oi_mask & ohlcv.oi_valid
+        oi_mask &= ohlcv.oi_valid
         if bool(np.any(oi_mask)):
             oi_valid_csum = np.zeros(n + 1, dtype=np.int64)
             oi_valid_csum[1:] = np.cumsum(oi_mask.astype(np.int64), dtype=np.int64)
@@ -322,36 +329,85 @@ def compute_divergences(
         bear_signal=bear_sig,
         rsi=rsi,
         cvd=cvd,
+        macd=macd, macd_signal=macd_signal,
     )
 
 
-def rsi_trendline(rsi: FloatArr, close: FloatArr) -> tuple[str, ...]:
-    """Cross a descending resistance or rising support known before the crossing bar."""
+@dataclass(frozen=True, slots=True)
+class RSITrendline:
+    rsi_value: float
+    event: str = "NONE"
+    touches: int = 0
+    line_value: float | None = None
+    break_side: str = "NONE"
+    is_flat_cooling: bool = False
+
+
+def _trendline_events(
+    rsi: FloatArr, close: FloatArr, tf: str, start: int,
+) -> tuple[RSITrendline, ...]:
+    """Only prior 3/3 confirmations can define the line crossed on a closed bar.
+
+    Anchor on the last two pivots and extend through consecutive monotone touches
+    within two RSI points. Reject previously breached lines and micro-range drift
+    (five closes spanning less than 0.1% of price).
+    """
     n = len(rsi)
-    events = np.full(n, "NONE", dtype=object)
+    events = [RSITrendline(value) for value in rsi[start:].tolist()]
+    if tf not in ("1h", "4h", "1d"):
+        return tuple(events)
     highs, lows = causal_pivot_confirmations(rsi, rsi)
-    for pivots, sign, code in (
-        (highs, 1, "RSI_TRENDLINE_BREAK_UP"),
-        (lows, -1, "RSI_TRENDLINE_BREAK_DOWN"),
-    ):
-        confirmations = np.flatnonzero(pivots >= 0)
-        # At t, use only pivots confirmed through t-1.
-        count = np.searchsorted(confirmations, np.arange(n), side="left")
-        t = np.flatnonzero(count >= 2)
-        if not t.size:
+    for pivots, sign, side in ((highs, 1, "UP"), (lows, -1, "DOWN")):
+        confirmations = np.flatnonzero(pivots >= 14)
+        points = pivots[confirmations]
+        if len(points) < 3:
             continue
-        a = pivots[confirmations[count[t] - 2]]
-        b = pivots[confirmations[count[t] - 1]]
+        t = np.arange(max(start, int(confirmations[2]) + 1), n)
+        count = np.searchsorted(confirmations, t, side="left")
+        a, b = points[count - 2], points[count - 1]
         slope = (rsi[b] - rsi[a]) / (b - a)
         line = rsi[b] + (t - b) * slope
         cross = (
             (sign * slope < 0)
             & (sign * (rsi[t - 1] - (line - slope)) <= 0)
-            & (sign * (rsi[t] - line) > 0)
+            & (sign * (rsi[t] - line) >= 2)
         )
-        idx = t[cross]
-        moving = (sign * (close[idx] - close[idx - 1]) > 0) & (
-            sign * (rsi[idx] - rsi[idx - 1]) > 0
-        )
-        events[idx] = np.where(moving, code, "SIDEWAYS")
-    return tuple(events.tolist())
+        for i in np.flatnonzero(sign * slope < 0):
+            bar = int(t[i])
+            previous = points[:count[i]][::-1]
+            residual = rsi[previous] - (line[i] + (previous - bar) * slope[i])
+            aligned = (sign * np.diff(rsi[previous]) > 0) & (np.abs(residual[1:]) <= 2)
+            touches = 1 + int(np.count_nonzero(np.logical_and.accumulate(aligned)))
+            if touches < 3 or b[i] - previous[touches - 1] < 15:
+                continue
+            span = np.arange(previous[touches - 1], bar)
+            deviation = sign * (rsi[span] - (line[i] + (span - bar) * slope[i]))
+            if np.any(deviation > np.where(span > b[i], 0.0, 2.0) + 1e-9):
+                continue
+            if not cross[i]:
+                if events[bar - start].event == "NONE" and touches > events[bar - start].touches:
+                    events[bar - start] = RSITrendline(
+                        float(rsi[bar]), touches=touches, line_value=float(line[i])
+                    )
+                continue
+            flat = bool(
+                sign * (close[bar] - close[bar - 1]) <= 0
+                or np.ptp(close[bar - 4:bar + 1]) <= abs(close[bar]) * 0.001
+            )
+            events[bar - start] = RSITrendline(
+                float(rsi[bar]), "SIDEWAYS" if flat else f"RSI_TRENDLINE_BREAK_{side}",
+                touches, float(line[i]), side, flat,
+            )
+    return tuple(events)
+
+
+def rsi_trendline(rsi: FloatArr, close: FloatArr, tf: str) -> tuple[RSITrendline, ...]:
+    """Evaluate a closed Wilder RSI(14) series on eligible native timeframes."""
+    return _trendline_events(rsi, close, tf, 0)
+
+
+def rsi_trendline_last(rsi: FloatArr, close: FloatArr, tf: str) -> RSITrendline:
+    """Evaluate only the newest closed bar, using the same pivot history."""
+    if not len(rsi):
+        raise ValueError("RSI trendline requires a closed bar")
+    return _trendline_events(rsi, close, tf, len(rsi) - 1)[0]

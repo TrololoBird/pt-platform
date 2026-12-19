@@ -6,7 +6,7 @@ import numpy as np
 
 from pt_platform.core.types import TF_MS, Timeframe
 from pt_platform.indicators.common import rsi_wilder
-from pt_platform.indicators.divergences import rsi_trendline
+from pt_platform.indicators.divergences import rsi_trendline_last
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
@@ -34,5 +34,5 @@ def btc_context(
         close = np.array([r["close"] for r in reversed(rows)], dtype=np.float64)
         rsi = rsi_wilder(close, 14)
         result[tf] = dict(close_ms=end, rsi=round(float(rsi[-1]), 2),
-                          trend=rsi_trendline(rsi, close)[-1])
+                          trend=rsi_trendline_last(rsi, close, tf).event)
     return result

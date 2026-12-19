@@ -1,6 +1,6 @@
 # Prizrak Trade Platform — Engineering & Operations Rules
 
-1. **Flat Architecture, Zero Crutches.** Never add compatibility adapters, silent fallbacks, or mixin God-objects. Keep every Python module focused and **≤ 450 lines**. No silent `except Exception: pass`.
+1. **Flat Architecture, Zero Crutches.** Never add compatibility adapters, silent fallbacks, or mixin God-objects. Group code by cohesion. Aim for roughly 900–1000 lines at most per cohesive subsystem and 50–80 per function. Avoid artificial *_helper.py splits and mixins. No silent `except Exception: pass`.
 2. **Strict Single-Writer SQLite WAL (3 Processes, 3 DBs).**
    - `pt-collector` is the sole writer to `data/market.db`.
    - `pt-executor` is the sole writer to `data/execution.db` (reads `market.db` strictly `mode=ro` + `PRAGMA query_only=ON`, tracks idempotency in `consumed_plans`).

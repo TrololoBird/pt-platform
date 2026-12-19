@@ -1266,3 +1266,24 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .tab-cnt { padding-inline: 2px; }
   .decision-mobile-header { white-space: nowrap; }
 }
+
+.impulse { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.impulse span { white-space: nowrap; }
+.decision-bar.compact .trace-factor { display: none; }
+.decision-bar:not(.compact) { max-height: 30vh; overflow-y: auto; }
+.fact-chip, .reason-row { overflow-wrap: anywhere; max-width: 100%; }
+@media (max-height: 800px) and (min-width: 961px) {
+  .bottom-panel:not(.collapsed) { min-height: 158px; }
+}
+@media (max-width: 640px) {
+  .app-shell, .main-layout, .chart-wrap, .chart-panel, .bottom-panel {
+    max-width: 100%; overflow-x: clip;
+  }
+  .main-layout > *, .decision-mobile-header > *, .decision-col-head > * { min-width: 0; }
+  .chart-symbol-group, .decision-head-right, .decision-col-head, .decision-hist-banner { flex-wrap: wrap; }
+  .decision-mobile-header, .decision-bar .verdict-badge { white-space: normal; }
+  .decision-grid { grid-template-columns: minmax(0, 1fr); }
+  .chart-wrap { width: 100%; contain: inline-size; }
+  .chart-wrap, #chart-container { min-height: 410px; height: 410px; }
+  .crosshair-hud { white-space: normal; overflow-wrap: anywhere; }
+}

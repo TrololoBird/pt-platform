@@ -1,0 +1,14 @@
+UTC 2026-12-19 22:30:47
+health n=100 p95_ms=2.692 max_ms=17.104
+ok 517 {'market': 'ro', 'execution': 'ro', 'delivery': 'rw'} OFFLINE
+collector {'ws_shards_connected': 18, 'ws_shards_total': 18, 'backfill_complete': True, 'degraded': False, 'runtime_errors': {}, 'spot_1d_ready': True, 'spot_symbols_total': 353, 'loop_lag_p95_ms': 2.11}
+15m {'tf_batch_gen': 2, 'ready_symbols': 517, 'total_symbols': 517, 'bar_open_ms': 1797718500000, 'bar_close_ms': 1797719399999}
+Layer B {'symbols': ['RPLUSDT'], 'ws_acked': True, 'market_ws_acked': True, 'synced': {'RPLUSDT': True}, 'last_error': ''}
+pt-collector 1210343
+pt-delivery 1210344
+pt-executor 0
+edgehunter-delivery 0
+edgehunter-engine 0
+DB file access [('1210343', 'market.db', 'RW'), ('1210344', 'delivery.db', 'RW'), ('1210344', 'execution.db', 'RO'), ('1210344', 'market.db', 'RO')]
+journalctl since 2026-12-19 22:21:26 UTC
+error lines 0
