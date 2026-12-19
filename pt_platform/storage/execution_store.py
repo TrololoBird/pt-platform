@@ -89,8 +89,9 @@ def position_direction_and_side(
         direction = "SHORT" if signed_amt < 0.0 else "LONG"
     elif raw_side in ("LONG", "SHORT"):
         direction = "LONG" if raw_side == "LONG" else "SHORT"
-    elif signed_amt is not None and signed_amt != 0.0:
-        direction = "SHORT" if signed_amt < 0.0 else "LONG"
+    elif signed_amt is not None and signed_amt < 0.0:
+        direction = "SHORT"
+    # Never coerce unsigned positive contracts without side/positionSide to LONG!
 
     if hedged:
         pos_side = raw_ps if raw_ps in ("LONG", "SHORT") else (direction or "BOTH")
@@ -541,6 +542,9 @@ def record_closed_trade_conn(
     account_id: str = "default",
     mode: str = "VST",
     position_side: str = "BOTH",
+    fee_currency: str = "USDT",
+    fee_incomplete: bool = False,
+    close_origin: str = "BOT",
 ) -> bool:
     gross = (
         (exit_price - entry_price) * amount
@@ -552,9 +556,10 @@ def record_closed_trade_conn(
         """
         INSERT OR IGNORE INTO trades_pnl (
             trade_id, account_id, mode, plan_id, symbol, position_side, side,
-            entry_price, exit_price, amount, gross_pnl, fee_total, net_pnl,
+            entry_price, exit_price, amount, gross_pnl, fee_total,
+            fee_currency, fee_incomplete, close_origin, net_pnl,
             opened_at_ms, closed_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """,
         (
             trade_id,
@@ -569,6 +574,9 @@ def record_closed_trade_conn(
             amount,
             gross,
             fee_total,
+            fee_currency,
+            1 if fee_incomplete else 0,
+            close_origin,
             net,
             opened_at_ms,
             closed_at_ms,
@@ -592,20 +600,25 @@ def write_executor_heartbeat(
     account_id: str = "default",
     auth_locked: bool = False,
     balance_updated_ms: int = 0,
+    entry_allowed: bool = False,
+    block_reason: str = "",
 ) -> None:
     with writer.transaction() as conn:
         conn.execute(
             """
             INSERT OR REPLACE INTO executor_heartbeat (
-                id, account_id, updated_at_ms, mode, reconciled, last_reconcile_ms,
-                ws_orders_ok, ws_positions_ok, position_mode_synced, auth_locked,
-                free_balance_usdt, balance_updated_ms, last_error
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                id, account_id, updated_at_ms, mode, entry_allowed, block_reason,
+                reconciled, last_reconcile_ms, ws_orders_ok, ws_positions_ok,
+                position_mode_synced, auth_locked, free_balance_usdt,
+                balance_updated_ms, last_error
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 account_id,
                 updated_at_ms,
                 mode,
+                1 if entry_allowed else 0,
+                block_reason[:120],
                 1 if reconciled else 0,
                 last_reconcile_ms,
                 1 if ws_orders_ok else 0,

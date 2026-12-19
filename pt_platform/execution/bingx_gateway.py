@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -155,19 +154,21 @@ class BingXGateway:
     def format_amount(self, symbol: str, amount: float) -> float:
         return float(self._ex.amount_to_precision(symbol, amount))
 
-    async def fetch_quote(self, symbol: str) -> tuple[float, float, float, int]:
-        """Fetch live BingX bid/ask from fetch_ticker AND markPrice from fetch_mark_price (P0.1).
+    async def fetch_quote(self, symbol: str) -> tuple[float, float, float, int, int]:
+        """Fetch live BingX bid/ask from fetch_ticker AND markPrice from fetch_mark_price.
 
-        Returns `(bid, ask, mark, ts_ms)`. Never substitutes `last` for missing fields.
+        Returns `(bid, ask, mark, ts_ticker_ms, ts_mark_ms)`.
+        Never substitutes local wall-clock time when the exchange omits a timestamp.
         """
         t = await self._ex.fetch_ticker(symbol)
         bid = float(t.get("bid") or 0.0)
         ask = float(t.get("ask") or 0.0)
         info = t.get("info") or {}
         mark = float(info.get("markPrice") or t.get("markPrice") or 0.0)
-        ts_ticker = int(t.get("timestamp") or time.time() * 1000)
+        raw_t_ts = t.get("timestamp")
+        ts_ticker = int(raw_t_ts) if raw_t_ts is not None else 0
+        ts_mark = ts_ticker if (math.isfinite(mark) and mark > 0.0) else 0
 
-        # P0.1: BingX VST fetch_ticker omits markPrice -> always query fetch_mark_price
         if not (math.isfinite(mark) and mark > 0.0):
             mp = await self._ex.fetch_mark_price(symbol)
             mp_info = mp.get("info") or {} if isinstance(mp, dict) else {}
@@ -177,9 +178,8 @@ class BingXGateway:
                 else mp_info.get("markPrice")
             )
             mark = float(raw_mp or 0.0)
-            ts_mark = int(mp.get("timestamp") or time.time() * 1000) if isinstance(mp, dict) else 0
-            if ts_mark > 0 and abs(ts_mark - ts_ticker) > 30_000:
-                return 0.0, 0.0, 0.0, ts_ticker
+            raw_m_ts = mp.get("timestamp") if isinstance(mp, dict) else None
+            ts_mark = int(raw_m_ts) if raw_m_ts is not None else 0
 
         if not (
             math.isfinite(bid)
@@ -188,8 +188,8 @@ class BingXGateway:
             and 0.0 < bid <= ask
             and mark > 0.0
         ):
-            return 0.0, 0.0, 0.0, ts_ticker
-        return bid, ask, mark, ts_ticker
+            return 0.0, 0.0, 0.0, ts_ticker, ts_mark
+        return bid, ask, mark, ts_ticker, ts_mark
 
     async def fetch_free_balance_usdt(self) -> float:
         bal = await self._ex.fetch_balance()

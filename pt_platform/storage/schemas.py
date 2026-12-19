@@ -313,8 +313,18 @@ CREATE TABLE IF NOT EXISTS fills_cursor (
     symbol TEXT NOT NULL,
     last_ts_ms INTEGER NOT NULL,
     last_fill_id TEXT NOT NULL DEFAULT '',
+    pnl_dirty INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (account_id, mode, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS position_close_watermarks (
+    account_id TEXT NOT NULL DEFAULT 'default',
+    mode TEXT NOT NULL DEFAULT 'VST',
+    symbol TEXT NOT NULL,
+    position_side TEXT NOT NULL DEFAULT 'BOTH',
+    last_closed_ts_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, mode, symbol, position_side)
 );
 
 CREATE TABLE IF NOT EXISTS trades_pnl (
@@ -330,6 +340,9 @@ CREATE TABLE IF NOT EXISTS trades_pnl (
     amount REAL NOT NULL,
     gross_pnl REAL NOT NULL,
     fee_total REAL NOT NULL,
+    fee_currency TEXT NOT NULL DEFAULT 'USDT',
+    fee_incomplete INTEGER NOT NULL DEFAULT 0,
+    close_origin TEXT NOT NULL DEFAULT 'BOT',
     net_pnl REAL NOT NULL,
     opened_at_ms INTEGER NOT NULL,
     closed_at_ms INTEGER NOT NULL
@@ -340,6 +353,8 @@ CREATE TABLE IF NOT EXISTS executor_heartbeat (
     account_id TEXT NOT NULL DEFAULT 'default',
     updated_at_ms INTEGER NOT NULL,
     mode TEXT NOT NULL,
+    entry_allowed INTEGER NOT NULL DEFAULT 0,
+    block_reason TEXT NOT NULL DEFAULT '',
     reconciled INTEGER NOT NULL,
     last_reconcile_ms INTEGER NOT NULL,
     ws_orders_ok INTEGER NOT NULL,
@@ -641,12 +656,34 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "trades_pnl", "account_id", "TEXT NOT NULL DEFAULT 'default'")
     _add_column_if_missing(conn, "trades_pnl", "mode", "TEXT NOT NULL DEFAULT 'VST'")
     _add_column_if_missing(conn, "trades_pnl", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
+    _add_column_if_missing(conn, "trades_pnl", "fee_currency", "TEXT NOT NULL DEFAULT 'USDT'")
+    _add_column_if_missing(conn, "trades_pnl", "fee_incomplete", "INTEGER NOT NULL DEFAULT 0")
+    _add_column_if_missing(conn, "trades_pnl", "close_origin", "TEXT NOT NULL DEFAULT 'BOT'")
     _add_column_if_missing(
         conn, "executor_heartbeat", "account_id", "TEXT NOT NULL DEFAULT 'default'"
+    )
+    _add_column_if_missing(
+        conn, "executor_heartbeat", "entry_allowed", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "executor_heartbeat", "block_reason", "TEXT NOT NULL DEFAULT ''"
     )
     _add_column_if_missing(conn, "executor_heartbeat", "auth_locked", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(
         conn, "executor_heartbeat", "balance_updated_ms", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(conn, "fills_cursor", "pnl_dirty", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS position_close_watermarks (
+            account_id TEXT NOT NULL DEFAULT 'default',
+            mode TEXT NOT NULL DEFAULT 'VST',
+            symbol TEXT NOT NULL,
+            position_side TEXT NOT NULL DEFAULT 'BOTH',
+            last_closed_ts_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (account_id, mode, symbol, position_side)
+        );
+        """
     )
     _add_column_if_missing(conn, "oms_events", "account_id", "TEXT NOT NULL DEFAULT 'default'")
     _add_column_if_missing(conn, "oms_events", "mode", "TEXT NOT NULL DEFAULT 'VST'")

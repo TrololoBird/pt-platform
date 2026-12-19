@@ -11,12 +11,13 @@ from pt_platform.core.types import TradePlan
 
 @dataclass(frozen=True, slots=True)
 class BingXQuote:
-    """Live BingX quote (evaluated independently from Binance prices)."""
+    """Live BingX quote with independent bid/ask and mark timestamps."""
 
     bid: float
     ask: float
     mark: float
     ts_ms: int = 0
+    mark_ts_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +34,6 @@ class RiskEvaluation:
 def evaluate_pre_trade_risk(
     *,
     plan: TradePlan,
-    tradable_on_bingx: bool,
     quote: BingXQuote,
     free_balance_usdt: float,
     open_positions_count: int,
@@ -42,6 +42,7 @@ def evaluate_pre_trade_risk(
     min_qty: float,
     min_notional: float,
     cfg: ExecutionConfig,
+    tradable_on_bingx: bool = True,
     now_ms: int | None = None,
     max_quote_age_ms: int = 15_000,
     step_size: float = 0.0,
@@ -69,8 +70,13 @@ def evaluate_pre_trade_risk(
     ):
         return RiskEvaluation(False, "INVALID_BINGX_QUOTE")
 
-    if now_ms is not None and quote.ts_ms > 0 and (now_ms - quote.ts_ms) > max_quote_age_ms:
-        return RiskEvaluation(False, "STALE_BINGX_QUOTE")
+    if now_ms is not None:
+        if quote.ts_ms <= 0 or (now_ms - quote.ts_ms) > max_quote_age_ms:
+            return RiskEvaluation(False, "STALE_BINGX_QUOTE")
+        if quote.mark_ts_ms > 0 and (now_ms - quote.mark_ts_ms) > max_quote_age_ms:
+            return RiskEvaluation(False, "STALE_BINGX_MARK_QUOTE")
+        if quote.mark_ts_ms > 0 and abs(quote.mark_ts_ms - quote.ts_ms) > 30_000:
+            return RiskEvaluation(False, "BINGX_QUOTE_CLOCK_SKEW")
 
     # Apply tick rounding preview if tick_size is known
     def _round_tick(val: float) -> float:

@@ -57,6 +57,7 @@ class ExecutorService:
         self._balance_updated_ms = 0
         self._ws_orders_ok = False
         self._ws_positions_ok = False
+        self._critical_task_failed = False
         self._last_error = ""
 
     def request_stop(self) -> None:
@@ -75,9 +76,11 @@ class ExecutorService:
             )
 
     def _write_heartbeat(self) -> None:
+        now_ms = int(time.time() * 1000)
+        can_enter, block_reason = self._can_accept_new_entries(now_ms)
         write_executor_heartbeat(
             self._writer,
-            updated_at_ms=int(time.time() * 1000),
+            updated_at_ms=now_ms,
             mode=self._gw.mode_label,
             reconciled=self._oms.reconciled,
             last_reconcile_ms=self._oms.last_reconcile_ms,
@@ -89,6 +92,8 @@ class ExecutorService:
             account_id=self._gw.account_id,
             auth_locked=self._oms.auth_locked,
             balance_updated_ms=self._balance_updated_ms,
+            entry_allowed=can_enter,
+            block_reason="" if can_enter else block_reason,
         )
 
     async def _refresh_balance(self) -> None:
@@ -137,7 +142,31 @@ class ExecutorService:
             if duration_s is not None and duration_s > 0:
                 tasks.append(asyncio.create_task(self._stop_after(duration_s), name="stop-timer"))
 
-            await self._stop_evt.wait()
+            stop_task = asyncio.create_task(self._stop_evt.wait(), name="stop-wait")
+            try:
+                while not stop_task.done():
+                    active = [t for t in tasks if not t.done()]
+                    if not active:
+                        break
+                    done, _ = await asyncio.wait(
+                        [*active, stop_task],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in done:
+                        if t is stop_task or t.get_name() == "stop-timer":
+                            continue
+                        exc = t.exception() if not t.cancelled() else None
+                        self._critical_task_failed = True
+                        self._last_error = f"task_{t.get_name()}: {exc or 'exited'}"
+                        LOGGER.error(
+                            "Critical executor task %s stopped (new entries blocked): %s",
+                            t.get_name(),
+                            exc or "unexpected exit",
+                        )
+                        self._write_heartbeat()
+            finally:
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
         finally:
             self._stop_evt.set()
             for t in tasks:
@@ -163,11 +192,12 @@ class ExecutorService:
         last_fill_sync = time.monotonic()
         while not self._stop_evt.is_set():
             try:
-                await self._oms.process_protection_pending()
-                await self._oms.poll_and_expire_orders()
-                if time.monotonic() - last_fill_sync >= 30.0:
-                    await self._oms.sync_recent_fills()
-                    last_fill_sync = time.monotonic()
+                if not self._reconcile_lock.locked():
+                    await self._oms.process_protection_pending()
+                    await self._oms.poll_and_expire_orders()
+                    if time.monotonic() - last_fill_sync >= 30.0:
+                        await self._oms.sync_recent_fills()
+                        last_fill_sync = time.monotonic()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -210,7 +240,9 @@ class ExecutorService:
                 positions = await self._gw.watch_positions()
                 self._ws_positions_ok = True
                 if positions:
-                    self._oms.handle_ws_positions(positions)
+                    closed_syms = self._oms.handle_ws_positions(positions)
+                    for c_sym in closed_syms:
+                        await self._oms.sync_recent_fills(c_sym)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -259,6 +291,8 @@ class ExecutorService:
     def _can_accept_new_entries(self, now_ms: int) -> tuple[bool, str]:
         if self._cfg.execution.kill_switch:
             return False, "KILL_SWITCH"
+        if self._critical_task_failed:
+            return False, "CRITICAL_TASK_FAILED"
         if self._oms.auth_locked:
             return False, "AUTH_LOCKED"
         if not self._gw.position_mode_synced:
@@ -354,11 +388,10 @@ class ExecutorService:
                 return
 
             min_qty, step_size, tick_size, min_notional = self._gw.market_rules(sym)
-            bid, ask, mark, quote_ts = await self._gw.fetch_quote(sym)
-            quote = BingXQuote(bid=bid, ask=ask, mark=mark, ts_ms=quote_ts)
+            bid, ask, mark, quote_ts, mark_ts = await self._gw.fetch_quote(sym)
+            quote = BingXQuote(bid=bid, ask=ask, mark=mark, ts_ms=quote_ts, mark_ts_ms=mark_ts)
             target_ps = dir_val if self._gw.hedged else "BOTH"
 
-            # Preliminary risk check before acquiring lock
             exp_known, open_slots, open_exp, has_conflict = self._oms.compute_reserved_risk(
                 symbol=sym, target_pos_side=target_ps, quote_mark=mark
             )
@@ -376,7 +409,6 @@ class ExecutorService:
 
             ev = evaluate_pre_trade_risk(
                 plan=plan,
-                tradable_on_bingx=True,
                 quote=quote,
                 free_balance_usdt=self._free_balance_usdt,
                 open_positions_count=open_slots,
@@ -403,6 +435,8 @@ class ExecutorService:
 
             def _locked_recheck() -> tuple[bool, str]:
                 t_now = int(time.time() * 1000)
+                if plan.expires_at_ms <= t_now:
+                    return False, "EXPIRED_BEFORE_SEND"
                 ok_g, rsn_g = self._can_accept_new_entries(t_now)
                 if not ok_g:
                     return False, rsn_g
@@ -411,13 +445,21 @@ class ExecutorService:
                 )
                 if not k2:
                     return False, "UNKNOWN_OPEN_EXPOSURE"
-                if conflict2:
-                    return False, "SYMBOL_POSITION_ALREADY_OPEN"
-                if slots2 >= self._cfg.execution.max_open_positions:
-                    return False, "MAX_OPEN_POSITIONS_REACHED"
-                if exp2 + ev.notional_usdt > self._cfg.execution.max_exposure_usdt:
-                    return False, "MAX_EXPOSURE_EXCEEDED"
-                return True, "OK"
+                ev2 = evaluate_pre_trade_risk(
+                    plan=plan,
+                    quote=quote,
+                    free_balance_usdt=self._free_balance_usdt,
+                    open_positions_count=slots2,
+                    open_exposure_usdt=exp2,
+                    has_symbol_position=conflict2,
+                    min_qty=min_qty,
+                    min_notional=min_notional,
+                    cfg=self._cfg.execution,
+                    now_ms=t_now,
+                    step_size=step_size,
+                    tick_size=tick_size,
+                )
+                return ev2.approved, ev2.reason
 
             status = await self._oms.execute_plan(
                 plan=plan,
