@@ -55,6 +55,7 @@ class ChartRenderRequest:
     show_peak_dump: bool = True
     layers: tuple[str, ...] | None = None
     max_bars: int = 160
+    bar_open_ms: int | None = None
     plan_id: str | None = None
     entry_price: float | None = None
     sl_price: float | None = None
@@ -111,6 +112,9 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     if total_n == 0:
         raise ValueError("Cannot render empty OHLCV array")
 
+    if req.bar_open_ms is not None and int(full.open_ts[-1]) != req.bar_open_ms:
+        raise ValueError("Chart snapshot does not end on the requested bar")
+
     # Compute indicators on FULL window before slicing tail for display
     layer_set = set(req.layers) if req.layers is not None else None
     is_spot = req.market == "spot"
@@ -145,23 +149,19 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     dn_col = "#dc2626" if is_dark else "#1b1f26"
 
     has_subpane = show_disb or show_rev
-    if has_subpane:
-        fig, axes = plt.subplots(
-            2,
-            1,
-            figsize=(12.0, 7.2),
-            dpi=115,
-            gridspec_kw={"height_ratios": [3.5, 1.0]},
-            sharex=True,
-            layout="constrained",
-        )
-        ax: Axes = axes[0]
-        ax_sub: Axes | None = axes[1]
-    else:
-        fig, ax = plt.subplots(figsize=(12.0, 5.8), dpi=115, layout="constrained")
-        ax_sub = None
-
+    fig, axes = plt.subplots(
+        2 if has_subpane else 1,
+        1,
+        squeeze=False,
+        figsize=(12.0, 7.2 if has_subpane else 5.8),
+        dpi=115,
+        gridspec_kw={"height_ratios": [3.5, 1.0]} if has_subpane else None,
+        sharex=True,
+        layout="constrained",
+    )
     try:
+        ax: Axes = axes[0, 0]
+        ax_sub: Axes | None = axes[1, 0] if has_subpane else None
         fig.patch.set_facecolor(bg)
         ax.set_facecolor(bg)
         ax.tick_params(colors=fg)

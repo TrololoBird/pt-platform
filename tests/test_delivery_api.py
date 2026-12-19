@@ -87,6 +87,11 @@ def _seed_market_db(db_path: Path) -> None:
                 )
                 for i in range(len(ohlcv))
             ]
+            for table in ("scanner_divergences", "scanner_peak_dump"):
+                conn.execute(
+                    f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?)",
+                    ("BTC/USDT:USDT", "1h", rows[-1][2], rows[-1][3], "[]"),
+                )
             conn.executemany(
                 """
                 INSERT INTO candles (
@@ -217,6 +222,9 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     pd_sc = await r.json()
                     assert pd_sc["scanned_symbols"] == 1
                     assert pd_sc["total_symbols"] == 1
+                    assert pd_sc["items"] == []
+                async with session.get(f"{base_url}/api/scanners/peak-dump?grade=BAD") as r:
+                    assert r.status == 422
 
                 async with session.get(f"{base_url}/api/scanners/reversal?limit=20") as r:
                     assert r.status == 200

@@ -31,36 +31,19 @@ function estimateBarStepSec(series) {
  */
 function spreadLabels(items, minGap, minY, maxY) {
   if (!items || items.length === 0) return [];
-  const sorted = items
-    .map((it) => ({ ...it, y: Math.max(minY, Math.min(maxY, it.rawY)) }))
-    .sort((a, b) => a.y - b.y);
-
-  // Forward pass: push down overlaps
-  for (let i = 1; i < sorted.length; i++) {
-    if (sorted[i].y - sorted[i - 1].y < minGap) {
-      sorted[i].y = sorted[i - 1].y + minGap;
-    }
-  }
-  // Clamp bottom and backward pass: push up overlaps
-  const last = sorted[sorted.length - 1];
-  if (last.y > maxY) {
-    last.y = maxY;
-    for (let i = sorted.length - 2; i >= 0; i--) {
-      if (sorted[i + 1].y - sorted[i].y < minGap) {
-        sorted[i].y = sorted[i + 1].y - minGap;
+  const placed = [];
+  for (const item of items) {
+    const start = Math.max(minY, Math.min(maxY, item.rawY));
+    for (let step = 0; step <= placed.length; step++) {
+      const y = [start + step * minGap, start - step * minGap].find(v =>
+        v >= minY && v <= maxY && placed.every(p => Math.abs(p.y - v) >= minGap - 0.01));
+      if (y !== undefined) {
+        placed.push({ ...item, y });
+        break;
       }
     }
   }
-  // Final top clamp
-  if (sorted[0].y < minY) {
-    sorted[0].y = minY;
-    for (let i = 1; i < sorted.length; i++) {
-      if (sorted[i].y - sorted[i - 1].y < minGap) {
-        sorted[i].y = sorted[i - 1].y + minGap;
-      }
-    }
-  }
-  return sorted;
+  return placed;
 }
 
 function drawRoundedPill(ctx, x, y, w, h, r) {
@@ -124,7 +107,7 @@ class LiquidityDetectorPrimitive {
 
       // Draw causal HTF (1D) zones when enabled (subtle dashed indigo/amber outline, never stretches scale)
       if (this._htfVisible && this._htfZones.length > 0) {
-        const activeHtf = this._htfZones.filter((z) => z.state !== "MITIGATED");
+        const activeHtf = this._htfZones.filter((z) => ["ACTIVE", "DOUBLE_TRAP", "TRAP"].includes(z.state));
         for (const z of activeHtf) {
           const yTop = this._series.priceToCoordinate(z.top);
           const yBot = this._series.priceToCoordinate(z.bottom);
@@ -132,8 +115,9 @@ class LiquidityDetectorPrimitive {
           const topPx = Math.min(yTop, yBot) * vpr;
           const botPx = Math.max(yTop, yBot) * vpr;
           if (botPx < 0 || topPx > hPx) continue;
-          const xStart = toX(this._chart, this._series, z.confirmed_time || z.start_time, widthCss);
-          const x1Px = Math.max((xStart !== null ? xStart : 0) * hpr, 0);
+          const xStart = toX(this._chart, this._series, z.confirmed_time + 1, widthCss);
+          if (xStart === null) continue;
+          const x1Px = Math.max(xStart * hpr, 0);
           const boxH = Math.max(botPx - topPx, 2 * vpr);
           const isBull = z.direction === "BULL";
           const fillH = isBull ? "rgba(99, 102, 241, 0.11)" : "rgba(245, 158, 11, 0.11)";
@@ -216,7 +200,7 @@ class LiquidityDetectorPrimitive {
           ctx.strokeRect(x1Px, topPx, Math.max(x2Px - x1Px, 3 * hpr), boxH);
         }
 
-        if (z.state !== "MITIGATED") {
+        if (["ACTIVE", "DOUBLE_TRAP", "TRAP"].includes(z.state)) {
           const bandStartPx = Math.max(x2Px, 0);
           if (rightPx > bandStartPx) {
             ctx.fillStyle = fill;
@@ -235,6 +219,7 @@ class LiquidityDetectorPrimitive {
 
           let tag = "";
           if (isPP) tag = "ПП";
+          else if (z.kind === "WICK_REJECTION") tag = "Фитиль";
           else if (isRange) tag = "Рейндж";
           else if (z.state === "TRAP") tag = "Ловушка";
           else if (z.state === "DOUBLE_TRAP") tag = "2x Ловушка";
@@ -668,7 +653,7 @@ class ReversalOverlayPrimitive {
     this._points = [];
     this._visible = false;
     this._paneView = {
-      zOrder: () => "normal",
+      zOrder: () => "bottom",
       renderer: () => ({ draw: (target) => this._draw(target) }),
     };
   }
@@ -782,7 +767,78 @@ class DisbalanceMarkerPrimitive {
   }
 }
 
+class VisibleVolumeProfile {
+  constructor() {
+    this.bars = [];
+    this.view = { zOrder: () => "bottom", renderer: () => ({ draw: target => this.draw(target) }) };
+  }
+  attached({ chart, series, requestUpdate }) {
+    this.chart = chart;
+    this.series = series;
+    this.update = requestUpdate;
+  }
+  detached() { this.chart = this.series = this.update = null; }
+  paneViews() { return this.bars.length ? [this.view] : []; }
+  setData(bars) {
+    this.bars = bars;
+    this.range = null;
+    this.update?.();
+  }
+  compute(from, to) {
+    const bars = this.bars.filter(b => b.time >= from && b.time <= to && b.quote_volume > 0);
+    if (!bars.length) return null;
+    const low = Math.min(...bars.map(b => b.low));
+    const step = (Math.max(...bars.map(b => b.high)) - low) / 48;
+    if (!(step > 0)) return null;
+    const buy = new Float64Array(48), sell = new Float64Array(48);
+    // Approximate traded density uniformly across each high-low interval.
+    for (const bar of bars) {
+      const a = (bar.low - low) / step, b = (bar.high - low) / step;
+      const taker = Math.max(0, Math.min(bar.quote_volume, bar.taker_buy_quote_volume));
+      for (let i = Math.min(47, Math.floor(a)); i <= Math.min(47, Math.floor(b)); i++) {
+        const share = b === a ? 1 : (Math.min(i + 1, b) - Math.max(i, a)) / (b - a);
+        buy[i] += share * taker;
+        sell[i] += share * (bar.quote_volume - taker);
+      }
+    }
+    const volume = buy.map((v, i) => v + sell[i]);
+    const max = Math.max(...volume);
+    return max > 0 ? { low, step, buy, sell, max, poc: volume.indexOf(max) } : null;
+  }
+  draw(target) {
+    const range = this.chart?.timeScale().getVisibleRange();
+    if (!range) return;
+    if (this.range?.from !== range.from || this.range?.to !== range.to) {
+      this.profile = this.compute(range.from, range.to);
+      this.range = range;
+    }
+    if (!this.profile) return;
+    const { low, step, buy, sell, max, poc } = this.profile;
+    target.useMediaCoordinateSpace(({ context: ctx, mediaSize: { width } }) => {
+      const unit = Math.min(156, width * 0.22) / max;
+      ctx.save();
+      for (let i = 0; i < buy.length; i++) {
+        const y = this.series.priceToCoordinate(low + step * (i + 1));
+        const bottom = this.series.priceToCoordinate(low + step * i);
+        if (y === null || bottom === null) continue;
+        const h = Math.max(1, bottom - y - 1);
+        ctx.fillStyle = "rgba(20,184,166,.36)";
+        ctx.fillRect(width - buy[i] * unit, y, buy[i] * unit, h);
+        ctx.fillStyle = "rgba(244,63,94,.32)";
+        ctx.fillRect(width - (buy[i] + sell[i]) * unit, y, sell[i] * unit, h);
+        if (i === poc) {
+          ctx.fillStyle = "#d69c35";
+          ctx.fillRect(0, (y + bottom) / 2, width, 1);
+          ctx.fillText("POC", 8, (y + bottom) / 2 - 3);
+        }
+      }
+      ctx.restore();
+    });
+  }
+}
+
 window.PTPrimitives = {
+  VisibleVolumeProfile,
   LiquidityDetectorPrimitive,
   HeatmapPrimitive,
   DivergenceRayPrimitive,

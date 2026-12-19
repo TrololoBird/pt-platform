@@ -1256,3 +1256,13 @@ tr.clickable:hover td { background: var(--accent-dim); }
 @media (max-width: 640px) {
   .mobile-nav { display: flex; }
 }
+
+.layer-item[hidden], .side-card[hidden] { display: none; }
+.tabs-list { position: relative; }
+@media (max-width: 640px) {
+  .tabs-header { padding-inline: 4px; }
+  .tabs-list { gap: 1px; }
+  .tab-btn { padding-inline: 3px; gap: 2px; font-size: 11px; }
+  .tab-cnt { padding-inline: 2px; }
+  .decision-mobile-header { white-space: nowrap; }
+}

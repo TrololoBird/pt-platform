@@ -6,14 +6,14 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any
+from typing import cast
 
 import aiohttp
 import uvicorn
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import dumps_str, loads
-from pt_platform.core.types import MarketKind
+from pt_platform.core.types import TF_MS, MarketKind
 from pt_platform.delivery.chart_png import AsyncChartRenderer, ChartRenderRequest
 from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.delivery.telegram import (
@@ -174,47 +174,108 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
     return enqueued
 
 
-def _parse_photo_key(raw: str) -> dict[str, Any] | None:
-    """Parse structured JSON photo key (with legacy pipe fallback)."""
-    if raw.startswith("{"):
-        try:
-            obj = loads(raw)
-            if isinstance(obj, dict) and obj.get("symbol") and obj.get("tf"):
-                return obj
-        except Exception:
-            return None
-    if "|" in raw:
-        parts = raw.split("|")
-        return {
-            "market": "futures",
-            "symbol": parts[0],
-            "tf": parts[1],
-            "bar_open_ms": 0,
-            "plan_id": parts[2] if len(parts) > 2 and parts[2] else None,
-        }
-    return None
+def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) -> ChartRenderRequest:
+    key = loads(raw)
+    market: MarketKind = "spot" if topic == "spot_bottom" else "futures"
+    if not isinstance(key, dict) or key.get("market") != market:
+        raise ValueError("Invalid chart market")
+    symbol, tf, bar = key["symbol"], key["tf"], key["bar_open_ms"]
+    if not symbol or tf not in TF_MS or type(bar) is not int or bar <= 0:
+        raise ValueError("Missing chart event coordinates")
+    if market == "spot" and tf != "1d":
+        raise ValueError("Spot bottom requires a daily chart")
+    ohlcv, pairs, _ = runtime.load_snapshot(
+        symbol,
+        tf,
+        market=market,
+        as_of_open_ts=bar,
+    )
+    plan_id = key.get("plan_id")
+    entry = sl = tp = None
+    if plan_id:
+        row = runtime.market_pool.fetchone(
+            "SELECT entry_price, sl_price, tp_price FROM trade_plans "
+            "WHERE plan_id = ? AND symbol = ? AND tf = ? AND strategy_bar_ts = ?;",
+            (plan_id, symbol, tf, bar),
+        )
+        if row is None:
+            raise ValueError("No matching plan for alert bar")
+        entry, sl, tp = float(row["entry_price"]), float(row["sl_price"]), float(row["tp_price"])
+    return ChartRenderRequest(
+        symbol=symbol,
+        tf=tf,
+        title=f"PT {topic}",
+        ohlcv=ohlcv,
+        market=market,
+        force_orders=tuple(pairs),
+        bar_open_ms=bar,
+        plan_id=plan_id,
+        entry_price=entry,
+        sl_price=sl,
+        tp_price=tp,
+        layers=("reversal",)
+        if market == "spot"
+        else ("liquidity", "heatmap", "peak_dump", "disbalance"),
+    )
 
 
-async def _send_p0_immediately(
+async def _dispatch_lane(
     runtime: DeliveryRuntime,
     tg: TelegramDispatcher,
     session: aiohttp.ClientSession,
+    stop_evt: asyncio.Event,
+    renderer: AsyncChartRenderer | None,
 ) -> None:
-    """Drain & send any P0 emergencies immediately without waiting for P1/P2/PNG."""
-    await asyncio.to_thread(_drain_oms_p0_events, runtime, tg)
-    p0_due = await asyncio.to_thread(tg.fetch_due_outbox, limit=10, max_priority=PRIORITY_P0)
-    for item in p0_due:
-        topic_lit: TopicName = (
-            item.topic if item.topic in _VALID_TOPICS else "system"  # type: ignore[assignment]
-        )
-        await tg.dispatch_attempt(
-            session,
-            ids=[item.id],
-            topic=topic_lit,
-            text=item.text,
-            priority=PRIORITY_P0,
-            retry_delay_s=5.0,
-        )
+    """Disjoint SQL priority ranges keep the P0 worker independent of slow PNG and HTTP."""
+    emergency = renderer is None
+    prefix = "p0_" if emergency else ""
+    status = runtime.tg_worker_status
+    last_mkt_dv = -1
+    while not stop_evt.is_set():
+        try:
+            if emergency:
+                await asyncio.to_thread(_drain_oms_p0_events, runtime, tg)
+            else:
+                mkt_dv = await asyncio.to_thread(runtime.market_pool.data_version)
+                if mkt_dv != last_mkt_dv:
+                    await asyncio.to_thread(_drain_market_alerts, runtime, tg)
+                    last_mkt_dv = mkt_dv
+            due = await asyncio.to_thread(
+                tg.fetch_due_outbox,
+                min_priority=PRIORITY_P0 if emergency else PRIORITY_P1,
+                max_priority=PRIORITY_P0 if emergency else PRIORITY_P2,
+            )
+            by_id = {it.id: it for it in due}
+            for ids, topic_str, _, prio in batch_p2_messages(due):
+                if stop_evt.is_set() or tg.rate_limiter.wait_time_s(priority=prio) > 0:
+                    break
+                items = [by_id[i] for i in ids]
+                topic = cast(TopicName, topic_str)
+                photo = items[0].photo_path
+                png = None
+                if renderer is not None and photo and prio == PRIORITY_P1:
+                    try:
+                        request = await asyncio.to_thread(
+                            _load_chart_request, runtime, photo, topic
+                        )
+                        png = await renderer.render_png(request)
+                        status["png_error"] = "" if png else "timeout"
+                    except Exception as exc:
+                        status["png_error"] = str(exc)
+                        LOGGER.warning("Skipping chart for outbox id %d: %s", ids[0], exc)
+                status[prefix + "last_outcome"] = await tg.dispatch_attempt(
+                    session,
+                    items=items,
+                    topic=topic,
+                    png_bytes=png,
+                    retry_delay_s=5.0 if emergency else 10.0,
+                )
+            status[prefix + "last_loop_ms"] = int(time.time() * 1000)
+            status[prefix + "last_error"] = ""
+        except Exception as exc:
+            status[prefix + "last_error"] = type(exc).__name__
+            LOGGER.warning("Telegram %sloop error (%s)", prefix, type(exc).__name__)
+        await asyncio.sleep(0.5 if emergency else 3.0)
 
 
 async def _telegram_alert_loop(
@@ -222,160 +283,13 @@ async def _telegram_alert_loop(
     tg_cfg: TelegramConfig,
     stop_evt: asyncio.Event,
 ) -> None:
-    """Share the single delivery.db DBWriter; offload sync SQL/load to worker threads."""
     tg = TelegramDispatcher(runtime.delivery_writer, tg_cfg)
     renderer = AsyncChartRenderer()
-    last_mkt_dv = -1
-    runtime.tg_worker_status["enabled"] = True
-    runtime.tg_worker_status["state"] = "running"
-
+    runtime.tg_worker_status.update(enabled=True, state="running")
     try:
-        async with aiohttp.ClientSession() as session:
-            while not stop_evt.is_set():
-                try:
-                    await _send_p0_immediately(runtime, tg, session)
-
-                    mkt_dv = await asyncio.to_thread(runtime.market_pool.data_version)
-                    if mkt_dv != last_mkt_dv:
-                        last_mkt_dv = mkt_dv
-                        await asyncio.to_thread(_drain_market_alerts, runtime, tg)
-
-                    due = await asyncio.to_thread(tg.fetch_due_outbox, limit=20)
-                    if due:
-                        by_id = {it.id: it for it in due}
-                        for ids, topic_str, text, prio in batch_p2_messages(due):
-                            if stop_evt.is_set():
-                                break
-                            # Interleave P0 check between every P1/P2 send
-                            if prio > PRIORITY_P0:
-                                await _send_p0_immediately(runtime, tg, session)
-
-                            now_ms = int(time.time() * 1000)
-                            # Check expires_at_ms on EVERY item in the batch
-                            live_ids: list[int] = []
-                            expired_ids: list[int] = []
-                            min_exp_ms = 0
-                            for oid in ids:
-                                it = by_id.get(oid)
-                                if (
-                                    prio > PRIORITY_P0
-                                    and it is not None
-                                    and it.expires_at_ms > 0
-                                    and it.expires_at_ms <= now_ms
-                                ):
-                                    expired_ids.append(oid)
-                                else:
-                                    live_ids.append(oid)
-                                    if it is not None and it.expires_at_ms > 0:
-                                        min_exp_ms = (
-                                            it.expires_at_ms
-                                            if min_exp_ms == 0
-                                            else min(min_exp_ms, it.expires_at_ms)
-                                        )
-                            if expired_ids:
-                                await asyncio.to_thread(tg.mark_expired, expired_ids)
-                            if not live_ids:
-                                continue
-
-                            eff_text = (
-                                "\n\n".join(by_id[i].text for i in live_ids if i in by_id)
-                                if len(live_ids) < len(ids)
-                                else text
-                            )
-                            topic_lit: TopicName = (
-                                topic_str
-                                if topic_str in _VALID_TOPICS
-                                else "signals"  # type: ignore[assignment]
-                            )
-                            first_item = by_id.get(live_ids[0])
-
-                            png_bytes: bytes | None = None
-                            if (
-                                prio == PRIORITY_P1
-                                and first_item is not None
-                                and first_item.photo_path
-                            ):
-                                pkey = _parse_photo_key(first_item.photo_path)
-                                if pkey is not None:
-                                    sym = str(pkey["symbol"])
-                                    tf = str(pkey["tf"])
-                                    mkt: MarketKind = (
-                                        "spot" if pkey.get("market") == "spot" else "futures"
-                                    )
-                                    bar_open_ms = int(pkey.get("bar_open_ms") or 0) or None
-                                    plan_id = str(pkey["plan_id"]) if pkey.get("plan_id") else None
-                                    try:
-                                        ohlcv, fo_pairs, _ = await asyncio.to_thread(
-                                            runtime.load_snapshot,
-                                            sym,
-                                            tf,
-                                            500,
-                                            market=mkt,
-                                            as_of_open_ts=bar_open_ms,
-                                        )
-                                        entry_p = sl_p = tp_p = None
-                                        if plan_id:
-                                            p_row = await asyncio.to_thread(
-                                                runtime.market_pool.fetchone,
-                                                "SELECT entry_price, sl_price, tp_price "
-                                                "FROM trade_plans WHERE plan_id = ?;",
-                                                (plan_id,),
-                                            )
-                                            if p_row is not None:
-                                                entry_p = float(p_row["entry_price"])
-                                                sl_p = float(p_row["sl_price"])
-                                                tp_p = float(p_row["tp_price"])
-                                        layers_t = (
-                                            ("reversal",)
-                                            if mkt == "spot"
-                                            else (
-                                                "liquidity",
-                                                "heatmap",
-                                                "peak_dump",
-                                                "disbalance",
-                                            )
-                                        )
-                                        req = ChartRenderRequest(
-                                            symbol=sym,
-                                            tf=tf,
-                                            title=f"PT {topic_str}",
-                                            ohlcv=ohlcv,
-                                            market=mkt,
-                                            force_orders=tuple(fo_pairs),
-                                            layers=layers_t,
-                                            plan_id=plan_id,
-                                            entry_price=entry_p,
-                                            sl_price=sl_p,
-                                            tp_price=tp_p,
-                                        )
-                                        png_bytes = await renderer.render_png(req, timeout_s=2.5)
-                                    except Exception as exc:
-                                        LOGGER.debug(
-                                            "Chart render skipped for %s %s (%s): %s",
-                                            sym,
-                                            tf,
-                                            mkt,
-                                            exc,
-                                        )
-
-                            await tg.dispatch_attempt(
-                                session,
-                                ids=live_ids,
-                                topic=topic_lit,
-                                text=eff_text,
-                                priority=prio,
-                                png_bytes=png_bytes,
-                                expires_at_ms=min_exp_ms,
-                                retry_delay_s=10.0,
-                            )
-                    runtime.tg_worker_status["last_loop_ms"] = int(time.time() * 1000)
-                    runtime.tg_worker_status["last_error"] = ""
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    runtime.tg_worker_status["last_error"] = str(exc)
-                    LOGGER.warning("Telegram alert loop error: %s", exc)
-                await asyncio.sleep(3.0)
+        async with aiohttp.ClientSession() as session, asyncio.TaskGroup() as group:
+            group.create_task(_dispatch_lane(runtime, tg, session, stop_evt, None))
+            group.create_task(_dispatch_lane(runtime, tg, session, stop_evt, renderer))
     finally:
         runtime.tg_worker_status["state"] = "stopped"
         renderer.close()

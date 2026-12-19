@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -420,22 +420,30 @@ def create_app(
         vst_only: bool = Query(default=False),
     ) -> DivergencesScannerResponse:
         _validate_tf(tf)
-        return await _rt().scan_divergences_async(tf, limit, vst_only=vst_only)
+        return await _run_offloaded(lambda: DivergencesScannerResponse(
+            tf=tf, **_rt().scanner_page("divergences", tf, limit, vst_only)
+        ))
 
     @app.get("/api/scanners/peak-dump", response_model=PeakDumpScannerResponse)
     async def get_peak_dump_scanner(
         tf: str = Query(default="15m"),
         limit: int = Query(default=150, ge=10, le=500),
         vst_only: bool = Query(default=False),
+        side: Literal["PEAK", "DUMP"] | None = None,
+        grade: Literal["DIAMOND", "GOLDEN", "SNIPER"] | None = None,
     ) -> PeakDumpScannerResponse:
         _validate_tf(tf)
-        return await _rt().scan_peak_dump_async(tf, limit, vst_only=vst_only)
+        return await _run_offloaded(lambda: PeakDumpScannerResponse(
+            tf=tf, **_rt().scanner_page("peak_dump", tf, limit, vst_only, side, grade)
+        ))
 
     @app.get("/api/scanners/reversal", response_model=ReversalScannerResponse)
     async def get_reversal_scanner(
         limit: int = Query(default=150, ge=10, le=500),
     ) -> ReversalScannerResponse:
-        return await _rt().scan_reversal_zones_async(limit)
+        return await _run_offloaded(lambda: ReversalScannerResponse(
+            **_rt().scanner_page("reversal", "1d", limit)
+        ))
 
     @app.get("/api/signals", response_model=LiveSignalsResponse)
     async def get_live_signals(

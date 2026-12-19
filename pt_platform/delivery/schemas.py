@@ -285,6 +285,7 @@ class LiveSignalDto(BaseModel):
     expires_at_ms: int = 0
     is_active: bool = True
     execution_status: str | None = None
+    filled_amount: float = 0.0
     reason: str
     meta: dict[str, Any] = {}
 

@@ -201,7 +201,7 @@ def load_market_context(
 def plan_row_to_dto(
     row: sqlite3.Row,
     now_ms: int,
-    exec_status: str | None = None,
+    execution: tuple[str, float] | None = None,
 ) -> tuple[LiveSignalDto, str]:
     entry = float(row["entry_price"])
     sl = float(row["sl_price"])
@@ -215,7 +215,8 @@ def plan_row_to_dto(
     except Exception:
         meta_dict = {}
 
-    if exec_status is not None:
+    exec_status, filled = execution if execution else (None, 0.0)
+    if exec_status not in (None, "UNAVAILABLE"):
         plan_status = "CONSUMED"
     elif expires_at_ms > now_ms:
         plan_status = "ACTIVE"
@@ -238,6 +239,7 @@ def plan_row_to_dto(
         expires_at_ms=expires_at_ms,
         is_active=(plan_status == "ACTIVE"),
         execution_status=exec_status,
+        filled_amount=filled,
         reason=str(row["reason"]),
         meta=meta_dict,
     )

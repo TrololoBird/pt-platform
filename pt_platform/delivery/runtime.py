@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
+import sqlite3
 import threading
 import time
 from collections.abc import Sequence
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -16,16 +14,11 @@ from fastapi import HTTPException
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import loads
 from pt_platform.core.types import TF_MS, MarketKind, Timeframe
+from pt_platform.delivery.decision_trace import load_market_context
 from pt_platform.delivery.schemas import (
     CollectorTelemetryDto,
-    DivergenceDto,
-    DivergencesScannerResponse,
     ExecutorTelemetryDto,
     InstrumentItem,
-    PeakDumpScannerItemDto,
-    PeakDumpScannerResponse,
-    ReversalScannerItemDto,
-    ReversalScannerResponse,
     TradeRowDto,
     TradesSummaryResponse,
 )
@@ -47,181 +40,6 @@ from pt_platform.storage.market_store import (
     load_spot_market_snapshot,
 )
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
-
-
-def _scan_divergences_worker(
-    market_db_path: str, tf: str, vst_only: bool
-) -> tuple[int, int, int, int, list[dict[str, Any]]]:
-    """Run full-market divergence scan in a separate process (zero GIL impact on /api/health)."""
-    tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
-    tf_ms = TF_MS[tf_lit]
-    with ReadOnlyPool(Path(market_db_path), pool_size=1) as pool:
-        where_extra = " AND tradable_on_bingx_vst = 1" if vst_only else ""
-        inst_rows = pool.fetchall(
-            f"SELECT symbol FROM instruments WHERE is_active = 1{where_extra} "
-            "ORDER BY tradable_on_bingx_vst DESC, volume_24h_usdt DESC;"
-        )
-        total_syms = len(inst_rows)
-        items: list[dict[str, Any]] = []
-        scanned = 0
-        max_open = 0
-        for row in inst_rows:
-            sym = str(row["symbol"])
-            snap = load_market_snapshot(
-                pool, sym, tf_lit, limit=CANONICAL_CALC_WINDOW,
-                include_oi=True, include_force_orders=False,
-            )
-            if snap is None or snap.n_bars < 40:
-                continue
-            scanned += 1
-            b_open = int(snap.open_ts[-1])
-            if b_open > max_open:
-                max_open = b_open
-            ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=True)
-            res = compute_divergences(ohlcv)
-            min_confirm = max(0, len(ohlcv) - 35)
-            for sig in res.signals:
-                if sig.confirmed_idx < min_confirm:
-                    continue
-                items.append(
-                    {
-                        "symbol": sym,
-                        "tf": tf,
-                        "kind": sig.kind,
-                        "metric": sig.metric,
-                        "pivot1_time": sig.pivot1_ts // 1000,
-                        "pivot2_time": sig.pivot2_ts // 1000,
-                        "confirmed_time": sig.confirmed_ts // 1000,
-                        "price1": sig.price1,
-                        "price2": sig.price2,
-                        "osc1": round(sig.osc1, 4),
-                        "osc2": round(sig.osc2, 4),
-                        "strength": sig.strength,
-                    }
-                )
-        items.sort(key=lambda d: (int(d["confirmed_time"]), float(d["strength"])), reverse=True)
-        bar_close = max_open + tf_ms - 1 if max_open > 0 else 0
-        return scanned, total_syms, max_open, bar_close, items
-
-
-def _scan_peak_dump_worker(
-    market_db_path: str, tf: str, vst_only: bool
-) -> tuple[int, int, int, int, list[dict[str, Any]]]:
-    """Run full-market Peak & Dump scan in a separate process (zero GIL impact on /api/health)."""
-    tf_lit: Timeframe = tf if tf in TF_MS else "15m"  # type: ignore[assignment]
-    tf_ms = TF_MS[tf_lit]
-    with ReadOnlyPool(Path(market_db_path), pool_size=1) as pool:
-        where_extra = " AND tradable_on_bingx_vst = 1" if vst_only else ""
-        inst_rows = pool.fetchall(
-            f"SELECT symbol FROM instruments WHERE is_active = 1{where_extra} "
-            "ORDER BY tradable_on_bingx_vst DESC, volume_24h_usdt DESC;"
-        )
-        total_syms = len(inst_rows)
-        items: list[dict[str, Any]] = []
-        scanned = 0
-        max_open = 0
-        for row in inst_rows:
-            sym = str(row["symbol"])
-            snap = load_market_snapshot(
-                pool, sym, tf_lit, limit=CANONICAL_CALC_WINDOW,
-                include_oi=True, include_force_orders=False,
-            )
-            if snap is None or snap.n_bars < 40:
-                continue
-            scanned += 1
-            b_open = int(snap.open_ts[-1])
-            if b_open > max_open:
-                max_open = b_open
-            ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=True)
-            res = compute_peak_dump(ohlcv)
-            min_idx = max(0, len(ohlcv) - 12)
-            for ev in reversed(res.events):
-                if ev.bar_idx < min_idx:
-                    break
-                items.append(
-                    {
-                        "symbol": sym,
-                        "tf": tf,
-                        "side": ev.side,
-                        "grade": ev.grade,
-                        "time": ev.open_ts // 1000,
-                        "price": ev.price,
-                        "z_dev": ev.z_dev,
-                        "rsi7": ev.rsi7,
-                        "v_spike": ev.v_spike,
-                        "status": res.status,
-                    }
-                )
-                break
-        items.sort(key=lambda x: (int(x["time"]), abs(float(x["z_dev"]))), reverse=True)
-        bar_close = max_open + tf_ms - 1 if max_open > 0 else 0
-        return scanned, total_syms, max_open, bar_close, items
-
-
-def _scan_reversal_worker(
-    market_db_path: str,
-) -> tuple[int, int, int, int, list[dict[str, Any]]]:
-    """Run full Spot 1D reversal scan in a separate process (zero GIL impact on /api/health)."""
-    with ReadOnlyPool(Path(market_db_path), pool_size=1) as pool:
-        try:
-            spot_rows = pool.fetchall(
-                """
-                SELECT s.symbol, s.futures_symbol
-                FROM spot_instruments s
-                LEFT JOIN instruments i ON i.symbol = s.futures_symbol
-                WHERE s.is_active = 1
-                ORDER BY COALESCE(i.volume_24h_usdt, 0.0) DESC;
-                """
-            )
-        except Exception:
-            return 0, 0, 0, 0, []
-        total_syms = len(spot_rows)
-        items: list[dict[str, Any]] = []
-        scanned = 0
-        max_open = 0
-        for row in spot_rows:
-            spot_sym = str(row["symbol"])
-            fut_sym = str(row["futures_symbol"]) if row["futures_symbol"] is not None else None
-            snap = load_spot_market_snapshot(pool, spot_sym, limit=CANONICAL_CALC_WINDOW)
-            if snap is None or snap.n_bars < 180:
-                continue
-            scanned += 1
-            b_open = int(snap.open_ts[-1])
-            if b_open > max_open:
-                max_open = b_open
-            ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=False)
-            res = compute_reversal_zones(ohlcv)
-            cap = float(res.capitulation_index[-1])
-            touch = bool(res.touch_signal[-1])
-            accum = bool(res.accumulation_bar[-1])
-            interesting = res.regime in ("NEAR_FLOOR", "BELOW_FLOOR", "RECLAIM")
-            if cap >= 45.0 or touch or accum or interesting:
-                items.append(
-                    {
-                        "symbol": spot_sym,
-                        "futures_symbol": fut_sym,
-                        "close": float(ohlcv.close[-1]),
-                        "macro_floor": float(res.macro_floor[-1]),
-                        "drawdown_pct": round(float(res.drawdown_pct[-1]), 2),
-                        "distance_atr": round(float(res.distance_atr[-1]), 2),
-                        "capitulation": round(cap, 2),
-                        "touch": touch,
-                        "accumulation": accum,
-                        "regime": res.regime,
-                        "status": res.status,
-                    }
-                )
-        items.sort(
-            key=lambda x: (
-                bool(x["accumulation"]),
-                bool(x["touch"]),
-                x["regime"] in ("RECLAIM", "BELOW_FLOOR", "NEAR_FLOOR"),
-                float(x["capitulation"]),
-            ),
-            reverse=True,
-        )
-        bar_close = max_open + TF_MS["1d"] - 1 if max_open > 0 else 0
-        return scanned, total_syms, max_open, bar_close, items
 
 
 @dataclass(slots=True)
@@ -260,7 +78,6 @@ class DeliveryRuntime:
         )
         self.delivery_writer = DBWriter(config.dbs.delivery_db)
         self.delivery_writer.init_schema(DELIVERY_SCHEMA_SQL, migrate_fn=migrate_delivery_schema)
-        self._scan_pool: ProcessPoolExecutor | None = None
         self.tg_worker_status: dict[str, Any] = {
             "enabled": False,
             "state": "idle",
@@ -268,26 +85,11 @@ class DeliveryRuntime:
             "last_error": "",
             "oms_events_error": "",
         }
-        # Scanner caches keyed by (tf_batch_gen_or_open_ts, tf, vst_only)
-        self._div_cache: dict[tuple[int, str, bool], DivergencesScannerResponse] = {}
-        self._pd_cache: dict[tuple[int, str, bool], PeakDumpScannerResponse] = {}
-        self._rev_cache: dict[int, ReversalScannerResponse] = {}
         self._ind_cache: dict[tuple[str, str, str, int, int], IndicatorBundle] = {}
         self._inst_cache: dict[tuple[str, bool, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
-        self._div_lock = threading.Lock()
-        self._pd_lock = threading.Lock()
-        self._rev_lock = threading.Lock()
         self._ind_lock = threading.Lock()
         self._exec_lock = threading.Lock()
-        self._scan_pool_lock = threading.Lock()
-
-    def _get_scan_pool(self) -> ProcessPoolExecutor:
-        if self._scan_pool is None:
-            with self._scan_pool_lock:
-                if self._scan_pool is None:
-                    self._scan_pool = ProcessPoolExecutor(max_workers=1)
-        return self._scan_pool
 
     def ensure_execution_pool(self) -> None:
         """Lazily open execution.db RO pool if the file appeared after startup."""
@@ -298,9 +100,6 @@ class DeliveryRuntime:
                 self.execution_pool = ReadOnlyPool(self.cfg.dbs.execution_db, pool_size=2)
 
     def close(self) -> None:
-        if self._scan_pool is not None:
-            self._scan_pool.shutdown(wait=False, cancel_futures=True)
-            self._scan_pool = None
         self.market_pool.close()
         self.health_pool.close()
         if self.execution_pool is not None:
@@ -341,8 +140,20 @@ class DeliveryRuntime:
         info = dict(self.tg_worker_status)
         try:
             cur_row = self.delivery_writer.fetchone(
-                "SELECT value FROM tg_state WHERE key = 'last_alert_seq_id';"
+                "SELECT value, updated_at_ms FROM tg_state WHERE key = 'last_alert_seq_id';"
             )
+            now = int(time.time() * 1000)
+            for lane in ("", "p0_"):
+                last = info.get(lane + "last_loop_ms")
+                info[lane + "worker_age_ms"] = max(now - last, 0) if last else None
+            info["alert_cursor_age_ms"] = (
+                max(now - cur_row["updated_at_ms"], 0) if cur_row else None
+            )
+            expired = self.delivery_writer.fetchone(
+                "SELECT count(*) FROM tg_outbox WHERE status='PENDING' "
+                "AND expires_at_ms>0 AND expires_at_ms<=?", (now,)
+            )
+            info["expired_pending"] = expired[0] if expired else 0
             cursor_seq = int(cur_row["value"]) if cur_row is not None else 0
             mx_row = self.health_pool.fetchone("SELECT COALESCE(MAX(seq_id), 0) AS mx FROM alerts;")
             max_seq = int(mx_row["mx"]) if mx_row is not None else 0
@@ -353,52 +164,39 @@ class DeliveryRuntime:
             info["cursor_error"] = str(exc)
         return info
 
-    def get_plan_execution_status(self, plan_id: str) -> str | None:
-        """Look up consumed status of *plan_id* in execution.db (RO)."""
-        statuses = self.get_plans_execution_statuses([plan_id])
-        return statuses.get(plan_id)
+    def get_plan_execution_status(self, plan_id: str) -> tuple[str, float] | None:
+        return self.get_plans_execution_statuses([plan_id]).get(plan_id)
 
-    def get_plans_execution_statuses(self, plan_ids: Sequence[str]) -> dict[str, str]:
-        """Batch-fetch execution statuses for a page of plan_ids in ONE SQL query."""
+    def get_plans_execution_statuses(
+        self, plan_ids: Sequence[str],
+    ) -> dict[str, tuple[str, float]]:
+        """Batch entry states and partial volumes, scoped to the heartbeat owner."""
         if not plan_ids:
             return {}
         self.ensure_execution_pool()
         if self.execution_pool is None:
-            return {}
+            return {pid: ("UNAVAILABLE", 0.0) for pid in plan_ids}
+        placeholders = ",".join("?" for _ in plan_ids)
         try:
-            placeholders = ",".join("?" for _ in plan_ids)
-            rows = self.execution_pool.fetchall(
-                f"SELECT plan_id, status FROM consumed_plans WHERE plan_id IN ({placeholders});",
-                tuple(plan_ids),
-            )
-            return {str(r["plan_id"]): str(r["status"]) for r in rows}
-        except Exception:
-            return {pid: "UNAVAILABLE" for pid in plan_ids}
-
-    def _tf_cache_key_gen(self, tf: str) -> int:
-        """Return collector tf_batch_gen for *tf* if available, else MAX(open_ts)."""
-        try:
-            tel = self.load_collector_telemetry()
-            st = tel.tf_batch_state.get(tf)
-            if st and st.get("tf_batch_gen", 0) > 0:
-                return int(st["tf_batch_gen"])
-        except Exception:
-            pass
-        return self._tf_latest_open_ts(tf)
-
-    def _tf_latest_open_ts(self, tf: str) -> int:
-        row = self.market_pool.fetchone(
-            "SELECT MAX(open_ts) AS mx FROM candles WHERE tf = ?;",
-            (tf,),
-        )
-        return int(row["mx"]) if row is not None and row["mx"] is not None else 0
-
-    def _spot_1d_latest_open_ts(self) -> int:
-        try:
-            row = self.market_pool.fetchone("SELECT MAX(open_ts) AS mx FROM spot_candles_1d;")
-            return int(row["mx"]) if row is not None and row["mx"] is not None else 0
-        except Exception:
-            return 0
+            version = self.execution_pool.fetchone("PRAGMA user_version")
+            if version and int(version[0]) >= 3:
+                query = f"""
+                    SELECT c.plan_id, COALESCE(o.status,c.status) AS status,
+                           COALESCE(o.filled,0) AS filled
+                    FROM executor_heartbeat h JOIN consumed_plans c
+                      ON c.account_id=h.account_id AND c.mode=h.mode
+                    LEFT JOIN orders o ON o.plan_id=c.plan_id AND o.account_id=c.account_id
+                      AND o.mode=c.mode AND o.owner='BOT' AND o.role='ENTRY'
+                    WHERE h.id=1 AND c.plan_id IN ({placeholders})
+                    ORDER BY o.updated_at_ms ASC
+                """
+            else:
+                query = ("SELECT plan_id, status, 0 AS filled FROM consumed_plans "
+                         f"WHERE plan_id IN ({placeholders})")
+            rows = self.execution_pool.fetchall(query, tuple(plan_ids))
+            return {str(r["plan_id"]): (str(r["status"]), float(r["filled"])) for r in rows}
+        except sqlite3.Error:
+            return {pid: ("UNAVAILABLE", 0.0) for pid in plan_ids}
 
     def load_last_bar_age_ms(self) -> int:
         # Use indexed MAX(open_ts) on idx_candles_tf_ts (O(log N) < 1ms instead of 200k-row scan)
@@ -780,28 +578,9 @@ class DeliveryRuntime:
         )
         if row is None:
             return None
-        lq = self.market_pool.fetchone(
-            """
-            SELECT last_price, price_change_pct_24h, ts_ticker_ms
-            FROM latest_quotes
-            WHERE symbol = ?;
-            """,
-            (symbol,),
-        )
-        now_ms = int(time.time() * 1000)
-        last_p: float | None = (
-            float(lq["last_price"]) if lq is not None and lq["last_price"] is not None else None
-        )
-        pct_24h: float | None = (
-            float(lq["price_change_pct_24h"])
-            if lq is not None and lq["price_change_pct_24h"] is not None
-            else None
-        )
-        raw_ts = 0
-        if lq is not None:
-            raw_ts = int(lq["ts_ticker_ms"] or 0)
-        price_ts: int | None = raw_ts if raw_ts > 0 else None
-        price_age: int | None = max(now_ms - raw_ts, 0) if raw_ts > 0 else None
+        ctx = load_market_context(self.market_pool, symbol)
+        price_ts = ctx.ts_ticker_ms or None
+        price_age = ctx.volume_age_ms if price_ts else None
         return {
             "market": "futures",
             "closed_bar": {
@@ -813,168 +592,66 @@ class DeliveryRuntime:
                 "close": float(row["close"]),
                 "volume": float(row["volume"]),
             },
-            "last_price": last_p,
-            "price_change_pct_24h": pct_24h,
+            "last_price": ctx.last_price if price_ts else None,
+            "context": ctx.model_dump(exclude={"btc"}),
+            "price_change_pct_24h": ctx.price_change_pct_24h,
             "price_ts_ms": price_ts,
             "price_age_ms": price_age,
         }
 
-    def _load_scan_bars(
-        self, sym: str, tf: str, limit: int, *, include_oi: bool = False
-    ) -> OHLCVArrays | None:
-        tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
-        snap = load_market_snapshot(
-            self.market_pool, sym, tf_lit, limit=limit,
-            include_oi=include_oi, include_force_orders=False,
+    def scanner_page(
+        self, scanner: str, tf: str, limit: int, vst_only: bool = False,
+        side: str | None = None, grade: str | None = None,
+    ) -> dict[str, Any]:
+        """Read coverage and hits from one SQLite snapshot, including empty scans."""
+        table, order = {
+            "divergences": ("scanner_divergences",
+                            "j.value->>'confirmed_time' DESC, j.value->>'strength'"),
+            "peak_dump": ("scanner_peak_dump", "j.value->>'time' DESC, abs(j.value->>'z_dev')"),
+            "reversal": ("scanner_reversal_1d",
+                         "j.value->>'accumulation' DESC, j.value->>'touch' DESC, "
+                         "(j.value->>'regime' IN ('RECLAIM','NEAR_FLOOR','BELOW_FLOOR')) DESC, "
+                         "j.value->>'capitulation'"),
+        }[scanner]
+        spot = scanner == "reversal"
+        universe = "spot_instruments" if spot else "instruments"
+        vst = "AND i.tradable_on_bingx_vst=1" if vst_only and not spot else ""
+        filters = ""
+        params: list[object] = [tf]
+        if side:
+            filters += " AND j.value->>'side' = ?"
+            params.append(side)
+        if grade:
+            filters += " AND j.value->>'grade' = ?"
+            params.append(grade)
+        params.append(limit)
+        # Restrict output to one bar. Partial generations must not borrow older rows.
+        rows = self.market_pool.fetchall(
+            f"""
+            WITH universe AS MATERIALIZED (
+                SELECT i.symbol, s.bar_open_ms, s.bar_close_ms, s.items_json
+                FROM {universe} i LEFT JOIN {table} s ON s.symbol=i.symbol AND s.tf=?
+                WHERE i.is_active=1 {vst}
+            ), coverage AS (
+                SELECT count(*) AS total, max(bar_open_ms) AS opened,
+                       max(bar_close_ms) AS closed FROM universe
+            ), current_bar AS MATERIALIZED (
+                SELECT u.* FROM universe u JOIN coverage c ON u.bar_open_ms=c.opened
+            ), hits AS (
+                SELECT j.value AS item FROM current_bar b, json_each(b.items_json) j
+                WHERE 1 {filters} ORDER BY {order} DESC, b.symbol LIMIT ?
+            )
+            SELECT c.*, (SELECT count(*) FROM current_bar) AS scanned, h.item
+            FROM coverage c LEFT JOIN hits h ON 1
+            """, params,
         )
-        if snap is None or snap.n_bars < 40:
-            return None
-        return OHLCVArrays.from_snapshot(snap, include_oi=include_oi)
-
-    async def scan_divergences_async(
-        self, tf: str, limit: int, *, vst_only: bool = False
-    ) -> DivergencesScannerResponse:
-        tf_gen = await asyncio.to_thread(self._tf_cache_key_gen, tf)
-        key = (tf_gen, tf, vst_only)
-        cached = self._div_cache.get(key)
-        if cached is not None:
-            return cached.model_copy(update={"items": cached.items[:limit]})
-        loop = asyncio.get_running_loop()
-        scanned, total_syms, bar_open, bar_close, raw_items = await loop.run_in_executor(
-            self._get_scan_pool(),
-            _scan_divergences_worker,
-            str(self.cfg.dbs.market_db),
-            tf,
-            vst_only,
-        )
-        dtos = [DivergenceDto(**it) for it in raw_items]
-        resp = DivergencesScannerResponse(
-            tf=tf,
-            market="futures",
-            scanned_symbols=scanned,
-            total_symbols=total_syms,
-            closed_bar_ts=bar_open,
-            bar_open_ms=bar_open,
-            bar_close_ms=bar_close,
+        meta = rows[0]
+        return dict(
+            market="spot" if spot else "futures", scanned_symbols=meta["scanned"],
+            total_symbols=meta["total"], closed_bar_ts=meta["opened"] or 0,
+            bar_open_ms=meta["opened"] or 0, bar_close_ms=meta["closed"] or 0,
             computed_at_ms=int(time.time() * 1000),
-            items=dtos,
-        )
-        with self._div_lock:
-            if len(self._div_cache) > 16:
-                self._div_cache.clear()
-            self._div_cache[key] = resp
-        return resp.model_copy(update={"items": resp.items[:limit]})
-
-    async def scan_peak_dump_async(
-        self, tf: str, limit: int, *, vst_only: bool = False
-    ) -> PeakDumpScannerResponse:
-        tf_gen = await asyncio.to_thread(self._tf_cache_key_gen, tf)
-        key = (tf_gen, tf, vst_only)
-        cached = self._pd_cache.get(key)
-        if cached is not None:
-            return cached.model_copy(update={"items": cached.items[:limit]})
-        loop = asyncio.get_running_loop()
-        scanned, total_syms, bar_open, bar_close, raw_items = await loop.run_in_executor(
-            self._get_scan_pool(),
-            _scan_peak_dump_worker,
-            str(self.cfg.dbs.market_db),
-            tf,
-            vst_only,
-        )
-        dtos = [PeakDumpScannerItemDto(**it) for it in raw_items]
-        resp = PeakDumpScannerResponse(
-            tf=tf,
-            market="futures",
-            scanned_symbols=scanned,
-            total_symbols=total_syms,
-            closed_bar_ts=bar_open,
-            bar_open_ms=bar_open,
-            bar_close_ms=bar_close,
-            computed_at_ms=int(time.time() * 1000),
-            items=dtos,
-        )
-        with self._pd_lock:
-            if len(self._pd_cache) > 16:
-                self._pd_cache.clear()
-            self._pd_cache[key] = resp
-        return resp.model_copy(update={"items": resp.items[:limit]})
-
-    async def scan_reversal_zones_async(self, limit: int) -> ReversalScannerResponse:
-        tf_ver = await asyncio.to_thread(self._spot_1d_latest_open_ts)
-        cached = self._rev_cache.get(tf_ver)
-        if cached is not None:
-            return cached.model_copy(update={"items": cached.items[:limit]})
-        loop = asyncio.get_running_loop()
-        scanned, total_syms, bar_open, bar_close, raw_items = await loop.run_in_executor(
-            self._get_scan_pool(),
-            _scan_reversal_worker,
-            str(self.cfg.dbs.market_db),
-        )
-        dtos = [ReversalScannerItemDto(**it) for it in raw_items]
-        resp = ReversalScannerResponse(
-            market="spot",
-            scanned_symbols=scanned,
-            total_symbols=total_syms,
-            closed_bar_ts=bar_open,
-            bar_open_ms=bar_open,
-            bar_close_ms=bar_close,
-            computed_at_ms=int(time.time() * 1000),
-            items=dtos,
-        )
-        with self._rev_lock:
-            if len(self._rev_cache) > 8:
-                self._rev_cache.clear()
-            self._rev_cache[tf_ver] = resp
-        return resp.model_copy(update={"items": resp.items[:limit]})
-
-    def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:
-        """Synchronous wrapper for tests/direct callers."""
-        scanned, total_syms, bar_open, bar_close, raw_items = _scan_divergences_worker(
-            str(self.cfg.dbs.market_db), tf, False
-        )
-        return DivergencesScannerResponse(
-            tf=tf,
-            market="futures",
-            scanned_symbols=scanned,
-            total_symbols=total_syms,
-            closed_bar_ts=bar_open,
-            bar_open_ms=bar_open,
-            bar_close_ms=bar_close,
-            computed_at_ms=int(time.time() * 1000),
-            items=[DivergenceDto(**it) for it in raw_items[:limit]],
-        )
-
-    def scan_peak_dump(self, tf: str, limit: int) -> PeakDumpScannerResponse:
-        """Synchronous wrapper for tests/direct callers."""
-        scanned, total_syms, bar_open, bar_close, raw_items = _scan_peak_dump_worker(
-            str(self.cfg.dbs.market_db), tf, False
-        )
-        return PeakDumpScannerResponse(
-            tf=tf,
-            market="futures",
-            scanned_symbols=scanned,
-            total_symbols=total_syms,
-            closed_bar_ts=bar_open,
-            bar_open_ms=bar_open,
-            bar_close_ms=bar_close,
-            computed_at_ms=int(time.time() * 1000),
-            items=[PeakDumpScannerItemDto(**it) for it in raw_items[:limit]],
-        )
-
-    def scan_reversal_zones(self, limit: int) -> ReversalScannerResponse:
-        """Synchronous wrapper for tests/direct callers."""
-        scanned, total_syms, bar_open, bar_close, raw_items = _scan_reversal_worker(
-            str(self.cfg.dbs.market_db)
-        )
-        return ReversalScannerResponse(
-            market="spot",
-            scanned_symbols=scanned,
-            total_symbols=total_syms,
-            closed_bar_ts=bar_open,
-            bar_open_ms=bar_open,
-            bar_close_ms=bar_close,
-            computed_at_ms=int(time.time() * 1000),
-            items=[ReversalScannerItemDto(**it) for it in raw_items[:limit]],
+            items=[loads(r["item"]) for r in rows if r["item"] is not None],
         )
 
     def load_trades_summary(self) -> TradesSummaryResponse:
@@ -986,15 +663,14 @@ class DeliveryRuntime:
                 total_trades=0, winrate_pct=0.0, profit_factor=None,
                 max_drawdown_usdt=0.0, net_pnl_usdt=0.0, trades=[],
             )
-        has_mode_col = ex_tel.schema_version >= 3 and ex_tel.mode in ("VST", "LIVE")
-        if has_mode_col:
+        all_rows: list[sqlite3.Row] = []
+        if ex_tel.schema_version >= 3 and ex_tel.mode in ("VST", "LIVE"):
             all_rows = self.execution_pool.fetchall(
-                "SELECT net_pnl FROM trades_pnl WHERE mode = ? ORDER BY closed_at_ms ASC;",
+                """SELECT t.trade_id, t.symbol, t.side, t.entry_price, t.exit_price,
+                          t.amount, t.net_pnl, t.closed_at_ms FROM trades_pnl t
+                   JOIN executor_heartbeat h ON t.account_id=h.account_id AND t.mode=h.mode
+                   WHERE h.id=1 AND t.mode=? ORDER BY t.closed_at_ms, t.trade_id""",
                 (ex_tel.mode,),
-            )
-        else:
-            all_rows = self.execution_pool.fetchall(
-                "SELECT net_pnl FROM trades_pnl ORDER BY closed_at_ms ASC;"
             )
         total = len(all_rows)
         wins = 0
@@ -1018,28 +694,7 @@ class DeliveryRuntime:
 
         pf: float | None = round(gross_win / gross_loss, 2) if gross_loss > 0.0 else None
 
-        if has_mode_col:
-            page_rows = self.execution_pool.fetchall(
-                """
-                SELECT trade_id, symbol, side, entry_price, exit_price, amount,
-                       net_pnl, closed_at_ms
-                FROM trades_pnl
-                WHERE mode = ?
-                ORDER BY closed_at_ms DESC
-                LIMIT 100;
-                """,
-                (ex_tel.mode,),
-            )
-        else:
-            page_rows = self.execution_pool.fetchall(
-                """
-                SELECT trade_id, symbol, side, entry_price, exit_price, amount,
-                       net_pnl, closed_at_ms
-                FROM trades_pnl
-                ORDER BY closed_at_ms DESC
-                LIMIT 100;
-                """
-            )
+        page_rows = reversed(all_rows[-100:])
         trades = [
             TradeRowDto(
                 trade_id=str(r["trade_id"]), symbol=str(r["symbol"]), side=str(r["side"]),

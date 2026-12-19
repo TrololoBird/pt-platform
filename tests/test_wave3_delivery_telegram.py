@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from pt_platform.config import DatabasePaths, PlatformConfig
@@ -62,7 +63,7 @@ def test_t1_telegram_initial_cursor_skips_archive_and_expired_outcome(tmp_path: 
             text="test signal",
             priority=PRIORITY_P1,
             dedup_key="exp_test_1",
-            expires_at_ms=now_ms + 50,
+            expires_at_ms=now_ms + 5000,
         )
         assert ok is True
         items = tg.fetch_due_outbox(limit=5)
@@ -73,11 +74,8 @@ def test_t1_telegram_initial_cursor_skips_archive_and_expired_outcome(tmp_path: 
         outcome = asyncio.run(
             tg.dispatch_attempt(
                 None,  # type: ignore[arg-type]
-                ids=[item_id],
+                items=[replace(items[0], expires_at_ms=now_ms - 10)],
                 topic="signals",
-                text="test signal",
-                priority=PRIORITY_P1,
-                expires_at_ms=now_ms - 10,
             )
         )
         assert outcome == "EXPIRED"
@@ -133,6 +131,126 @@ def test_e1_v1_execution_db_reports_schema_version_and_batch_statuses(tmp_path: 
         assert tel.block_reason == "SCHEMA_V1"
 
         statuses = rt.get_plans_execution_statuses(["p1", "p2", "p3"])
-        assert statuses == {"p1": "REJECTED", "p2": "FILLED"}
+        assert statuses == {"p1": ("REJECTED", 0.0), "p2": ("FILLED", 0.0)}
     finally:
         rt.close()
+
+
+def test_t1_mixed_expiry_and_reserved_capacity(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "delivery.db") as db:
+        tg = TelegramDispatcher(
+            db, TelegramConfig("unused", "test", max_msg_per_min=2, p0_reserve_slots=1)
+        )
+        for text in ("expired", "live"):
+            tg.enqueue(topic="divergences", text=text, priority=2)
+        first, last = tg.fetch_due_outbox()
+        tg.rate_limiter.record_send()
+        outcome = asyncio.run(
+            tg.dispatch_attempt(
+                None,  # type: ignore[arg-type]
+                items=[replace(first, expires_at_ms=1), last],
+                topic="divergences",
+            )
+        )
+        assert outcome == "RETRY"
+        assert tg.rate_limiter.wait_time_s(priority=0) == 0
+        assert [row[0] for row in db.fetchall("SELECT status FROM tg_outbox ORDER BY id")] == [
+            "EXPIRED",
+            "PENDING",
+        ]
+
+
+def test_t2_png_rejects_mismatched_bar() -> None:
+    import pytest
+
+    ohlcv = _make_synthetic_ohlcv(120, seed=77)
+    req = ChartRenderRequest(
+        symbol="UNI/USDT",
+        tf="1d",
+        title="Spot",
+        ohlcv=ohlcv,
+        market="spot",
+        bar_open_ms=int(ohlcv.open_ts[-2]),
+    )
+    with pytest.raises(ValueError, match="bar"):
+        render_chart_png_sync(req)
+
+
+def test_t2_alert_chart_uses_only_event_bar_data(tmp_path: Path) -> None:
+    import pytest
+
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.delivery.service import _load_chart_request
+
+    dbs = DatabasePaths(
+        market_db=tmp_path / "market.db",
+        execution_db=tmp_path / "execution.db",
+        delivery_db=tmp_path / "delivery.db",
+    )
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        with writer.transaction() as conn:
+            for ts in (3600000, 7200000):
+                conn.execute(
+                    "INSERT INTO candles VALUES ('BTC','1h',?,?,10,11,9,10,1,10,5,1)",
+                    (ts, ts + 3599999),
+                )
+                conn.execute(
+                    "INSERT INTO force_orders VALUES (NULL,'BTC',?,'BUY',10,1,10,'FILLED')",
+                    (ts + 1,),
+                )
+            conn.execute(
+                "INSERT INTO trade_plans (plan_id, symbol, tf, strategy, strategy_bar_ts, "
+                "direction, entry_mode, entry_price, sl_price, tp_price, created_at_ms, "
+                "expires_at_ms, risk_scale, reason) VALUES "
+                "('plan','BTC','1h','profile',3600000,'LONG','LIMIT',10,9,12,1,2,1,'test')"
+            )
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        key = dict(market="futures", symbol="BTC", tf="1h", bar_open_ms=3600000, plan_id="plan")
+        req = _load_chart_request(rt, dumps_str(key), "signals")
+        assert req.ohlcv.open_ts.tolist() == [3600000]
+        assert req.force_orders == ((3600001, 10.0),)
+        assert (req.entry_price, req.sl_price, req.tp_price) == (10, 9, 12)
+        with pytest.raises(ValueError, match="coordinates"):
+            _load_chart_request(rt, dumps_str(key | {"tf": "oops"}), "signals")
+    finally:
+        rt.close()
+
+
+def test_t1_late_expiry_rebuilds_text_and_terminal_failure_is_distinct(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    with DBWriter(tmp_path / "delivery.db") as db:
+        tg = TelegramDispatcher(db, TelegramConfig("unused", "test"))
+        for text in ("stale", "live", "rejected"):
+            tg.enqueue(topic="divergences", text=text, priority=2)
+        first, live, rejected = tg.fetch_due_outbox()
+        transport = AsyncMock(side_effect=[(12, "SENT"), (None, "FAILED")])
+        with patch.object(tg, "send_via_bot_api", transport):
+            assert (
+                asyncio.run(
+                    tg.dispatch_attempt(
+                        None,  # type: ignore[arg-type]
+                        items=[replace(first, expires_at_ms=1), live],
+                        topic="divergences",
+                    )
+                )
+                == "SENT"
+            )
+            assert transport.await_args_list[0].kwargs["text"] == "live"
+            assert (
+                asyncio.run(
+                    tg.dispatch_attempt(
+                        None,  # type: ignore[arg-type]
+                        items=[rejected],
+                        topic="divergences",
+                    )
+                )
+                == "FAILED"
+            )
+        assert [row[0] for row in db.fetchall("SELECT status FROM tg_outbox ORDER BY id")] == [
+            "EXPIRED",
+            "SENT",
+            "FAILED",
+        ]

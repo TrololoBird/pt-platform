@@ -79,9 +79,9 @@
   };
 
   const PRESETS = {
-    structure: { liquidity: true, htf_1d: false, heatmap: true, neon: false, disbalance: true, peak_dump: false, reversal: false, divergences: true },
-    exhaustion: { liquidity: false, htf_1d: false, heatmap: true, neon: true, disbalance: true, peak_dump: true, reversal: false, divergences: true },
-    bottom1d: { liquidity: true, htf_1d: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
+    structure: { liquidity: true, htf_1d: false, vrvp: false, heatmap: true, neon: false, disbalance: true, peak_dump: false, reversal: false, divergences: true },
+    exhaustion: { liquidity: false, htf_1d: false, vrvp: false, heatmap: true, neon: true, disbalance: true, peak_dump: true, reversal: false, divergences: true },
+    bottom1d: { liquidity: true, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
   };
 
   const ENUM_RU = {
@@ -108,7 +108,11 @@
     BASE_ON_BASE: "База на базе",
     BASE_PLUS_BASE: "База + база",
     RANGE_BOX: "Рейндж",
-    PP_WICK: "Фитиль ПП",
+    WICK_REJECTION: "Отбой фитилём", SWING_BREAK: "Слом свинга",
+    CHOPPED: "Распил", INVALIDATED: "Аннулирована",
+    WATCH_REACTION: "Ждём отбоя", AUTO_LIMIT: "Лимитный вход",
+    RSI_TRENDLINE_BREAK_UP: "Пробой вверх", RSI_TRENDLINE_BREAK_DOWN: "Пробой вниз",
+    SIDEWAYS: "Боковое остывание", NONE: "Нет пробоя",
     ACTIVE: "Активна",
     MITIGATED: "Снята",
     TRAP: "Ловушка",
@@ -126,7 +130,11 @@
     return ENUM_RU[code] || String(code);
   }
 
-  function formatExecutionBadge(execStatus, expiresAtMs) {
+  function translateFact(text) {
+    return String(text).split(/([A-Z][A-Z_]+)/).map(token => ENUM_RU[token] || token).join("");
+  }
+
+  function formatExecutionBadge(execStatus, expiresAtMs, filled = 0) {
     if (execStatus) {
       const st = String(execStatus).toUpperCase();
       const map = {
@@ -135,7 +143,7 @@
         IN_FLIGHT: { lbl: "Отправка", cls: "badge-active" },
         SUBMITTED: { lbl: "Отправлен", cls: "badge-active" },
         WORKING: { lbl: "В работе", cls: "badge-active" },
-        PARTIALLY_FILLED: { lbl: "Частично", cls: "badge-active" },
+        PARTIALLY_FILLED: { lbl: `Частично · ${filled}`, cls: "badge-active" },
         FILLED: { lbl: "Исполнен", cls: "badge-active" },
         CANCELLED: { lbl: "Отменён", cls: "badge-expired" },
         REJECTED: { lbl: "Отклонён", cls: "badge-expired" },
@@ -143,7 +151,7 @@
         ERROR: { lbl: "Ошибка", cls: "badge-expired" },
         UNAVAILABLE: { lbl: "Нет статуса", cls: "badge-expired" },
       };
-      const entry = map[st] || { lbl: st, cls: "badge-expired" };
+      const entry = map[st] || map.UNAVAILABLE;
       return `<span class="${entry.cls}">${entry.lbl}</span>`;
     }
     const ttlStr = fmtTtl(expiresAtMs);
@@ -180,6 +188,7 @@
     instruments: [],
     instBySymbol: new Map(),
     kbIdx: -1,
+    committed: false,
     lastBars: [],
     barByTime: new Map(),
     layersByMarket: {
@@ -234,9 +243,11 @@
 
   function persistState() {
     try {
-      localStorage.setItem(LS.symbol, state.symbol);
-      localStorage.setItem(LS.tf, state.tf);
-      localStorage.setItem(LS.marketMode, state.marketMode);
+      if (state.committed) {
+        localStorage.setItem(LS.symbol, state.symbol);
+        localStorage.setItem(LS.tf, state.tf);
+        localStorage.setItem(LS.marketMode, state.marketMode);
+      }
       localStorage.setItem(LS.layersFutures, JSON.stringify(state.layersByMarket.futures));
       localStorage.setItem(LS.layersSpot, JSON.stringify(state.layersByMarket.spot));
       localStorage.setItem(LS.activeTab, state.activeTab);
@@ -286,6 +297,8 @@
     borderDownColor: t0.borderDownColor,
   });
 
+  const profile = new window.PTPrimitives.VisibleVolumeProfile();
+  candleSeries.attachPrimitive(profile);
   const liqPrim = new window.PTPrimitives.LiquidityDetectorPrimitive();
   const hmPrim = new window.PTPrimitives.HeatmapPrimitive();
   const divPrim = new window.PTPrimitives.DivergenceRayPrimitive();
@@ -491,6 +504,7 @@
     const meta = plan.meta && typeof plan.meta === "object" ? plan.meta : {};
     if (meta.trigger_type || meta.kind || meta.grade) {
       const parts = [];
+      if (meta.setup_class) parts.push(trEnum(meta.setup_class));
       if (meta.trigger_type) parts.push(trEnum(meta.trigger_type));
       if (meta.kind) parts.push(trEnum(meta.kind));
       if (meta.state && meta.state !== "ACTIVE") parts.push(trEnum(meta.state));
@@ -505,7 +519,7 @@
   }
 
   function clearPlanLines() {
-    for (const k of ["entry", "sl", "tp"]) {
+    for (const k of ["entry", "sl", "tp", "tp1"]) {
       if (state.planLines[k]) {
         try { candleSeries.removePriceLine(state.planLines[k]); } catch (_e) { /* ignore */ }
         state.planLines[k] = null;
@@ -516,7 +530,7 @@
   }
 
   function syncPlanPriceLines(plan, planStatus) {
-    if (!plan || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
+    if (!plan || plan.expires_at_ms <= Date.now() || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
       clearPlanLines();
       return;
     }
@@ -526,6 +540,9 @@
       { key: "sl", price: plan.sl_price, color: "#ef4444", title: `SL${suffix}`, style: LightweightCharts.LineStyle.Dashed },
       { key: "tp", price: plan.tp_price, color: "#14b8a6", title: `TP${suffix}`, style: LightweightCharts.LineStyle.Dashed },
     ];
+    if (Number.isFinite(plan.meta?.tp1_price)) {
+      specs.push({ key: "tp1", price: plan.meta.tp1_price, title: "TP1", color: "#2dd4bf", style: LightweightCharts.LineStyle.Dotted });
+    }
     if (state.planLines.planId === plan.plan_id && state.planLines.entry) {
       for (const s of specs) {
         if (state.planLines[s.key]) {
@@ -554,6 +571,7 @@
     if (state.lastPrice && state.lastPrice > 0) prices.push(state.lastPrice);
     const trace = state.lastDecisionTrace;
     if (trace && trace.active_plan && state.planLines.planId) {
+      if (Number.isFinite(trace.active_plan.meta?.tp1_price)) prices.push(trace.active_plan.meta.tp1_price);
       prices.push(trace.active_plan.entry_price, trace.active_plan.sl_price, trace.active_plan.tp_price);
     }
     if (pdPrim && typeof pdPrim.setReservedPrices === "function") {
@@ -656,7 +674,7 @@
   }
 
   function enabledLayersList() {
-    return Object.entries(state.layers).filter(([, v]) => v).map(([k]) => k);
+    return Object.entries(state.layers).filter(([k, v]) => k !== "vrvp" && v).map(([k]) => k);
   }
 
   // Smart Search with exact match priority & keyboard navigation
@@ -767,6 +785,14 @@
   }
 
   function clearChartScene() {
+    state.committed = false;
+    state.lastDecisionTrace = null;
+    document.getElementById("decision-hist-banner").style.display = "none";
+    document.getElementById("decision-bar-ts").textContent = "—";
+    state.decisionAbort?.abort();
+    state.decisionSeq++;
+    document.getElementById("market-state-body").textContent = "—";
+    profile.setData([]);
     state.lastBars = [];
     state.barByTime = new Map();
     state.lastIndicators = null;
@@ -812,7 +838,7 @@
     if (state.lastPrice !== null && state.lastPrice > 0 && state.marketMode === "futures") {
       chartLivePriceEl.textContent = fmtNum(state.lastPrice, prec);
       chartLivePriceEl.title = closeP ? `Last (Close: ${fmtNum(closeP, prec)})` : "Last";
-      const ageMs = state.lastPriceTsMs > 0 ? Math.max(0, Date.now() - state.lastPriceTsMs) : 0;
+      const ageMs = state.lastPriceTsMs > 0 ? Math.max(0, Date.now() - state.lastPriceTsMs) : Infinity;
       applyLiveFreshness(ageMs);
     } else if (closeP !== null) {
       chartLivePriceEl.textContent = `C ${fmtNum(closeP, prec)}`;
@@ -832,7 +858,7 @@
     }
     // Never show Futures 24h % on Spot 1D
     const pct = state.marketMode === "futures"
-      ? (state.lastPricePct24h !== null ? state.lastPricePct24h : (inst ? inst.price_change_pct_24h : null))
+      ? state.lastPricePct24h
       : null;
     if (pct !== null && pct !== undefined && state.lastBars.length > 0) {
       chartChangeEl.textContent = `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
@@ -900,6 +926,7 @@
 
   function setDecisionError(errMsg, retryFn) {
     state.lastDecisionTrace = null;
+    clearPlanLines();
     const decBar = document.getElementById("decision-bar");
     const barTsEl = document.getElementById("decision-bar-ts");
     const factsEl = document.getElementById("decision-facts");
@@ -944,7 +971,7 @@
     if (trace.mode === "historical") {
       histBanner.style.display = "flex";
       const pidTxt = trace.plan_id ? ` · Plan ID ${trace.plan_id.slice(0, 10)}` : "";
-      const stTxt = trace.plan_status ? ` · ${trace.plan_status === "ACTIVE" ? "Активен" : trace.plan_status === "CONSUMED" ? "Исполнен" : "Истёк"}` : "";
+      const stTxt = trace.plan_status ? ` · ${trace.plan_status === "ACTIVE" ? "Активен" : trace.plan_status === "CONSUMED" ? trace.active_plan?.execution_status || "Нет статуса" : "Истёк"}` : "";
       histTitle.textContent = `Анализ выбранного сигнала · Свеча ${rangeTxt}${pidTxt}${stTxt}`;
     } else {
       histBanner.style.display = "none";
@@ -964,7 +991,7 @@
     } else {
       factsEl.innerHTML = trace.facts.map((f) => {
         const tCls = f.tone === "bull" ? "tone-bull" : f.tone === "bear" ? "tone-bear" : f.tone === "warn" ? "tone-warn" : "";
-        return `<span class="fact-chip ${tCls}"><strong>${f.module}:</strong> ${f.label} · ${f.detail}</span>`;
+        return `<span class="fact-chip ${tCls}"><strong>${f.module}:</strong> ${translateFact(f.label)} · ${translateFact(f.detail)}</span>`;
       }).join("");
     }
 
@@ -972,7 +999,7 @@
     if (trace.verdict === "PLAN_FORMED" && trace.active_plan) {
       const p = trace.active_plan;
       const dirCls = p.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const stBadge = formatExecutionBadge(p.execution_status, p.expires_at_ms);
+      const stBadge = formatExecutionBadge(p.execution_status, p.expires_at_ms, p.filled_amount);
       rowsHtml.push(
         `<div class="reason-row tnum" title="${p.reason} · Plan ${p.plan_id}">` +
         `<span class="reason-strat">${p.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump"}:</span>` +
@@ -997,7 +1024,8 @@
 
   function renderMarketState(mc) {
     const body = document.getElementById("market-state-body");
-    const volAge = mc.volume_age_ms > 0 ? `<span class="ms-sub">${fmtAge(mc.volume_age_ms)}</span>` : "";
+    const age = mc.ts_ticker_ms ? Date.now() - mc.ts_ticker_ms : Infinity;
+    const volAge = Number.isFinite(age) ? `<span class="ms-sub">${fmtAge(Math.max(0, age))}</span>` : "";
     const oiTxt = mc.oi_delta_pct !== null && mc.oi_delta_pct !== undefined
       ? `<span class="${mc.oi_delta_pct >= 0 ? "tag-bull" : "tag-bear"}">${mc.oi_delta_pct >= 0 ? "+" : ""}${mc.oi_delta_pct.toFixed(2)}%</span>`
       : '<span class="ms-sub">Нет данных</span>';
@@ -1012,7 +1040,7 @@
       fundTxt = `<span class="${fCls}">${fPct >= 0 ? "+" : ""}${fPct.toFixed(4)}%</span>${nextRem}`;
     }
 
-    const shortTxt = !mc.volume_fresh
+    const shortTxt = !mc.volume_fresh || age > 600000
       ? '<span class="tag-warn">Нет свежих данных (блок)</span>'
       : mc.short_allowed
         ? '<span class="tag-bull">Разрешён</span>'
@@ -1030,6 +1058,8 @@
       : '<span class="tag-warn">OFFLINE</span>';
 
     body.innerHTML = `
+      <div class="ms-row"><strong>Контекст BTC · RSI(14)</strong></div>
+      ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] ? mc.btc[tf].rsi.toFixed(1) + " · " + trEnum(mc.btc[tf].trend) : "Нет данных"}</span></div>`).join("")}
       <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">${fmtCompactUsd(mc.volume_24h_usdt)}${volAge}</span></div>
       <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">${oiTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">${fundTxt}</span></div>
@@ -1054,15 +1084,16 @@
     }
 
     const items = [];
-    for (const z of (ind.liquidity_zones || [])) {
-      if (z.state === "MITIGATED") continue;
+    const daily = state.layers.htf_1d ? ind.htf_liquidity_zones || [] : [];
+    for (const z of [...(ind.liquidity_zones || []), ...daily]) {
+      if (!["ACTIVE", "TRAP", "DOUBLE_TRAP"].includes(z.state)) continue;
       const mid = z.poc || (z.top + z.bottom) * 0.5;
       const distPct = ((mid - refPrice) / refPrice) * 100;
       const structMap = { BASE_IN_BASE: "БвБ", BASE_ON_BASE: "БнБ", BASE_PLUS_BASE: "Б+Б" };
       const structLbl = structMap[z.structure] ? ` · ${structMap[z.structure]}` : "";
       const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · 2x Ловушка" : "";
       items.push({
-        kind: `${z.kind}${structLbl}${stateLbl}`,
+        kind: `${z.tf === "1d" ? "1D · " : ""}${trEnum(z.kind)}${structLbl}${stateLbl}`,
         range: `${fmtNum(z.bottom)} – ${fmtNum(z.top)}`,
         price: mid,
         distPct,
@@ -1084,7 +1115,7 @@
     }
 
     items.sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct));
-    const top = items.slice(0, 14);
+    const top = items.filter((item, i) => i < 14 || item.kind.startsWith("1D · "));
     cntEl.textContent = String(items.length);
 
     if (top.length === 0) {
@@ -1125,6 +1156,7 @@
     }
 
     if (!ind) return;
+    profile.setData(state.layers.vrvp ? state.lastBars : []);
     const htfVisible = state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h") && Boolean(state.layers.htf_1d);
     liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible);
     hmPrim.setData(state.marketMode === "spot" ? [] : (ind.heatmap_bands || []), state.layers.heatmap && state.marketMode !== "spot");
@@ -1199,8 +1231,9 @@
       ]);
     } catch (err) {
       if (err && err.name === "AbortError") return;
-      if (seq !== state.chartSeq) return;
+      if (seq !== state.chartSeq || ac.signal.aborted) return;
       clearChartScene();
+      setDecisionError("Нет данных по этой паре", () => selectView());
       updateChartHeader();
       if (err && err.status === 404 && market === "spot") {
         crosshairHud.textContent = `${shortTicker(sym)} · Пара недоступна на Binance Spot 1D`;
@@ -1219,8 +1252,14 @@
       }
       return;
     }
-    if (seq !== state.chartSeq) return;
-
+    if (seq !== state.chartSeq || ac.signal.aborted) return;
+    if (![candlesData, indData].every(d => d.symbol === sym && d.tf === tf && d.market === market)
+        || candlesData.bar_open_ts !== indData.bar_open_ts) {
+      clearChartScene();
+      showChartEmptyState("Данные обновились", "Срезы не совпадают", { retryFn: () => selectView() });
+      return;
+    }
+    state.committed = true;
     hideChartEmptyState();
     const inst = state.instBySymbol.get(sym);
     const priceFmt = calcPriceFormat(candlesData.bars, inst ? inst.price_precision : 4);
@@ -1268,10 +1307,11 @@
       : `symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}` + (barTs ? `&bar_ts=${barTs}` : "");
     try {
       const trace = await apiJson(`/api/decision-trace?${qs}`, { signal: ac.signal });
-      if (seq !== state.decisionSeq) return;
+      if (seq !== state.decisionSeq || ac.signal.aborted || trace.market !== market || trace.symbol !== sym || trace.tf !== tf) return;
       renderDecisionTrace(trace);
     } catch (err) {
       if (err && err.name === "AbortError") return;
+      if (seq !== state.decisionSeq) return;
       setDecisionError(err ? err.message : "network", () => loadDecisionTrace(sym, tf, { market, planId, barTs }));
     }
   }
@@ -1282,7 +1322,8 @@
     const mkt = state.marketMode;
     const seq = state.chartSeq;
     const data = await apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${mkt}&tf=${tf}&limit=500&layers=${layerKey}`);
-    if (seq !== state.chartSeq || !state.lastIndicators) return;
+    if (seq !== state.chartSeq || !state.lastIndicators || data.market !== mkt ||
+        data.symbol !== sym || data.tf !== tf || data.bar_open_ts !== state.lastIndicators.bar_open_ts) return;
     if (layerKey === "liquidity") state.lastIndicators.liquidity_zones = data.liquidity_zones;
     if (layerKey === "htf_1d") state.lastIndicators.htf_liquidity_zones = data.htf_liquidity_zones;
     if (layerKey === "heatmap") state.lastIndicators.heatmap_bands = data.heatmap_bands;
@@ -1347,7 +1388,7 @@
     const mobLim = state.mobileLimit.signals || MOBILE_PAGE_SIZE;
     rows.forEach((s, idx) => {
       const cls = s.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const ttlBadge = formatExecutionBadge(s.execution_status, s.expires_at_ms);
+      const ttlBadge = formatExecutionBadge(s.execution_status, s.expires_at_ms, s.filled_amount);
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
       const stratLbl = s.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump";
       const niceReason = formatPlanDescription(s);
@@ -1606,7 +1647,7 @@
     const cards = document.getElementById("zones-cards");
     const f = state.filters;
     let rows = (state.tabData.zones || []).filter((z) => {
-      if (f.activeOnly && z.state === "MITIGATED") return false;
+      if (f.activeOnly && !["ACTIVE", "TRAP", "DOUBLE_TRAP"].includes(z.state)) return false;
       if (f.side === "LONG" && z.direction !== "BULL") return false;
       if (f.side === "SHORT" && z.direction !== "BEAR") return false;
       return true;
@@ -1771,7 +1812,7 @@
     state.tabSeq.divergences += 1;
     const seq = state.tabSeq.divergences;
     try {
-      const data = await apiJson(`/api/divergences?tf=${tf}&limit=120`, { signal: ac.signal });
+      const data = await apiJson(`/api/divergences?tf=${tf}&limit=120&vst_only=${state.filters.vstOnly}`, { signal: ac.signal });
       if (seq !== state.tabSeq.divergences || tf !== state.tf) return;
       state.tabData.divergences = data.items || [];
       state.tabMeta.divergences = {
@@ -1790,7 +1831,10 @@
     state.tabSeq.peakdump += 1;
     const seq = state.tabSeq.peakdump;
     try {
-      const data = await apiJson(`/api/scanners/peak-dump?tf=${tf}&limit=120`, { signal: ac.signal });
+      const query = new URLSearchParams({ tf, limit: 120, vst_only: state.filters.vstOnly });
+      if (state.filters.grade !== "ALL") query.set("grade", state.filters.grade);
+      if (state.filters.side !== "ALL") query.set("side", state.filters.side === "LONG" ? "DUMP" : "PEAK");
+      const data = await apiJson(`/api/scanners/peak-dump?${query}`, { signal: ac.signal });
       if (seq !== state.tabSeq.peakdump || tf !== state.tf) return;
       state.tabData.peakdump = data.items || [];
       state.tabMeta.peakdump = {
@@ -1866,7 +1910,7 @@
     const exOnline = ex.status === "ONLINE";
     const exDot = exOnline ? "dot-live" : "dot-off";
     const modeLbl = ex.mode && ex.mode !== "UNKNOWN" ? ex.mode : (ex.schema_version > 0 && ex.schema_version < 3 ? `v${ex.schema_version}` : "OMS");
-    executorPill.innerHTML = `<span class="dot ${exDot}"></span> ${modeLbl} <strong>${ex.status}</strong>`;
+    executorPill.innerHTML = `<span class="dot ${exDot}"></span> Схема v${ex.schema_version} · ${ex.status === "OFFLINE" ? "Исполнитель выключен" : modeLbl + " " + ex.status}`;
   }
 
   function clearLivePriceState() {
@@ -1882,7 +1926,10 @@
   }
 
   function syncPresetHighlight() {
-    const keys = ["liquidity", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"];
+    const keys = Object.keys(PRESETS.structure);
+    document.getElementById("layer-reversal").closest("label").hidden = state.marketMode !== "spot";
+    document.getElementById("layer-heatmap").closest("label").hidden = state.marketMode === "spot";
+    document.getElementById("market-state-body").closest("details").hidden = state.marketMode === "spot";
     let matched = null;
     for (const [name, mask] of Object.entries(PRESETS)) {
       if (keys.every((k) => Boolean(state.layers[k]) === Boolean(mask[k]))) {
@@ -1970,8 +2017,8 @@
     const ageS = Math.max(0, Math.round((ageMs || 0) / 1000));
     const title = ageS > 60 ? `Last (${ageS}s)` : "Last";
     if (state.livePriceLine) {
-      try { candleSeries.removePriceLine(state.livePriceLine); } catch (_e) { /* ignore */ }
-      state.livePriceLine = null;
+      state.livePriceLine.applyOptions({ price: lastPrice, title });
+      return;
     }
     state.livePriceLine = candleSeries.createPriceLine({
       price: lastPrice,
@@ -1985,7 +2032,10 @@
 
   function syncLiveWs() {
     const subPayload = JSON.stringify({ symbol: state.symbol, tf: state.tf, market: state.marketMode });
+    if (!state.committed) return;
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      if (state.ws.subscription === subPayload) return;
+      state.ws.subscription = subPayload;
       state.ws.send(subPayload);
       return;
     }
@@ -1995,10 +2045,9 @@
     try {
       const ws = new WebSocket(url);
       state.ws = ws;
+      ws.subscription = subPayload;
       ws.onopen = () => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ symbol: state.symbol, tf: state.tf, market: state.marketMode }));
-        }
+        syncLiveWs();
       };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
@@ -2018,14 +2067,18 @@
           return;
         }
         // Strictly validate market + symbol + tf
-        const msgMarket = msg.market || "futures";
+        if (!state.committed) return;
+        const msgMarket = msg.market;
         if (msgMarket !== state.marketMode || msg.symbol !== state.symbol || msg.tf !== state.tf) return;
         if (msg.last_price !== null && msg.last_price !== undefined && msg.last_price > 0) {
           state.lastPrice = msg.last_price;
-          if (msg.price_change_pct_24h !== null && msg.price_change_pct_24h !== undefined) {
-            state.lastPricePct24h = msg.price_change_pct_24h;
+          state.lastPricePct24h = msg.price_change_pct_24h ?? null;
+          const mc = state.lastDecisionTrace?.market_context;
+          if (mc && msg.context) {
+            Object.assign(mc, msg.context);
+            renderMarketState(mc);
           }
-          state.lastPriceTsMs = msg.price_ts_ms || (Date.now() - (msg.price_age_ms || 0));
+          state.lastPriceTsMs = msg.price_ts_ms || 0;
           updateLivePriceLine(msg.last_price, msg.price_age_ms);
           updateReservedLabelPrices();
           const inst = state.instBySymbol.get(msg.symbol);
@@ -2050,8 +2103,7 @@
             }
             state.lastBars.push(cb);
             state.barByTime.set(cb.time, cb);
-            const closeKey = `${state.tf}:${cb.close_ts_ms || cb.time}`;
-            state.lastRefreshedCloseKey[state.tf] = closeKey;
+
             loadChart(state.chartSeq, state.symbol, state.tf, null, {
               preserveRange: true,
               market: state.marketMode,
@@ -2059,11 +2111,7 @@
             if (!state.historicalPlanId && !state.historicalBarTs) {
               loadDecisionTrace(state.symbol, state.tf, { market: state.marketMode }).catch(console.error);
             }
-            loadSignalsTab();
-            if (state.marketMode === "futures") {
-              loadDivergencesTab(state.tf);
-              loadPeakDumpTab(state.tf);
-            }
+            // Scanner refresh waits for the completed collector generation.
           }
         }
       };
@@ -2079,6 +2127,12 @@
   function applyPreset(name) {
     const preset = PRESETS[name];
     if (!preset) return;
+    const targetMarket = name === "bottom1d" ? "spot" : "futures";
+    if (state.marketMode !== targetMarket) {
+      state.layersByMarket[targetMarket] = { ...preset };
+      selectView({ tf: targetMarket === "spot" ? "1d" : state.prevFuturesTf, market: targetMarket });
+      return;
+    }
     const missing = [];
     for (const [k, v] of Object.entries(preset)) {
       state.layers[k] = v;
@@ -2089,10 +2143,7 @@
     state.layersByMarket[state.marketMode] = { ...state.layers };
     syncPresetHighlight();
     persistState();
-    if (name === "bottom1d" && state.marketMode !== "spot") {
-      selectView({ tf: "1d", market: "spot" });
-      return;
-    }
+
     if (missing.length > 0) {
       Promise.all(missing.map((k) => fetchMissingLayer(k))).catch(console.error);
     } else {
@@ -2212,7 +2263,7 @@
     btn.addEventListener("click", () => selectView({ tf: btn.dataset.tf, market: "futures" }));
   });
 
-  ["liquidity", "htf_1d", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
+  ["vrvp", "liquidity", "htf_1d", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
     const el = document.getElementById(`layer-${key}`);
     if (!el) return;
     el.addEventListener("change", () => {
@@ -2220,7 +2271,7 @@
       state.layersByMarket[state.marketMode] = { ...state.layers };
       persistState();
       syncPresetHighlight();
-      if (el.checked && !state.loadedLayers.has(key)) {
+      if (key !== "vrvp" && el.checked && !state.loadedLayers.has(key)) {
         fetchMissingLayer(key).catch(console.error);
       } else {
         applyOverlays();
@@ -2246,13 +2297,10 @@
 
   document.getElementById("autoscale-btn").addEventListener("click", () => resetAutoScale(150));
   document.getElementById("refresh-btn").addEventListener("click", () => {
-    state.chartSeq += 1;
-    loadChart(state.chartSeq, state.symbol, state.tf, null, { market: state.marketMode }).catch(console.error);
-    loadDecisionTrace(state.symbol, state.tf, {
-      market: state.marketMode,
+    selectView({
       planId: state.historicalPlanId,
       barTs: state.historicalBarTs,
-    }).catch(console.error);
+    });
     loadSignalsTab();
     loadDivergencesTab(state.tf);
     loadPeakDumpTab(state.tf);
@@ -2397,6 +2445,13 @@
     syncFilterVisibility();
     rerenderActiveTab();
     renderScannerMeta();
+    const tab = document.querySelector(`.tab-btn[data-tab="${tabKey}"]`);
+    if (tab) {
+      const strip = tab.parentElement;
+      if (tab.offsetLeft + tab.offsetWidth > strip.scrollLeft + strip.clientWidth || tab.offsetLeft < strip.scrollLeft) {
+        strip.scrollLeft = tab.offsetLeft - 4;
+      }
+    }
     if (syncMnav && window.innerWidth <= 640) {
       if (tabKey === "signals") syncMobileNav("signals");
       else if (tabKey === "trades") syncMobileNav("trades");
@@ -2412,8 +2467,7 @@
   // Sticky mobile bottom navigation
   document.querySelectorAll(".mnav-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".mnav-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
+      syncMobileNav(btn.dataset.mnav);
       const target = btn.dataset.mnav;
       if (target === "chart") {
         window.scrollTo({ top: 0, behavior: "smooth" });
@@ -2465,6 +2519,7 @@
   });
   fltSideEl.addEventListener("change", (e) => {
     state.filters.side = e.target.value;
+    loadPeakDumpTab(state.tf);
     persistState();
     rerenderActiveTab();
   });
@@ -2475,11 +2530,14 @@
   });
   fltGradeEl.addEventListener("change", (e) => {
     state.filters.grade = e.target.value;
+    loadPeakDumpTab(state.tf);
     persistState();
     rerenderActiveTab();
   });
   fltVstEl.addEventListener("change", (e) => {
     state.filters.vstOnly = e.target.checked;
+    loadPeakDumpTab(state.tf);
+    loadDivergencesTab(state.tf);
     persistState();
     rerenderActiveTab();
   });
@@ -2501,6 +2559,8 @@
       const ageMs = Math.max(0, Date.now() - state.lastPriceTsMs);
       applyLiveFreshness(ageMs);
     }
+    if (state.planLines.planId && state.lastDecisionTrace?.active_plan?.expires_at_ms <= Date.now()) clearPlanLines();
+    if (state.lastDecisionTrace?.market_context) renderMarketState(state.lastDecisionTrace.market_context);
     if (state.lastHealth) renderStatusPills();
   }, 1000);
 
