@@ -115,3 +115,18 @@ def test_generation_waits_for_last_symbol_and_ignores_duplicate(tmp_path: Path) 
         assert svc._tf_last_close_ms == {"5m": b.close_ts}
     finally:
         svc._writer.close()
+
+
+def test_empty_queue_does_not_scan_candles(tmp_path: Path) -> None:
+    svc = _service(tmp_path)
+    try:
+        write_candles(svc._writer, _bars())
+        with svc._writer.transaction() as conn:
+            # Interrupt after 500 SQLite VM instructions, well below a full 200-bar scan.
+            conn.set_progress_handler(lambda: 1, 500)
+            try:
+                assert load_pending_evaluations(svc._writer) == []
+            finally:
+                conn.set_progress_handler(None, 0)
+    finally:
+        svc._writer.close()

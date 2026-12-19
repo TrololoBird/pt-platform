@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pytest
+from matplotlib.axes import Axes
 
+from pt_platform.config import DatabasePaths, PlatformConfig
 from pt_platform.core.types import TF_MS
+from pt_platform.delivery.chart_png import ChartRenderRequest, render_chart_png_sync
+from pt_platform.delivery.runtime import DeliveryRuntime
+from pt_platform.delivery.web_api import _compute_indicators_sync
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from pt_platform.strategies.common import StrategyCooldownTracker, StrategyPolicy
 from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy_detailed
 from pt_platform.strategies.profile_strategy import (
@@ -20,7 +30,7 @@ from pt_platform.strategies.profile_strategy import (
 from tests.test_indicators_v2 import _make_rich_ohlcv
 
 
-def test_q1_peak_dump_no_repaint_when_future_oi_invalid() -> None:
+def _peak_with_invalid_future_oi() -> OHLCVArrays:
     """Exact Q1 regression: bar 61 with oi_valid[61]=False MUST NOT alter grade_code[60]=-3."""
     base = _make_rich_ohlcv(62, seed=11)
     n = 62
@@ -66,6 +76,11 @@ def test_q1_peak_dump_no_repaint_when_future_oi_invalid() -> None:
                    oi_prev_valid=np.ones(n, dtype=np.bool_))
     for bad_ts in (oi_ts.copy(), oi_ts - 540_001, oi_ts + 70_000):
         assert int(compute_peak_dump(replace(full, oi_prev_ts_ms=bad_ts)).grade_code[60]) == -2
+    return full
+
+
+def test_q1_peak_dump_no_repaint_when_future_oi_invalid() -> None:
+    full = _peak_with_invalid_future_oi()
     pref61 = full.slice_prefix(61)
 
     r_pref = compute_peak_dump(pref61)
@@ -75,6 +90,43 @@ def test_q1_peak_dump_no_repaint_when_future_oi_invalid() -> None:
     assert int(r_full.grade_code[60]) == -3
     assert len([e for e in r_pref.events if e.bar_idx == 60 and e.grade == "SNIPER"]) == 1
     assert len([e for e in r_full.events if e.bar_idx == 60 and e.grade == "SNIPER"]) == 1
+
+
+def test_q1_api_and_png_keep_sniper_on_bar_60(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full = _peak_with_invalid_future_oi()
+    dbs = DatabasePaths(market_db=tmp_path / "market.db", execution_db=tmp_path / "execution.db",
+                        delivery_db=tmp_path / "delivery.db")
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    symbol = "BTC/USDT:USDT"
+    markers: list[tuple[int, str]] = []
+    scatter = Axes.scatter
+
+    def record_marker(ax: Axes, x: Any, y: Any, **kwargs: Any) -> Any:
+        markers.append((int(x[0]), kwargs["marker"]))
+        return scatter(ax, x, y, **kwargs)
+
+    monkeypatch.setattr(Axes, "scatter", record_marker)
+    try:
+        for bars in (full.slice_prefix(61), full):
+            monkeypatch.setattr(
+                rt, "load_snapshot", lambda *a, b=bars, **kw: (b, [], len(b) == 61)
+            )
+            dto = _compute_indicators_sync(rt, symbol, "1h", 500, "peak_dump")
+            assert dto.peak_dump is not None
+            assert [e.grade for e in dto.peak_dump.events
+                    if e.time == int(full.open_ts[60]) // 1000] == ["SNIPER"]
+            markers.clear()
+            png = render_chart_png_sync(ChartRenderRequest(
+                symbol, "1h", "Q1", bars, layers=("peak_dump",), max_bars=40,
+            ))
+            assert png.startswith(b"\x89PNG")
+            assert markers == [(60 - (len(bars) - 40), "*")]
+    finally:
+        rt.close()
 
 
 def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:

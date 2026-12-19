@@ -186,9 +186,10 @@ def write_candles(
 
 def load_pending_evaluations(writer: DBWriter) -> list[Candle]:
     """Only live closes are queued. Historical REST backfills never create trade intents."""
+    # CROSS JOIN keeps the tiny queue outermost. A candle scan stalls the sole writer.
     rows = writer.fetchall(
         """SELECT c.* FROM pending_evaluations p
-           JOIN candles c USING(symbol, tf, open_ts)
+           CROSS JOIN candles c USING(symbol, tf, open_ts)
            ORDER BY p.open_ts, p.symbol, p.tf"""
     )
     return [Candle(**dict(row)) for row in rows]

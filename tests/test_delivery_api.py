@@ -12,6 +12,7 @@ import uvicorn
 
 from pt_platform.config import DatabasePaths, PlatformConfig
 from pt_platform.core.types import TF_MS
+from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.delivery.web_api import create_app
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
@@ -253,3 +254,35 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
 
     with ReadOnlyPool(dbs.market_db, pool_size=1) as ro_check_after:
         assert ro_check_after.data_version() == dv_before
+
+
+def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) -> None:
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        with writer.transaction() as conn:
+            for sym, vst, ts in (("OLD", 1, 10), ("LIVE", 1, 20), ("OTHER", 0, 20)):
+                conn.execute(
+                    """INSERT INTO instruments
+                       (symbol, exchange_id, base, quote, tick_size, step_size, min_qty,
+                        min_notional, price_precision, amount_precision, tradable_on_bingx_vst,
+                        updated_at_ms) VALUES (?, ?, ?, 'USDT', 1, 1, 1, 1, 1, 1, ?, 1)""",
+                    (sym, sym, sym, vst),
+                )
+                conn.execute(
+                    """INSERT INTO scanner_peak_dump VALUES (?, '1h', ?, ?, json_array(
+                       json_object('symbol', ?, 'side','DUMP','grade','SNIPER','time',3),
+                       json_object('symbol', ?, 'side','PEAK','grade','GOLDEN','time',2),
+                       json_object('symbol', ?, 'side','PEAK','grade','SNIPER','time',1)))""",
+                    (sym, ts, ts + 9, sym, sym, sym),
+                )
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        page = rt.scanner_page("peak_dump", "1h", 1, vst_only=True, side="PEAK", grade="SNIPER")
+        assert (page["scanned_symbols"], page["total_symbols"], page["bar_open_ms"]) == (1, 2, 20)
+        assert page["items"] == [{"symbol": "LIVE", "side": "PEAK", "grade": "SNIPER", "time": 1}]
+        all_hits = rt.scanner_page("peak_dump", "1h", 10)
+        assert len(all_hits["items"]) == 6
+        assert {item["symbol"] for item in all_hits["items"]} == {"LIVE", "OTHER"}
+    finally:
+        rt.close()

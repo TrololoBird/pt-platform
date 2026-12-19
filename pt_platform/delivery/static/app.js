@@ -336,31 +336,8 @@
     const showDisb = state.layers.disbalance;
     const showRev = state.layers.reversal && state.marketMode === "spot";
     const showVol = state.showVolumePane;
-    const wantSig = `${showVol ? "V" : ""}|${showDisb ? "D" : ""}|${showRev ? "R" : ""}`;
-    if (wantSig === panesSig) {
-      // Use Lightweight Charts v5.4.0 IPaneApi.setVisible instead of destroying/recreating panes
-      if (chart.panes) {
-        const panes = chart.panes();
-        for (let i = 1; i < panes.length; i++) {
-          if (panes[i] && typeof panes[i].setVisible === "function") {
-            panes[i].setVisible(!state.oscHidden);
-          }
-        }
-      }
-      return;
-    }
-    panesSig = wantSig;
-
-    if (volSeries) { chart.removeSeries(volSeries); volSeries = null; }
-    if (disbSeries) { chart.removeSeries(disbSeries); disbSeries = null; }
-    if (capAreaSeries) { chart.removeSeries(capAreaSeries); capAreaSeries = null; }
-    if (capEmaSeries) { chart.removeSeries(capEmaSeries); capEmaSeries = null; }
-    while (chart.panes && chart.panes().length > 1) {
-      chart.removePane(chart.panes().length - 1);
-    }
-
-    let nextPane = 1;
-    if (showVol) {
+    if (!volSeries) {
+      let nextPane = 1;
       volSeries = chart.addSeries(
         LightweightCharts.HistogramSeries,
         {
@@ -372,9 +349,6 @@
       );
       configureSubPaneScale(nextPane);
       nextPane += 1;
-    }
-
-    if (showDisb) {
       disbSeries = chart.addSeries(
         LightweightCharts.HistogramSeries,
         {
@@ -390,9 +364,6 @@
       disbSeries.createPriceLine({ price: 0, color: "rgba(148,163,184,0.3)", lineWidth: 1, lineStyle: 0, axisLabelVisible: false });
       configureSubPaneScale(nextPane);
       nextPane += 1;
-    }
-
-    if (showRev) {
       capAreaSeries = chart.addSeries(
         LightweightCharts.AreaSeries,
         {
@@ -412,15 +383,14 @@
       configureSubPaneScale(nextPane);
     }
 
-    if (chart.panes) {
-      const panes = chart.panes();
-      if (panes.length > 1 && panes[0].setStretchFactor) {
-        panes[0].setStretchFactor(4.5);
-        for (let i = 1; i < panes.length; i++) {
-          panes[i].setStretchFactor(i === 1 && state.showVolumePane ? 0.65 : 0.85);
-        }
-      }
-    }
+    const visible = [true, showVol, showDisb, showRev];
+    const sig = visible.join() + state.oscHidden;
+    if (sig === panesSig) return;
+    panesSig = sig;
+    chart.panes().forEach((pane, i) => {
+      if (i) pane.setVisible(!state.oscHidden && visible[i]);
+      pane.setStretchFactor(i === 0 ? 4.8 : i === 1 ? 0.65 : 0.85);
+    });
   }
 
   // DOM refs
@@ -793,6 +763,8 @@
     state.decisionSeq++;
     document.getElementById("market-state-body").textContent = "—";
     profile.setData([]);
+    state.tabData.zones = [];
+    renderZonesTab();
     state.lastBars = [];
     state.barByTime = new Map();
     state.lastIndicators = null;
@@ -1025,7 +997,7 @@
   function renderMarketState(mc) {
     const body = document.getElementById("market-state-body");
     const age = mc.ts_ticker_ms ? Date.now() - mc.ts_ticker_ms : Infinity;
-    const volAge = Number.isFinite(age) ? `<span class="ms-sub">${fmtAge(Math.max(0, age))}</span>` : "";
+    const volAge = Number.isFinite(age) ? ` <span class="ms-sub">${fmtAge(Math.max(0, age))}</span>` : "";
     const oiTxt = mc.oi_delta_pct !== null && mc.oi_delta_pct !== undefined
       ? `<span class="${mc.oi_delta_pct >= 0 ? "tag-bull" : "tag-bear"}">${mc.oi_delta_pct >= 0 ? "+" : ""}${mc.oi_delta_pct.toFixed(2)}%</span>`
       : '<span class="ms-sub">Нет данных</span>';
@@ -1225,6 +1197,9 @@
     let candlesData;
     let indData;
     try {
+      if (market === "spot" && state.instBySymbol.get(sym)?.has_spot_1d === false) {
+        throw Object.assign(new Error("Spot 1D недоступен"), { status: 404 });
+      }
       [candlesData, indData] = await Promise.all([
         apiJson(`/api/candles?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500`, { signal: ac.signal }),
         apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500&layers=${reqLayers.join(",")}`, { signal: ac.signal }),
@@ -1297,6 +1272,7 @@
 
   async function loadDecisionTrace(sym, tf, { market = state.marketMode, planId = null, barTs = null } = {}) {
     if (state.decisionAbort) state.decisionAbort.abort();
+    if (market === "spot" && state.instBySymbol.get(sym)?.has_spot_1d === false) return;
     const ac = new AbortController();
     state.decisionAbort = ac;
     state.decisionSeq += 1;
@@ -2070,7 +2046,7 @@
         if (!state.committed) return;
         const msgMarket = msg.market;
         if (msgMarket !== state.marketMode || msg.symbol !== state.symbol || msg.tf !== state.tf) return;
-        if (msg.last_price !== null && msg.last_price !== undefined && msg.last_price > 0) {
+        if (msg.last_price > 0 && msg.price_ts_ms && msg.price_ts_ms >= state.lastPriceTsMs) {
           state.lastPrice = msg.last_price;
           state.lastPricePct24h = msg.price_change_pct_24h ?? null;
           const mc = state.lastDecisionTrace?.market_context;
@@ -2573,6 +2549,7 @@
   // Bootstrap
   async function init() {
     syncLayerCheckboxes();
+    syncPresetHighlight();
     activateTab(state.activeTab, { syncMnav: false });
     if (window.innerWidth <= 640) syncMobileNav("chart");
     document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === state.tf));
