@@ -107,17 +107,20 @@ def compute_peak_dump(
 
     # Strictly causal per-bar OI drop: two distinct valid positive OI points & age <= 600s at bar t
     oi_drop = np.zeros(n, dtype=np.bool_)
-    if ohlcv.open_interest is not None and n >= 2:
-        oi = ohlcv.open_interest
-        valid_pair = np.isfinite(oi[1:]) & np.isfinite(oi[:-1]) & (oi[1:] > 0.0) & (oi[:-1] > 0.0)
-        if ohlcv.oi_valid is not None:
-            valid_pair = valid_pair & ohlcv.oi_valid[1:] & ohlcv.oi_valid[:-1]
-        if ohlcv.oi_ts_ms is not None:
-            ref_ts = ohlcv.close_ts if ohlcv.close_ts is not None else ohlcv.open_ts
-            age_ms = ref_ts[1:] - ohlcv.oi_ts_ms[1:]
-            distinct_pts = (ohlcv.oi_ts_ms[1:] > 0) & (ohlcv.oi_ts_ms[1:] != ohlcv.oi_ts_ms[:-1])
-            valid_pair = valid_pair & distinct_pts & (age_ms >= 0) & (age_ms <= OI_MAX_AGE_MS)
-        oi_drop[1:] = valid_pair & (oi[1:] < oi[:-1])
+    oi, ts, valid = ohlcv.open_interest, ohlcv.oi_ts_ms, ohlcv.oi_valid
+    if oi is not None and ts is not None and valid is not None and ohlcv.close_ts is not None:
+        prev, prev_ts, prev_valid = ohlcv.oi_prev_value, ohlcv.oi_prev_ts_ms, ohlcv.oi_prev_valid
+        if prev is None and prev_ts is None and prev_valid is None:
+            # Direct bar series without intra-bar samples. Never wrap the last bar to the first.
+            prev = np.r_[np.nan, oi[:-1]]
+            prev_ts = np.r_[0, ts[:-1]]
+            prev_valid = np.r_[False, valid[:-1]]
+        if prev is not None and prev_ts is not None and prev_valid is not None:
+            oi_drop = (
+                valid & prev_valid & np.isfinite(oi) & np.isfinite(prev)
+                & (prev > oi) & (oi > 0) & (prev_ts > 0) & (prev_ts < ts)
+                & (ts <= ohlcv.close_ts) & (ohlcv.close_ts - prev_ts <= OI_MAX_AGE_MS)
+            )
 
     peak_diamond = (z_dev > z_diamond) & (rsi7 > 78.0)
     dump_diamond = (z_dev < -z_diamond) & (rsi7 < 22.0)

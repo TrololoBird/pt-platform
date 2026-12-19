@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from pt_platform.core.types import TF_MS
@@ -58,6 +60,12 @@ def test_q1_peak_dump_no_repaint_when_future_oi_invalid() -> None:
         oi_ts_ms=oi_ts,
         oi_valid=oi_valid,
     )
+    # Previous hourly close is too old even when it was fresh at its own close.
+    assert int(compute_peak_dump(full).grade_code[60]) == -2
+    full = replace(full, oi_prev_value=np.roll(oi, 1), oi_prev_ts_ms=oi_ts - 90_000,
+                   oi_prev_valid=np.ones(n, dtype=np.bool_))
+    for bad_ts in (oi_ts.copy(), oi_ts - 540_001, oi_ts + 70_000):
+        assert int(compute_peak_dump(replace(full, oi_prev_ts_ms=bad_ts)).grade_code[60]) == -2
     pref61 = full.slice_prefix(61)
 
     r_pref = compute_peak_dump(pref61)
@@ -285,3 +293,16 @@ def test_q6_reversal_zones_reclaim_requires_prev_and_curr_floor() -> None:
     res = compute_reversal_zones(ohlcv)
     assert res.regime == "RECLAIM"
     assert res.formula_version == "v2_dual_ema"
+
+
+def test_rsi_break_uses_confirmed_line_and_price_direction() -> None:
+    from pt_platform.indicators.divergences import rsi_trendline
+
+    rsi = np.array([40, 50, 60, 70, 60, 50, 40, 45, 55, 60, 50, 40, 45, 58, 59.])
+    close = np.arange(len(rsi), dtype=np.float64)
+    result = rsi_trendline(rsi, close)
+    assert result[13] == "RSI_TRENDLINE_BREAK_UP"
+    assert rsi_trendline(100 - rsi, -close)[13] == "RSI_TRENDLINE_BREAK_DOWN"
+    assert rsi_trendline(rsi, close * 0)[13] == "SIDEWAYS"
+    for end in range(1, len(close) + 1):
+        assert rsi_trendline(rsi[:end], close[:end]) == result[:end]

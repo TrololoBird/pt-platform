@@ -687,7 +687,7 @@ class DeliveryRuntime:
             cached = self._ind_cache.get(cache_key)
             if cached is not None:
                 return cached
-            liq = compute_liquidity_detector(ohlcv)
+            liq = compute_liquidity_detector(ohlcv, market=market, symbol=symbol, tf=tf_lit)
             hm = compute_liq_heatmap(ohlcv, force_orders=force_orders)
             neon = compute_neon_channel(ohlcv)
             disb = compute_disbalance_zones(ohlcv)

@@ -123,7 +123,10 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     show_disb = ("disbalance" in layer_set) if layer_set is not None else req.show_disbalance
     show_rev = ("reversal" in layer_set) if layer_set is not None else is_spot
 
-    ld_res = compute_liquidity_detector(full) if show_liq else None
+    ld_res = (
+        compute_liquidity_detector(full, market=req.market, symbol=req.symbol, tf=req.tf)
+        if show_liq else None
+    )
     hm_res = compute_liq_heatmap(full, force_orders=req.force_orders) if show_hm else None
     nc_res = compute_neon_channel(full) if show_neon else None
     pd_res = compute_peak_dump(full) if show_pd else None

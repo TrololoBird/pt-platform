@@ -153,6 +153,15 @@ def test_profile_and_peak_dump_strategies_signal_rules() -> None:
         )
         is None
     )
+    from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
+
+    watch = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT", tf="15m", ohlcv=ohlcv,
+        volume_24h_usdt=100_000_000.0, now_ms=1_700_100_000_000,
+    )
+    assert watch.plan is None and watch.setup_class == "WATCH_REACTION"
+    # The declining channel requires an actual first-touch reaction before entry.
+    lo[-1] = 100.6
     plan = evaluate_profile_strategy(
         symbol="BTC/USDT:USDT",
         tf="15m",

@@ -20,7 +20,7 @@ from typing import Any, Literal
 import numpy as np
 
 from pt_platform.core.json_codec import dumps_str
-from pt_platform.core.types import TF_MS, Direction, Timeframe, TradePlan
+from pt_platform.core.types import Direction, Timeframe, TradePlan
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.disbalance_zones import DisbalanceResult, compute_disbalance_zones
 from pt_platform.indicators.divergences import DivergenceResult, compute_divergences
@@ -36,9 +36,11 @@ from pt_platform.strategies.common import (
     StrategyCooldownTracker,
     StrategyEvaluation,
     StrategyPolicy,
+    causal_24h_return_pct,
     check_stop_and_net_rr,
     compute_expires_at_ms,
     is_direction_allowed,
+    ordered_obstacles,
 )
 
 STRATEGY_NAME = "profile_strategy"
@@ -52,6 +54,7 @@ _KIND_RU: dict[str, str] = {
     "MICRO_BASE": "Микро-база",
     "RANGE": "Диапазон",
     "PP": "ПереПриор",
+    "WICK_REJECTION": "Отбой фитилём",
 }
 _STATE_RU: dict[str, str] = {
     "ACTIVE": "активна",
@@ -83,50 +86,6 @@ def _has_confluence(
     return last_close >= neon_upper_in * 0.99 or disb_score >= 45.0
 
 
-def _ordered_obstacles(
-    *,
-    direction: Direction,
-    entry_price: float,
-    risk: float,
-    zones: tuple[LiquidityZone, ...],
-    high_heatmap_prices: Sequence[float],
-    all_heatmap_prices: Sequence[float],
-) -> tuple[list[tuple[float, str, float]], list[float], list[float]]:
-    """Build ordered opposing obstacles `(price, source, r_dist)` sorted closest-first."""
-    obstacles: list[tuple[float, str, float]] = []
-    structural: list[float] = []
-    hm_cands: list[float] = []
-
-    if direction == "LONG":
-        for z in zones:
-            if z.state != "MITIGATED" and z.direction == "BEAR" and z.bottom > entry_price:
-                r_dist = (z.bottom - entry_price) / risk
-                structural.append(z.bottom)
-                obstacles.append((z.bottom, f"ZONE:{z.kind}", r_dist))
-        for p in high_heatmap_prices:
-            if p > entry_price:
-                obstacles.append((p, "HEATMAP_HIGH", (p - entry_price) / risk))
-        for p in all_heatmap_prices:
-            if p > entry_price:
-                hm_cands.append(p)
-        obstacles.sort(key=lambda item: item[0])
-    else:
-        for z in zones:
-            if z.state != "MITIGATED" and z.direction == "BULL" and z.top < entry_price:
-                r_dist = (entry_price - z.top) / risk
-                structural.append(z.top)
-                obstacles.append((z.top, f"ZONE:{z.kind}", r_dist))
-        for p in high_heatmap_prices:
-            if p < entry_price:
-                obstacles.append((p, "HEATMAP_HIGH", (entry_price - p) / risk))
-        for p in all_heatmap_prices:
-            if p < entry_price:
-                hm_cands.append(p)
-        obstacles.sort(key=lambda item: -item[0])
-
-    return obstacles, structural, hm_cands
-
-
 def _pick_target_and_obstacle(
     *,
     direction: Direction,
@@ -140,64 +99,32 @@ def _pick_target_and_obstacle(
 ) -> tuple[float, TpSource, float | None, float | None]:
     """Return `(tp_price, tp_source, nearest_obstacle_price, nearest_obstacle_r)`."""
     risk = max(abs(entry_price - sl_price), 1e-12)
-    min_tp = entry_price + 1.8 * risk if direction == "LONG" else entry_price - 1.8 * risk
+    sign = 1 if direction == "LONG" else -1
 
-    obstacles, structural, hm_cands = _ordered_obstacles(
+    hm_cands = [p for p in all_heatmap_prices if sign * (p - entry_price) > 0]
+    obstacles = ordered_obstacles(
         direction=direction,
         entry_price=entry_price,
         risk=risk,
         zones=zones,
         high_heatmap_prices=high_heatmap_prices,
-        all_heatmap_prices=all_heatmap_prices,
     )
     nearest_obs = obstacles[0][0] if obstacles else None
-    nearest_r = round(obstacles[0][2], 2) if obstacles else None
-
-    if direction == "LONG":
-        viable_struct = [c for c in structural if c >= min_tp]
-        viable_hm = [c for c in hm_cands if c >= min_tp]
-        if viable_struct and (not viable_hm or min(viable_struct) <= min(viable_hm)):
-            tp, src = min(viable_struct), "STRUCTURAL"
-        elif viable_hm:
-            tp, src = min(viable_hm), "HEATMAP"
-        else:
-            tp, src = entry_price + 2.2 * risk, "FALLBACK"
-
-        tp_r = (tp - entry_price) / risk
-        if src in ("STRUCTURAL", "HEATMAP") and tp_r > max_far_target_r:
-            inter = [c for c in intermediate_targets if min_tp <= c < tp]
-            if inter:
-                return min(inter), "INTERMEDIATE", nearest_obs, nearest_r
-        return tp, src, nearest_obs, nearest_r  # type: ignore[return-value]
-
-    viable_struct = [c for c in structural if c <= min_tp]
-    viable_hm = [c for c in hm_cands if c <= min_tp]
-    if viable_struct and (not viable_hm or max(viable_struct) >= max(viable_hm)):
-        tp, src = max(viable_struct), "STRUCTURAL"
-    elif viable_hm:
-        tp, src = max(viable_hm), "HEATMAP"
-    else:
-        tp, src = entry_price - 2.2 * risk, "FALLBACK"
-
-    tp_r = (entry_price - tp) / risk
-    if src in ("STRUCTURAL", "HEATMAP") and tp_r > max_far_target_r:
-        inter = [c for c in intermediate_targets if tp < c <= min_tp]
-        if inter:
-            return max(inter), "INTERMEDIATE", nearest_obs, nearest_r
-    return tp, src, nearest_obs, nearest_r  # type: ignore[return-value]
-
-
-def _causal_24h_return_pct(ohlcv: OHLCVArrays, tf: Timeframe) -> float | None:
-    """Compute causal 24h close-to-close % return from OHLCV history."""
-    bars_24h = max(86_400_000 // TF_MS[tf], 1)
-    n = len(ohlcv)
-    if n <= bars_24h:
-        return None
-    prev_c = float(ohlcv.close[n - 1 - bars_24h])
-    curr_c = float(ohlcv.close[n - 1])
-    if prev_c <= 1e-12:
-        return None
-    return ((curr_c - prev_c) / prev_c) * 100.0
+    nearest_r = round(obstacles[0][2], 10) if obstacles else None
+    if obstacles and obstacles[0][2] <= max_far_target_r:
+        price, source, _ = obstacles[0]
+        return price, "HEATMAP" if source == "HEATMAP_HIGH" else "STRUCTURAL", price, nearest_r
+    viable = [p for p in hm_cands if 1.8 <= sign * (p - entry_price) / risk <= max_far_target_r]
+    if obstacles:
+        viable.extend(
+            p
+            for p in intermediate_targets
+            if 1.8 <= sign * (p - entry_price) / risk <= max_far_target_r
+        )
+    if viable:
+        target = min(viable, key=lambda p: abs(p - entry_price))
+        return target, "HEATMAP" if target in hm_cands else "INTERMEDIATE", nearest_obs, nearest_r
+    return entry_price + sign * 2.2 * risk, "FALLBACK", nearest_obs, nearest_r
 
 
 def evaluate_profile_strategy_detailed(
@@ -212,6 +139,7 @@ def evaluate_profile_strategy_detailed(
     funnel: RejectionFunnel | None = None,
     sl_buffer_ratio: float = 0.15,
     force_orders: Sequence[tuple[int, float]] | None = None,
+    daily_zones: tuple[LiquidityZone, ...] = (),
     precomputed_liq: LiquidityDetectorResult | None = None,
     precomputed_hm: HeatmapResult | None = None,
     precomputed_neon: NeonChannelResult | None = None,
@@ -239,7 +167,11 @@ def evaluate_profile_strategy_detailed(
         )
 
     pol = policy or StrategyPolicy()
-    liq = precomputed_liq if precomputed_liq is not None else compute_liquidity_detector(ohlcv)
+    liq = (
+        precomputed_liq
+        if precomputed_liq is not None
+        else compute_liquidity_detector(ohlcv, symbol=symbol, tf=tf)
+    )
     hm = (
         precomputed_hm
         if precomputed_hm is not None
@@ -252,7 +184,6 @@ def evaluate_profile_strategy_detailed(
     last_idx = len(ohlcv) - 1
     last_bar_ts = int(ohlcv.open_ts[last_idx])
     last_close_ts = int(ohlcv.close_ts[last_idx]) if ohlcv.close_ts is not None else None
-    last_open = float(ohlcv.open[last_idx])
     last_close = float(ohlcv.close[last_idx])
     last_low = float(ohlcv.low[last_idx])
     last_high = float(ohlcv.high[last_idx])
@@ -267,7 +198,7 @@ def evaluate_profile_strategy_detailed(
     swing_lo = float(np.min(ohlcv.low[sw_start : last_idx + 1]))
     neon_up_out = float(neon.upper_outer[last_idx])
     neon_lo_out = float(neon.lower_outer[last_idx])
-    ret_24h_pct = _causal_24h_return_pct(ohlcv, tf)
+    ret_24h_pct = causal_24h_return_pct(ohlcv, tf)
 
     # Priority 1: FIRST_TOUCH events on this exact closed bar (previously confirmed zones)
     candidates: list[tuple[LiquidityZone, TriggerType]] = []
@@ -314,7 +245,11 @@ def evaluate_profile_strategy_detailed(
 
     for z, trigger_type in candidates:
         nearest_zone_id = nearest_zone_id or z.zone_id
-        if z.kind == "MICRO_BASE" and z.construct != "BASE_IN_BASE":
+        if (
+            trigger_type != "FIRST_TOUCH"
+            and z.kind == "MICRO_BASE"
+            and z.construct != "BASE_IN_BASE"
+        ):
             skipped_micro += 1
             continue
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
@@ -335,6 +270,51 @@ def evaluate_profile_strategy_detailed(
                 best_candidate_zone_id=z.zone_id,
                 trigger_type=trigger_type,
                 detail="SHORT заблокирован: объём 24ч ниже порога или устарел",
+            )
+            continue
+
+        wide = (z.top - z.bottom) / max(z.poc, 1e-12) >= 0.025
+        held = last_idx >= z.confirmed_idx + 2 and all(
+            float(ohlcv.close[i]) >= z.top
+            if direction == "LONG"
+            else float(ohlcv.close[i]) <= z.bottom
+            for i in (last_idx - 1, last_idx)
+        )
+        crash = (
+            direction == "LONG"
+            and ret_24h_pct is not None
+            and ret_24h_pct <= -pol.max_countertrend_drop_pct
+        )
+        countertrend = (
+            last_close < neon.mid[-1] < neon.mid[-3] if direction == "LONG"
+            else last_close > neon.mid[-1] > neon.mid[-3]
+        )
+        if (crash and not held) or (
+            trigger_type == "BREAKOUT_LIMIT"
+            and (countertrend or z.kind == "WICK_REJECTION" or z.state == "TRAP"
+                 or (wide and not held))
+        ):
+            best_reject = best_reject or StrategyEvaluation(
+                strategy=STRATEGY_NAME,
+                status="WATCH",
+                reason_code="FALLING_KNIFE" if crash and not held else "WATCH_REACTION",
+                direction=direction,
+                best_candidate_zone_id=z.zone_id,
+                trigger_type=trigger_type,
+                observed={
+                    "return_24h_pct": ret_24h_pct,
+                    "held": held,
+                    "kind": z.kind,
+                    "wide": wide,
+                    "countertrend": bool(countertrend),
+                },
+                threshold={
+                    "hold_bars": 2,
+                    "max_countertrend_drop_pct": pol.max_countertrend_drop_pct,
+                },
+                detail="Требуется удержание уровня на двух свечах"
+                if crash
+                else "Ждём подтверждённого отбоя от зоны",
             )
             continue
 
@@ -386,30 +366,7 @@ def evaluate_profile_strategy_detailed(
             if trigger_type == "BREAKOUT_LIMIT" and last_low > z.top + 0.45 * zone_h:
                 skipped_far += 1
                 continue
-            # Falling-knife guard: do not catch countertrend LONG BREAKOUT_LIMIT on crash bar
-            if (
-                trigger_type == "BREAKOUT_LIMIT"
-                and ret_24h_pct is not None
-                and ret_24h_pct <= -pol.max_countertrend_drop_pct
-                and last_close <= last_open
-            ):
-                if funnel is not None:
-                    funnel.reject("FALLING_KNIFE")
-                best_reject = best_reject or StrategyEvaluation(
-                    strategy=STRATEGY_NAME,
-                    status="REJECTED",
-                    reason_code="FALLING_KNIFE",
-                    direction=direction,
-                    observed={"return_24h_pct": round(ret_24h_pct, 2)},
-                    threshold={"max_countertrend_drop_pct": pol.max_countertrend_drop_pct},
-                    best_candidate_zone_id=z.zone_id,
-                    trigger_type=trigger_type,
-                    detail=(
-                        f"Защита от падающего ножа: падение 24ч {ret_24h_pct:.1f}% без удержания"
-                    ),
-                )
-                continue
-            entry_price = min(last_close, z.top)
+            entry_price = min(last_close, z.poc if wide else z.top)
             inter_targets = [swing_hi, neon_up_out]
         else:
             sl_price = z.top + buffer
@@ -429,14 +386,14 @@ def evaluate_profile_strategy_detailed(
             if trigger_type == "BREAKOUT_LIMIT" and last_high < z.bottom - 0.45 * zone_h:
                 skipped_far += 1
                 continue
-            entry_price = max(last_close, z.bottom)
+            entry_price = max(last_close, z.poc if wide else z.bottom)
             inter_targets = [swing_lo, neon_lo_out]
 
         tp_price, tp_source, nearest_obs, nearest_obs_r = _pick_target_and_obstacle(
             direction=direction,
             entry_price=entry_price,
             sl_price=sl_price,
-            zones=liq.zones,
+            zones=liq.zones + daily_zones,
             high_heatmap_prices=hm_high_targets,
             all_heatmap_prices=hm_targets,
             intermediate_targets=inter_targets,
@@ -447,7 +404,23 @@ def evaluate_profile_strategy_detailed(
         if (
             pol.reject_near_obstacle
             and nearest_obs_r is not None
-            and nearest_obs_r < pol.min_net_rr
+            and nearest_obs is not None
+            and (
+                nearest_obs_r < pol.min_net_rr
+                or (
+                    pol.min_stop_pct
+                    <= abs(sl_price - entry_price) / entry_price
+                    <= pol.max_stop_pct
+                    and not check_stop_and_net_rr(
+                        direction=direction,
+                        entry_price=entry_price,
+                        sl_price=sl_price,
+                        tp_price=nearest_obs,
+                        is_maker=True,
+                        policy=pol,
+                    )[0]
+                )
+            )
         ):
             if funnel is not None:
                 funnel.reject("NEAR_OBSTACLE")
@@ -455,6 +428,8 @@ def evaluate_profile_strategy_detailed(
                 strategy=STRATEGY_NAME,
                 status="REJECTED",
                 reason_code="NEAR_OBSTACLE",
+                nearest_obstacle_price=nearest_obs,
+                nearest_obstacle_r=nearest_obs_r,
                 direction=direction,
                 observed={
                     "nearest_obstacle_price": nearest_obs,
@@ -463,9 +438,7 @@ def evaluate_profile_strategy_detailed(
                 threshold={"min_net_rr": pol.min_net_rr},
                 best_candidate_zone_id=z.zone_id,
                 trigger_type=trigger_type,
-                detail=(
-                    f"Близкое встречное препятствие ({nearest_obs_r:.2f}R < {pol.min_net_rr:.1f}R)"
-                ),
+                detail=(f"Близкое встречное препятствие ({nearest_obs_r:.2f}R до комиссий)"),
             )
             continue
 
@@ -534,6 +507,11 @@ def evaluate_profile_strategy_detailed(
         risk_scale = 0.5 if z.state == "TRAP" else 1.0
         meta: dict[str, Any] = {
             "zone_id": z.zone_id,
+            "setup_class": "AUTO_LIMIT",
+            "tp1_price": round(entry_price + (entry_price - sl_price), 8),
+            "far_cluster": nearest_obs
+            if nearest_obs_r is not None and nearest_obs_r > pol.max_far_target_r
+            else None,
             "kind": z.kind,
             "structure": z.construct,
             "state": z.state,
@@ -574,6 +552,8 @@ def evaluate_profile_strategy_detailed(
             strategy=STRATEGY_NAME,
             status="PLAN_FORMED",
             reason_code="PLAN_FORMED",
+            nearest_obstacle_price=nearest_obs,
+            nearest_obstacle_r=nearest_obs_r,
             direction=direction,
             observed={"stop_pct": meta["stop_pct"], "net_rr": meta["net_rr"]},
             best_candidate_zone_id=z.zone_id,

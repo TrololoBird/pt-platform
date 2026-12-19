@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import TF_MS, DecisionTraceRecord, Direction, Timeframe, TradePlan
+from pt_platform.indicators.divergences import rsi_trendline
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import write_trade_plan_and_alert
 
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     from pt_platform.indicators.disbalance_zones import DisbalanceResult
     from pt_platform.indicators.divergences import DivergenceResult
     from pt_platform.indicators.liq_heatmap import HeatmapResult
-    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult, LiquidityZone
     from pt_platform.indicators.neon_channel import NeonChannelResult
     from pt_platform.indicators.peak_dump import PeakDumpResult
     from pt_platform.indicators.reversal_zones import ReversalZonesResult
@@ -58,11 +59,27 @@ class StrategyEvaluation:
     detail: str = ""
     plan: TradePlan | None = None
 
+    nearest_obstacle_price: float | None = None
+    nearest_obstacle_r: float | None = None
+
+    @property
+    def setup_class(self) -> str | None:
+        if self.plan is not None:
+            return "AUTO_LIMIT"
+        if self.status == "WATCH":
+            return "WATCH_REACTION"
+        return None
+
     def to_reason_dict(self) -> dict[str, Any]:
         return {
             "strategy": self.strategy,
             "status": self.status,
             "code": self.reason_code,
+            "reason_code": self.reason_code,
+            "setup_class": self.setup_class,
+            "best_candidate_zone_id": self.best_candidate_zone_id,
+            "nearest_obstacle_price": self.nearest_obstacle_price,
+            "nearest_obstacle_r": self.nearest_obstacle_r,
             "direction": self.direction,
             "observed": self.observed,
             "threshold": self.threshold,
@@ -210,6 +227,49 @@ class StrategyCooldownTracker:
                 )
                 restored += 1
         return restored
+
+
+def ordered_obstacles(
+    *,
+    direction: Direction,
+    entry_price: float,
+    risk: float,
+    zones: tuple[LiquidityZone, ...],
+    high_heatmap_prices: Sequence[float],
+) -> list[tuple[float, str, float]]:
+    """Build ordered opposing obstacles `(price, source, r_dist)` sorted closest-first."""
+    sign = 1 if direction == "LONG" else -1
+    obstacles: list[tuple[float, str, float]] = []
+    for z in zones:
+        if z.state not in ("ACTIVE", "DOUBLE_TRAP", "TRAP") or z.kind == "WICK_REJECTION":
+            continue
+        if (z.direction == "BEAR") != (direction == "LONG"):
+            continue
+        price = z.bottom if sign == 1 else z.top
+        if z.bottom <= entry_price <= z.top:
+            price = entry_price
+        dist = sign * (price - entry_price) / risk
+        if dist >= 0:
+            obstacles.append((price, f"ZONE:{z.kind}", dist))
+    for price in high_heatmap_prices:
+        dist = sign * (price - entry_price) / risk
+        if dist >= 0:
+            obstacles.append((price, "HEATMAP_HIGH", dist))
+    obstacles.sort(key=lambda item: item[2])
+    return obstacles
+
+
+def causal_24h_return_pct(ohlcv: OHLCVArrays, tf: Timeframe) -> float | None:
+    """Compute causal 24h close-to-close % return from OHLCV history."""
+    bars_24h = max(86_400_000 // TF_MS[tf], 1)
+    n = len(ohlcv)
+    if n <= bars_24h:
+        return None
+    prev_c = float(ohlcv.close[n - 1 - bars_24h])
+    curr_c = float(ohlcv.close[n - 1])
+    if prev_c <= 1e-12:
+        return None
+    return ((curr_c - prev_c) / prev_c) * 100.0
 
 
 def is_direction_allowed(
@@ -379,7 +439,7 @@ def build_indicator_facts_and_metrics(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Single canonical projection of indicator facts & metrics shared by collector and delivery."""
     last_idx = len(ohlcv) - 1
-    active_zones = [z for z in liq.zones if z.state != "MITIGATED"]
+    active_zones = [z for z in liq.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")]
     ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
     active_hm = [b for b in hm.bands if b.state == "ACTIVE"]
     disb_val = round(float(disb.score[last_idx]), 2)
@@ -388,6 +448,18 @@ def build_indicator_facts_and_metrics(
     div_last = [s for s in div.signals if s.confirmed_idx == last_idx]
 
     facts: list[dict[str, Any]] = []
+    for zone in liq.zones:
+        if zone.state in ("CHOPPED", "INVALIDATED") and zone.swept_idx == last_idx:
+            facts.append(
+                {
+                    "module": "Liquidity",
+                    "label": zone.state,
+                    "tone": "neutral",
+                    "detail": ("Уровень распиливается — вход рискован, "
+                               "для открытой позиции перевод в БУ"),
+                    "zone_id": zone.zone_id,
+                }
+            )
     if ft_last:
         ft0 = ft_last[-1]
         facts.append(
@@ -440,6 +512,18 @@ def build_indicator_facts_and_metrics(
         }
     )
 
+    trend = rsi_trendline(div.rsi, ohlcv.close)[last_idx]
+    if trend != "NONE":
+        facts.append({
+            "module": "RSI(14)",
+            "label": trend,
+            "detail": {
+                "SIDEWAYS": "Боковое остывание без подтверждения ценой",
+                "RSI_TRENDLINE_BREAK_UP": "Пробой сопротивления RSI с ростом цены",
+                "RSI_TRENDLINE_BREAK_DOWN": "Пробой поддержки RSI со снижением цены",
+            }[trend],
+            "tone": {"UP": "bull", "DOWN": "bear"}.get(trend.split("_")[-1], "neutral"),
+        })
     if div_last:
         d0 = div_last[-1]
         facts.append(
@@ -473,8 +557,7 @@ def build_indicator_facts_and_metrics(
                 "module": "Зоны разворота",
                 "label": "Макро-дно (Spot 1D)",
                 "detail": (
-                    f"Капитуляция {cap:.1f} · {rev.regime} ({dist:+.2f} ATR) · "
-                    f"{rev.status}{extra}"
+                    f"Капитуляция {cap:.1f} · {rev.regime} ({dist:+.2f} ATR) · {rev.status}{extra}"
                 ),
                 "tone": "bull" if bool(rev.accumulation_bar[last_idx]) else "neutral",
             }
@@ -484,6 +567,7 @@ def build_indicator_facts_and_metrics(
         "close": float(ohlcv.close[last_idx]),
         "disbalance": disb_val,
         "rsi": round(float(div.rsi[last_idx]), 2),
+        "rsi_trendline": trend,
         "neon_mid": round(float(neon.mid[last_idx]), 6),
         "neon_status": neon.status,
         "active_zones": len(active_zones),

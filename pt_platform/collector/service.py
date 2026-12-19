@@ -44,7 +44,7 @@ from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
 from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
-from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
 from pt_platform.indicators.neon_channel import compute_neon_channel
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
@@ -69,6 +69,7 @@ from pt_platform.storage.market_store import (
     write_ticker_snapshots,
 )
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+from pt_platform.strategies.btc_context import btc_context
 from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyCooldownTracker,
@@ -198,6 +199,8 @@ class CollectorService:
             max_stop_pct=config.execution.max_stop_pct,
             cooldown_ms=config.execution.strategy_cooldown_ms,
         )
+        self._btc_context: dict[str, dict[str, Any]] = {}
+        self._daily_zones: dict[str, tuple[int, tuple[LiquidityZone, ...]]] = {}
         self._cooldown = StrategyCooldownTracker(self._policy.cooldown_ms)
         self._funnel = RejectionFunnel()
 
@@ -705,6 +708,26 @@ class CollectorService:
                 LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)
         return plans_written, alerts_written, ok_bars, failed_bars
 
+    def _daily_obstacles(self, symbol: str, close_ms: int) -> tuple[LiquidityZone, ...]:
+        """Use only Futures daily bars already closed at the evaluated bar."""
+        day = TF_MS["1d"]
+        last_open = ((close_ms + 1) // day - 1) * day
+        cached = self._daily_zones.get(symbol)
+        if cached is not None and cached[0] == last_open:
+            return cached[1]
+        snap = load_market_snapshot(
+            self._writer, symbol, "1d", include_oi=False, include_force_orders=False,
+            as_of_open_ts=last_open,
+        )
+        if snap is None or not snap.n_bars or int(snap.close_ts[-1]) > close_ms:
+            return ()
+        result = compute_liquidity_detector(
+            OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=symbol, tf="1d",
+        )
+        zones = tuple(z for z in result.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP"))
+        self._daily_zones[symbol] = (int(snap.open_ts[-1]), zones)
+        return zones
+
     def _evaluate_single_bar_sync(
         self,
         c: Candle,
@@ -734,7 +757,10 @@ class CollectorService:
         vol_24h = self._fresh_volume_24h(c.symbol, now_ms, max_ticker_age_ms)
 
         # Compute all indicators ONCE on the canonical 500-bar snapshot
-        liq = compute_liquidity_detector(ohlcv)
+        liq = compute_liquidity_detector(ohlcv, symbol=c.symbol, tf=c.tf)
+        daily_zones = (
+            self._daily_obstacles(c.symbol, c.close_ts) if c.tf != "1d" else ()
+        )
         hm = compute_liq_heatmap(ohlcv, force_orders=fo_pairs)
         neon = compute_neon_channel(ohlcv)
         disb = compute_disbalance_zones(ohlcv)
@@ -760,6 +786,7 @@ class CollectorService:
             funnel=bar_funnel,
             force_orders=fo_pairs,
             precomputed_liq=liq,
+            daily_zones=daily_zones,
             precomputed_hm=hm,
             precomputed_neon=neon,
             precomputed_disb=disb,
@@ -778,6 +805,9 @@ class CollectorService:
             cooldown=self._cooldown,
             funnel=bar_funnel,
             precomputed_pd=pd_res,
+            precomputed_liq=liq,
+            precomputed_hm=hm,
+            daily_zones=daily_zones,
         )
         if pd_eval.plan is not None:
             bar_plans.append(pd_eval.plan)
@@ -798,6 +828,8 @@ class CollectorService:
             market="futures",
             volume_24h_usdt=vol_24h,
         )
+        self._btc_context = btc_context(self._writer, bar_close_ts, self._btc_context)
+        metrics["btc"] = self._btc_context
         ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
         disb_val = float(metrics["disbalance"])
         pd_code = int(metrics["peak_dump_code"])
@@ -853,6 +885,8 @@ class CollectorService:
             if chosen is not None and chosen.expires_at_ms <= now_ms:
                 verdict = "REJECTED"
                 reasons.append({"code": "EXPIRED_BEFORE_PUBLISH", "count": 1})
+            elif prof_eval.status == "WATCH" or pd_eval.status == "WATCH":
+                verdict = "WATCH"
             elif "COOLDOWN" in bar_funnel.counts:
                 verdict = "COOLDOWN"
             elif bar_funnel.counts:

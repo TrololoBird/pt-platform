@@ -319,3 +319,35 @@ def compute_divergences(
         rsi=rsi,
         cvd=cvd,
     )
+
+
+def rsi_trendline(rsi: FloatArr, close: FloatArr) -> tuple[str, ...]:
+    """Cross a descending resistance or rising support known before the crossing bar."""
+    n = len(rsi)
+    events = np.full(n, "NONE", dtype=object)
+    highs, lows = causal_pivot_confirmations(rsi, rsi)
+    for pivots, sign, code in (
+        (highs, 1, "RSI_TRENDLINE_BREAK_UP"),
+        (lows, -1, "RSI_TRENDLINE_BREAK_DOWN"),
+    ):
+        confirmations = np.flatnonzero(pivots >= 0)
+        # At t, use only pivots confirmed through t-1.
+        count = np.searchsorted(confirmations, np.arange(n), side="left")
+        t = np.flatnonzero(count >= 2)
+        if not t.size:
+            continue
+        a = pivots[confirmations[count[t] - 2]]
+        b = pivots[confirmations[count[t] - 1]]
+        slope = (rsi[b] - rsi[a]) / (b - a)
+        line = rsi[b] + (t - b) * slope
+        cross = (
+            (sign * slope < 0)
+            & (sign * (rsi[t - 1] - (line - slope)) <= 0)
+            & (sign * (rsi[t] - line) > 0)
+        )
+        idx = t[cross]
+        moving = (sign * (close[idx] - close[idx - 1]) > 0) & (
+            sign * (rsi[idx] - rsi[idx - 1]) > 0
+        )
+        events[idx] = np.where(moving, code, "SIDEWAYS")
+    return tuple(events.tolist())

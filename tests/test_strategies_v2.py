@@ -76,6 +76,8 @@ def test_p0_3_profile_strategy_first_touch_vs_mitigated() -> None:
     assert plan_ft.direction == "LONG"
     meta = loads(plan_ft.meta_json)
     assert meta["trigger_type"] == "FIRST_TOUCH"
+    assert meta["setup_class"] == "AUTO_LIMIT"
+    assert plan_ft.entry_price < meta["tp1_price"] < plan_ft.tp_price
     assert meta["tp_source"] in ("STRUCTURAL", "HEATMAP", "FALLBACK")
     assert plan_ft.expires_at_ms == int(full.close_ts[33]) + 3_600_000  # type: ignore[index]
 
@@ -157,3 +159,56 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
         tf=plan.tf,
         zone_id=plan_zone_id,
     )
+
+
+def test_chop_after_first_touch_and_namespace() -> None:
+    from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+
+    bars = _make_base_breakout_and_retest()
+    bars.open[31:34] = 100.15
+    bars.close[31:34] = 100.0
+    bars.low[31:34] = 99.75
+    bars.high[31:34] = 100.2
+    result = compute_liquidity_detector(bars.slice_prefix(34), symbol="BTCUSDT", tf="1h")
+    zone = next(z for z in result.zones if z.confirmed_idx == 30)
+    assert zone.zone_id == f"futures:BTCUSDT:1h:BASE:{zone.start_ts}:{zone.confirmed_ts}"
+    assert zone.state == "CHOPPED" and zone.swept_idx == 33
+    assert len([e for e in result.first_touch_events if e.zone.zone_id == zone.zone_id]) == 1
+    assert (
+        evaluate_profile_strategy(
+            symbol="BTCUSDT", tf="1h", ohlcv=bars.slice_prefix(34), volume_24h_usdt=1e8, now_ms=1
+        )
+        is None
+    )
+
+
+def test_far_body_invalidates_volume_base() -> None:
+    from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+
+    bars = _make_base_breakout_and_retest().slice_prefix(32)
+    bars.open[-1], bars.close[-1], bars.low[-1] = 101, 98, 97
+    zone = next(z for z in compute_liquidity_detector(bars).zones if z.confirmed_idx == 30)
+    assert zone.state == "INVALIDATED"
+
+
+def test_crash_breakout_is_watch_only() -> None:
+    from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
+
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    bars.high[-1] = bars.close[-1]  # Isolate the base from an opposing wick.
+    time = np.arange(97, dtype=np.int64) * TF_MS["15m"]
+    bars = OHLCVArrays(
+        open_ts=time, close_ts=time + TF_MS["15m"] - 1,
+        open=np.r_[165, np.full(65, 100), bars.open],
+        high=np.r_[165, np.full(65, 100.5), bars.high],
+        low=np.r_[165, np.full(65, 99.5), bars.low],
+        close=np.r_[165, np.full(65, 100), bars.close],
+        volume=np.full(97, 100.0), quote_volume=np.full(97, 10000.0),
+        taker_buy_quote_volume=np.full(97, 5500.0),
+    )
+    result = evaluate_profile_strategy_detailed(
+        symbol="O/USDT:USDT", tf="15m", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1
+    )
+    assert result.plan is None
+    assert result.setup_class == "WATCH_REACTION"
+    assert result.reason_code == "FALLING_KNIFE"

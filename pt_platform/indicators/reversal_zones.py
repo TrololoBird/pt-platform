@@ -176,7 +176,7 @@ def compute_reversal_zones(
     elif last_close < last_floor:
         regime = "BELOW_FLOOR"
         status = "Провал ниже динамического Macro Floor"
-    elif last_dist_atr <= 0.6 or float(ohlcv.low[-1]) <= 1.03 * last_floor:
+    elif last_dist_atr <= 0.6:
         regime = "NEAR_FLOOR"
         status = (
             "Зона набора дна" if bool(accumulation_bar[-1]) else "У динамического Macro Floor"

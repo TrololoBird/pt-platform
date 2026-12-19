@@ -1078,6 +1078,9 @@ def load_market_snapshot(
     oi_value = np.full(n, np.nan, dtype=np.float64)
     oi_ts_ms = np.zeros(n, dtype=np.int64)
     oi_valid = np.zeros(n, dtype=np.bool_)
+    oi_prev_value = np.full(n, np.nan, dtype=np.float64)
+    oi_prev_ts_ms = np.zeros(n, dtype=np.int64)
+    oi_prev_valid = np.zeros(n, dtype=np.bool_)
 
     first_open_ts = int(open_ts[0])
     last_close_ts = int(close_ts[-1])
@@ -1109,6 +1112,12 @@ def load_market_snapshot(
             )
             # Match latest OI point strictly with ts_ms <= close_ts[i]
             pos = np.searchsorted(oi_ts_arr, close_ts, side="right") - 1
+            # The previous observation may be in the same candle, especially on 1h/4h.
+            paired = np.flatnonzero(pos >= 1)
+            prev = pos[paired] - 1
+            oi_prev_value[paired] = oi_vals_arr[prev]
+            oi_prev_ts_ms[paired] = oi_ts_arr[prev]
+            oi_prev_valid[paired] = close_ts[paired] - oi_ts_arr[prev] <= age_limit
             has_pt = pos >= 0
             valid_indices = np.nonzero(has_pt)[0]
             if valid_indices.size > 0:
@@ -1161,6 +1170,10 @@ def load_market_snapshot(
         oi_value=oi_value,
         oi_ts_ms=oi_ts_ms,
         oi_valid=oi_valid,
+        oi_prev_value=oi_prev_value,
+        oi_prev_ts_ms=oi_prev_ts_ms,
+        oi_prev_valid=oi_prev_valid,
+
         force_orders=force_orders,
         closed_through_ms=last_close_ts,
         version=version,

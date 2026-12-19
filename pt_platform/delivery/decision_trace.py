@@ -32,6 +32,7 @@ from pt_platform.storage.market_store import (
     load_decision_trace_by_plan_id,
     load_latest_decision_trace,
 )
+from pt_platform.strategies.btc_context import btc_context
 from pt_platform.strategies.common import (
     StrategyPolicy,
     build_indicator_facts_and_metrics,
@@ -339,6 +340,13 @@ def _build_strategy_summaries(
                     direction=active_plan.direction,
                     reason_code="PLAN_FORMED",
                     reason_text=active_plan.reason,
+                    detail=active_plan.reason,
+                    setup_class=active_plan.meta.get("setup_class"),
+                    best_candidate_zone_id=active_plan.meta.get("zone_id"),
+                    nearest_obstacle_price=active_plan.meta.get("nearest_obstacle_price"),
+                    nearest_obstacle_r=active_plan.meta.get("nearest_obstacle_r"),
+                    observed=by_strategy.get(strat_key, {}).get("observed") or {},
+                    threshold=by_strategy.get(strat_key, {}).get("threshold") or {},
                     entry_price=active_plan.entry_price,
                     sl_price=active_plan.sl_price,
                     tp_price=active_plan.tp_price,
@@ -372,6 +380,13 @@ def _build_strategy_summaries(
                     direction=str(rec["direction"]) if rec.get("direction") else None,
                     reason_code=code,
                     reason_text=detail,
+                    detail=detail,
+                    observed=rec.get("observed") or {},
+                    threshold=rec.get("threshold") or {},
+                    best_candidate_zone_id=rec.get("best_candidate_zone_id") or rec.get("zone_id"),
+                    nearest_obstacle_price=rec.get("nearest_obstacle_price"),
+                    nearest_obstacle_r=rec.get("nearest_obstacle_r"),
+                    setup_class=rec.get("setup_class"),
                     zone_id=str(rec["zone_id"]) if rec.get("zone_id") else None,
                     trigger_type=str(rec["trigger_type"]) if rec.get("trigger_type") else None,
                     linked_plan_id=(
@@ -444,6 +459,7 @@ def build_decision_trace(
             else bar_open_ms + TF_MS[tf_lit] - 1
         )
         mctx = load_market_context(rt.market_pool, eff_sym)
+        mctx.btc = btc_context(rt.market_pool, bar_close_ms)
         exec_status = rt.get_plan_execution_status(plan_id)
 
         active_plan: LiveSignalDto | None = None
@@ -518,6 +534,8 @@ def build_decision_trace(
     )
     bar_open_ms = bundle.bar_open_ts
     bar_close_ms = bundle.bar_close_ts
+    if market == "futures":
+        mctx.btc = btc_context(rt.market_pool, bar_close_ms)
     bundle_facts, bundle_metrics = _facts_from_bundle(bundle)
 
     # Non-trading TFs (5m, 1d) or Spot market: never form plans
@@ -619,7 +637,7 @@ def build_decision_trace(
             market="futures",
             tf=eff_tf,
             mode=mode,
-            source="collector",
+            source="reconstructed",
             bar_time=bar_open_ms // 1000,
             bar_close_time=bar_close_ms // 1000,
             evaluated_at_ms=active_plan.created_at_ms,

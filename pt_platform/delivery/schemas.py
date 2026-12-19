@@ -363,6 +363,13 @@ class StrategyDecisionDto(BaseModel):
     direction: str | None = None
     reason_code: str
     reason_text: str
+    detail: str = ""
+    observed: dict[str, Any] = {}
+    threshold: dict[str, Any] = {}
+    best_candidate_zone_id: str | None = None
+    nearest_obstacle_price: float | None = None
+    nearest_obstacle_r: float | None = None
+    setup_class: str | None = None
     entry_price: float | None = None
     sl_price: float | None = None
     tp_price: float | None = None
@@ -374,6 +381,7 @@ class StrategyDecisionDto(BaseModel):
 
 
 class MarketContextDto(BaseModel):
+    btc: dict[str, dict[str, Any]] = {}
     symbol: str
     last_price: float | None = None
     last_price_ts_ms: int = 0

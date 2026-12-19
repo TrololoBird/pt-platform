@@ -4,9 +4,8 @@ Methodology:
 - Bases: independent boundary touches (1 bar cannot count as both top & bottom touch),
   compression Range / ATR_14 <= threshold, exact displacement from boundary,
   and modal price-bin volume POC (OHLCV volume profile approximation).
-- 6 structures: PURE_BASE, BASE_PLUS_BASE, BASE_ON_BASE, BASE_IN_BASE, RANGE, PP_WICK.
-- ПереПриор (ПП): extreme candle wick confirmed strictly causally by 2-3 full bodies
-  (both open & close beyond wick boundary); never misclassified as PURE_BASE.
+- PP requires two closes beyond a previously confirmed swing.
+- An extreme wick alone is WICK_REJECTION and never sets the PP signal.
 - Lifecycle:
   - First touch of a previously confirmed zone (`confirmed_idx < t`) emits a
     `FirstTouchEvent` with the zone's pre-touch state, then marks normal zone MITIGATED.
@@ -22,13 +21,25 @@ from typing import Literal
 
 import numpy as np
 
-from pt_platform.indicators.common import BoolArr, IntArr, OHLCVArrays, atr_wilder
+from pt_platform.indicators.common import (
+    BoolArr,
+    IntArr,
+    OHLCVArrays,
+    atr_wilder,
+    causal_pivot_confirmations,
+)
 
-ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP"]
+ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION"]
 ZoneConstruct = Literal[
-    "PURE_BASE", "BASE_PLUS_BASE", "BASE_ON_BASE", "BASE_IN_BASE", "RANGE_BOX", "PP_WICK"
+    "PURE_BASE",
+    "BASE_PLUS_BASE",
+    "BASE_ON_BASE",
+    "BASE_IN_BASE",
+    "RANGE_BOX",
+    "SWING_BREAK",
+    "WICK_REJECTION",
 ]
-ZoneState = Literal["ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP"]
+ZoneState = Literal["ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP", "CHOPPED", "INVALIDATED"]
 ZoneDirection = Literal["BULL", "BEAR"]
 
 
@@ -185,11 +196,11 @@ def _classify_construct(
     existing: list[LiquidityZone],
 ) -> ZoneConstruct:
     if kind == "PP":
-        return "PP_WICK"
+        return "SWING_BREAK"
     if kind == "RANGE":
         return "RANGE_BOX"
     for prev in reversed(existing[-12:]):
-        if prev.kind == "PP":
+        if prev.kind in ("PP", "WICK_REJECTION") or prev.state in ("CHOPPED", "INVALIDATED"):
             continue
         if prev.state == "MITIGATED" and (start_idx - prev.end_idx) > 24:
             continue
@@ -227,7 +238,7 @@ def _advance_zone_lifecycle(
 
     Returns `(updated_zone, became_mitigated, became_trap, became_double_trap, first_touch)`.
     """
-    if zone.state == "MITIGATED":
+    if zone.state in ("MITIGATED", "CHOPPED", "INVALIDATED"):
         return zone, False, False, False, None
 
     is_bull = zone.direction == "BULL"
@@ -352,20 +363,16 @@ def _detect_base_at_bar(
             continue
 
         tol = max(0.18 * height, 0.15 * atr_t)
-        top_t, bot_t = _count_independent_touches_list(
-            highs, lows, start, t, top, bottom, tol
-        )
+        top_t, bot_t = _count_independent_touches_list(highs, lows, start, t, top, bottom, tol)
         touches = top_t + bot_t
         if top_t < 1 or bot_t < 1 or touches < min_touches:
             continue
         if kind != "MICRO_BASE" and (top_t < 2 or bot_t < 2):
             continue
 
-        poc = _compute_modal_bin_poc_list(
-            highs, lows, closes, volumes, start, t, bottom, top
-        )
+        poc = _compute_modal_bin_poc_list(highs, lows, closes, volumes, start, t, bottom, top)
         return LiquidityZone(
-            zone_id=f"{kind}_{direction}_{open_ts[start]}_{open_ts[t]}",
+            zone_id="",
             kind=kind,
             construct="RANGE_BOX" if kind == "RANGE" else "PURE_BASE",
             direction=direction,
@@ -385,72 +392,48 @@ def _detect_base_at_bar(
     return None
 
 
-def _detect_pp_at_bar(
-    open_ts: list[int],
+def _detect_turn(
+    ts: list[int],
     opens: list[float],
     highs: list[float],
     lows: list[float],
     closes: list[float],
-    atr: list[float],
+    atr: float,
     t: int,
-    last_pp_idx: int,
+    swing_high: int,
+    swing_low: int,
 ) -> LiquidityZone | None:
-    """Detect ПереПриор (ПП): extreme wick confirmed by 2 full bodies (both open & close)."""
-    if t < 15 or t - last_pp_idx < 4:
+    """Require a confirmed prior swing and two consecutive closes beyond it for PP."""
+    if t < 15 or atr <= 1e-12:
         return None
-    p = t - 2
-    atr_p = atr[p]
-    if atr_p <= 1e-12:
-        return None
-
-    o_p = opens[p]
-    h_p = highs[p]
-    l_p = lows[p]
-    c_p = closes[p]
-    body_top_p = o_p if o_p >= c_p else c_p
-    body_bot_p = o_p if o_p <= c_p else c_p
-
-    upper_wick = h_p - body_top_p
-    lower_wick = body_bot_p - l_p
-    min_wick = 0.45 * atr_p
-    if upper_wick < min_wick and lower_wick < min_wick:
-        return None
-
-    o1, c1 = opens[p + 1], closes[p + 1]
-    o2, c2 = opens[t], closes[t]
-    win_start = p - 6 if p >= 6 else 0
-
-    pp_spec: tuple[ZoneDirection, float, float] | None = None
-    # Both full bodies (open AND close) strictly outside wick boundary
-    if (
-        upper_wick >= min_wick
-        and c1 < o1
-        and c2 < o2
-        and c2 < c1
-        and (o1 if o1 >= c1 else c1) <= body_top_p
-        and (o2 if o2 >= c2 else c2) <= body_bot_p
-        and h_p >= max(highs[win_start : p + 1])
-    ):
-        pp_spec = ("BEAR", h_p, body_top_p)
-    elif (
-        lower_wick >= min_wick
-        and c1 > o1
-        and c2 > o2
-        and c2 > c1
-        and (o1 if o1 <= c1 else c1) >= body_bot_p
-        and (o2 if o2 <= c2 else c2) >= body_top_p
-        and l_p <= min(lows[win_start : p + 1])
-    ):
-        pp_spec = ("BULL", body_bot_p, l_p)
-
-    if pp_spec is None:
-        return None
-    direction, top, bottom = pp_spec
-    ts_p = open_ts[p]
+    direction: ZoneDirection
+    kind: ZoneKind = "PP"
+    if swing_high >= 0 and closes[t - 2] <= highs[swing_high] < min(closes[t - 1], closes[t]):
+        direction, p = "BULL", swing_high
+        top, bottom = highs[p], max(opens[p], closes[p])
+    elif swing_low >= 0 and closes[t - 2] >= lows[swing_low] > max(closes[t - 1], closes[t]):
+        direction, p = "BEAR", swing_low
+        top, bottom = min(opens[p], closes[p]), lows[p]
+    else:
+        p = t
+        kind = "WICK_REJECTION"
+        upper = highs[t] - max(opens[t], closes[t])
+        lower = min(opens[t], closes[t]) - lows[t]
+        if max(upper, lower) < 0.45 * atr:
+            return None
+        if upper >= lower and highs[t] > max(highs[t - 6 : t]):
+            direction, top, bottom = "BEAR", highs[t], highs[t] - upper
+        elif lower > upper and lows[t] < min(lows[t - 6 : t]):
+            direction, top, bottom = "BULL", lows[t] + lower, lows[t]
+        else:
+            return None
+    if top <= bottom:
+        top, bottom = highs[p], lows[p]
+    ts_p = ts[p]
     return LiquidityZone(
-        zone_id=f"PP_{direction}_{ts_p}_{open_ts[t]}",
-        kind="PP",
-        construct="PP_WICK",
+        zone_id="",
+        kind=kind,
+        construct="SWING_BREAK" if kind == "PP" else "WICK_REJECTION",
         direction=direction,
         state="ACTIVE",
         start_idx=p,
@@ -458,7 +441,7 @@ def _detect_pp_at_bar(
         confirmed_idx=t,
         start_ts=ts_p,
         end_ts=ts_p,
-        confirmed_ts=open_ts[t],
+        confirmed_ts=ts[t],
         top=top,
         bottom=bottom,
         poc=(top + bottom) * 0.5,
@@ -467,7 +450,9 @@ def _detect_pp_at_bar(
     )
 
 
-def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
+def compute_liquidity_detector(
+    ohlcv: OHLCVArrays, *, market: str = "futures", symbol: str = "", tf: str = ""
+) -> LiquidityDetectorResult:
     """Run strictly causal PT Liquidity Detector on OHLCV arrays (exact prefix equality 1..N)."""
     n = len(ohlcv)
     active_bull = np.zeros(n, dtype=np.int64)
@@ -494,7 +479,13 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
     active_indices: list[int] = []
     first_touches: list[FirstTouchEvent] = []
     last_base_end = -1
-    last_pp_idx = -1
+    pivot_h, pivot_l = causal_pivot_confirmations(ohlcv.high, ohlcv.low)
+    swing_high = swing_low = -1
+    watching: list[int] = []
+
+    def identified(z: LiquidityZone) -> LiquidityZone:
+        key = f"{market}:{symbol}:{tf}:{z.kind}:{z.start_ts}:{z.confirmed_ts}"
+        return replace(z, zone_id=key)
 
     open_ts_l: list[int] = ohlcv.open_ts.tolist()
     opens_l: list[float] = ohlcv.open.tolist()
@@ -517,12 +508,35 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
         still_active: list[int] = []
         bull_c = 0
         bear_c = 0
-        for idx in active_indices:
+        # Keep observing a consumed level for two more bars without allowing another entry.
+        prior_watch = watching
+        watching = []
+        for idx in active_indices + prior_watch:
             z = zones[idx]
             is_bull = z.direction == "BULL"
+            if t >= z.confirmed_idx + 3:
+                a, b, c = closes_l[t - 2], closes_l[t - 1], c_t
+                inside = (
+                    z.bottom <= a <= z.top and z.bottom <= b <= z.top and z.bottom <= c <= z.top
+                )
+                alternating = (a < z.bottom and b > z.top and c < z.bottom) or (
+                    a > z.top and b < z.bottom and c > z.top
+                )
+                if inside or alternating:
+                    zones[idx] = replace(z, state="CHOPPED", swept_idx=t, swept_ts=ts_t)
+                    continue
+            if z.kind in ("BASE", "MICRO_BASE", "RANGE") and (
+                (is_bull and c_t < z.bottom - 0.15 * atr_t and c_t < o_t)
+                or (not is_bull and c_t > z.top + 0.15 * atr_t and c_t > o_t)
+            ):
+                zones[idx] = replace(z, state="INVALIDATED", swept_idx=t, swept_ts=ts_t)
+                continue
+            if z.state == "MITIGATED":
+                if z.swept_idx is not None and t < z.swept_idx + 2:
+                    watching.append(idx)
+                continue
             if not (
-                (l_t <= z.top and h_t >= z.bottom)
-                or (h_t < z.bottom if is_bull else l_t > z.top)
+                (l_t <= z.top and h_t >= z.bottom) or (h_t < z.bottom if is_bull else l_t > z.top)
             ):
                 still_active.append(idx)
                 if is_bull:
@@ -545,6 +559,7 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
                 first_touches.append(ft)
             if is_mit:
                 mitigated_sig[t] = True
+                watching.append(idx)
             if is_trap:
                 trap_sig[t] = 1 if updated.flipped_direction == "BULL" else -1
             if is_dtrap:
@@ -571,7 +586,7 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
                     atr_val=atr_t,
                     existing=zones,
                 )
-                zones.append(replace(new_base, construct=construct))
+                zones.append(identified(replace(new_base, construct=construct)))
                 active_indices.append(len(zones) - 1)
                 last_base_end = new_base.end_idx
                 if new_base.direction == "BULL":
@@ -579,15 +594,24 @@ def compute_liquidity_detector(ohlcv: OHLCVArrays) -> LiquidityDetectorResult:
                 else:
                     bear_c += 1
 
-        # 3. Detect causal ПереПриор (ПП) confirmed at bar t
-        new_pp = _detect_pp_at_bar(
-            open_ts_l, opens_l, highs_l, lows_l, closes_l, atr_l, t, last_pp_idx
+        # The swing must already be confirmed before the first breakout close.
+        if t >= 2:
+            if pivot_h[t - 2] >= 0:
+                swing_high = int(pivot_h[t - 2])
+            if pivot_l[t - 2] >= 0:
+                swing_low = int(pivot_l[t - 2])
+        new_pp = _detect_turn(
+            open_ts_l, opens_l, highs_l, lows_l, closes_l, atr_t, t, swing_high, swing_low
         )
         if new_pp is not None:
-            zones.append(new_pp)
+            zones.append(identified(new_pp))
             active_indices.append(len(zones) - 1)
-            last_pp_idx = t
-            pp_sig[t] = 1 if new_pp.direction == "BULL" else -1
+            if new_pp.kind == "PP":
+                pp_sig[t] = 1 if new_pp.direction == "BULL" else -1
+                if new_pp.direction == "BULL":
+                    swing_high = -1
+                else:
+                    swing_low = -1
             if new_pp.direction == "BULL":
                 bull_c += 1
             else:

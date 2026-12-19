@@ -171,6 +171,9 @@ class MarketSnapshot:
     force_orders: list[ForceOrderEvent] = field(default_factory=list)
     closed_through_ms: int = 0
     version: int = 0
+    oi_prev_value: FloatArr | None = None
+    oi_prev_ts_ms: IntArr | None = None
+    oi_prev_valid: BoolArr | None = None
 
     @property
     def n_bars(self) -> int:

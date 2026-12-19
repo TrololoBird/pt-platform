@@ -171,7 +171,7 @@ def test_liquidity_detector_methodology_lifecycle_and_pp() -> None:
     for idx in range(36, 45):
         o[idx], h[idx], lo[idx], c[idx] = 103.0, 103.5, 102.5, 103.2
 
-    # Extreme upper wick at bar 48 + 2 full bearish bodies at 49 & 50 -> Bearish ПП
+    # Extreme upper wick at bar 48 + two bearish bodies do not break a confirmed swing
     o[48], h[48], lo[48], c[48] = 103.2, 108.0, 103.0, 103.6
     o[49], h[49], lo[49], c[49] = 103.4, 103.5, 101.8, 102.0
     o[50], h[50], lo[50], c[50] = 102.0, 102.1, 100.5, 100.8
@@ -199,8 +199,10 @@ def test_liquidity_detector_methodology_lifecycle_and_pp() -> None:
 
     pp_zones = [z for z in res.zones if z.kind == "PP" and z.direction == "BEAR"]
     assert len(pp_zones) >= 1
-    assert pp_zones[0].confirmed_idx == 50
-    assert int(res.pp_signal[50]) == -1
+    assert pp_zones[0].confirmed_idx == 46
+    assert int(res.pp_signal[46]) == -1
+    assert any(z.kind == "WICK_REJECTION" and z.confirmed_idx == 48 for z in res.zones)
+    assert int(res.pp_signal[50]) == 0
 
 
 def test_heatmap_swept_cutoff_and_divergence_ray_cleanliness() -> None:

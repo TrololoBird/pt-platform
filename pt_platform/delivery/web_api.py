@@ -96,7 +96,8 @@ def _compute_indicators_sync(
     if market == "futures" and bundle.tf in ("1h", "4h") and "htf_1d" in enabled:
         try:
             htf_bundle = rt.get_or_compute_indicators(
-                symbol, "1d", market="futures", limit=CANONICAL_CALC_WINDOW
+                symbol, "1d", market="futures", limit=CANONICAL_CALC_WINDOW,
+                as_of_open_ts=bundle.bar_close_ts + 1 - TF_MS["1d"],
             )
             tf_1d_ms = TF_MS["1d"]
             for z in htf_bundle.liq.zones:
@@ -105,7 +106,7 @@ def _compute_indicators_sync(
                 if confirmed_close_ms <= bundle.bar_close_ts:
                     htf_liq_dtos.append(
                         LiquidityZoneDto(
-                            zone_id=f"1d:{z.zone_id}",
+                            zone_id=z.zone_id,
                             kind=z.kind,
                             structure=z.construct,
                             direction=z.direction,

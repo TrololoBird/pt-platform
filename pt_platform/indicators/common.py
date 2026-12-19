@@ -35,6 +35,9 @@ class OHLCVArrays:
     close_ts: IntArr | None = None
     oi_ts_ms: IntArr | None = None
     oi_valid: BoolArr | None = None
+    oi_prev_value: FloatArr | None = None
+    oi_prev_ts_ms: IntArr | None = None
+    oi_prev_valid: BoolArr | None = None
 
     def __len__(self) -> int:
         return int(self.close.shape[0])
@@ -53,6 +56,9 @@ class OHLCVArrays:
             open_interest=self.open_interest[:end] if self.open_interest is not None else None,
             close_ts=self.close_ts[:end] if self.close_ts is not None else None,
             oi_ts_ms=self.oi_ts_ms[:end] if self.oi_ts_ms is not None else None,
+            oi_prev_value=self.oi_prev_value[:end] if self.oi_prev_value is not None else None,
+            oi_prev_ts_ms=self.oi_prev_ts_ms[:end] if self.oi_prev_ts_ms is not None else None,
+            oi_prev_valid=self.oi_prev_valid[:end] if self.oi_prev_valid is not None else None,
             oi_valid=self.oi_valid[:end] if self.oi_valid is not None else None,
         )
 
@@ -80,6 +86,10 @@ class OHLCVArrays:
             close_ts=snap.close_ts,
             oi_ts_ms=oi_ts,
             oi_valid=oi_val,
+            oi_prev_value=snap.oi_prev_value if include_oi else None,
+            oi_prev_ts_ms=snap.oi_prev_ts_ms if include_oi else None,
+            oi_prev_valid=snap.oi_prev_valid if include_oi else None,
+
         )
 
 
@@ -108,6 +118,12 @@ class _SnapshotLike(Protocol):
     def oi_ts_ms(self) -> IntArr: ...
     @property
     def oi_valid(self) -> BoolArr: ...
+    @property
+    def oi_prev_value(self) -> FloatArr | None: ...
+    @property
+    def oi_prev_ts_ms(self) -> IntArr | None: ...
+    @property
+    def oi_prev_valid(self) -> BoolArr | None: ...
 
 
 def ema(series: FloatArr, period: int) -> FloatArr:

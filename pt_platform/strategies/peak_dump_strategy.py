@@ -11,15 +11,23 @@ from __future__ import annotations
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import Direction, Timeframe, TradePlan
 from pt_platform.indicators.common import OHLCVArrays, atr_wilder
+from pt_platform.indicators.liq_heatmap import HeatmapResult, compute_liq_heatmap
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityDetectorResult,
+    LiquidityZone,
+    compute_liquidity_detector,
+)
 from pt_platform.indicators.peak_dump import PeakDumpResult, compute_peak_dump
 from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyCooldownTracker,
     StrategyEvaluation,
     StrategyPolicy,
+    causal_24h_return_pct,
     check_stop_and_net_rr,
     compute_expires_at_ms,
     is_direction_allowed,
+    ordered_obstacles,
 )
 
 STRATEGY_NAME = "peak_dump_strategy"
@@ -43,6 +51,9 @@ def evaluate_peak_dump_strategy_detailed(
     funnel: RejectionFunnel | None = None,
     target_atr_mult: float = 2.0,
     precomputed_pd: PeakDumpResult | None = None,
+    precomputed_liq: LiquidityDetectorResult | None = None,
+    precomputed_hm: HeatmapResult | None = None,
+    daily_zones: tuple[LiquidityZone, ...] = (),
 ) -> StrategyEvaluation:
     """Evaluate closed bar `n-1` of 15m/30m and ALWAYS return a structured StrategyEvaluation."""
     if tf not in ALLOWED_TFS:
@@ -149,6 +160,69 @@ def evaluate_peak_dump_strategy_detailed(
             detail=f"Аномально широкая свеча: стоп {stop_atr:.2f} ATR >= {max_mult:.1f} ATR",
         )
 
+    day_return = causal_24h_return_pct(ohlcv, tf)
+    if (
+        direction == "LONG"
+        and day_return is not None
+        and day_return <= -pol.max_countertrend_drop_pct
+    ):
+        held = all(
+            ohlcv.close[i] > ohlcv.close[i - 1] and ohlcv.low[i] >= ohlcv.low[i - 1]
+            for i in (-2, -1)
+        )
+        if not held:
+            return StrategyEvaluation(
+                strategy=STRATEGY_NAME,
+                status="WATCH",
+                reason_code="FALLING_KNIFE",
+                direction=direction,
+                observed={"return_24h_pct": day_return, "held": False},
+                threshold={
+                    "hold_bars": 2,
+                    "max_countertrend_drop_pct": pol.max_countertrend_drop_pct,
+                },
+                detail="Нет двух подтверждённых свечей удержания после обвала",
+            )
+    liq = precomputed_liq or compute_liquidity_detector(ohlcv, symbol=symbol, tf=tf)
+    hm = precomputed_hm or compute_liq_heatmap(ohlcv)
+    obstacles = ordered_obstacles(
+        direction=direction,
+        entry_price=entry_price,
+        risk=abs(entry_price - sl_price),
+        zones=liq.zones + daily_zones,
+        high_heatmap_prices=[b.price for b in hm.bands if b.state == "ACTIVE" and b.tier == "HIGH"],
+    )
+    nearest = obstacles[0][0] if obstacles else None
+    distance = obstacles[0][2] if obstacles else None
+    if nearest is not None and distance is not None:
+        if (
+            pol.reject_near_obstacle
+            and not check_stop_and_net_rr(
+                direction=direction,
+                entry_price=entry_price,
+                sl_price=sl_price,
+                tp_price=nearest,
+                is_maker=True,
+                policy=pol,
+            )[0]
+            and pol.min_stop_pct <= abs(entry_price - sl_price) / entry_price <= pol.max_stop_pct
+        ):
+            if funnel is not None:
+                funnel.reject("NEAR_OBSTACLE")
+            return StrategyEvaluation(
+                strategy=STRATEGY_NAME,
+                status="REJECTED",
+                reason_code="NEAR_OBSTACLE",
+                direction=direction,
+                nearest_obstacle_price=nearest,
+                nearest_obstacle_r=distance,
+                observed={"nearest_obstacle_price": nearest, "nearest_obstacle_r": distance},
+                threshold={"min_net_rr": pol.min_net_rr},
+                detail=f"Препятствие на {nearest:.8g} ({distance:.2f}R до комиссий)",
+            )
+        if abs(nearest - entry_price) < abs(tp_price - entry_price):
+            tp_price = nearest
+
     ok, stop_pct, net_rr = check_stop_and_net_rr(
         direction=direction,
         entry_price=entry_price,
@@ -207,6 +281,13 @@ def evaluate_peak_dump_strategy_detailed(
     risk_scale = 1.0 if abs(code) == 3 else 0.75
     meta = {
         "grade": grade_lbl,
+        "setup_class": "AUTO_LIMIT",
+        "tp1_price": round(entry_price + (entry_price - sl_price), 8),
+        "nearest_obstacle_price": nearest,
+        "nearest_obstacle_r": distance,
+        "far_cluster": nearest
+        if distance is not None and distance > pol.max_far_target_r
+        else None,
         "z_dev": z_val,
         "v_spike": v_val,
         "stop_pct": round(stop_pct * 100.0, 3),
@@ -237,6 +318,8 @@ def evaluate_peak_dump_strategy_detailed(
         strategy=STRATEGY_NAME,
         status="PLAN_FORMED",
         reason_code="PLAN_FORMED",
+        nearest_obstacle_price=nearest,
+        nearest_obstacle_r=distance,
         direction=direction,
         observed={"grade": grade_lbl, "z_dev": z_val, "v_spike": v_val},
         linked_plan_id=plan_id,
