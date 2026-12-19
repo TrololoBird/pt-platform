@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import time
 from pathlib import Path
 
 import aiohttp
@@ -45,6 +46,27 @@ def _seed_market_db(db_path: Path) -> None:
                     1,
                     1,
                     1_700_000_000_000,
+                ),
+            )
+            now_ms = int(time.time() * 1000)
+            conn.execute(
+                """
+                INSERT INTO latest_quotes (
+                    symbol, last_price, price_change_pct_24h, volume_24h_usdt, ts_ticker_ms,
+                    mark_price, index_price, funding_rate, next_funding_ts, ts_mark_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    "BTC/USDT:USDT",
+                    float(ohlcv.close[-1]),
+                    1.25,
+                    2_500_000_000.0,
+                    now_ms,
+                    float(ohlcv.close[-1]),
+                    float(ohlcv.close[-1]),
+                    0.0001,
+                    now_ms + 3_600_000,
+                    now_ms,
                 ),
             )
             tf_ms = TF_MS["1h"]

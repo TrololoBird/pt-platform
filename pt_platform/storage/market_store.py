@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 
@@ -225,8 +225,86 @@ def write_ticker_snapshots(writer: DBWriter, snaps: Sequence[TickerSnapshot]) ->
     return len(rows)
 
 
+def write_latest_quotes_tickers(writer: DBWriter, snaps: Sequence[TickerSnapshot]) -> int:
+    """Fast batched UPSERT into compact latest_quotes table (~517 rows, no history growth)."""
+    rows = [
+        (
+            s.symbol,
+            s.last_price if s.last_price > 0 else None,
+            s.price_change_pct_24h if s.ts_ticker_ms > 0 else None,
+            s.volume_24h_usdt if s.ts_ticker_ms > 0 else None,
+            s.ts_ticker_ms,
+            s.mark_price if s.mark_price > 0 else None,
+            s.index_price if s.index_price > 0 else None,
+            s.funding_rate if s.ts_mark_ms > 0 else None,
+            s.next_funding_ts if s.next_funding_ts > 0 else None,
+            s.ts_mark_ms,
+        )
+        for s in snaps
+    ]
+    if not rows:
+        return 0
+    with writer.transaction() as conn:
+        conn.executemany(
+            """
+            INSERT INTO latest_quotes (
+                symbol, last_price, price_change_pct_24h, volume_24h_usdt, ts_ticker_ms,
+                mark_price, index_price, funding_rate, next_funding_ts, ts_mark_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                last_price = CASE
+                    WHEN excluded.ts_ticker_ms >= latest_quotes.ts_ticker_ms
+                         AND excluded.last_price IS NOT NULL
+                    THEN excluded.last_price
+                    ELSE latest_quotes.last_price
+                END,
+                price_change_pct_24h = CASE
+                    WHEN excluded.ts_ticker_ms >= latest_quotes.ts_ticker_ms
+                         AND excluded.price_change_pct_24h IS NOT NULL
+                    THEN excluded.price_change_pct_24h
+                    ELSE latest_quotes.price_change_pct_24h
+                END,
+                volume_24h_usdt = CASE
+                    WHEN excluded.ts_ticker_ms >= latest_quotes.ts_ticker_ms
+                         AND excluded.volume_24h_usdt IS NOT NULL
+                    THEN excluded.volume_24h_usdt
+                    ELSE latest_quotes.volume_24h_usdt
+                END,
+                ts_ticker_ms = MAX(excluded.ts_ticker_ms, latest_quotes.ts_ticker_ms),
+                mark_price = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.mark_price IS NOT NULL
+                    THEN excluded.mark_price
+                    ELSE latest_quotes.mark_price
+                END,
+                index_price = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.index_price IS NOT NULL
+                    THEN excluded.index_price
+                    ELSE latest_quotes.index_price
+                END,
+                funding_rate = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.funding_rate IS NOT NULL
+                    THEN excluded.funding_rate
+                    ELSE latest_quotes.funding_rate
+                END,
+                next_funding_ts = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.next_funding_ts IS NOT NULL
+                         AND excluded.next_funding_ts > 0
+                    THEN excluded.next_funding_ts
+                    ELSE latest_quotes.next_funding_ts
+                END,
+                ts_mark_ms = MAX(excluded.ts_mark_ms, latest_quotes.ts_mark_ms);
+            """,
+            rows,
+        )
+    return len(rows)
+
+
 def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
-    """Upsert OI/funding points without clobbering ticker columns on matching (symbol, ts_ms)."""
+    """Upsert OI/funding points into market_context and latest_quotes atomically."""
     rows = [
         (
             p.symbol,
@@ -243,6 +321,20 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
     ]
     if not rows:
         return 0
+    lq_rows = [
+        (
+            p.symbol,
+            p.mark_price if p.mark_price > 0 else None,
+            p.index_price if p.index_price > 0 else None,
+            p.funding_rate,
+            p.next_funding_ts if p.next_funding_ts > 0 else None,
+            p.ts_ms if p.mark_price > 0 else 0,
+            p.open_interest if p.open_interest > 0 else None,
+            p.open_interest_usdt if p.open_interest_usdt > 0 else None,
+            p.ts_ms if p.open_interest > 0 else 0,
+        )
+        for p in points
+    ]
     with writer.transaction() as conn:
         conn.executemany(
             """
@@ -266,6 +358,55 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
                 ts_mark_ms = MAX(excluded.ts_mark_ms, market_context.ts_mark_ms);
             """,
             rows,
+        )
+        conn.executemany(
+            """
+            INSERT INTO latest_quotes (
+                symbol, mark_price, index_price, funding_rate, next_funding_ts,
+                ts_mark_ms, open_interest, open_interest_usdt, ts_oi_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                mark_price = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.mark_price IS NOT NULL
+                    THEN excluded.mark_price
+                    ELSE latest_quotes.mark_price
+                END,
+                index_price = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.index_price IS NOT NULL
+                    THEN excluded.index_price
+                    ELSE latest_quotes.index_price
+                END,
+                funding_rate = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.funding_rate IS NOT NULL
+                    THEN excluded.funding_rate
+                    ELSE latest_quotes.funding_rate
+                END,
+                next_funding_ts = CASE
+                    WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
+                         AND excluded.next_funding_ts IS NOT NULL
+                         AND excluded.next_funding_ts > 0
+                    THEN excluded.next_funding_ts
+                    ELSE latest_quotes.next_funding_ts
+                END,
+                ts_mark_ms = MAX(excluded.ts_mark_ms, latest_quotes.ts_mark_ms),
+                open_interest = CASE
+                    WHEN excluded.ts_oi_ms >= latest_quotes.ts_oi_ms
+                         AND excluded.open_interest IS NOT NULL
+                    THEN excluded.open_interest
+                    ELSE latest_quotes.open_interest
+                END,
+                open_interest_usdt = CASE
+                    WHEN excluded.ts_oi_ms >= latest_quotes.ts_oi_ms
+                         AND excluded.open_interest_usdt IS NOT NULL
+                    THEN excluded.open_interest_usdt
+                    ELSE latest_quotes.open_interest_usdt
+                END,
+                ts_oi_ms = MAX(excluded.ts_oi_ms, latest_quotes.ts_oi_ms);
+            """,
+            lq_rows,
         )
     return sum(1 for p in points if p.open_interest > 0)
 
@@ -309,13 +450,25 @@ def _insert_decision_trace_conn(
     conn: sqlite3.Connection,
     trace: DecisionTraceRecord,
 ) -> None:
+    """Persist DecisionTrace without ever overwriting an already-committed PLAN_FORMED trace."""
     conn.execute(
         """
-        INSERT OR REPLACE INTO decision_traces (
+        INSERT INTO decision_traces (
             trace_id, symbol, market, tf, bar_open_ts, bar_close_ts,
             evaluated_at_ms, verdict, plan_id, expires_at_ms,
             observations_json, reasons_json, metrics_json, calc_window
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(trace_id) DO UPDATE SET
+            bar_close_ts = excluded.bar_close_ts,
+            evaluated_at_ms = excluded.evaluated_at_ms,
+            verdict = excluded.verdict,
+            plan_id = excluded.plan_id,
+            expires_at_ms = excluded.expires_at_ms,
+            observations_json = excluded.observations_json,
+            reasons_json = excluded.reasons_json,
+            metrics_json = excluded.metrics_json,
+            calc_window = excluded.calc_window
+        WHERE decision_traces.verdict != 'PLAN_FORMED';
         """,
         (
             trace.trace_id,
@@ -462,41 +615,9 @@ def write_trade_plan_and_alert(
                 ),
             )
             alert_inserted = a_cur.rowcount == 1
-        if trace is not None:
-            _insert_decision_trace_conn(conn, trace)
+            if trace is not None:
+                _insert_decision_trace_conn(conn, trace)
         return plan_inserted, alert_inserted
-
-
-def write_trade_plan(writer: DBWriter, plan: TradePlan) -> bool:
-    """Persist a deterministic TradePlan into market.db (idempotent on plan_id)."""
-    with writer.transaction() as conn:
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO trade_plans (
-                plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
-                entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
-                risk_scale, reason, meta_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                plan.plan_id,
-                plan.symbol,
-                plan.tf,
-                plan.strategy,
-                plan.strategy_bar_ts,
-                plan.direction,
-                plan.entry_mode,
-                plan.entry_price,
-                plan.sl_price,
-                plan.tp_price,
-                plan.created_at_ms,
-                plan.expires_at_ms,
-                plan.risk_scale,
-                plan.reason,
-                plan.meta_json,
-            ),
-        )
-        return cur.rowcount == 1
 
 
 def write_alert(
@@ -540,11 +661,6 @@ def write_alert(
             ),
         )
         return cur.rowcount == 1
-
-
-def wal_checkpoint_passive(writer: DBWriter) -> tuple[int, int, int]:
-    """Run PRAGMA wal_checkpoint(PASSIVE) and return `(busy, log, checkpointed)`."""
-    return writer.wal_checkpoint_passive()
 
 
 def load_median_5m_quote_volume(
@@ -591,10 +707,10 @@ def write_collector_health(
                 last_exchange_event_ms, backfill_complete, degraded, degraded_reasons_json,
                 wal_busy, wal_log, wal_checkpointed,
                 runtime_errors_json, channel_ages_json, orderbook_status_json,
-                spot_1d_ready, spot_symbols_total, tf_last_close_json
+                spot_1d_ready, spot_symbols_total, tf_last_close_json, tf_batch_state_json
             ) VALUES (
                 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             );
             """,
             (
@@ -627,6 +743,7 @@ def write_collector_health(
                 1 if health.get("spot_1d_ready", False) else 0,
                 int(health.get("spot_symbols_total", 0)),
                 dumps_str(health.get("tf_last_close_ms", {})),
+                dumps_str(health.get("tf_batch_state", {})),
             ),
         )
 
@@ -998,26 +1115,3 @@ def load_market_snapshot(
         closed_through_ms=last_close_ts,
         version=version,
     )
-
-
-def load_unified_ohlcv(
-    db: DBWriter | ReadOnlyPool,
-    symbol: str,
-    tf: Timeframe,
-    *,
-    limit: int = 500,
-    include_oi: bool = True,
-    include_force_orders: bool = True,
-    max_oi_age_ms: int | None = None,
-) -> dict[str, Any] | None:
-    """Backward-compatible wrapper around load_market_snapshot()."""
-    snap = load_market_snapshot(
-        db,
-        symbol,
-        tf,
-        limit=limit,
-        include_oi=include_oi,
-        include_force_orders=include_force_orders,
-        max_oi_age_ms=max_oi_age_ms,
-    )
-    return snap.to_ohlcv_dict() if snap is not None else None

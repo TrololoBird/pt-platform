@@ -684,7 +684,10 @@ class BinanceSpotBackfill:
         self._exchange = ccxt_async.binance(
             {
                 "enableRateLimit": True,
-                "options": {"defaultType": "spot"},
+                "options": {
+                    "defaultType": "spot",
+                    "fetchMarkets": {"types": ["spot"]},
+                },
             }
         )
         self._budget = AsyncWeightBudget(rate_per_sec=weight_per_sec, capacity=24.0)

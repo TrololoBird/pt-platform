@@ -302,6 +302,8 @@ class CollectorTelemetryDto(BaseModel):
     spot_1d_ready: bool = False
     spot_symbols_total: int = 0
     tf_last_close_ms: dict[str, int] = {}
+    tf_batch_state: dict[str, dict[str, int]] = {}
+    orderbook_status: dict[str, Any] = {}
 
 
 class ExecutorTelemetryDto(BaseModel):
@@ -359,12 +361,17 @@ class MarketContextDto(BaseModel):
     price_change_pct_24h: float | None = None
     volume_24h_usdt: float = 0.0
     volume_age_ms: int = 0
+    volume_fresh: bool = False
+    ts_ticker_ms: int = 0
+    ts_mark_ms: int = 0
+    ts_oi_ms: int = 0
     open_interest: float | None = None
     open_interest_usdt: float | None = None
     oi_delta_pct: float | None = None
     funding_rate: float | None = None
     next_funding_ts_ms: int | None = None
-    short_allowed: bool = True
+    short_allowed: bool = False
+    short_block_reason: str = ""
     short_min_volume_usdt: float = 25_000_000.0
     tradable_on_bingx: bool = False
     tradable_on_bingx_live: bool = False

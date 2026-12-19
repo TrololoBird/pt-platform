@@ -275,6 +275,7 @@ class LocalOrderBook:
         self.symbol = symbol
         self.last_update_id: int = 0
         self.synced: bool = False
+        self._awaiting_first_delta: bool = False
         self.resync_count: int = 0
         self._bids: dict[float, float] = {}
         self._asks: dict[float, float] = {}
@@ -282,6 +283,7 @@ class LocalOrderBook:
 
     def reset_for_resync(self) -> None:
         self.synced = False
+        self._awaiting_first_delta = False
         self.last_update_id = 0
         self._bids.clear()
         self._asks.clear()
@@ -311,21 +313,29 @@ class LocalOrderBook:
         bids: Sequence[tuple[float, float]],
         asks: Sequence[tuple[float, float]],
     ) -> bool:
-        """Apply REST depth snapshot and replay valid buffered WS deltas."""
+        """Apply REST depth snapshot and replay buffered WS deltas per Binance USD-M Futures rules.
+
+        Official USD-M Futures rule:
+        - Drop any event where `u < lastUpdateId` (strict `<`).
+        - The first processed event must satisfy `U <= lastUpdateId AND u >= lastUpdateId`.
+        - Every subsequent event must satisfy `pu == prev_event.u`.
+        - Never mark `synced = True` on an empty buffer before continuity is proven.
+        """
         self._bids.clear()
         self._asks.clear()
         self._apply_levels(bids, asks)
         self.last_update_id = int(last_update_id)
+        self.synced = False
 
-        pending = [d for d in self._buffer if d.final_u > self.last_update_id]
+        pending = [d for d in self._buffer if d.final_u >= self.last_update_id]
         self._buffer.clear()
 
         if not pending:
-            self.synced = True
+            self._awaiting_first_delta = True
             return True
 
         first = pending[0]
-        if not (first.first_u <= self.last_update_id + 1 <= first.final_u):
+        if not (first.first_u <= self.last_update_id <= first.final_u):
             self.reset_for_resync()
             return False
 
@@ -339,18 +349,30 @@ class LocalOrderBook:
             self._apply_levels(delta.bids, delta.asks)
             self.last_update_id = delta.final_u
 
+        self._awaiting_first_delta = False
         self.synced = True
         return True
 
     def on_ws_delta(self, delta: DepthDelta) -> bool:
         """Process incoming WS delta. Returns False when a sequence gap requires resync."""
         if not self.synced:
+            if self._awaiting_first_delta:
+                if delta.final_u < self.last_update_id:
+                    return True
+                if delta.first_u <= self.last_update_id <= delta.final_u:
+                    self._apply_levels(delta.bids, delta.asks)
+                    self.last_update_id = delta.final_u
+                    self._awaiting_first_delta = False
+                    self.synced = True
+                    return True
+                self.reset_for_resync()
+                return False
             self._buffer.append(delta)
             if len(self._buffer) > 2000:
                 self._buffer = self._buffer[-500:]
             return True
 
-        if delta.final_u <= self.last_update_id:
+        if delta.final_u < self.last_update_id:
             return True
 
         if delta.prev_u != self.last_update_id:
@@ -418,8 +440,8 @@ class _PublicStreamListener(picows.WSListener):
             parsed = loads(raw)
         except JSONDecodeError:
             return
-        if isinstance(parsed, dict) and parsed.get("id") == 1 and "result" in parsed:
-            if parsed.get("error") is None:
+        if isinstance(parsed, dict) and parsed.get("id") == 1:
+            if parsed.get("error") is None and "result" in parsed:
                 self._on_ack_ready(self._gen)
             else:
                 transport.disconnect()
@@ -428,41 +450,81 @@ class _PublicStreamListener(picows.WSListener):
 
 
 class OrderBookWorker:
-    """Isolated Layer B worker monitoring only focus + radar candidate symbols."""
+    """Isolated Layer B worker monitoring only focus + radar candidate symbols.
+
+    Subscribes strictly to official Binance USD-M Futures endpoints:
+    - `/public/stream`: `@depth@100ms`, `@bookTicker`
+    - `/market/stream`: `@aggTrade`
+    """
 
     def __init__(
         self,
         *,
         ws_public_url: str = "wss://fstream.binance.com/public/stream",
+        ws_market_url: str = "wss://fstream.binance.com/market/stream",
         delivery_db_path: Path | None = None,
         max_symbols: int = 8,
         min_agg_notional_usdt: float = 25_000.0,
         on_radar_update: Callable[[str, OrderBookRadarResult], None] | None = None,
     ) -> None:
-        self._ws_url = ws_public_url
+        self._ws_public_url = ws_public_url
+        self._ws_market_url = ws_market_url
         self._delivery_db_path = delivery_db_path
         self._max_symbols = min(max(max_symbols, 1), 12)
         self._min_agg_notional = min_agg_notional_usdt
         self._on_radar_update = on_radar_update
 
         self._generation = 0
-        self._ws_acked = False
-        self._active_transport: picows.WSTransport | None = None
+        self._public_acked = False
+        self._market_acked = False
+        self._public_transport: picows.WSTransport | None = None
+        self._market_transport: picows.WSTransport | None = None
         self._books: dict[str, LocalOrderBook] = {}
         self._trackers: dict[str, OrderBookSpoofTracker] = {}
-        self._best_quotes: dict[str, tuple[float, float]] = {}
         self._median_5m_vol: dict[str, float] = {}
+        self._latest_radar: dict[str, OrderBookRadarResult] = {}
         self._stop_evt = asyncio.Event()
         self._resync_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
         self._last_eval_ms = 0
+        self._last_depth_ms = 0
+        self._last_book_ticker_ms = 0
+        self._last_agg_trade_ms = 0
         self._last_error = ""
 
+    def update_median_5m_vol(self, exchange_id: str, median_vol: float) -> None:
+        """Refresh 5m median quote volume when a new 5m candle closes."""
+        key = exchange_id.upper()
+        if key in self._books and median_vol > 0.0:
+            self._median_5m_vol[key] = median_vol
+
     def status_snapshot(self) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        ch_ages: dict[str, int] = {}
+        if self._last_depth_ms > 0:
+            ch_ages["depth"] = max(now_ms - self._last_depth_ms, 0)
+        if self._last_book_ticker_ms > 0:
+            ch_ages["bookTicker"] = max(now_ms - self._last_book_ticker_ms, 0)
+        if self._last_agg_trade_ms > 0:
+            ch_ages["aggTrade"] = max(now_ms - self._last_agg_trade_ms, 0)
+        radar_summary: dict[str, dict[str, Any]] = {}
+        for ex, r in self._latest_radar.items():
+            radar_summary[ex] = {
+                "mid_price": r.mid_price,
+                "walls_count": len(r.walls),
+                "spoof_filtered": r.spoof_filtered_count,
+                "imb_10bps": r.bands[1].imbalance if len(r.bands) > 1 else 0.0,
+            }
         return {
             "symbols": list(self._books.keys()),
-            "ws_acked": self._ws_acked,
+            "ws_acked": self._public_acked,
+            "market_ws_acked": self._market_acked,
             "synced": {k: b.synced for k, b in self._books.items()},
             "resyncs": {k: b.resync_count for k, b in self._books.items()},
+            "channel_ages_ms": ch_ages,
+            "last_depth_ms": self._last_depth_ms,
+            "last_book_ticker_ms": self._last_book_ticker_ms,
+            "last_agg_trade_ms": self._last_agg_trade_ms,
+            "radar": radar_summary,
             "last_eval_ms": self._last_eval_ms,
             "last_error": self._last_error,
         }
@@ -498,18 +560,28 @@ class OrderBookWorker:
         asks = [(float(p), float(q)) for p, q in data.get("asks", [])]
         return last_id, bids, asks
 
-    def _on_ack_ready(self, gen: int) -> None:
+    def _on_public_ack_ready(self, gen: int) -> None:
         if gen != self._generation:
             return
-        self._ws_acked = True
+        self._public_acked = True
         for ex in self._books:
             self._resync_queue.put_nowait((gen, ex))
 
-    def _on_ws_disconnected(self, gen: int) -> None:
+    def _on_market_ack_ready(self, gen: int) -> None:
         if gen != self._generation:
             return
-        self._ws_acked = False
+        self._market_acked = True
+
+    def _on_public_disconnected(self, gen: int) -> None:
+        if gen != self._generation:
+            return
+        self._public_acked = False
         self._reset_all_books_unsynced(gen)
+
+    def _on_market_disconnected(self, gen: int) -> None:
+        if gen != self._generation:
+            return
+        self._market_acked = False
 
     def _handle_payload(self, gen: int, msg: Any) -> None:
         if gen != self._generation:
@@ -519,18 +591,17 @@ class OrderBookWorker:
         if not isinstance(msg, dict):
             return
         etype = msg.get("e")
-        ex_id = str(msg.get("s") or "").upper()
+        ex_id = str(msg.get("s") or msg.get("ps") or "").upper()
         if not ex_id:
             return
+        now_ms = int(time.time() * 1000)
 
         if etype == "bookTicker" or (etype is None and "b" in msg and "a" in msg and "u" in msg):
-            bid_p = float(msg.get("b") or 0.0)
-            ask_p = float(msg.get("a") or 0.0)
-            if bid_p > 0.0 and ask_p > 0.0:
-                self._best_quotes[ex_id] = (bid_p, ask_p)
+            self._last_book_ticker_ms = now_ms
             return
 
         if etype == "depthUpdate":
+            self._last_depth_ms = now_ms
             book = self._books.get(ex_id)
             if book is None:
                 return
@@ -547,6 +618,7 @@ class OrderBookWorker:
                     tracker.reset()
                 self._resync_queue.put_nowait((gen, ex_id))
         elif etype == "aggTrade":
+            self._last_agg_trade_ms = now_ms
             price = float(msg.get("p") or 0.0)
             qty = float(msg.get("q") or 0.0)
             notional = price * qty
@@ -565,13 +637,17 @@ class OrderBookWorker:
         tick_size_map: dict[str, float] | None = None,
         eval_interval_s: float = 2.0,
     ) -> None:
-        """Stream L2 orderbooks strictly for *exchange_ids* with explicit transport cleanup."""
+        """Stream L2 orderbooks strictly for *exchange_ids* with split public/market endpoints."""
         targets = [ex.upper() for ex in exchange_ids[: self._max_symbols]]
         if not targets:
             return
         self._generation += 1
         gen = self._generation
-        self._ws_acked = False
+        self._public_acked = False
+        self._market_acked = False
+        self._last_depth_ms = 0
+        self._last_book_ticker_ms = 0
+        self._last_agg_trade_ms = 0
         self._last_error = ""
         self._stop_evt.clear()
         self._resync_queue = asyncio.Queue()
@@ -580,18 +656,24 @@ class OrderBookWorker:
         self._trackers = {
             ex: OrderBookSpoofTracker(tick_size=max(ticks.get(ex, 0.01), 1e-9)) for ex in targets
         }
-        self._best_quotes.clear()
+        self._latest_radar.clear()
         self._median_5m_vol = dict(median_5m_vol_map or {})
 
-        streams: list[str] = []
+        public_streams: list[str] = []
+        market_streams: list[str] = []
         for ex in targets:
             low = ex.lower()
-            streams.append(f"{low}@depth@100ms")
-            streams.append(f"{low}@bookTicker")
-            streams.append(f"{low}@aggTrade")
+            public_streams.append(f"{low}@depth@100ms")
+            public_streams.append(f"{low}@bookTicker")
+            market_streams.append(f"{low}@aggTrade")
 
         async with aiohttp.ClientSession() as session:
-            ws_task = asyncio.create_task(self._ws_loop(gen, streams), name="layer-b-ws")
+            pub_ws_task = asyncio.create_task(
+                self._ws_loop(gen, public_streams, is_public=True), name="layer-b-public-ws"
+            )
+            mkt_ws_task = asyncio.create_task(
+                self._ws_loop(gen, market_streams, is_public=False), name="layer-b-market-ws"
+            )
             resync_task = asyncio.create_task(
                 self._resync_loop(gen, session), name="layer-b-resync"
             )
@@ -599,7 +681,7 @@ class OrderBookWorker:
                 self._eval_loop(gen, eval_interval_s), name="layer-b-eval"
             )
             stop_task = asyncio.create_task(self._stop_evt.wait(), name="layer-b-stop")
-            children: list[asyncio.Task[Any]] = [ws_task, resync_task, eval_task]
+            children: list[asyncio.Task[Any]] = [pub_ws_task, mkt_ws_task, resync_task, eval_task]
             try:
                 done, _ = await asyncio.wait(
                     [*children, stop_task],
@@ -614,7 +696,7 @@ class OrderBookWorker:
                         LOGGER.warning("Layer B child task %s failed: %s", task.get_name(), exc)
             finally:
                 self._stop_evt.set()
-                await self._disconnect_active_transport()
+                await self._disconnect_active_transports()
                 all_tasks: list[asyncio.Task[Any]] = [*children, stop_task]
                 for t in all_tasks:
                     t.cancel()
@@ -622,24 +704,27 @@ class OrderBookWorker:
 
     def stop(self) -> None:
         self._stop_evt.set()
-        if self._active_transport is not None:
-            self._active_transport.disconnect()
+        if self._public_transport is not None:
+            self._public_transport.disconnect()
+        if self._market_transport is not None:
+            self._market_transport.disconnect()
 
-    async def _disconnect_active_transport(self) -> None:
-        transport = self._active_transport
-        self._active_transport = None
-        if transport is None:
-            return
-        transport.disconnect()
-        try:
-            await asyncio.wait_for(transport.wait_disconnected(), timeout=3.0)
-        except Exception:
-            LOGGER.debug("Layer B transport disconnect wait timed out")
+    async def _disconnect_active_transports(self) -> None:
+        transports = [self._public_transport, self._market_transport]
+        self._public_transport = None
+        self._market_transport = None
+        for transport in transports:
+            if transport is None:
+                continue
+            transport.disconnect()
+            try:
+                await asyncio.wait_for(transport.wait_disconnected(), timeout=3.0)
+            except Exception:
+                LOGGER.debug("Layer B transport disconnect wait timed out")
 
     def _reset_all_books_unsynced(self, gen: int) -> None:
         if gen != self._generation:
             return
-        self._best_quotes.clear()
         for ex, book in self._books.items():
             if book.synced or book.last_update_id > 0:
                 book.reset_for_resync()
@@ -647,14 +732,18 @@ class OrderBookWorker:
             if tracker is not None:
                 tracker.reset()
 
-    async def _ws_loop(self, gen: int, streams: list[str]) -> None:
+    async def _ws_loop(self, gen: int, streams: list[str], *, is_public: bool) -> None:
+        url = self._ws_public_url if is_public else self._ws_market_url
+        on_ack = self._on_public_ack_ready if is_public else self._on_market_ack_ready
+        on_disc = self._on_public_disconnected if is_public else self._on_market_disconnected
+
         def _factory() -> picows.WSListener:
             return _PublicStreamListener(
                 generation=gen,
                 streams=streams,
                 on_payload=self._handle_payload,
-                on_ack_ready=self._on_ack_ready,
-                on_disconnected=self._on_ws_disconnected,
+                on_ack_ready=on_ack,
+                on_disconnected=on_disc,
             )
 
         while not self._stop_evt.is_set() and gen == self._generation:
@@ -662,41 +751,49 @@ class OrderBookWorker:
             try:
                 transport, _ = await picows.ws_connect(
                     _factory,
-                    self._ws_url,
+                    url,
                     enable_auto_ping=True,
                     enable_auto_pong=True,
                 )
-                self._active_transport = transport
+                if is_public:
+                    self._public_transport = transport
+                else:
+                    self._market_transport = transport
                 await transport.wait_disconnected()
             except asyncio.CancelledError:
                 if transport is not None:
                     transport.disconnect()
                 raise
             except Exception as exc:
-                self._last_error = f"ws: {exc}"
-                LOGGER.warning("Layer B WS error: %s", exc)
+                self._last_error = f"ws({'public' if is_public else 'market'}): {exc}"
+                LOGGER.warning("Layer B %s WS error: %s", "public" if is_public else "market", exc)
             finally:
-                if self._active_transport is transport:
-                    self._active_transport = None
-                self._ws_acked = False
-                self._reset_all_books_unsynced(gen)
+                if is_public:
+                    if self._public_transport is transport:
+                        self._public_transport = None
+                    self._public_acked = False
+                    self._reset_all_books_unsynced(gen)
+                else:
+                    if self._market_transport is transport:
+                        self._market_transport = None
+                    self._market_acked = False
             if not self._stop_evt.is_set() and gen == self._generation:
                 await asyncio.sleep(2.0)
 
     async def _resync_loop(self, gen: int, session: aiohttp.ClientSession) -> None:
         while not self._stop_evt.is_set() and gen == self._generation:
             item_gen, ex = await self._resync_queue.get()
-            if item_gen != gen or not self._ws_acked:
+            if item_gen != gen or not self._public_acked:
                 continue
             book = self._books.get(ex)
             if book is None:
                 continue
             try:
                 await asyncio.sleep(0.35)
-                if gen != self._generation or not self._ws_acked:
+                if gen != self._generation or not self._public_acked:
                     continue
                 last_id, bids, asks = await self.fetch_depth_snapshot(session, ex, limit=500)
-                if gen != self._generation or not self._ws_acked:
+                if gen != self._generation or not self._public_acked:
                     continue
                 if not book.apply_snapshot(last_update_id=last_id, bids=bids, asks=asks):
                     LOGGER.info("L2 sequence gap on %s during snapshot; retrying resync", ex)
@@ -708,13 +805,13 @@ class OrderBookWorker:
                 self._last_error = f"snapshot({ex}): {exc}"
                 LOGGER.warning("L2 snapshot failed for %s: %s", ex, exc)
                 await asyncio.sleep(2.0)
-                if gen == self._generation and self._ws_acked:
+                if gen == self._generation and self._public_acked:
                     self._resync_queue.put_nowait((gen, ex))
 
     async def _eval_loop(self, gen: int, interval_s: float) -> None:
         while not self._stop_evt.is_set() and gen == self._generation:
             await asyncio.sleep(interval_s)
-            if not self._ws_acked:
+            if not self._public_acked:
                 continue
             now_s = time.monotonic()
             for ex, book in self._books.items():
@@ -731,6 +828,7 @@ class OrderBookWorker:
                     now_s=now_s,
                     tracker=self._trackers[ex],
                 )
+                self._latest_radar[ex] = res
                 self._last_eval_ms = int(time.time() * 1000)
                 if self._on_radar_update is not None:
                     self._on_radar_update(ex, res)

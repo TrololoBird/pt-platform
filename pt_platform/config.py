@@ -51,6 +51,7 @@ class CollectorConfig:
     oi_requests_per_sec: float = 4.0
     oi_batch_max_symbols: int = 250
     context_flush_interval_s: float = 60.0
+    latest_quotes_flush_interval_s: float = 3.0
     candle_flush_interval_s: float = 1.0
     prune_interval_s: float = 300.0
     health_log_interval_s: float = 30.0
@@ -80,7 +81,7 @@ class ExecutionConfig:
     max_stop_pct: float = 0.07
     min_short_volume_24h_usdt: float = 25_000_000.0
     strategy_cooldown_ms: int = 3_600_000
-    plan_poll_interval_s: float = 0.35
+    plan_poll_interval_s: float = 2.0
     kill_switch: bool = False
     listen_key_refresh_ms: int = 1_500_000
     ws_keep_alive_ms: int = 25_000
@@ -250,6 +251,7 @@ def load_config(
         max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.07)),
         min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
         strategy_cooldown_ms=int(ex_cfg.get("strategy_cooldown_ms", 3_600_000)),
+        plan_poll_interval_s=max(float(ex_cfg.get("plan_poll_interval_s", 2.0)), 0.25),
         kill_switch=kill_raw.strip().lower() in ("1", "true", "yes"),
     )
     return PlatformConfig(

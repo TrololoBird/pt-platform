@@ -99,9 +99,12 @@ def test_strategy_short_asymmetry_stop_ceiling_and_cooldown() -> None:
     assert net_rr >= 1.5
 
     cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
-    assert cd.allow(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=1_000_000)
-    assert not cd.allow(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=2_000_000)
-    assert cd.allow(symbol="BTC/USDT:USDT", strategy="s1", direction="SHORT", now_ms=2_000_000)
+    assert cd.is_allowed(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=1_000_000)
+    cd.record(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", ts_ms=1_000_000)
+    assert not cd.is_allowed(
+        symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=2_000_000
+    )
+    assert cd.is_allowed(symbol="BTC/USDT:USDT", strategy="s1", direction="SHORT", now_ms=2_000_000)
 
 
 def test_profile_and_peak_dump_strategies_signal_rules() -> None:

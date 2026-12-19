@@ -254,7 +254,7 @@ class ExecutorService:
             except Exception as exc:
                 self._last_error = f"plan_poll: {exc}"
                 LOGGER.warning("Plan poll error: %s", exc)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(self._cfg.execution.plan_poll_interval_s)
 
     def _can_accept_new_entries(self, now_ms: int) -> tuple[bool, str]:
         if self._cfg.execution.kill_switch:

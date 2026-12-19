@@ -7,7 +7,6 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
@@ -203,6 +202,26 @@ class DeliveryRuntime:
                     tf_closes = {str(k): int(v) for k, v in raw_tf.items()}
             except Exception:
                 tf_closes = {}
+        tf_batch: dict[str, dict[str, int]] = {}
+        if "tf_batch_state_json" in keys:
+            try:
+                raw_bs = loads(str(row["tf_batch_state_json"] or "{}"))
+                if isinstance(raw_bs, dict):
+                    tf_batch = {
+                        str(k): {str(sk): int(sv) for sk, sv in v.items()}
+                        for k, v in raw_bs.items()
+                        if isinstance(v, dict)
+                    }
+            except Exception:
+                tf_batch = {}
+        ob_status: dict[str, Any] = {}
+        if "orderbook_status_json" in keys:
+            try:
+                raw_ob = loads(str(row["orderbook_status_json"] or "{}"))
+                if isinstance(raw_ob, dict):
+                    ob_status = raw_ob
+            except Exception:
+                ob_status = {}
         return CollectorTelemetryDto(
             updated_at_ms=int(row["updated_at_ms"]),
             ws_shards_connected=int(row["ws_shards_connected"]),
@@ -226,6 +245,8 @@ class DeliveryRuntime:
                 int(row["spot_symbols_total"]) if "spot_symbols_total" in keys else 0
             ),
             tf_last_close_ms=tf_closes,
+            tf_batch_state=tf_batch,
+            orderbook_status=ob_status,
         )
 
     def load_executor_telemetry(self) -> ExecutorTelemetryDto:
@@ -280,20 +301,12 @@ class DeliveryRuntime:
             spot_set = set()
 
         sql = """
-            SELECT i.symbol, i.exchange_id, i.base, i.quote, i.volume_24h_usdt,
+            SELECT i.symbol, i.exchange_id, i.base, i.quote,
+                   COALESCE(lq.volume_24h_usdt, i.volume_24h_usdt) AS volume_24h_usdt,
                    i.tradable_on_bingx, i.tradable_on_bingx_live, i.tradable_on_bingx_vst,
-                   i.price_precision, mc.last_price, mc.price_change_pct_24h
+                   i.price_precision, lq.last_price, lq.price_change_pct_24h
             FROM instruments i
-            LEFT JOIN (
-                SELECT m1.symbol, m1.last_price, m1.price_change_pct_24h
-                FROM market_context m1
-                INNER JOIN (
-                    SELECT symbol, MAX(ts_ms) AS max_ts
-                    FROM market_context
-                    WHERE last_price IS NOT NULL
-                    GROUP BY symbol
-                ) m2 ON m1.symbol = m2.symbol AND m1.ts_ms = m2.max_ts
-            ) mc ON mc.symbol = i.symbol
+            LEFT JOIN latest_quotes lq ON lq.symbol = i.symbol
             WHERE i.is_active = 1
         """
         params: list[object] = []
@@ -307,7 +320,21 @@ class DeliveryRuntime:
             params.extend([like, like])
         sql += " ORDER BY i.tradable_on_bingx_vst DESC, i.volume_24h_usdt DESC LIMIT ?;"
         params.append(limit)
-        rows = self.market_pool.fetchall(sql, params)
+        try:
+            rows = self.market_pool.fetchall(sql, params)
+        except Exception:
+            # Fallback if market.db is still on v3 before collector migration
+            sql_v3 = sql.replace(
+                "COALESCE(lq.volume_24h_usdt, i.volume_24h_usdt) AS volume_24h_usdt,",
+                "i.volume_24h_usdt,",
+            ).replace(
+                "lq.last_price, lq.price_change_pct_24h",
+                "NULL AS last_price, NULL AS price_change_pct_24h",
+            ).replace(
+                "LEFT JOIN latest_quotes lq ON lq.symbol = i.symbol",
+                "",
+            )
+            rows = self.market_pool.fetchall(sql_v3, params)
         result = [
             InstrumentItem(
                 symbol=str(r["symbol"]),
@@ -364,21 +391,7 @@ class DeliveryRuntime:
             )
             if snap is None:
                 raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
-        oi_arr = snap.oi_value if bool(np.any(snap.oi_valid)) else None
-        ohlcv = OHLCVArrays(
-            open_ts=snap.open_ts,
-            open=snap.open,
-            high=snap.high,
-            low=snap.low,
-            close=snap.close,
-            volume=snap.volume,
-            quote_volume=snap.quote_volume,
-            taker_buy_quote_volume=snap.taker_buy_quote_volume,
-            open_interest=oi_arr,
-            close_ts=snap.close_ts,
-            oi_ts_ms=snap.oi_ts_ms,
-            oi_valid=snap.oi_valid,
-        )
+        ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=True)
         force_orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
         return ohlcv, force_orders, snap.oi_available
 
@@ -441,12 +454,6 @@ class DeliveryRuntime:
             self._ind_cache[cache_key] = bundle
             return bundle
 
-    def load_ohlcv(
-        self, symbol: str, tf: str, limit: int
-    ) -> tuple[OHLCVArrays, list[tuple[int, float]]]:
-        ohlcv, force_orders, _ = self.load_snapshot(symbol, tf, limit)
-        return ohlcv, force_orders
-
     def load_candles_only(
         self,
         symbol: str,
@@ -474,17 +481,7 @@ class DeliveryRuntime:
             )
             if snap is None:
                 raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
-        return OHLCVArrays(
-            open_ts=snap.open_ts,
-            open=snap.open,
-            high=snap.high,
-            low=snap.low,
-            close=snap.close,
-            volume=snap.volume,
-            quote_volume=snap.quote_volume,
-            taker_buy_quote_volume=snap.taker_buy_quote_volume,
-            close_ts=snap.close_ts,
-        )
+        return OHLCVArrays.from_snapshot(snap, include_oi=False)
 
     def load_latest_bar_and_price(
         self, symbol: str, tf: str, *, market: MarketKind = "futures"
@@ -506,6 +503,7 @@ class DeliveryRuntime:
                     "volume": float(snap.volume[-1]),
                 },
                 "last_price": None,
+                "price_change_pct_24h": None,
                 "price_ts_ms": None,
                 "price_age_ms": None,
             }
@@ -520,22 +518,44 @@ class DeliveryRuntime:
         )
         if row is None:
             return None
-        mc = self.market_pool.fetchone(
-            """
-            SELECT last_price, ts_ms, ts_ticker_ms FROM market_context
-            WHERE symbol = ? AND last_price IS NOT NULL
-            ORDER BY ts_ms DESC LIMIT 1;
-            """,
-            (symbol,),
-        )
+        lq = None
+        try:
+            lq = self.market_pool.fetchone(
+                """
+                SELECT last_price, price_change_pct_24h, ts_ticker_ms
+                FROM latest_quotes
+                WHERE symbol = ?;
+                """,
+                (symbol,),
+            )
+        except Exception:
+            lq = None
+        if lq is None or lq["last_price"] is None:
+            mc = self.market_pool.fetchone(
+                """
+                SELECT last_price, price_change_pct_24h, ts_ms, ts_ticker_ms FROM market_context
+                WHERE symbol = ? AND last_price IS NOT NULL
+                ORDER BY ts_ms DESC LIMIT 1;
+                """,
+                (symbol,),
+            )
+            lq = mc
         now_ms = int(time.time() * 1000)
-        last_p: float | None = float(mc["last_price"]) if mc is not None else None
-        price_ts: int | None = (
-            int(mc["ts_ticker_ms"] or mc["ts_ms"]) if mc is not None else None
+        last_p: float | None = (
+            float(lq["last_price"]) if lq is not None and lq["last_price"] is not None else None
         )
-        price_age: int | None = (
-            max(now_ms - price_ts, 0) if price_ts is not None and price_ts > 0 else None
+        pct_24h: float | None = (
+            float(lq["price_change_pct_24h"])
+            if lq is not None and lq["price_change_pct_24h"] is not None
+            else None
         )
+        raw_ts = 0
+        if lq is not None:
+            raw_ts = int(lq["ts_ticker_ms"] or 0)
+            if raw_ts == 0 and "ts_ms" in set(lq.keys()):
+                raw_ts = int(lq["ts_ms"] or 0)
+        price_ts: int | None = raw_ts if raw_ts > 0 else None
+        price_age: int | None = max(now_ms - raw_ts, 0) if raw_ts > 0 else None
         return {
             "market": "futures",
             "closed_bar": {
@@ -548,6 +568,7 @@ class DeliveryRuntime:
                 "volume": float(row["volume"]),
             },
             "last_price": last_p,
+            "price_change_pct_24h": pct_24h,
             "price_ts_ms": price_ts,
             "price_age_ms": price_age,
         }
@@ -562,21 +583,7 @@ class DeliveryRuntime:
         )
         if snap is None or snap.n_bars < 40:
             return None
-        oi_arr = snap.oi_value if (include_oi and bool(np.any(snap.oi_valid))) else None
-        return OHLCVArrays(
-            open_ts=snap.open_ts,
-            open=snap.open,
-            high=snap.high,
-            low=snap.low,
-            close=snap.close,
-            volume=snap.volume,
-            quote_volume=snap.quote_volume,
-            taker_buy_quote_volume=snap.taker_buy_quote_volume,
-            open_interest=oi_arr,
-            close_ts=snap.close_ts,
-            oi_ts_ms=snap.oi_ts_ms,
-            oi_valid=snap.oi_valid,
-        )
+        return OHLCVArrays.from_snapshot(snap, include_oi=include_oi)
 
     def scan_divergences(self, tf: str, limit: int) -> DivergencesScannerResponse:
         tf_ver = self._tf_latest_open_ts(tf)
@@ -736,17 +743,7 @@ class DeliveryRuntime:
                 if snap is None or snap.n_bars < 180:
                     continue
                 scanned += 1
-                ohlcv = OHLCVArrays(
-                    open_ts=snap.open_ts,
-                    open=snap.open,
-                    high=snap.high,
-                    low=snap.low,
-                    close=snap.close,
-                    volume=snap.volume,
-                    quote_volume=snap.quote_volume,
-                    taker_buy_quote_volume=snap.taker_buy_quote_volume,
-                    close_ts=snap.close_ts,
-                )
+                ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=False)
                 res = compute_reversal_zones(ohlcv)
                 cap = float(res.capitulation_index[-1])
                 touch = bool(res.touch_signal[-1])

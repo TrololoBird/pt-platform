@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -180,25 +180,6 @@ class MarketSnapshot:
     def oi_available(self) -> bool:
         return bool(self.oi_valid.size > 0 and self.oi_valid[-1])
 
-    def to_ohlcv_dict(self) -> dict[str, Any]:
-        """Backward-compatible projection for indicator call sites."""
-        return {
-            "open_ts": self.open_ts,
-            "close_ts": self.close_ts,
-            "open": self.open,
-            "high": self.high,
-            "low": self.low,
-            "close": self.close,
-            "volume": self.volume,
-            "quote_volume": self.quote_volume,
-            "taker_buy_quote_volume": self.taker_buy_quote_volume,
-            "oi": self.oi_value,
-            "oi_ts_ms": self.oi_ts_ms,
-            "oi_valid": self.oi_valid,
-            "oi_available": self.oi_available,
-            "force_orders": self.force_orders,
-        }
-
 
 @dataclass(frozen=True, slots=True)
 class TradePlan:
@@ -362,3 +343,4 @@ class CollectorHealthDict(TypedDict):
     spot_1d_ready: bool
     spot_symbols_total: int
     tf_last_close_ms: dict[str, int]
+    tf_batch_state: NotRequired[dict[str, dict[str, int]]]

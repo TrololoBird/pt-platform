@@ -68,27 +68,6 @@ class StrategyCooldownTracker:
     ) -> None:
         self._last_ts[(symbol, strategy, direction)] = ts_ms
 
-    def allow(
-        self,
-        *,
-        symbol: str,
-        strategy: str,
-        direction: Direction,
-        now_ms: int,
-        cooldown_ms: int | None = None,
-    ) -> bool:
-        """Check and immediately record (kept for standalone unit tests)."""
-        if not self.is_allowed(
-            symbol=symbol,
-            strategy=strategy,
-            direction=direction,
-            now_ms=now_ms,
-            cooldown_ms=cooldown_ms,
-        ):
-            return False
-        self.record(symbol=symbol, strategy=strategy, direction=direction, ts_ms=now_ms)
-        return True
-
 
 def is_direction_allowed(
     *,

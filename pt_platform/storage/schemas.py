@@ -11,7 +11,7 @@ from __future__ import annotations
 import sqlite3
 
 MARKET_SCHEMA_SQL = """
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -75,6 +75,22 @@ CREATE TABLE IF NOT EXISTS market_context (
 CREATE INDEX IF NOT EXISTS idx_market_context_ts
     ON market_context (ts_ms DESC);
 
+CREATE TABLE IF NOT EXISTS latest_quotes (
+    symbol TEXT PRIMARY KEY,
+    last_price REAL,
+    price_change_pct_24h REAL,
+    volume_24h_usdt REAL,
+    ts_ticker_ms INTEGER NOT NULL DEFAULT 0,
+    mark_price REAL,
+    index_price REAL,
+    funding_rate REAL,
+    next_funding_ts INTEGER,
+    ts_mark_ms INTEGER NOT NULL DEFAULT 0,
+    open_interest REAL,
+    open_interest_usdt REAL,
+    ts_oi_ms INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS force_orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     symbol TEXT NOT NULL,
@@ -119,7 +135,8 @@ CREATE TABLE IF NOT EXISTS collector_health (
     orderbook_status_json TEXT NOT NULL DEFAULT '{}',
     spot_1d_ready INTEGER NOT NULL DEFAULT 0,
     spot_symbols_total INTEGER NOT NULL DEFAULT 0,
-    tf_last_close_json TEXT NOT NULL DEFAULT '{}'
+    tf_last_close_json TEXT NOT NULL DEFAULT '{}',
+    tf_batch_state_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -437,7 +454,30 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(
         conn, "collector_health", "tf_last_close_json", "TEXT NOT NULL DEFAULT '{}'"
     )
+    _add_column_if_missing(
+        conn, "collector_health", "tf_batch_state_json", "TEXT NOT NULL DEFAULT '{}'"
+    )
     _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS latest_quotes (
+            symbol TEXT PRIMARY KEY,
+            last_price REAL,
+            price_change_pct_24h REAL,
+            volume_24h_usdt REAL,
+            ts_ticker_ms INTEGER NOT NULL DEFAULT 0,
+            mark_price REAL,
+            index_price REAL,
+            funding_rate REAL,
+            next_funding_ts INTEGER,
+            ts_mark_ms INTEGER NOT NULL DEFAULT 0,
+            open_interest REAL,
+            open_interest_usdt REAL,
+            ts_oi_ms INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
+        """
+    )
 
     conn.execute(
         """
@@ -569,7 +609,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
           AND module = 'signals';
         """
     )
-    conn.execute("PRAGMA user_version = 3;")
+    conn.execute("PRAGMA user_version = 4;")
 
 
 def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:
@@ -703,7 +743,7 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed "
         "ON trades_pnl (account_id, mode, closed_at_ms DESC);"
     )
-    conn.execute("PRAGMA user_version = 3;")
+    conn.execute("PRAGMA user_version = 4;")
 
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:

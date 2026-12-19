@@ -9,6 +9,7 @@ Strict invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -54,6 +55,59 @@ class OHLCVArrays:
             oi_ts_ms=self.oi_ts_ms[:end] if self.oi_ts_ms is not None else None,
             oi_valid=self.oi_valid[:end] if self.oi_valid is not None else None,
         )
+
+    @classmethod
+    def from_snapshot(cls, snap: _SnapshotLike, *, include_oi: bool = True) -> OHLCVArrays:
+        """Build OHLCVArrays from a MarketSnapshot-compatible object (pure, no SQL/I/O)."""
+        oi_arr: FloatArr | None = None
+        oi_ts: IntArr | None = None
+        oi_val: BoolArr | None = None
+        if include_oi:
+            oi_val = snap.oi_valid
+            oi_ts = snap.oi_ts_ms
+            if bool(np.any(snap.oi_valid)):
+                oi_arr = snap.oi_value
+        return cls(
+            open_ts=snap.open_ts,
+            open=snap.open,
+            high=snap.high,
+            low=snap.low,
+            close=snap.close,
+            volume=snap.volume,
+            quote_volume=snap.quote_volume,
+            taker_buy_quote_volume=snap.taker_buy_quote_volume,
+            open_interest=oi_arr,
+            close_ts=snap.close_ts,
+            oi_ts_ms=oi_ts,
+            oi_valid=oi_val,
+        )
+
+
+class _SnapshotLike(Protocol):
+    @property
+    def open_ts(self) -> IntArr: ...
+    @property
+    def close_ts(self) -> IntArr: ...
+    @property
+    def open(self) -> FloatArr: ...
+    @property
+    def high(self) -> FloatArr: ...
+    @property
+    def low(self) -> FloatArr: ...
+    @property
+    def close(self) -> FloatArr: ...
+    @property
+    def volume(self) -> FloatArr: ...
+    @property
+    def quote_volume(self) -> FloatArr: ...
+    @property
+    def taker_buy_quote_volume(self) -> FloatArr: ...
+    @property
+    def oi_value(self) -> FloatArr: ...
+    @property
+    def oi_ts_ms(self) -> IntArr: ...
+    @property
+    def oi_valid(self) -> BoolArr: ...
 
 
 def ema(series: FloatArr, period: int) -> FloatArr:
@@ -206,24 +260,3 @@ def causal_pivot_confirmations(
     confirm_high[t_indices[is_hi]] = p_indices[is_hi]
     confirm_low[t_indices[is_lo]] = p_indices[is_lo]
     return confirm_high, confirm_low
-
-
-def is_ray_clean(
-    series: FloatArr,
-    p1: int,
-    p2: int,
-    *,
-    is_upper: bool,
-    tol: float = 1e-9,
-) -> bool:
-    """Verify no intermediate bar in (p1, p2) crosses the linear ray connecting p1 and p2."""
-    if p2 - p1 <= 1:
-        return True
-    v1 = float(series[p1])
-    v2 = float(series[p2])
-    steps = np.arange(1, p2 - p1, dtype=np.float64)
-    ray = v1 + (v2 - v1) * (steps / float(p2 - p1))
-    mid = series[p1 + 1 : p2]
-    if is_upper:
-        return bool(np.all(mid <= ray + tol))
-    return bool(np.all(mid >= ray - tol))

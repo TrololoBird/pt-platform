@@ -46,7 +46,6 @@ def evaluate_peak_dump_strategy(
     cooldown: StrategyCooldownTracker | None = None,
     funnel: RejectionFunnel | None = None,
     target_atr_mult: float = 2.0,
-    record_cooldown_immediately: bool = False,
     precomputed_pd: PeakDumpResult | None = None,
 ) -> TradePlan | None:
     """Evaluate closed bar `n-1` of 15m/30m for GOLDEN/SNIPER Peak & Dump TradePlan."""
@@ -116,28 +115,16 @@ def evaluate_peak_dump_strategy(
             funnel.reject("STOP_OR_RR")
         return None
 
-    if cooldown is not None:
-        allowed = (
-            cooldown.allow(
-                symbol=symbol,
-                strategy=STRATEGY_NAME,
-                direction=direction,
-                now_ms=now_ms,
-                cooldown_ms=pol.cooldown_ms,
-            )
-            if record_cooldown_immediately
-            else cooldown.is_allowed(
-                symbol=symbol,
-                strategy=STRATEGY_NAME,
-                direction=direction,
-                now_ms=now_ms,
-                cooldown_ms=pol.cooldown_ms,
-            )
-        )
-        if not allowed:
-            if funnel is not None:
-                funnel.reject("COOLDOWN")
-            return None
+    if cooldown is not None and not cooldown.is_allowed(
+        symbol=symbol,
+        strategy=STRATEGY_NAME,
+        direction=direction,
+        now_ms=now_ms,
+        cooldown_ms=pol.cooldown_ms,
+    ):
+        if funnel is not None:
+            funnel.reject("COOLDOWN")
+        return None
 
     grade_lbl = "SNIPER" if abs(code) == 3 else "GOLDEN"
     plan_id = TradePlan.make_plan_id(
