@@ -2,9 +2,9 @@
 
 Hard invariant:
 - pt-delivery NEVER invents `PLAN_FORMED`, `plan_id`, or `expires_at_ms`.
-- All trading verdicts on `15m`, `30m`, `1h`, `4h` come strictly from `decision_traces`
+- All trading verdicts on `15m`, `1d`, `1h`, `4h` come strictly from `decision_traces`
   and `trade_plans` persisted by `pt-collector` in `market.db`.
-- Non-trading timeframes (`5m`, `1d`) and `spot` market return `NO_STRATEGY_TF` with
+- Non-trading timeframes (`5m`, `30m`) and `spot` market return `NO_STRATEGY_TF` with
   canonical 500-bar indicator observations and zero synthetic plans.
 """
 
@@ -42,7 +42,7 @@ from pt_platform.strategies.common import (
 if TYPE_CHECKING:
     from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle
 
-TRADING_TFS: frozenset[str] = frozenset({"15m", "30m", "1h", "4h"})
+TRADING_TFS: frozenset[str] = frozenset({"15m", "1h", "4h", "1d"})
 
 _REASON_LABELS: dict[str, str] = {
     "SHORT_LOW_VOL": "SHORT заблокирован: объём 24ч ниже порога или устарел",
@@ -218,6 +218,8 @@ def plan_row_to_dto(
     exec_status, filled = execution if execution else (None, 0.0)
     if exec_status not in (None, "UNAVAILABLE"):
         plan_status = "CONSUMED"
+    elif meta_dict.get("policy_version") != "profile-2026":
+        plan_status = "ARCHIVED"
     elif expires_at_ms > now_ms:
         plan_status = "ACTIVE"
     else:
@@ -328,8 +330,7 @@ def _build_strategy_summaries(
     legacy_top = legacy_codes[0] if legacy_codes else fallback_code
 
     for strat_key, label, allowed in (
-        ("profile_strategy", "Профиль рынка", ("15m", "1h", "4h")),
-        ("peak_dump_strategy", "Peak & Dump", ("15m", "30m")),
+        ("profile_strategy", "Профиль рынка", ("15m", "1h", "4h", "1d")),
     ):
         if active_plan is not None and active_plan.strategy == strat_key:
             net_rr_raw = active_plan.meta.get("net_rr")
@@ -540,7 +541,7 @@ def build_decision_trace(
         mctx.btc = btc_context(rt.market_pool, bar_close_ms)
     bundle_facts, bundle_metrics = _facts_from_bundle(bundle)
 
-    # Non-trading TFs (5m, 1d) or Spot market: never form plans
+    # Non-trading TFs (5m, 30m) or Spot market: never form plans
     if market == "spot" or eff_tf not in TRADING_TFS:
         return DecisionTraceResponse(
             symbol=bundle.symbol if market == "spot" else symbol,

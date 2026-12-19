@@ -174,7 +174,7 @@ def test_e1_v1_to_v3_migration_preserves_data_and_adds_columns(tmp_path: Path) -
             "EXTERNAL",
         )
         uv = w.fetchone("PRAGMA user_version;")
-        assert uv is not None and int(uv[0]) == 3
+        assert uv is not None and int(uv[0]) == 5
         tables = {
             str(r[0]) for r in w.fetchall("SELECT name FROM sqlite_master WHERE type='table';")
         }
@@ -364,8 +364,13 @@ def test_e4_missing_timestamp_quote_rejected() -> None:
         tp_price=106.0,
         created_at_ms=1_700_000_000_000,
         expires_at_ms=1_700_001_200_000,
-        risk_scale=1.0,
+        risk_scale=0.5,
         reason="test",
+        meta_json=(
+            '{"policy_version":"profile-2026","setup_type":"PURE_BASE",'
+            '"setup_class":"AUTO_LIMIT","entry_origin":"FRVP_POC",'
+            '"target_source":"SAME_TF_POC","risk_scale":0.5}'
+        ),
     )
     ev = evaluate_pre_trade_risk(
         plan=plan,

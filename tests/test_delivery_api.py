@@ -207,7 +207,7 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert dt["verdict"] == "NO_DATA"
                     assert dt["plan_id"] is None
                     assert dt["active_plan"] is None
-                    assert len(dt["strategies"]) == 2
+                    assert [s["strategy"] for s in dt["strategies"]] == ["profile_strategy"]
                     assert dt["market_context"]["short_allowed"] is True
                     assert dt["market_context"]["volume_24h_usdt"] == 2_500_000_000.0
 

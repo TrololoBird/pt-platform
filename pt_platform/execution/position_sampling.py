@@ -1,0 +1,64 @@
+"""Sample open positions independently of the executor's protection loop."""
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+from pt_platform.execution.bingx_gateway import BingXGateway
+from pt_platform.execution.oms import OrderManagementSystem
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.execution_store import position_direction_and_side
+from pt_platform.storage.trade_journal import record_position_mark
+
+LOGGER = logging.getLogger(__name__)
+
+
+def record_snapshot(
+    writer: DBWriter,
+    positions: list[dict[str, Any]],
+    *,
+    account_id: str,
+    mode: str,
+    hedged: bool,
+    observed_at_ms: int,
+) -> None:
+    """REST updateTime can refer to the last size change, so timestamp marks on receipt."""
+    with writer.transaction() as conn:
+        for position in positions:
+            direction, ps, amount = position_direction_and_side(position, hedged=hedged)
+            symbol = position.get("symbol")
+            mark = position.get("markPrice")
+            if not symbol or direction is None or not amount > 0 or mark is None:
+                continue
+            record_position_mark(
+                conn, account_id, mode, symbol, ps, direction, observed_at_ms, float(mark)
+            )
+
+
+async def sample_open_positions(
+    writer: DBWriter, gateway: BingXGateway, oms: OrderManagementSystem, stop: asyncio.Event
+) -> None:
+    """BingX WS updates omit markPrice. Fetch at most one account snapshot per 30 s."""
+    while not stop.is_set():
+        await asyncio.sleep(30)
+        if stop.is_set() or oms.auth_locked or not oms.reconciled:
+            continue
+        try:
+            active = writer.fetchone(
+                "SELECT 1 FROM positions WHERE account_id=? AND mode=? AND amount>0 LIMIT 1",
+                (gateway.account_id, gateway.mode_label),
+            )
+            if active is None:
+                continue
+            positions = await gateway.fetch_positions()
+            record_snapshot(
+                writer,
+                positions,
+                account_id=gateway.account_id,
+                mode=gateway.mode_label,
+                hedged=gateway.hedged,
+                observed_at_ms=int(time.time() * 1000),
+            )
+        except Exception as exc:
+            LOGGER.warning("Position mark sampling failed: %s", exc)

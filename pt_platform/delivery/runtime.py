@@ -666,8 +666,7 @@ class DeliveryRuntime:
         all_rows: list[sqlite3.Row] = []
         if ex_tel.schema_version >= 3 and ex_tel.mode in ("VST", "LIVE"):
             all_rows = self.execution_pool.fetchall(
-                """SELECT t.trade_id, t.symbol, t.side, t.entry_price, t.exit_price,
-                          t.amount, t.net_pnl, t.closed_at_ms FROM trades_pnl t
+                """SELECT t.* FROM trades_pnl t
                    JOIN executor_heartbeat h ON t.account_id=h.account_id AND t.mode=h.mode
                    WHERE h.id=1 AND t.mode=? ORDER BY t.closed_at_ms, t.trade_id""",
                 (ex_tel.mode,),
@@ -695,15 +694,7 @@ class DeliveryRuntime:
         pf: float | None = round(gross_win / gross_loss, 2) if gross_loss > 0.0 else None
 
         page_rows = reversed(all_rows[-100:])
-        trades = [
-            TradeRowDto(
-                trade_id=str(r["trade_id"]), symbol=str(r["symbol"]), side=str(r["side"]),
-                entry_price=float(r["entry_price"]), exit_price=float(r["exit_price"]),
-                amount=float(r["amount"]), net_pnl=float(r["net_pnl"]),
-                closed_at_ms=int(r["closed_at_ms"]),
-            )
-            for r in page_rows
-        ]
+        trades = [TradeRowDto.model_validate(dict(r)) for r in page_rows]
         return TradesSummaryResponse(
             execution_available=True, schema_version=ex_tel.schema_version,
             executor_status=ex_tel.status, executor_mode=ex_tel.mode,

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from pt_platform.storage.trade_journal import JOURNAL_SCHEMA_SQL
+
 MARKET_SCHEMA_SQL = """
 PRAGMA user_version = 4;
 
@@ -271,7 +273,7 @@ CREATE TABLE IF NOT EXISTS spot_candles_1d (
 ) WITHOUT ROWID;
 """
 
-EXECUTION_SCHEMA_SQL = """
+EXECUTION_SCHEMA_SQL = JOURNAL_SCHEMA_SQL + """
 
 
 CREATE TABLE IF NOT EXISTS consumed_plans (
@@ -392,6 +394,14 @@ CREATE TABLE IF NOT EXISTS trades_pnl (
     net_pnl REAL NOT NULL,
     opened_at_ms INTEGER NOT NULL,
     closed_at_ms INTEGER NOT NULL,
+    tf TEXT,
+    setup_type TEXT,
+    entry_origin TEXT,
+    target_source TEXT,
+    policy_version TEXT,
+    mfe_pct REAL,
+    mae_pct REAL,
+    excursion_samples INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, mode, symbol, position_side, trade_id)
 );
 
@@ -400,7 +410,7 @@ CREATE TABLE IF NOT EXISTS executor_heartbeat (
     account_id TEXT NOT NULL DEFAULT 'default',
     updated_at_ms INTEGER NOT NULL,
     mode TEXT NOT NULL,
-    schema_version INTEGER NOT NULL DEFAULT 3,
+    schema_version INTEGER NOT NULL DEFAULT 5,
     balance_age_ms INTEGER,
     entry_allowed INTEGER NOT NULL DEFAULT 0,
     block_reason TEXT NOT NULL DEFAULT '',
@@ -681,10 +691,10 @@ def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str
 
 
 def migrate_execution_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently migrate existing execution.db tables from v1 or v2 to v3."""
+    """Idempotently migrate existing execution.db tables to v5 with nullable journal evidence."""
     # Reuse the canonical DDL so legacy primary keys and defaults are replaced atomically.
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    if version > 4:
+    if version > 5:
         raise RuntimeError(f"Unsupported execution schema v{version}")
     for table in (
         "consumed_plans",
@@ -735,8 +745,8 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed "
         "ON trades_pnl (account_id, mode, closed_at_ms DESC);"
     )
-    if version < 3:
-        conn.execute("PRAGMA user_version = 3;")
+    if version < 5:
+        conn.execute("PRAGMA user_version = 5;")
 
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:

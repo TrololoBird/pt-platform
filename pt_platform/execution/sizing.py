@@ -1,0 +1,51 @@
+"""Final synchronous sizing against the current account state and venue limits."""
+
+from pt_platform.config import ExecutionConfig
+from pt_platform.core.types import TradePlan
+from pt_platform.execution.bingx_gateway import BingXGateway
+from pt_platform.execution.oms import OrderManagementSystem
+from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
+
+
+def size_entry(
+    plan: TradePlan,
+    quote: BingXQuote,
+    now_ms: int,
+    balance: float,
+    cfg: ExecutionConfig,
+    gateway: BingXGateway,
+    oms: OrderManagementSystem,
+) -> tuple[float, str]:
+    symbol = plan.symbol
+    min_qty, step_size, _, min_notional = gateway.market_rules(symbol)
+    known, slots, exposure, conflict = oms.compute_reserved_risk(
+        symbol=symbol,
+        target_pos_side=plan.direction if gateway.hedged else "BOTH",
+        quote_mark=quote.mark,
+    )
+    if not known:
+        return 0.0, "UNKNOWN_OPEN_EXPOSURE"
+    decision = evaluate_pre_trade_risk(
+        plan=plan,
+        quote=quote,
+        free_balance_usdt=balance,
+        open_positions_count=slots,
+        open_exposure_usdt=exposure,
+        has_symbol_position=conflict,
+        min_qty=min_qty,
+        min_notional=min_notional,
+        cfg=cfg,
+        now_ms=now_ms,
+        step_size=step_size,
+        tradable_on_bingx=gateway.has_market(symbol),
+    )
+    if not decision.approved:
+        return 0.0, decision.reason
+    amount = gateway.format_amount(symbol, decision.amount)
+    if (
+        amount > decision.amount
+        or amount < min_qty
+        or amount * decision.notional_usdt / decision.amount < max(5, min_notional)
+    ):
+        return 0.0, "INVALID_ROUNDED_AMOUNT"
+    return amount, ""

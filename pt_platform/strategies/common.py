@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import TF_MS, DecisionTraceRecord, Direction, Timeframe, TradePlan
 from pt_platform.indicators.divergences import rsi_trendline
+from pt_platform.indicators.profile_context import course_factors
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import write_trade_plan_and_alert
 
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
     from pt_platform.indicators.disbalance_zones import DisbalanceResult
     from pt_platform.indicators.divergences import DivergenceResult
     from pt_platform.indicators.liq_heatmap import HeatmapResult
-    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult, LiquidityZone
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
     from pt_platform.indicators.neon_channel import NeonChannelResult
     from pt_platform.indicators.peak_dump import PeakDumpResult
     from pt_platform.indicators.reversal_zones import ReversalZonesResult
@@ -30,9 +31,9 @@ class StrategyPolicy:
     """Shared strategy risk, per-leg fee, obstacle, and anti-spam parameters."""
 
     min_short_volume_24h_usdt: float = 25_000_000.0
-    min_stop_pct: float = 0.005
+    min_stop_pct: float = 0.01
     max_stop_pct: float = 0.07
-    min_net_rr: float = 1.5
+    min_net_rr: float = 2.5
     maker_fee_rate: float = 0.0002
     taker_fee_rate: float = 0.0005
     spread_cost_rate: float = 0.0002
@@ -229,36 +230,6 @@ class StrategyCooldownTracker:
         return restored
 
 
-def ordered_obstacles(
-    *,
-    direction: Direction,
-    entry_price: float,
-    risk: float,
-    zones: tuple[LiquidityZone, ...],
-    high_heatmap_prices: Sequence[float],
-) -> list[tuple[float, str, float]]:
-    """Build ordered opposing obstacles `(price, source, r_dist)` sorted closest-first."""
-    sign = 1 if direction == "LONG" else -1
-    obstacles: list[tuple[float, str, float]] = []
-    for z in zones:
-        if z.state not in ("ACTIVE", "DOUBLE_TRAP", "TRAP") or z.kind == "WICK_REJECTION":
-            continue
-        if (z.direction == "BEAR") != (direction == "LONG"):
-            continue
-        price = z.bottom if sign == 1 else z.top
-        if z.bottom <= entry_price <= z.top:
-            price = entry_price
-        dist = sign * (price - entry_price) / risk
-        if dist >= 0:
-            obstacles.append((price, f"ZONE:{z.kind}", dist))
-    for price in high_heatmap_prices:
-        dist = sign * (price - entry_price) / risk
-        if dist >= 0:
-            obstacles.append((price, "HEATMAP_HIGH", dist))
-    obstacles.sort(key=lambda item: item[2])
-    return obstacles
-
-
 def causal_24h_return_pct(ohlcv: OHLCVArrays, tf: Timeframe) -> float | None:
     """Compute causal 24h close-to-close % return from OHLCV history."""
     bars_24h = max(86_400_000 // TF_MS[tf], 1)
@@ -315,7 +286,7 @@ def check_stop_and_net_rr(
         reward = entry_price - tp_price
 
     stop_pct = risk / entry_price
-    if stop_pct < policy.min_stop_pct or stop_pct > policy.max_stop_pct:
+    if stop_pct + 1e-12 < policy.min_stop_pct or stop_pct > policy.max_stop_pct + 1e-12:
         return False, stop_pct, 0.0
 
     entry_fee = entry_price * (policy.maker_fee_rate if is_maker else policy.taker_fee_rate)
@@ -350,21 +321,6 @@ def compute_expires_at_ms(bar_open_ts: int, tf: Timeframe, bar_close_ts: int | N
     """Compute plan expiration strictly from the strategy bar's close timestamp."""
     close_ts = bar_close_ts if bar_close_ts is not None else (bar_open_ts + TF_MS[tf] - 1)
     return close_ts + tf_ttl_ms(tf)
-
-
-def resolve_conflicting_plans(plans: list[TradePlan]) -> TradePlan | None:
-    """Pick the highest-priority plan when opposing directions trigger on the same bar."""
-    if not plans:
-        return None
-    if len(plans) == 1:
-        return plans[0]
-
-    def _score(p: TradePlan) -> tuple[int, float, int]:
-        is_first_touch = 1 if "FIRST_TOUCH" in p.meta_json else 0
-        is_profile = 1 if p.strategy == "profile_strategy" else 0
-        return (is_first_touch, p.risk_scale, is_profile)
-
-    return max(plans, key=_score)
 
 
 def publish_trade_plan_and_alert(
@@ -512,6 +468,14 @@ def build_indicator_facts_and_metrics(
         }
     )
 
+    factors = course_factors(ohlcv.close)
+    if len(ohlcv) >= 49:
+        facts.append(dict(module="BB(20,2)", label="Сжатие" if factors.squeeze[-1]
+                          else "Без сжатия", tone="neutral",
+                          detail=f"{factors.lower[-1]:.7g} – {factors.upper[-1]:.7g}"))
+    if len(ohlcv) >= 200:
+        facts.append(dict(module="MA / EMA 200", label="Скользящие средние", tone="neutral",
+                          detail=f"{factors.ma200[-1]:.7g} / {factors.ema200[-1]:.7g}"))
     trend = rsi_trendline(div.rsi, ohlcv.close)[last_idx]
     if trend != "NONE":
         facts.append({
@@ -524,8 +488,7 @@ def build_indicator_facts_and_metrics(
             }[trend],
             "tone": {"UP": "bull", "DOWN": "bear"}.get(trend.split("_")[-1], "neutral"),
         })
-    if div_last:
-        d0 = div_last[-1]
+    for d0 in div_last:
         facts.append(
             {
                 "module": "Дивергенции",
@@ -568,6 +531,9 @@ def build_indicator_facts_and_metrics(
         "disbalance": disb_val,
         "rsi": round(float(div.rsi[last_idx]), 2),
         "rsi_trendline": trend,
+        "bb_squeeze": bool(factors.squeeze[-1]) if len(ohlcv) >= 49 else None,
+        "ma200": float(factors.ma200[-1]) if len(ohlcv) >= 200 else None,
+        "ema200": float(factors.ema200[-1]) if len(ohlcv) >= 200 else None,
         "neon_mid": round(float(neon.mid[last_idx]), 6),
         "neon_status": neon.status,
         "active_zones": len(active_zones),

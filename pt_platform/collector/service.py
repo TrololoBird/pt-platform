@@ -38,13 +38,12 @@ from pt_platform.core.types import (
     SpotInstrument,
     TickerSnapshot,
     Timeframe,
-    TradePlan,
 )
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
 from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
-from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
 from pt_platform.indicators.neon_channel import compute_neon_channel
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
@@ -76,9 +75,8 @@ from pt_platform.strategies.common import (
     StrategyPolicy,
     build_indicator_facts_and_metrics,
     publish_trade_plan_and_alert,
-    resolve_conflicting_plans,
 )
-from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy_detailed
+from pt_platform.strategies.higher_timeframes import HigherTimeframes
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 
 LOGGER = logging.getLogger("pt_platform.collector.service")
@@ -200,7 +198,7 @@ class CollectorService:
             cooldown_ms=config.execution.strategy_cooldown_ms,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
-        self._daily_zones: dict[str, tuple[int, tuple[LiquidityZone, ...]]] = {}
+        self._higher = HigherTimeframes(self._writer)
         self._cooldown = StrategyCooldownTracker(self._policy.cooldown_ms)
         self._funnel = RejectionFunnel()
 
@@ -708,26 +706,6 @@ class CollectorService:
                 LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)
         return plans_written, alerts_written, ok_bars, failed_bars
 
-    def _daily_obstacles(self, symbol: str, close_ms: int) -> tuple[LiquidityZone, ...]:
-        """Use only Futures daily bars already closed at the evaluated bar."""
-        day = TF_MS["1d"]
-        last_open = ((close_ms + 1) // day - 1) * day
-        cached = self._daily_zones.get(symbol)
-        if cached is not None and cached[0] == last_open:
-            return cached[1]
-        snap = load_market_snapshot(
-            self._writer, symbol, "1d", include_oi=False, include_force_orders=False,
-            as_of_open_ts=last_open,
-        )
-        if snap is None or not snap.n_bars or int(snap.close_ts[-1]) > close_ms:
-            return ()
-        result = compute_liquidity_detector(
-            OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=symbol, tf="1d",
-        )
-        zones = tuple(z for z in result.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP"))
-        self._daily_zones[symbol] = (int(snap.open_ts[-1]), zones)
-        return zones
-
     def _evaluate_single_bar_sync(
         self,
         c: Candle,
@@ -750,7 +728,7 @@ class CollectorService:
         ohlcv = OHLCVArrays.from_snapshot(snap)
         div = compute_divergences(ohlcv)
         pd_res = compute_peak_dump(ohlcv)
-        if c.tf == "5m" or snap.n_bars < 30:
+        if c.tf in ("5m","30m") or snap.n_bars < 30:
             publish_futures(self._writer, snap, div, pd_res)
             return 0, 0
         fo_pairs = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
@@ -758,9 +736,7 @@ class CollectorService:
 
         # Compute all indicators ONCE on the canonical 500-bar snapshot
         liq = compute_liquidity_detector(ohlcv, symbol=c.symbol, tf=c.tf)
-        daily_zones = (
-            self._daily_obstacles(c.symbol, c.close_ts) if c.tf != "1d" else ()
-        )
+        context = self._higher.load(c.symbol, c.tf, c.close_ts)
         hm = compute_liq_heatmap(ohlcv, force_orders=fo_pairs)
         neon = compute_neon_channel(ohlcv)
         disb = compute_disbalance_zones(ohlcv)
@@ -772,9 +748,7 @@ class CollectorService:
             else bar_open_ts + TF_MS[c.tf] - 1
         )
 
-        # Evaluate both strategies with structured StrategyEvaluation (Q5)
         bar_funnel = RejectionFunnel()
-        bar_plans: list[TradePlan] = []
         prof_eval = evaluate_profile_strategy_detailed(
             symbol=c.symbol,
             tf=c.tf,
@@ -784,34 +758,10 @@ class CollectorService:
             policy=self._policy,
             cooldown=self._cooldown,
             funnel=bar_funnel,
-            force_orders=fo_pairs,
+            context=context,
             precomputed_liq=liq,
-            daily_zones=daily_zones,
-            precomputed_hm=hm,
-            precomputed_neon=neon,
-            precomputed_disb=disb,
             precomputed_div=div,
         )
-        if prof_eval.plan is not None:
-            bar_plans.append(prof_eval.plan)
-
-        pd_eval = evaluate_peak_dump_strategy_detailed(
-            symbol=c.symbol,
-            tf=c.tf,
-            ohlcv=ohlcv,
-            volume_24h_usdt=vol_24h,
-            now_ms=now_ms,
-            policy=self._policy,
-            cooldown=self._cooldown,
-            funnel=bar_funnel,
-            precomputed_pd=pd_res,
-            precomputed_liq=liq,
-            precomputed_hm=hm,
-            daily_zones=daily_zones,
-        )
-        if pd_eval.plan is not None:
-            bar_plans.append(pd_eval.plan)
-
         for k, cnt in bar_funnel.counts.items():
             self._funnel.counts[k] = self._funnel.counts.get(k, 0) + cnt
 
@@ -835,22 +785,14 @@ class CollectorService:
         pd_code = int(metrics["peak_dump_code"])
         div_last = [s for s in div.signals if s.confirmed_idx == last_idx]
 
-        chosen = resolve_conflicting_plans(bar_plans)
-        had_conflict = len(bar_plans) > 1
-        reasons: list[dict[str, Any]] = [
-            prof_eval.to_reason_dict(),
-            pd_eval.to_reason_dict(),
-        ]
-        if had_conflict and chosen is not None:
-            dropped_strats = [p.strategy for p in bar_plans if p.plan_id != chosen.plan_id]
-            reasons.append({"code": "CONFLICT_RESOLVED", "dropped": dropped_strats})
-
-        is_trading_tf = c.tf in ("15m", "30m", "1h", "4h")
+        metrics["higher_timeframes"] = context.summary()
+        chosen = prof_eval.plan
+        reasons: list[dict[str, Any]] = [prof_eval.to_reason_dict()]
         trace_id = DecisionTraceRecord.make_trace_id(
             symbol=c.symbol, market="futures", tf=c.tf, bar_open_ts=bar_open_ts
         )
 
-        if is_trading_tf and chosen is not None and chosen.expires_at_ms > now_ms:
+        if chosen is not None and chosen.expires_at_ms > now_ms:
             trace = DecisionTraceRecord(
                 trace_id=trace_id,
                 symbol=c.symbol,
@@ -880,12 +822,12 @@ class CollectorService:
                 plans_written += 1
             if a_ok:
                 alerts_written += 1
-        elif is_trading_tf:
+        else:
             verdict: DecisionVerdict
             if chosen is not None and chosen.expires_at_ms <= now_ms:
                 verdict = "REJECTED"
                 reasons.append({"code": "EXPIRED_BEFORE_PUBLISH", "count": 1})
-            elif prof_eval.status == "WATCH" or pd_eval.status == "WATCH":
+            elif prof_eval.status == "WATCH":
                 verdict = "WATCH"
             elif "COOLDOWN" in bar_funnel.counts:
                 verdict = "COOLDOWN"

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 from pt_platform.config import ExecutionConfig
 from pt_platform.core.types import TradePlan
+from pt_platform.execution.entry_policy import profile_rejection
+from pt_platform.strategies.common import StrategyPolicy, check_stop_and_net_rr
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +54,9 @@ def evaluate_pre_trade_risk(
     if cfg.kill_switch:
         return RiskEvaluation(False, "KILL_SWITCH_ACTIVE")
 
+    if rejection := profile_rejection(plan):
+        return RiskEvaluation(False, rejection)
+
     if not tradable_on_bingx:
         return RiskEvaluation(False, "NOT_TRADABLE_ON_BINGX")
 
@@ -78,6 +83,9 @@ def evaluate_pre_trade_risk(
         if abs(quote.mark_ts_ms - quote.ts_ms) > 5000:
             return RiskEvaluation(False, "BINGX_QUOTE_CLOCK_SKEW")
 
+    if not all(math.isfinite(p) for p in (plan.entry_price, plan.sl_price, plan.tp_price)):
+        return RiskEvaluation(False, "INVALID_PROFILE_PRICE")
+
     # Apply tick rounding preview if tick_size is known
     def _round_tick(val: float) -> float:
         if tick_size > 0.0:
@@ -88,44 +96,57 @@ def evaluate_pre_trade_risk(
     eff_sl = _round_tick(plan.sl_price)
     eff_tp = _round_tick(plan.tp_price)
 
-    if plan.entry_mode in ("LIMIT", "POST_ONLY"):
-        if plan.direction == "LONG" and eff_entry >= quote.ask:
-            return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_ASK")
-        if plan.direction == "SHORT" and eff_entry <= quote.bid:
-            return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_BID")
-        ref_entry = eff_entry
-    else:
-        ref_entry = quote.ask if plan.direction == "LONG" else quote.bid
+    if plan.direction == "LONG" and eff_entry >= quote.ask:
+        return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_ASK")
+    if plan.direction == "SHORT" and eff_entry <= quote.bid:
+        return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_BID")
 
-    if ref_entry <= 0.0:
+    if eff_entry <= 0.0:
         return RiskEvaluation(False, "INVALID_ENTRY_PRICE")
 
-    # Validate final rounded SL/entry/TP ordering (for both LIMIT and MARKET)
-    if plan.direction == "LONG" and not (eff_sl < ref_entry < eff_tp):
+    # Validate final rounded SL/entry/TP ordering
+    if plan.direction == "LONG" and not (eff_sl < eff_entry < eff_tp):
         return RiskEvaluation(False, "INVALID_ROUNDED_GEOMETRY_LONG")
-    if plan.direction == "SHORT" and not (eff_tp < ref_entry < eff_sl):
+    if plan.direction == "SHORT" and not (eff_tp < eff_entry < eff_sl):
         return RiskEvaluation(False, "INVALID_ROUNDED_GEOMETRY_SHORT")
 
-    stop_dist = abs(ref_entry - eff_sl)
-    stop_pct = stop_dist / ref_entry
-    if stop_pct <= 1e-6:
-        return RiskEvaluation(False, "ZERO_STOP_DISTANCE")
-    if stop_pct > cfg.max_stop_pct:
+    stop_dist = abs(eff_entry - eff_sl)
+    stop_pct = stop_dist / eff_entry
+    policy = StrategyPolicy(
+        min_stop_pct=0.01, max_stop_pct=min(cfg.max_stop_pct, 0.07), min_net_rr=2.5
+    )
+    if stop_pct + 1e-12 < policy.min_stop_pct:
+        return RiskEvaluation(False, "STOP_BELOW_FLOOR")
+    if stop_pct > policy.max_stop_pct + 1e-12:
         return RiskEvaluation(False, f"STOP_EXCEEDS_CEILING({stop_pct:.4f})")
+    if (
+        not math.isfinite(eff_tp)
+        or not check_stop_and_net_rr(
+            direction=plan.direction,
+            entry_price=eff_entry,
+            sl_price=eff_sl,
+            tp_price=eff_tp,
+            is_maker=True,
+            policy=policy,
+        )[0]
+    ):
+        return RiskEvaluation(False, "INVALID_ROUNDED_NET_RR")
 
-    if free_balance_usdt <= 0.0:
+    if not math.isfinite(free_balance_usdt) or free_balance_usdt <= 0.0:
         return RiskEvaluation(False, "ZERO_FREE_BALANCE")
 
-    cost_pct = 0.0004 if plan.entry_mode == "POST_ONLY" else 0.0012
-    effective_risk_per_unit = stop_dist + ref_entry * cost_pct
-    if effective_risk_per_unit <= 0.0:
-        return RiskEvaluation(False, "INVALID_UNIT_RISK")
-
-    budget_risk = min(cfg.risk_usdt, free_balance_usdt * cfg.risk_pct) * max(plan.risk_scale, 0.1)
+    effective_risk_per_unit = (
+        stop_dist
+        + eff_entry * (policy.maker_fee_rate + policy.spread_cost_rate)
+        + eff_sl * policy.taker_fee_rate
+    )
+    budget_risk = min(cfg.risk_usdt, free_balance_usdt * min(cfg.risk_pct, 0.01)) * plan.risk_scale
+    if not math.isfinite(budget_risk) or budget_risk <= 0:
+        return RiskEvaluation(False, "INVALID_RISK_BUDGET")
     amount = budget_risk / effective_risk_per_unit
     if step_size > 0.0:
         amount = math.floor(amount / step_size) * step_size
-    notional = amount * ref_entry
+    notional = amount * eff_entry
 
     if amount < min_qty or notional < max(min_notional, 5.0):
         return RiskEvaluation(False, f"BELOW_MIN_ORDER_SIZE(notional={notional:.2f})")

@@ -252,6 +252,15 @@ class TradeRowDto(BaseModel):
     amount: float
     net_pnl: float
     closed_at_ms: int
+    opened_at_ms: int
+    tf: str | None = None
+    setup_type: str | None = None
+    entry_origin: str | None = None
+    target_source: str | None = None
+    policy_version: str | None = None
+    mfe_pct: float | None = None
+    mae_pct: float | None = None
+    excursion_samples: int = 0
 
 
 class TradesSummaryResponse(BaseModel):

@@ -11,15 +11,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import replace
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.types import Direction, EntryMode, Timeframe, TradePlan
+from pt_platform.core.types import OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
+from pt_platform.execution.entry_policy import intraday_occupied, profile_rejection
 from pt_platform.execution.oms import OrderManagementSystem
-from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
+from pt_platform.execution.position_sampling import sample_open_positions
+from pt_platform.execution.risk import BingXQuote
+from pt_platform.execution.sizing import size_entry
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.execution_store import (
     ensure_execution_schema,
@@ -142,6 +146,10 @@ class ExecutorService:
                 asyncio.create_task(self._protection_and_ttl_loop(), name="protection-ttl"),
                 asyncio.create_task(self._plan_poll_loop(), name="plan-poll"),
                 asyncio.create_task(self._heartbeat_loop(), name="heartbeat"),
+                asyncio.create_task(
+                    sample_open_positions(self._writer, self._gw, self._oms, self._stop_evt),
+                    name="position-marks",
+                ),
             ]
             if duration_s is not None and duration_s > 0:
                 tasks.append(asyncio.create_task(self._stop_after(duration_s), name="stop-timer"))
@@ -356,8 +364,7 @@ class ExecutorService:
             if len(rows) < page_size:
                 break
 
-    async def _process_single_plan(self, r: object) -> None:
-        row: dict[str, object] = dict(r)  # type: ignore[call-overload]
+    async def _process_single_plan(self, row: sqlite3.Row) -> None:
         plan_id = str(row["plan_id"])
         now_ms = int(time.time() * 1000)
         if not self._writer.try_consume_plan(
@@ -369,42 +376,25 @@ class ExecutorService:
         ):
             return
 
-        sym = str(row["symbol"])
-        tf_val: Timeframe = str(row["tf"])  # type: ignore[assignment]
-        dir_val: Direction = "LONG" if str(row["direction"]) == "LONG" else "SHORT"
-        em_raw = str(row["entry_mode"])
-        entry_mode: EntryMode = (
-            "POST_ONLY" if em_raw == "POST_ONLY" else ("MARKET" if em_raw == "MARKET" else "LIMIT")
-        )
-        plan = TradePlan(
-            plan_id=plan_id,
-            symbol=sym,
-            tf=tf_val,
-            strategy=str(row["strategy"]),
-            strategy_bar_ts=int(row["strategy_bar_ts"]),  # type: ignore[arg-type]
-            direction=dir_val,
-            entry_mode=entry_mode,
-            entry_price=float(row["entry_price"]),  # type: ignore[arg-type]
-            sl_price=float(row["sl_price"]),  # type: ignore[arg-type]
-            tp_price=float(row["tp_price"]),  # type: ignore[arg-type]
-            created_at_ms=int(row["created_at_ms"]),  # type: ignore[arg-type]
-            expires_at_ms=int(row["expires_at_ms"]),  # type: ignore[arg-type]
-            risk_scale=float(row["risk_scale"]),  # type: ignore[arg-type]
-            reason=str(row["reason"]),
-            meta_json=str(row["meta_json"]),
-        )
+        def finish(status: str, reason: str) -> None:
+            update_consumed_plan(
+                self._writer,
+                plan_id=plan_id,
+                status=status,
+                reason=reason,
+                ts_ms=int(time.time() * 1000),
+                account_id=self._gw.account_id,
+                mode=self._gw.mode_label,
+            )
 
         try:
+            plan = TradePlan(**dict(row))
+            sym = plan.symbol
+            if rejection := profile_rejection(plan):
+                finish("REJECTED", rejection)
+                return
             if not self._gw.has_market(sym):
-                update_consumed_plan(
-                    self._writer,
-                    plan_id=plan_id,
-                    status="REJECTED",
-                    reason="NO_BINGX_MARKET",
-                    ts_ms=now_ms,
-                    account_id=self._gw.account_id,
-                    mode=self._gw.mode_label,
-                )
+                finish("REJECTED", "NO_BINGX_MARKET")
                 return
 
             plan = replace(
@@ -417,67 +407,35 @@ class ExecutorService:
 
             async def _locked_recheck() -> tuple[float, str]:
                 nonlocal rejection
-                min_qty, step_size, _, min_notional = self._gw.market_rules(sym)
                 bid, ask, mark, ts, mark_ts = await self._gw.fetch_quote(sym)
                 now = int(time.time() * 1000)
                 allowed, reason = self._can_accept_new_entries(now)
                 if not allowed or plan.expires_at_ms <= now:
                     rejection = reason if not allowed else "EXPIRED_BEFORE_SEND"
                     return 0.0, rejection
-                known, slots, exposure, conflict = self._oms.compute_reserved_risk(
-                    symbol=sym,
-                    target_pos_side=dir_val if self._gw.hedged else "BOTH",
-                    quote_mark=mark,
+                amount, rejection = size_entry(
+                    plan,
+                    BingXQuote(bid, ask, mark, ts, mark_ts),
+                    now,
+                    self._free_balance_usdt,
+                    self._cfg.execution,
+                    self._gw,
+                    self._oms,
                 )
-                if not known:
-                    rejection = "UNKNOWN_OPEN_EXPOSURE"
-                    return 0.0, rejection
-                decision = evaluate_pre_trade_risk(
-                    plan=plan,
-                    quote=BingXQuote(bid, ask, mark, ts, mark_ts),
-                    free_balance_usdt=self._free_balance_usdt,
-                    open_positions_count=slots,
-                    open_exposure_usdt=exposure,
-                    has_symbol_position=conflict,
-                    min_qty=min_qty,
-                    min_notional=min_notional,
-                    cfg=self._cfg.execution,
-                    now_ms=now,
-                    step_size=step_size,
-                    tradable_on_bingx=self._gw.has_market(sym),
-                )
-                if not decision.approved:
-                    rejection = decision.reason
-                    return 0.0, rejection
-                amount = self._gw.format_amount(sym, decision.amount)
-                if (
-                    amount > decision.amount
-                    or amount < min_qty
-                    or amount * decision.notional_usdt / decision.amount < max(5, min_notional)
-                ):
-                    rejection = "INVALID_ROUNDED_AMOUNT"
-                    return 0.0, rejection
-                return amount, "OK"
+                return amount, rejection
 
             status = await self._oms.execute_plan(plan=plan, recheck_before_send=_locked_recheck)
-            update_consumed_plan(
-                self._writer,
-                plan_id=plan_id,
-                status=status.value,
-                reason=rejection,
-                ts_ms=int(time.time() * 1000),
-                account_id=self._gw.account_id,
-                mode=self._gw.mode_label,
-            )
-            LOGGER.info("Plan %s (%s %s) -> %s", plan_id[:10], sym, dir_val, status.value)
+            if (
+                status == OrderStatus.REJECTED
+                and not rejection
+                and plan.tf in ("15m", "1h")
+                and intraday_occupied(
+                    self._writer, account_id=self._gw.account_id, mode=self._gw.mode_label
+                )
+            ):
+                rejection = "INTRADAY_SLOT_OCCUPIED"
+            finish(status.value, rejection)
+            LOGGER.info("Plan %s (%s %s) -> %s", plan_id[:10], sym, plan.direction, status.value)
         except Exception as exc:
-            update_consumed_plan(
-                self._writer,
-                plan_id=plan_id,
-                status="ERROR",
-                reason=str(exc)[:200],
-                ts_ms=int(time.time() * 1000),
-                account_id=self._gw.account_id,
-                mode=self._gw.mode_label,
-            )
-            LOGGER.warning("Plan %s (%s) processing error: %s", plan_id[:10], sym, exc)
+            finish("ERROR", str(exc)[:200])
+            LOGGER.warning("Plan %s processing error: %s", plan_id[:10], exc)

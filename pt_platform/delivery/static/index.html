@@ -177,7 +177,7 @@
             <select id="flt-strategy" class="filter-select" data-for="signals" aria-label="Стратегия">
               <option value="ALL">Стратегия: Все</option>
               <option value="profile_strategy">Profile</option>
-              <option value="peak_dump_strategy">Peak &amp; Dump</option>
+              <option value="peak_dump_strategy">Peak &amp; Dump · архив</option>
             </select>
             <select id="flt-grade" class="filter-select" data-for="peakdump" aria-label="Грейд">
               <option value="ALL">Грейд: Все</option>
@@ -316,6 +316,8 @@
                       <th data-sort="exit_price">Выход</th>
                       <th data-sort="amount">Объём</th>
                       <th data-sort="net_pnl">Net PnL (VST)</th>
+                      <th>ТФ · структура · вход · цель</th>
+                      <th title="По наблюдениям за открытой позицией. В скобках число замеров">MFE / MAE</th>
                       <th data-sort="closed_at_ms">Закрыта (UTC)</th>
                     </tr>
                   </thead>
@@ -346,7 +348,7 @@
               <button class="preset-btn" data-preset="bottom1d">Дно 1D</button>
             </div>
             <div class="layer-list">
-              <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" /><span class="swatch sw-gold"></span><span>Профиль объёма (VRVP)</span></label>
+              <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" /><span class="swatch sw-gold"></span><span>Видимый профиль (VRVP)</span></label>
               <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
               <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
               <label class="layer-item"><input id="layer-heatmap" type="checkbox" checked /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
@@ -397,7 +399,7 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=9"></script>
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/primitives.js?v=11"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

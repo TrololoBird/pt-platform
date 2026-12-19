@@ -87,7 +87,7 @@ def reconstruct_trades_pnl_from_fills(
                 closed_records.append(
                     (
                         trade_id,
-                        lot.plan_id or plan_id,
+                        lot.plan_id,
                         ps,
                         lot.side,
                         lot.price,

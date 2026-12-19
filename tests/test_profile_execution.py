@@ -1,0 +1,213 @@
+"""Profile execution policy tests using local SQLite and deterministic plans."""
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from pt_platform.config import ExecutionConfig
+from pt_platform.core.json_codec import dumps_str
+from pt_platform.core.types import OrderStatus, Timeframe, TradePlan
+from pt_platform.execution.bingx_gateway import BingXGateway
+from pt_platform.execution.entry_policy import intraday_occupied
+from pt_platform.execution.oms import OrderManagementSystem
+from pt_platform.execution.risk import BingXQuote, RiskEvaluation, evaluate_pre_trade_risk
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.execution_store import ensure_execution_schema, record_closed_trade_conn
+
+
+def _plan(tf: Timeframe = "1h") -> TradePlan:
+    scale = 1.0 if tf in ("4h", "1d") else 0.5
+    return TradePlan(
+        plan_id="plan",
+        symbol="BTC/USDT:USDT",
+        tf=tf,
+        strategy="profile_strategy",
+        strategy_bar_ts=1,
+        direction="LONG",
+        entry_mode="POST_ONLY",
+        entry_price=100,
+        sl_price=98,
+        tp_price=106,
+        created_at_ms=2,
+        expires_at_ms=9_000_000_000_000,
+        risk_scale=scale,
+        reason="test",
+        meta_json=dumps_str(
+            dict(
+                policy_version="profile-2026",
+                setup_type="PURE_BASE",
+                setup_class="AUTO_LIMIT",
+                entry_origin="FRVP_POC",
+                target_source="SAME_TF_POC",
+                risk_scale=scale,
+            )
+        ),
+    )
+
+
+def _risk(plan: TradePlan, pct: float = 0.05) -> RiskEvaluation:
+    return evaluate_pre_trade_risk(
+        plan=plan,
+        quote=BingXQuote(100.2, 100.3, 100.25),
+        free_balance_usdt=1000,
+        open_positions_count=0,
+        open_exposure_usdt=0,
+        has_symbol_position=False,
+        min_qty=0.01,
+        min_notional=5,
+        cfg=ExecutionConfig(risk_pct=pct),
+        tradable_on_bingx=True,
+        tick_size=0.1,
+    )
+
+
+@pytest.mark.parametrize(("tf", "budget"), [("15m", 5), ("1h", 5), ("4h", 10), ("1d", 10)])
+def test_risk_scale_applied_once_with_absolute_cap(tf: Timeframe, budget: int) -> None:
+    result = _risk(_plan(tf))
+    assert result.approved
+    assert result.risk_usdt == budget
+    assert result.amount * (2 + 100 * 0.0004 + 98 * 0.0005) <= budget + 1e-12
+    assert _risk(_plan(tf), 0.004).risk_usdt == pytest.approx(0.4 * budget)
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        replace(_plan(), strategy="peak_dump_strategy"),
+        replace(_plan(), meta_json="{}"),
+        replace(_plan(), meta_json="[]"),
+        replace(_plan(), meta_json="{"),
+        replace(_plan(), meta_json=_plan("4h").meta_json),
+        replace(_plan(), meta_json=_plan().meta_json.replace("AUTO_LIMIT", "WATCH_REACTION")),
+        replace(_plan(), meta_json=_plan().meta_json.replace("FRVP_POC", "UNKNOWN")),
+        replace(_plan(), risk_scale=1),
+        replace(_plan(), entry_mode="MARKET"),
+        _plan("5m"),
+        replace(_plan(), sl_price=99.1),
+        replace(_plan(), tp_price=105.34),
+        replace(_plan(), meta_json=_plan().meta_json.replace("SAME_TF_POC", "FALLBACK")),
+    ],
+)
+def test_refuse_untrusted_or_unsafe_plan(plan: TradePlan) -> None:
+    assert not _risk(plan).approved
+
+
+def _reserve(writer: DBWriter, plan: TradePlan, account: str, status: str, filled: float) -> None:
+    from pt_platform.storage.trade_journal import record_entry_plan
+
+    record_entry_plan(writer, plan, account_id=account, mode="VST")
+    writer.execute(
+        """INSERT INTO orders
+            (client_order_id, account_id, plan_id, symbol, side, order_type, owner,
+            role, status, amount, filled, created_at_ms, updated_at_ms)
+            VALUES ('entry', ?, ?, ?, 'BUY','LIMIT','BOT','ENTRY',?,2,?,1,2)""",
+        (account, plan.plan_id, plan.symbol, status, filled),
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "filled"),
+    [
+        ("QUEUED", 0),
+        ("IN_FLIGHT", 0),
+        ("WORKING", 0),
+        ("SUBMITTED", 0),
+        ("PARTIALLY_FILLED", 1),
+        ("CANCELLED", 1),
+        ("FILLED", 2),
+        ("EXPIRED", 1),
+    ],
+)
+def test_intraday_persists_across_restart(tmp_path: Path, status: str, filled: int) -> None:
+    path = tmp_path / "execution.db"
+    with DBWriter(path) as writer:
+        ensure_execution_schema(writer)
+        _reserve(writer, _plan(), "A", status, filled)
+    with DBWriter(path) as writer:
+        assert intraday_occupied(writer, account_id="A", mode="VST")
+        assert not intraday_occupied(writer, account_id="A", mode="LIVE")
+        assert not intraday_occupied(writer, account_id="B", mode="VST")
+        writer.execute("UPDATE entry_journal SET tf='4h'")
+        assert not intraday_occupied(writer, account_id="A", mode="VST")
+        writer.execute("DELETE FROM entry_journal")
+        assert intraday_occupied(writer, account_id="A", mode="VST")
+
+
+def test_slot_release_needs_complete_fifo_close(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        plan = _plan()
+        _reserve(writer, plan, "A", "FILLED", 2)
+        for trade_id in ("first", "second"):
+            with writer.transaction() as conn:
+                record_closed_trade_conn(
+                    conn,
+                    trade_id=trade_id,
+                    plan_id=plan.plan_id,
+                    symbol=plan.symbol,
+                    side="LONG",
+                    entry_price=100,
+                    exit_price=105,
+                    amount=1,
+                    fee_total=0.1,
+                    opened_at_ms=2,
+                    closed_at_ms=3,
+                    account_id="A",
+                )
+            assert intraday_occupied(writer, account_id="A", mode="VST") == (trade_id == "first")
+
+
+def test_entry_on_another_symbol_during_quote_blocks_send(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        gateway = BingXGateway(ExecutionConfig())
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        other = replace(_plan("15m"), symbol="ETH/USDT:USDT", plan_id="other")
+
+        async def recheck() -> tuple[float, str]:
+            await asyncio.sleep(0)
+            _reserve(writer, other, gateway.account_id, "QUEUED", 0)
+            return 1.0, "OK"
+
+        result = asyncio.run(oms.execute_plan(plan=_plan(), recheck_before_send=recheck))
+        assert result == OrderStatus.REJECTED
+        assert writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is None
+
+
+def test_late_fill_on_cancelled_entry_reserves_slot(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        plan = _plan()
+        _reserve(writer, plan, "A", "CANCELLED", 0)
+        assert not intraday_occupied(writer, account_id="A", mode="VST")
+        writer.execute(
+            """INSERT INTO fills(fill_id,account_id,client_order_id,symbol,
+            side,price,amount,fee,ts_ms) VALUES ('f','A','entry',?,'BUY',100,1,0,3)""",
+            (plan.symbol,),
+        )
+        assert intraday_occupied(writer, account_id="A", mode="VST")
+
+
+def test_oms_blocks_legacy_before_quote(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=BingXGateway(ExecutionConfig()))
+
+        async def unexpected_quote() -> tuple[float, str]:
+            raise AssertionError("Legacy plan reached quote lookup")
+
+        for plan in (
+            replace(_plan(), meta_json="{}"),
+            replace(_plan(), strategy="peak_dump_strategy"),
+        ):
+            assert (
+                asyncio.run(oms.execute_plan(plan=plan, recheck_before_send=unexpected_quote))
+                == OrderStatus.REJECTED
+            )
+        assert writer.fetchone("SELECT 1 FROM orders") is None
+
+
+def test_exact_one_percent_stop_survives_tick_rounding() -> None:
+    assert _risk(replace(_plan(), entry_price=20, sl_price=19.8, tp_price=21)).approved

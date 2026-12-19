@@ -208,17 +208,18 @@ class LiquidityDetectorPrimitive {
           }
 
           const yPoc = this._series.priceToCoordinate(z.poc);
-          if (yPoc !== null && !isPP && x2Px >= 0) {
-            ctx.setLineDash([3 * hpr, 4 * hpr]);
+          if (yPoc !== null && !isPP && bandStartPx < rightPx) {
+            ctx.setLineDash([]);
+            ctx.lineWidth = 1.75 * hpr;
             ctx.strokeStyle = stroke;
             ctx.beginPath();
             ctx.moveTo(Math.max(x1Px, 0), yPoc * vpr);
-            ctx.lineTo(x2Px, yPoc * vpr);
+            ctx.lineTo(rightPx, yPoc * vpr);
             ctx.stroke();
           }
 
           let tag = "";
-          if (isPP) tag = "ПП";
+          if (isPP) tag = z.structure === "EARLY_PP" ? "Ранний ПП" : "ПП";
           else if (z.kind === "WICK_REJECTION") tag = "Фитиль";
           else if (isRange) tag = "Рейндж";
           else if (z.state === "TRAP") tag = "Ловушка";
@@ -227,10 +228,11 @@ class LiquidityDetectorPrimitive {
           else if (z.structure === "BASE_ON_BASE") tag = "БнБ";
           else if (z.structure === "BASE_PLUS_BASE") tag = "Б+Б";
 
-          if (tag && topPx >= 0 && topPx <= hPx) {
+          if (!isPP && !isMicro) tag = (tag || "База") + " · POC " + Number(z.poc.toPrecision(6));
+          if (tag && bandStartPx < rightPx && botPx >= 0 && topPx <= hPx) {
             pendingTags.push({
-              rawY: topPx + boxH * 0.5,
-              x: Math.min(bandStartPx + 5 * hpr, rightPx - 68 * hpr),
+              rawY: !isPP && yPoc !== null ? yPoc * vpr : topPx + boxH * 0.5,
+              x: Math.max(3 * hpr, Math.min(bandStartPx + 5 * hpr, rightPx - 145 * hpr)),
               tag,
               stroke,
             });
@@ -828,8 +830,8 @@ class VisibleVolumeProfile {
         ctx.fillRect(width - (buy[i] + sell[i]) * unit, y, sell[i] * unit, h);
         if (i === poc) {
           ctx.fillStyle = "#d69c35";
-          ctx.fillRect(0, (y + bottom) / 2, width, 1);
-          ctx.fillText("POC", 8, (y + bottom) / 2 - 3);
+          ctx.fillRect(width - max * unit, (y + bottom) / 2, max * unit, 1);
+          ctx.fillText("VRVP", width - max * unit, (y + bottom) / 2 - 3);
         }
       }
       ctx.restore();

@@ -1,4 +1,4 @@
-"""Монитор дивергенций — causal RSI(14), normalized CVD, and valid-OI divergence scanner.
+"""Монитор дивергенций — causal RSI(14), MACD(12,26), CVD, and valid-OI divergence scanner.
 
 Methodology:
 - Classical (REGULAR) and hidden (HIDDEN) divergences on confirmed causal pivots
@@ -27,11 +27,12 @@ from pt_platform.indicators.common import (
     OHLCVArrays,
     causal_pivot_confirmations,
     cumulative_delta,
+    ema,
     rsi_wilder,
 )
 
 DivergenceKind = Literal["REGULAR_BULL", "REGULAR_BEAR", "HIDDEN_BULL", "HIDDEN_BEAR"]
-DivergenceMetric = Literal["RSI", "CVD", "OI"]
+DivergenceMetric = Literal["RSI", "CVD", "OI", "MACD"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +144,7 @@ def _check_osc_and_emit(
         if osc_pct < 0.08:
             return None
     else:
-        osc_scale = max(abs(o_val1), abs(o_val2), 1.0)
+        osc_scale = max(abs(o_val1), abs(o_val2), 1e-15 if metric == "MACD" else 1.0)
         osc_pct = abs(diff_osc) / osc_scale
 
     strength = round(min((price_pct * 100.0) + (osc_pct * 50.0), 100.0), 2)
@@ -175,7 +176,7 @@ def compute_divergences(
     min_dist: int = 8,
     max_dist: int = 60,
 ) -> DivergenceResult:
-    """Detect causal RSI(14), normalized CVD, and valid-OI divergences at confirmation bar t."""
+    """Detect causal RSI(14), MACD(12,26), CVD, and OI divergences at confirmation bar t."""
     n = len(ohlcv)
     bull_sig = np.zeros(n, dtype=np.int64)
     bear_sig = np.zeros(n, dtype=np.int64)
@@ -202,8 +203,11 @@ def compute_divergences(
         right=pivot_right,
     )
 
+    macd = ema(ohlcv.close, 12) - ema(ohlcv.close, 26)
+    macd[:25] = np.nan
     metrics: list[tuple[DivergenceMetric, list[float], float]] = [
         ("RSI", rsi.tolist(), 3.0),
+        ("MACD", macd.tolist(), 0.0),
         ("CVD", cvd.tolist(), 1e-6),
     ]
     oi_valid_csum_l: list[int] | None = None

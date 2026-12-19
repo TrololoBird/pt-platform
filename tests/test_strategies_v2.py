@@ -9,6 +9,7 @@ import numpy as np
 from pt_platform.core.json_codec import loads
 from pt_platform.core.types import TF_MS, DecisionTraceRecord
 from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.liquidity_detector import LiquidityZone
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from pt_platform.strategies.common import (
@@ -18,7 +19,8 @@ from pt_platform.strategies.common import (
     check_stop_and_net_rr,
     publish_trade_plan_and_alert,
 )
-from pt_platform.strategies.profile_strategy import evaluate_profile_strategy
+from pt_platform.strategies.higher_timeframes import Context, Frame
+from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 
 
 def _make_base_breakout_and_retest() -> OHLCVArrays:
@@ -63,33 +65,19 @@ def _make_base_breakout_and_retest() -> OHLCVArrays:
 def test_p0_3_profile_strategy_first_touch_vs_mitigated() -> None:
     full = _make_base_breakout_and_retest()
 
-    # On bar 33 (first touch of confirmed bar-30 zone): MUST emit FIRST_TOUCH plan!
-    bar33_ohlcv = full.slice_prefix(34)
-    plan_ft = evaluate_profile_strategy(
-        symbol="BTC/USDT:USDT",
-        tf="1h",
-        ohlcv=bar33_ohlcv,
-        volume_24h_usdt=500_000_000.0,
-        now_ms=int(bar33_ohlcv.open_ts[-1]) + 3_600_000,
-    )
-    assert plan_ft is not None
-    assert plan_ft.direction == "LONG"
-    meta = loads(plan_ft.meta_json)
-    assert meta["trigger_type"] == "FIRST_TOUCH"
-    assert meta["setup_class"] == "AUTO_LIMIT"
-    assert plan_ft.entry_price < meta["tp1_price"] < plan_ft.tp_price
-    assert meta["tp_source"] in ("STRUCTURAL", "HEATMAP", "FALLBACK")
-    assert plan_ft.expires_at_ms == int(full.close_ts[33]) + 3_600_000  # type: ignore[index]
+    # A confirmed reaction consumes the level. No second blind limit.
+    for end in (34,35):
+        result = evaluate_profile_strategy_detailed(
+            symbol="BTC/USDT:USDT", tf="1h", ohlcv=full.slice_prefix(end),
+            volume_24h_usdt=5e8, now_ms=int(full.open_ts[end-1])+3_600_000,context=_context(),
+        )
+        assert result.plan is None
 
-    # On bar 34 (zone is now MITIGATED): MUST NOT emit blind entry on mitigated zone!
-    plan_after = evaluate_profile_strategy(
-        symbol="BTC/USDT:USDT",
-        tf="1h",
-        ohlcv=full,
-        volume_24h_usdt=500_000_000.0,
-        now_ms=int(full.open_ts[-1]) + 3_600_000,
-    )
-    assert plan_after is None
+
+def _context() -> Context:
+    zone = LiquidityZone("4h-base","BASE","PURE_BASE","BEAR","ACTIVE",
+                        1,6,7,1,6,7,106,105,105.5,4)
+    return Context((Frame("4h", 8, 1, (zone,)),))
 
 
 def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
@@ -98,7 +86,7 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
         direction="LONG",
         entry_price=100.0,
         sl_price=98.0,
-        tp_price=104.0,
+        tp_price=107.0,
         is_maker=True,
         policy=pol,
     )
@@ -106,7 +94,7 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
         direction="LONG",
         entry_price=100.0,
         sl_price=98.0,
-        tp_price=104.0,
+        tp_price=107.0,
         is_maker=False,
         policy=pol,
     )
@@ -114,11 +102,12 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
     assert rr_maker > rr_taker
 
     # Cooldown must NOT trigger before commit, and MUST trigger after publish commit
-    full = _make_base_breakout_and_retest().slice_prefix(34)
+    full = _make_base_breakout_and_retest().slice_prefix(31)
     cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
     funnel = RejectionFunnel()
     now_ms = int(full.open_ts[-1]) + 3_600_000
-    plan = evaluate_profile_strategy(
+    plan = evaluate_profile_strategy_detailed(
+        context=_context(),
         symbol="BTC/USDT:USDT",
         tf="1h",
         ohlcv=full,
@@ -126,8 +115,11 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
         now_ms=now_ms,
         cooldown=cd,
         funnel=funnel,
-    )
+    ).plan
     assert plan is not None
+    assert plan.tp_price == 105.5 and plan.risk_scale == 0.5
+    assert loads(plan.meta_json)["target_source"] == "HTF_POC"
+    assert loads(plan.meta_json)["net_rr"] >= 2.5
     # Still allowed before COMMIT
     assert cd.is_allowed(
         symbol="BTC/USDT:USDT", strategy="profile_strategy", direction="LONG", now_ms=now_ms + 1000
@@ -175,20 +167,20 @@ def test_chop_after_first_touch_and_namespace() -> None:
     assert zone.state == "CHOPPED" and zone.swept_idx == 33
     assert len([e for e in result.first_touch_events if e.zone.zone_id == zone.zone_id]) == 1
     assert (
-        evaluate_profile_strategy(
+        evaluate_profile_strategy_detailed(
             symbol="BTCUSDT", tf="1h", ohlcv=bars.slice_prefix(34), volume_24h_usdt=1e8, now_ms=1
-        )
+        ).plan
         is None
     )
 
 
-def test_far_body_invalidates_volume_base() -> None:
+def test_full_impulsive_traversal_flips_volume_base() -> None:
     from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
 
     bars = _make_base_breakout_and_retest().slice_prefix(32)
     bars.open[-1], bars.close[-1], bars.low[-1] = 101, 98, 97
     zone = next(z for z in compute_liquidity_detector(bars).zones if z.confirmed_idx == 30)
-    assert zone.state == "INVALIDATED"
+    assert zone.state == "TRAP" and zone.direction == "BEAR"
 
 
 def test_crash_breakout_is_watch_only() -> None:

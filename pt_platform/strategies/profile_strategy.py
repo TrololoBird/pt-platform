@@ -1,36 +1,21 @@
-"""Strategy 1 — «Профиль Рынка» (`15m / 1h / 4h`).
-
-Rules (Wave 2 — Q3, Q4, Q5):
-- Explicitly separates two trigger types:
-  1. `FIRST_TOUCH`: one-time first touch of a previously confirmed zone (`confirmed_idx < t`)
-     consumed from `LiquidityDetectorResult.first_touch_events` with its pre-touch state.
-  2. `BREAKOUT_LIMIT`: resting Post-Only limit at an unmitigated zone (`ACTIVE`, `DOUBLE_TRAP`,
-     or `TRAP` with confluence) where the signal bar has NOT pierced the stop-loss.
-- Ordered opposing obstacles (`zones + HIGH-tier heatmap`) with configurable `reject_near_obstacle`
-  (default True, threshold = `min_net_rr`) and intermediate target check when far target > 8R.
-- Countertrend falling-knife guard for `LONG BREAKOUT_LIMIT` on crash candles without hold/reclaim.
-- Always returns a structured `StrategyEvaluation` for transparent DecisionTrace.
-"""
+"""Closed-bar Profile entries. Other indicators never originate an order or a target."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any, Literal
-
-import numpy as np
+from dataclasses import dataclass
+from typing import Any
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import Direction, Timeframe, TradePlan
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.disbalance_zones import DisbalanceResult, compute_disbalance_zones
-from pt_platform.indicators.divergences import DivergenceResult, compute_divergences
-from pt_platform.indicators.liq_heatmap import HeatmapResult, compute_liq_heatmap
+from pt_platform.indicators.divergences import DivergenceResult, compute_divergences, rsi_trendline
 from pt_platform.indicators.liquidity_detector import (
     LiquidityDetectorResult,
     LiquidityZone,
     compute_liquidity_detector,
+    current_accumulation,
 )
-from pt_platform.indicators.neon_channel import NeonChannelResult, compute_neon_channel
+from pt_platform.indicators.profile_context import course_factors, successive_lows
 from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyCooldownTracker,
@@ -40,91 +25,88 @@ from pt_platform.strategies.common import (
     check_stop_and_net_rr,
     compute_expires_at_ms,
     is_direction_allowed,
-    ordered_obstacles,
 )
+from pt_platform.strategies.higher_timeframes import Context
 
 STRATEGY_NAME = "profile_strategy"
-ALLOWED_TFS: tuple[Timeframe, ...] = ("15m", "1h", "4h")
-
-TriggerType = Literal["FIRST_TOUCH", "BREAKOUT_LIMIT"]
-TpSource = Literal["STRUCTURAL", "HEATMAP", "INTERMEDIATE", "FALLBACK"]
-
-_KIND_RU: dict[str, str] = {
-    "BASE": "База",
-    "MICRO_BASE": "Микро-база",
-    "RANGE": "Диапазон",
-    "PP": "ПереПриор",
-    "WICK_REJECTION": "Отбой фитилём",
-}
-_STATE_RU: dict[str, str] = {
-    "ACTIVE": "активна",
-    "DOUBLE_TRAP": "двойная ловушка",
-    "TRAP": "ловушка",
-    "MITIGATED": "снята",
-}
-_TP_RU: dict[str, str] = {
-    "STRUCTURAL": "встречная зона",
-    "HEATMAP": "пул ликвидности",
-    "INTERMEDIATE": "промежуточный ориентир",
-    "FALLBACK": "расчётная 2.2R",
-}
+ALLOWED_TFS: tuple[Timeframe, ...] = ("15m", "1h", "4h", "1d")
 
 
-def _has_confluence(
-    *,
-    direction: Direction,
-    last_close: float,
-    neon_lower_in: float,
-    neon_upper_in: float,
-    disb_score: float,
-    has_div: bool,
-) -> bool:
-    if has_div:
-        return True
-    if direction == "LONG":
-        return last_close <= neon_lower_in * 1.01 or disb_score <= -45.0
-    return last_close >= neon_upper_in * 0.99 or disb_score >= 45.0
+@dataclass(frozen=True, slots=True)
+class Target:
+    price: float
+    edge: float
+    source: str
+    tf: str
+    zone_id: str
 
 
-def _pick_target_and_obstacle(
-    *,
-    direction: Direction,
-    entry_price: float,
-    sl_price: float,
-    zones: tuple[LiquidityZone, ...],
-    high_heatmap_prices: Sequence[float],
-    all_heatmap_prices: Sequence[float],
-    intermediate_targets: Sequence[float],
-    max_far_target_r: float = 8.0,
-) -> tuple[float, TpSource, float | None, float | None]:
-    """Return `(tp_price, tp_source, nearest_obstacle_price, nearest_obstacle_r)`."""
-    risk = max(abs(entry_price - sl_price), 1e-12)
+def structural_target(
+    direction: Direction, entry: float, tf: str, zones: tuple[LiquidityZone, ...], context: Context
+) -> Target | None:
+    """Respect the first opposing structure, including its near edge before the POC."""
     sign = 1 if direction == "LONG" else -1
+    targets: list[Target] = []
+    for src, levels in [(tf, zones), *((f.tf, f.zones) for f in context.frames)]:
+        for z in levels:
+            if z.kind in ("WICK_REJECTION", "MICRO_BASE") or z.state not in (
+                "ACTIVE",
+                "TRAP",
+                "DOUBLE_TRAP",
+            ):
+                continue
+            if (z.direction == "BEAR") != (sign == 1):
+                continue
+            edge = z.bottom if sign == 1 else z.top
+            if z.bottom <= entry <= z.top:
+                edge = entry
+            if sign * (edge - entry) < 0:
+                continue
+            source = "SAME_TF_POC" if src == tf else "HTF_POC"
+            price = z.poc
+            if z.kind == "PP":
+                source, price = "PP", edge
+            targets.append(Target(price, edge, source, src, z.zone_id))
+    return min(targets, key=lambda t: (abs(t.edge - entry), abs(t.price - entry)), default=None)
 
-    hm_cands = [p for p in all_heatmap_prices if sign * (p - entry_price) > 0]
-    obstacles = ordered_obstacles(
-        direction=direction,
-        entry_price=entry_price,
-        risk=risk,
-        zones=zones,
-        high_heatmap_prices=high_heatmap_prices,
-    )
-    nearest_obs = obstacles[0][0] if obstacles else None
-    nearest_r = round(obstacles[0][2], 10) if obstacles else None
-    if obstacles and obstacles[0][2] <= max_far_target_r:
-        price, source, _ = obstacles[0]
-        return price, "HEATMAP" if source == "HEATMAP_HIGH" else "STRUCTURAL", price, nearest_r
-    viable = [p for p in hm_cands if 1.8 <= sign * (p - entry_price) / risk <= max_far_target_r]
-    if obstacles:
-        viable.extend(
-            p
-            for p in intermediate_targets
-            if 1.8 <= sign * (p - entry_price) / risk <= max_far_target_r
-        )
-    if viable:
-        target = min(viable, key=lambda p: abs(p - entry_price))
-        return target, "HEATMAP" if target in hm_cands else "INTERMEDIATE", nearest_obs, nearest_r
-    return entry_price + sign * 2.2 * risk, "FALLBACK", nearest_obs, nearest_r
+
+def structural_stop(z: LiquidityZone, entry: float, policy: StrategyPolicy) -> float:
+    bottom = min(z.bottom, z.structure_low if z.structure_low is not None else z.bottom)
+    top = max(z.top, z.structure_high if z.structure_high is not None else z.top)
+    buffer = 0.15 * (top - bottom)
+    if z.direction == "BULL":
+        return min(bottom - buffer, entry * (1 - policy.min_stop_pct))
+    return max(top + buffer, entry * (1 + policy.min_stop_pct))
+
+
+def _trend_block(
+    direction: Direction,
+    tf: Timeframe,
+    ctx: Context,
+    div: DivergenceResult,
+    bars: OHLCVArrays,
+    start: int,
+    breaks: tuple[str, ...],
+) -> tuple[str, str] | None:
+    sign = 1 if direction == "LONG" else -1
+    if ctx.missing:
+        return "MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing)
+    if sign > 0 and (
+        any(f.new_lows for f in ctx.frames) or (tf == "1d" and successive_lows(bars.low))
+    ):
+        return "DAILY_RECORD_LOW", "Два новых дневных минимума подряд в доступной истории"
+    for f in ctx.frames:
+        if f.trend == -sign:
+            return "HTF_IMPULSE", f"Встречный импульс на {f.tf}"
+    opposite = "HIDDEN_BULL" if sign < 0 else "HIDDEN_BEAR"
+    if tf in ("15m", "1h") and any(
+        s.kind == opposite and s.confirmed_idx >= len(bars) - 8 for s in div.signals
+    ):
+        return "HIDDEN_DIVERGENCE", "Встречная скрытая дивергенция на последних 8 свечах"
+    last_break = next((v for v in reversed(breaks[start:]) if v.startswith("RSI_")), "")
+    if last_break == ("RSI_TRENDLINE_BREAK_DOWN" if sign > 0 else "RSI_TRENDLINE_BREAK_UP"):
+        return last_break, "Пробой трендовой RSI против входа после начала структуры"
+    return None
 
 
 def evaluate_profile_strategy_detailed(
@@ -137,414 +119,267 @@ def evaluate_profile_strategy_detailed(
     policy: StrategyPolicy | None = None,
     cooldown: StrategyCooldownTracker | None = None,
     funnel: RejectionFunnel | None = None,
-    sl_buffer_ratio: float = 0.15,
-    force_orders: Sequence[tuple[int, float]] | None = None,
-    daily_zones: tuple[LiquidityZone, ...] = (),
+    context: Context | None = None,
     precomputed_liq: LiquidityDetectorResult | None = None,
-    precomputed_hm: HeatmapResult | None = None,
-    precomputed_neon: NeonChannelResult | None = None,
-    precomputed_disb: DisbalanceResult | None = None,
     precomputed_div: DivergenceResult | None = None,
 ) -> StrategyEvaluation:
-    """Evaluate closed bar `n-1` of *tf* and ALWAYS return a structured StrategyEvaluation."""
+    def skip(code: str, detail: str, status: str = "WATCH", **kwargs: Any) -> StrategyEvaluation:
+        if funnel and status in ("REJECTED", "COOLDOWN"):
+            funnel.reject(code)
+        return StrategyEvaluation(
+            strategy=STRATEGY_NAME, status=status, reason_code=code, detail=detail, **kwargs
+        )
+
     if tf not in ALLOWED_TFS:
-        return StrategyEvaluation(
-            strategy=STRATEGY_NAME,
-            status="NO_STRATEGY_TF",
-            reason_code="TF_NOT_ALLOWED",
-            observed={"tf": tf},
-            threshold={"allowed_tfs": list(ALLOWED_TFS)},
-            detail=f"ТФ {tf} не используется стратегией ({'/'.join(ALLOWED_TFS)})",
-        )
+        return skip("TF_NOT_ALLOWED", f"ТФ {tf} только для наблюдения", "NO_STRATEGY_TF")
     if len(ohlcv) < 30:
-        return StrategyEvaluation(
-            strategy=STRATEGY_NAME,
-            status="NO_SETUP",
-            reason_code="INSUFFICIENT_BARS",
-            observed={"bars": len(ohlcv)},
-            threshold={"min_bars": 30},
-            detail=f"Недостаточно истории: {len(ohlcv)}/30 баров",
-        )
-
+        return skip("INSUFFICIENT_BARS", "Недостаточно истории", "NO_SETUP")
     pol = policy or StrategyPolicy()
-    liq = (
-        precomputed_liq
-        if precomputed_liq is not None
-        else compute_liquidity_detector(ohlcv, symbol=symbol, tf=tf)
-    )
-    hm = (
-        precomputed_hm
-        if precomputed_hm is not None
-        else compute_liq_heatmap(ohlcv, force_orders=force_orders)
-    )
-    neon = precomputed_neon if precomputed_neon is not None else compute_neon_channel(ohlcv)
-    disb = precomputed_disb if precomputed_disb is not None else compute_disbalance_zones(ohlcv)
-    div = precomputed_div if precomputed_div is not None else compute_divergences(ohlcv)
-
-    last_idx = len(ohlcv) - 1
-    last_bar_ts = int(ohlcv.open_ts[last_idx])
-    last_close_ts = int(ohlcv.close_ts[last_idx]) if ohlcv.close_ts is not None else None
-    last_close = float(ohlcv.close[last_idx])
-    last_low = float(ohlcv.low[last_idx])
-    last_high = float(ohlcv.high[last_idx])
-
-    active_hm_bands = [b for b in hm.bands if b.state == "ACTIVE"]
-    hm_targets = [b.price for b in active_hm_bands]
-    hm_high_targets = [b.price for b in active_hm_bands if b.tier == "HIGH"]
-
-    # Intermediate structural references (local 40-bar swing + outer Neon Channel)
-    sw_start = max(0, last_idx - 40)
-    swing_hi = float(np.max(ohlcv.high[sw_start : last_idx + 1]))
-    swing_lo = float(np.min(ohlcv.low[sw_start : last_idx + 1]))
-    neon_up_out = float(neon.upper_outer[last_idx])
-    neon_lo_out = float(neon.lower_outer[last_idx])
-    ret_24h_pct = causal_24h_return_pct(ohlcv, tf)
-
-    # Priority 1: FIRST_TOUCH events on this exact closed bar (previously confirmed zones)
-    candidates: list[tuple[LiquidityZone, TriggerType]] = []
-    seen_zone_ids: set[str] = set()
-    weak_ft_zone: LiquidityZone | None = None
-    for ft in reversed(liq.first_touch_events):
-        if ft.bar_idx == last_idx and ft.zone.confirmed_idx < last_idx:
-            if not ft.reaction_ok:
-                weak_ft_zone = weak_ft_zone or ft.zone
-                continue
-            if ft.zone.zone_id not in seen_zone_ids:
-                candidates.append((ft.zone, "FIRST_TOUCH"))
-                seen_zone_ids.add(ft.zone.zone_id)
-
-    # Priority 2: Unmitigated ACTIVE / DOUBLE_TRAP / TRAP zones for BREAKOUT_LIMIT
-    for z in reversed(liq.zones):
-        if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP") and z.zone_id not in seen_zone_ids:
-            candidates.append((z, "BREAKOUT_LIMIT"))
-            seen_zone_ids.add(z.zone_id)
-
+    liq = precomputed_liq or compute_liquidity_detector(ohlcv, symbol=symbol, tf=tf)
+    div = precomputed_div or compute_divergences(ohlcv)
+    ctx = context or Context(missing=("СТФ",))
+    bars = ohlcv
+    t = len(bars) - 1
+    ts = int(bars.open_ts[t])
+    close_ts = int(bars.close_ts[t]) if bars.close_ts is not None else None
+    price = float(bars.close[t])
+    move = causal_24h_return_pct(bars, tf)
+    breaks = rsi_trendline(div.rsi, bars.close)
+    box = current_accumulation(bars)
+    candidates = [
+        z
+        for z in reversed(liq.zones)
+        if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
+        and z.kind != "WICK_REJECTION"
+        and z.first_touch_idx is None
+        and (z.kind != "MICRO_BASE" or z.construct == "BASE_IN_BASE")
+    ]
+    range_target: Target | None = None
+    if box and box.bottom <= price <= box.top:
+        height = box.top - box.bottom
+        pos = (price - box.bottom) / height
+        if 0.2 < pos < 0.8:
+            return skip(
+                "RANGE_MIDDLE",
+                "Цена в середине незавершённого накопления",
+                observed={"position": pos},
+                threshold={"edge": 0.2},
+            )
+        up = pos <= 0.2
+        if not any(f.trend == (1 if up else -1) for f in ctx.frames):
+            return skip("RANGE_NO_TREND", "Граница флэта без подтверждения тренда СТФ")
+        if any(
+            z.state == "CHOPPED"
+            and (z.swept_idx or 0) >= box.start_idx
+            and z.bottom <= box.top
+            and z.top >= box.bottom
+            for z in liq.zones
+        ):
+            return skip("CHOPPED", "Ждём выхода из нового накопления на распиленном уровне")
+        start = int(bars.open_ts[box.start_idx])
+        zone_id = f"futures:{symbol}:{tf}:RANGE:{start}:{'BULL' if up else 'BEAR'}"
+        candidates = [
+            LiquidityZone(
+                zone_id,
+                "RANGE",
+                "RANGE_BOX",
+                "BULL" if up else "BEAR",
+                "ACTIVE",
+                box.start_idx,
+                t,
+                t,
+                start,
+                ts,
+                ts,
+                box.top,
+                box.bottom,
+                box.bottom if up else box.top,
+                box.touches,
+            )
+        ]
+        opposite = box.top if up else box.bottom
+        range_target = Target(opposite, opposite, "RANGE_EDGE", tf, zone_id)
     if not candidates:
-        if weak_ft_zone is not None:
-            return StrategyEvaluation(
-                strategy=STRATEGY_NAME,
-                status="WATCH",
-                reason_code="WEAK_REACTION",
-                direction="LONG" if weak_ft_zone.direction == "BULL" else "SHORT",
-                best_candidate_zone_id=weak_ft_zone.zone_id,
-                trigger_type="FIRST_TOUCH",
-                detail="Первое касание зоны без подтверждённой свечной реакции",
-            )
-        return StrategyEvaluation(
-            strategy=STRATEGY_NAME,
-            status="NO_SETUP",
-            reason_code="NO_CANDIDATE_ZONES",
-            observed={"active_zones": 0},
-            detail="Нет активных нерасторгованных зон ликвидности",
-        )
-
-    best_reject: StrategyEvaluation | None = None
-    skipped_far = 0
-    skipped_micro = 0
-    nearest_zone_id: str | None = None
-
-    for z, trigger_type in candidates:
-        nearest_zone_id = nearest_zone_id or z.zone_id
-        if (
-            trigger_type != "FIRST_TOUCH"
-            and z.kind == "MICRO_BASE"
-            and z.construct != "BASE_IN_BASE"
-        ):
-            skipped_micro += 1
-            continue
+        if any(ft.bar_idx == t for ft in liq.first_touch_events):
+            return skip("FIRST_TOUCH", "Касание уже состоялось, повторно лимит не выставляем")
+        return skip("NO_CANDIDATE_ZONES", "Нет свежей структуры", "NO_SETUP")
+    best: StrategyEvaluation | None = None
+    candidates.sort(key=lambda z: abs(price - z.poc))
+    for z in candidates:
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
+        sign = 1 if direction == "LONG" else -1
+        entry = z.poc
+        trigger = "RANGE_EDGE" if range_target else "BREAKOUT_LIMIT"
+        fields: dict[str, Any] = dict(
+            direction=direction, best_candidate_zone_id=z.zone_id, trigger_type=trigger
+        )
         if not is_direction_allowed(
-            direction=direction,
-            volume_24h_usdt=volume_24h_usdt,
-            policy=pol,
+            direction=direction, volume_24h_usdt=volume_24h_usdt, policy=pol
         ):
-            if funnel is not None:
-                funnel.reject("SHORT_LOW_VOL")
-            best_reject = best_reject or StrategyEvaluation(
-                strategy=STRATEGY_NAME,
-                status="REJECTED",
-                reason_code="SHORT_LOW_VOL",
-                direction=direction,
-                observed={"volume_24h_usdt": round(volume_24h_usdt, 2)},
-                threshold={"min_short_volume_24h_usdt": pol.min_short_volume_24h_usdt},
-                best_candidate_zone_id=z.zone_id,
-                trigger_type=trigger_type,
-                detail="SHORT заблокирован: объём 24ч ниже порога или устарел",
+            best = best or skip(
+                "SHORT_LOW_VOL", "Недостаточный или устаревший объём за 24ч", "REJECTED", **fields
             )
             continue
-
-        wide = (z.top - z.bottom) / max(z.poc, 1e-12) >= 0.025
-        held = last_idx >= z.confirmed_idx + 2 and all(
-            float(ohlcv.close[i]) >= z.top
-            if direction == "LONG"
-            else float(ohlcv.close[i]) <= z.bottom
-            for i in (last_idx - 1, last_idx)
-        )
-        crash = (
-            direction == "LONG"
-            and ret_24h_pct is not None
-            and ret_24h_pct <= -pol.max_countertrend_drop_pct
-        )
-        countertrend = (
-            last_close < neon.mid[-1] < neon.mid[-3] if direction == "LONG"
-            else last_close > neon.mid[-1] > neon.mid[-3]
-        )
-        if (crash and not held) or (
-            trigger_type == "BREAKOUT_LIMIT"
-            and (countertrend or z.kind == "WICK_REJECTION" or z.state == "TRAP"
-                 or (wide and not held))
+        if (
+            sign > 0
+            and move is not None
+            and move <= -pol.max_countertrend_drop_pct
+            and not (t >= z.confirmed_idx + 2 and min(bars.close[-2:]) > z.top)
         ):
-            best_reject = best_reject or StrategyEvaluation(
-                strategy=STRATEGY_NAME,
-                status="WATCH",
-                reason_code="FALLING_KNIFE" if crash and not held else "WATCH_REACTION",
-                direction=direction,
-                best_candidate_zone_id=z.zone_id,
-                trigger_type=trigger_type,
-                observed={
-                    "return_24h_pct": ret_24h_pct,
-                    "held": held,
-                    "kind": z.kind,
-                    "wide": wide,
-                    "countertrend": bool(countertrend),
-                },
-                threshold={
-                    "hold_bars": 2,
-                    "max_countertrend_drop_pct": pol.max_countertrend_drop_pct,
-                },
-                detail="Требуется удержание уровня на двух свечах"
-                if crash
-                else "Ждём подтверждённого отбоя от зоны",
-            )
+            best = best or skip("FALLING_KNIFE", "Нет удержания после обвала", **fields)
             continue
-
-        has_div = (
-            bool(div.bull_signal[last_idx] > 0)
-            if direction == "LONG"
-            else bool(div.bear_signal[last_idx] > 0)
-        )
-        if z.state == "TRAP" and not _has_confluence(
-            direction=direction,
-            last_close=last_close,
-            neon_lower_in=float(neon.lower_inner[last_idx]),
-            neon_upper_in=float(neon.upper_inner[last_idx]),
-            disb_score=float(disb.score[last_idx]),
-            has_div=has_div,
-        ):
-            if funnel is not None:
-                funnel.reject("NO_CONFLUENCE")
-            best_reject = best_reject or StrategyEvaluation(
-                strategy=STRATEGY_NAME,
-                status="REJECTED",
-                reason_code="NO_CONFLUENCE",
-                direction=direction,
-                best_candidate_zone_id=z.zone_id,
-                trigger_type=trigger_type,
-                detail="Зона TRAP без подтверждения (нет дивергенции / Neon / Disbalance)",
-            )
+        block = _trend_block(direction, tf, ctx, div, bars, z.start_idx, breaks)
+        if block:
+            best = best or skip(*block, **fields)
             continue
-
-        zone_h = max(z.top - z.bottom, 1e-9)
-        buf_mult = 0.08 if z.construct == "BASE_IN_BASE" else sl_buffer_ratio
-        buffer = zone_h * buf_mult
-
-        if direction == "LONG":
-            sl_price = z.bottom - buffer
-            if last_low <= sl_price or last_close < z.bottom:
-                if funnel is not None:
-                    funnel.reject("INVALIDATED_WICK")
-                best_reject = best_reject or StrategyEvaluation(
-                    strategy=STRATEGY_NAME,
-                    status="REJECTED",
-                    reason_code="INVALIDATED_WICK",
-                    direction=direction,
-                    best_candidate_zone_id=z.zone_id,
-                    trigger_type=trigger_type,
-                    detail="Свеча уже пробила стоп-уровень зоны",
+        if not range_target:
+            if (sign > 0 and price <= z.top) or (sign < 0 and price >= z.bottom):
+                best = best or skip("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
+                continue
+            if any(
+                other.direction == z.direction
+                and other.kind in ("BASE", "RANGE")
+                and other.start_ts <= z.start_ts <= other.end_ts
+                and other.bottom <= entry <= other.top
+                for f in ctx.frames
+                for other in f.zones
+            ):
+                best = best or skip(
+                    "HTF_STRUCTURE", "Эта структура относится к старшему ТФ", **fields
                 )
                 continue
-            if trigger_type == "BREAKOUT_LIMIT" and last_low > z.top + 0.45 * zone_h:
-                skipped_far += 1
-                continue
-            entry_price = min(last_close, z.poc if wide else z.top)
-            inter_targets = [swing_hi, neon_up_out]
-        else:
-            sl_price = z.top + buffer
-            if last_high >= sl_price or last_close > z.top:
-                if funnel is not None:
-                    funnel.reject("INVALIDATED_WICK")
-                best_reject = best_reject or StrategyEvaluation(
-                    strategy=STRATEGY_NAME,
-                    status="REJECTED",
-                    reason_code="INVALIDATED_WICK",
-                    direction=direction,
-                    best_candidate_zone_id=z.zone_id,
-                    trigger_type=trigger_type,
-                    detail="Свеча уже пробила стоп-уровень зоны",
-                )
-                continue
-            if trigger_type == "BREAKOUT_LIMIT" and last_high < z.bottom - 0.45 * zone_h:
-                skipped_far += 1
-                continue
-            entry_price = max(last_close, z.poc if wide else z.bottom)
-            inter_targets = [swing_lo, neon_lo_out]
-
-        tp_price, tp_source, nearest_obs, nearest_obs_r = _pick_target_and_obstacle(
-            direction=direction,
-            entry_price=entry_price,
-            sl_price=sl_price,
-            zones=liq.zones + daily_zones,
-            high_heatmap_prices=hm_high_targets,
-            all_heatmap_prices=hm_targets,
-            intermediate_targets=inter_targets,
-            max_far_target_r=pol.max_far_target_r,
+        if sign * (price - entry) <= 0 or abs(price - entry) > 2 * (z.top - z.bottom):
+            best = best or skip("ZONE_TOO_FAR", "Ждём подхода к уровню", **fields)
+            continue
+        sl = structural_stop(z, entry, pol)
+        if (sign > 0 and bars.low[t] <= sl) or (sign < 0 and bars.high[t] >= sl):
+            best = best or skip(
+                "INVALIDATED_WICK", "Свеча пробила уровень стопа", "REJECTED", **fields
+            )
+            continue
+        target = structural_target(direction, entry, tf, liq.zones, ctx)
+        if range_target and (
+            not target or abs(target.edge - entry) > abs(range_target.edge - entry)
+        ):
+            target = range_target
+        if not target:
+            best = best or skip(
+                "NO_STRUCTURE_TARGET", "Нет встречного структурного уровня", **fields
+            )
+            continue
+        risk = abs(entry - sl)
+        edge_r = abs(target.edge - entry) / risk
+        fields.update(nearest_obstacle_price=target.edge, nearest_obstacle_r=edge_r)
+        checks: dict[str, Any] = dict(
+            direction=direction, entry_price=entry, sl_price=sl, is_maker=True, policy=pol
         )
-
-        # Reject if the nearest opposing obstacle does not give min_net_rr
+        ok, stop, rr = check_stop_and_net_rr(tp_price=target.price, **checks)
+        if not pol.min_stop_pct - 1e-12 <= stop <= pol.max_stop_pct:
+            best = best or skip(
+                "STOP_OR_RR",
+                "Стоп за структурой вне допуска",
+                "REJECTED",
+                observed={"stop_pct": stop * 100},
+                **fields,
+            )
+            continue
         if (
             pol.reject_near_obstacle
-            and nearest_obs_r is not None
-            and nearest_obs is not None
-            and (
-                nearest_obs_r < pol.min_net_rr
-                or (
-                    pol.min_stop_pct
-                    <= abs(sl_price - entry_price) / entry_price
-                    <= pol.max_stop_pct
-                    and not check_stop_and_net_rr(
-                        direction=direction,
-                        entry_price=entry_price,
-                        sl_price=sl_price,
-                        tp_price=nearest_obs,
-                        is_maker=True,
-                        policy=pol,
-                    )[0]
-                )
-            )
+            and not check_stop_and_net_rr(tp_price=target.edge, **checks)[0]
         ):
-            if funnel is not None:
-                funnel.reject("NEAR_OBSTACLE")
-            best_reject = best_reject or StrategyEvaluation(
-                strategy=STRATEGY_NAME,
-                status="REJECTED",
-                reason_code="NEAR_OBSTACLE",
-                nearest_obstacle_price=nearest_obs,
-                nearest_obstacle_r=nearest_obs_r,
-                direction=direction,
-                observed={
-                    "nearest_obstacle_price": nearest_obs,
-                    "nearest_obstacle_r": nearest_obs_r,
-                },
+            best = best or skip(
+                "NEAR_OBSTACLE",
+                "Встречная зона слишком близко",
+                "REJECTED",
                 threshold={"min_net_rr": pol.min_net_rr},
-                best_candidate_zone_id=z.zone_id,
-                trigger_type=trigger_type,
-                detail=(f"Близкое встречное препятствие ({nearest_obs_r:.2f}R до комиссий)"),
+                **fields,
             )
             continue
-
-        ok, stop_pct, net_rr = check_stop_and_net_rr(
-            direction=direction,
-            entry_price=entry_price,
-            sl_price=sl_price,
-            tp_price=tp_price,
-            is_maker=True,
-            policy=pol,
-        )
-        if not ok:
-            if funnel is not None:
-                funnel.reject("STOP_OR_RR")
-            best_reject = best_reject or StrategyEvaluation(
-                strategy=STRATEGY_NAME,
-                status="REJECTED",
-                reason_code="STOP_OR_RR",
-                direction=direction,
-                observed={"stop_pct": round(stop_pct * 100.0, 2), "net_rr": round(net_rr, 2)},
-                threshold={
-                    "min_stop_pct": round(pol.min_stop_pct * 100.0, 2),
-                    "max_stop_pct": round(pol.max_stop_pct * 100.0, 2),
-                    "min_net_rr": pol.min_net_rr,
-                },
-                best_candidate_zone_id=z.zone_id,
-                trigger_type=trigger_type,
-                detail="Стоп-лосс вне [0.5%..7%] или чистый R:R ниже порога",
+        if (
+            not ok
+            or sign * (target.price - price) <= 0
+            or abs(target.price - entry) > pol.max_far_target_r * risk
+        ):
+            best = best or skip(
+                "TARGET_OUT_OF_RANGE",
+                "Цель вне допустимого диапазона",
+                observed={"net_rr": rr, "target": target.price},
+                **fields,
             )
             continue
-
-        if cooldown is not None:
-            cd_ok, linked_pid, rem_ms = cooldown.check_cooldown(
+        if cooldown:
+            allowed, linked, remaining = cooldown.check_cooldown(
                 symbol=symbol,
                 strategy=STRATEGY_NAME,
                 direction=direction,
                 now_ms=now_ms,
                 tf=tf,
                 zone_id=z.zone_id,
-                trigger_type=trigger_type,
+                trigger_type=trigger,
                 cooldown_ms=pol.cooldown_ms,
             )
-            if not cd_ok:
-                if funnel is not None:
-                    funnel.reject("COOLDOWN")
-                best_reject = best_reject or StrategyEvaluation(
-                    strategy=STRATEGY_NAME,
-                    status="COOLDOWN",
-                    reason_code="COOLDOWN",
-                    direction=direction,
-                    best_candidate_zone_id=z.zone_id,
-                    trigger_type=trigger_type,
-                    linked_plan_id=linked_pid,
-                    cooldown_remaining_ms=rem_ms,
-                    detail=f"Активен кулдаун по зоне ({rem_ms // 60_000} мин.)",
+            if not allowed:
+                return skip(
+                    "COOLDOWN",
+                    "Уровень уже в работе",
+                    "COOLDOWN",
+                    linked_plan_id=linked,
+                    cooldown_remaining_ms=remaining,
+                    **fields,
                 )
-                continue
-
-        plan_id = TradePlan.make_plan_id(
-            symbol=symbol,
-            tf=tf,
-            strategy=STRATEGY_NAME,
-            strategy_bar_ts=last_bar_ts,
-            direction=direction,
+        scale = 0.5 if tf in ("15m", "1h") else 1.0
+        setup = (
+            z.state
+            if z.state in ("TRAP", "DOUBLE_TRAP")
+            else ("PP" if z.kind == "PP" else "RANGE" if z.kind == "RANGE" else z.construct)
         )
-        risk_scale = 0.5 if z.state == "TRAP" else 1.0
-        meta: dict[str, Any] = {
-            "zone_id": z.zone_id,
-            "setup_class": "AUTO_LIMIT",
-            "tp1_price": round(entry_price + (entry_price - sl_price), 8),
-            "far_cluster": nearest_obs
-            if nearest_obs_r is not None and nearest_obs_r > pol.max_far_target_r
-            else None,
-            "kind": z.kind,
-            "structure": z.construct,
-            "state": z.state,
-            "trigger_type": trigger_type,
-            "tp_source": tp_source,
-            "nearest_obstacle_price": nearest_obs,
-            "nearest_obstacle_r": nearest_obs_r,
-            "stop_pct": round(stop_pct * 100.0, 3),
-            "net_rr": round(net_rr, 3),
-            "return_24h_pct": round(ret_24h_pct, 2) if ret_24h_pct is not None else None,
-        }
-        trig_ru = "Первое касание зоны" if trigger_type == "FIRST_TOUCH" else "Лимит у зоны"
-        kind_ru = _KIND_RU.get(z.kind, z.kind)
-        state_ru = _STATE_RU.get(z.state, z.state)
-        tp_ru = _TP_RU.get(tp_source, tp_source)
-        reason = (
-            f"{trig_ru} ({kind_ru}, {state_ru}) · цель: {tp_ru} · "
-            f"стоп {stop_pct * 100:.2f}%, чистый R:R {net_rr:.2f}"
+        origin = "RANGE_EDGE" if range_target else "PP" if z.kind == "PP" else "FRVP_POC"
+        ma = course_factors(bars.close)
+        meta = dict(
+            policy_version="profile-2026",
+            setup_type=setup,
+            entry_origin=origin,
+            setup_class="AUTO_LIMIT",
+            risk_scale=scale,
+            zone_id=z.zone_id,
+            kind=z.kind,
+            structure=z.construct,
+            state=z.state,
+            trigger_type=trigger,
+            tp_source=target.source,
+            target_source=target.source,
+            target_tf=target.tf,
+            target_zone_id=target.zone_id,
+            nearest_obstacle_price=target.edge,
+            nearest_obstacle_r=edge_r,
+            tp1_price=entry + sign * risk,
+            net_rr=round(rr, 3),
+            stop_pct=round(stop * 100, 3),
+            bb_squeeze=bool(ma.squeeze[t]),
+            ma_confluence=[
+                name
+                for name, value in (("MA200", ma.ma200[t]), ("EMA200", ma.ema200[t]))
+                if z.bottom <= value <= z.top
+            ],
+        )
+        reason = f"{origin} · {setup} · цель {target.tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"
+        pid = TradePlan.make_plan_id(
+            symbol=symbol, tf=tf, strategy=STRATEGY_NAME, strategy_bar_ts=ts, direction=direction
         )
         plan = TradePlan(
-            plan_id=plan_id,
+            plan_id=pid,
             symbol=symbol,
             tf=tf,
             strategy=STRATEGY_NAME,
-            strategy_bar_ts=last_bar_ts,
+            strategy_bar_ts=ts,
             direction=direction,
             entry_mode="POST_ONLY",
-            entry_price=round(entry_price, 8),
-            sl_price=round(sl_price, 8),
-            tp_price=round(tp_price, 8),
+            entry_price=entry,
+            sl_price=sl,
+            tp_price=target.price,
             created_at_ms=now_ms,
-            expires_at_ms=compute_expires_at_ms(last_bar_ts, tf, bar_close_ts=last_close_ts),
-            risk_scale=risk_scale,
+            expires_at_ms=compute_expires_at_ms(ts, tf, close_ts),
+            risk_scale=scale,
             reason=reason,
             meta_json=dumps_str(meta),
         )
@@ -552,78 +387,11 @@ def evaluate_profile_strategy_detailed(
             strategy=STRATEGY_NAME,
             status="PLAN_FORMED",
             reason_code="PLAN_FORMED",
-            nearest_obstacle_price=nearest_obs,
-            nearest_obstacle_r=nearest_obs_r,
-            direction=direction,
-            observed={"stop_pct": meta["stop_pct"], "net_rr": meta["net_rr"]},
-            best_candidate_zone_id=z.zone_id,
-            trigger_type=trigger_type,
-            linked_plan_id=plan_id,
+            linked_plan_id=pid,
             detail=reason,
             plan=plan,
+            observed={"stop_pct": stop * 100, "net_rr": rr},
+            **fields,
         )
-
-    if best_reject is not None:
-        return best_reject
-    if skipped_far > 0:
-        return StrategyEvaluation(
-            strategy=STRATEGY_NAME,
-            status="WATCH",
-            reason_code="ZONE_TOO_FAR",
-            observed={"far_zones": skipped_far},
-            best_candidate_zone_id=nearest_zone_id,
-            detail=f"Цена далеко от {skipped_far} активных зон (ожидание подхода)",
-        )
-    if skipped_micro > 0:
-        return StrategyEvaluation(
-            strategy=STRATEGY_NAME,
-            status="NO_SETUP",
-            reason_code="MICRO_BASE_SKIPPED",
-            observed={"micro_zones": skipped_micro},
-            best_candidate_zone_id=nearest_zone_id,
-            detail="Обнаружены только микро-базы вне старшей конструкции",
-        )
-    return StrategyEvaluation(
-        strategy=STRATEGY_NAME,
-        status="NO_SETUP",
-        reason_code="NO_CANDIDATE_ZONES",
-        detail="Нет подходящих зон для входа",
-    )
-
-
-def evaluate_profile_strategy(
-    *,
-    symbol: str,
-    tf: Timeframe,
-    ohlcv: OHLCVArrays,
-    volume_24h_usdt: float,
-    now_ms: int,
-    policy: StrategyPolicy | None = None,
-    cooldown: StrategyCooldownTracker | None = None,
-    funnel: RejectionFunnel | None = None,
-    sl_buffer_ratio: float = 0.15,
-    force_orders: Sequence[tuple[int, float]] | None = None,
-    precomputed_liq: LiquidityDetectorResult | None = None,
-    precomputed_hm: HeatmapResult | None = None,
-    precomputed_neon: NeonChannelResult | None = None,
-    precomputed_disb: DisbalanceResult | None = None,
-    precomputed_div: DivergenceResult | None = None,
-) -> TradePlan | None:
-    """Evaluate closed bar `n-1` of *tf* for FIRST_TOUCH or BREAKOUT_LIMIT TradePlan."""
-    return evaluate_profile_strategy_detailed(
-        symbol=symbol,
-        tf=tf,
-        ohlcv=ohlcv,
-        volume_24h_usdt=volume_24h_usdt,
-        now_ms=now_ms,
-        policy=policy,
-        cooldown=cooldown,
-        funnel=funnel,
-        sl_buffer_ratio=sl_buffer_ratio,
-        force_orders=force_orders,
-        precomputed_liq=precomputed_liq,
-        precomputed_hm=precomputed_hm,
-        precomputed_neon=precomputed_neon,
-        precomputed_disb=precomputed_disb,
-        precomputed_div=precomputed_div,
-    ).plan
+    assert best is not None
+    return best

@@ -199,7 +199,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
         # 2. PT Liquidity Detector
         if ld_res is not None:
             for z in ld_res.zones:
-                if z.end_idx < start_off:
+                if z.state in ("CHOPPED", "INVALIDATED"):
                     continue
                 if z.state == "MITIGATED" and (z.swept_idx or 0) < start_off:
                     continue
@@ -232,9 +232,9 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     [z_start, z_end],
                     [z.poc, z.poc],
                     color=col,
-                    linestyle="--",
-                    linewidth=0.8,
-                    alpha=0.7,
+                    linestyle="--" if z.kind == "PP" else "-",
+                    linewidth=1.2,
+                    alpha=0.85,
                     zorder=3,
                 )
 

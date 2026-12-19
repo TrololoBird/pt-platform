@@ -119,6 +119,8 @@
     DOUBLE_TRAP: "2x ловушка",
     FIRST_TOUCH: "Первое касание зоны",
     BREAKOUT_LIMIT: "Лимит у зоны",
+    FRVP_POC: "POC базы", RANGE_EDGE: "Граница флэта", EARLY_PP: "Ранний ПП",
+    SAME_TF_POC: "встречный POC", HTF_POC: "POC старшего ТФ",
     STRUCTURAL: "встречная зона",
     HEATMAP: "пул ликвидности",
     INTERMEDIATE: "промежуточный ориентир",
@@ -469,17 +471,24 @@
     return Boolean(inst && inst.tradable_on_bingx_vst === true);
   }
 
+  function planBadge(plan) {
+    if (plan.meta?.policy_version !== "profile-2026" && (!plan.execution_status || plan.execution_status === "UNAVAILABLE")) {
+      return '<span class="badge">Архив</span>';
+    }
+    return formatExecutionBadge(plan.execution_status, plan.expires_at_ms, plan.filled_amount);
+  }
+
   function formatPlanDescription(plan) {
     if (!plan) return "—";
     const meta = plan.meta && typeof plan.meta === "object" ? plan.meta : {};
     if (meta.trigger_type || meta.kind || meta.grade) {
       const parts = [];
       if (meta.setup_class) parts.push(trEnum(meta.setup_class));
-      if (meta.trigger_type) parts.push(trEnum(meta.trigger_type));
-      if (meta.kind) parts.push(trEnum(meta.kind));
+      if (meta.entry_origin || meta.trigger_type) parts.push(trEnum(meta.entry_origin || meta.trigger_type));
+      if (meta.kind && meta.kind !== meta.entry_origin) parts.push(trEnum(meta.structure || meta.kind));
       if (meta.state && meta.state !== "ACTIVE") parts.push(trEnum(meta.state));
       if (meta.grade) parts.push(`Peak&Dump ${trEnum(meta.grade)}`);
-      if (meta.tp_source) parts.push(`цель: ${trEnum(meta.tp_source)}`);
+      if (meta.tp_source) parts.push(`цель: ${trEnum(meta.tp_source)} ${meta.target_tf || ""}`);
       if (Number.isFinite(Number(meta.net_rr))) {
         parts.push(`R:R ${Number(meta.net_rr).toFixed(2).replace(".", ",")}`);
       }
@@ -500,7 +509,7 @@
   }
 
   function syncPlanPriceLines(plan, planStatus) {
-    if (!plan || plan.expires_at_ms <= Date.now() || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
+    if (!plan || planStatus === "ARCHIVED" || plan.expires_at_ms <= Date.now() || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
       clearPlanLines();
       return;
     }
@@ -938,12 +947,13 @@
     decBar.classList.remove("state-error");
 
     const rangeTxt = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time);
-    barTsEl.textContent = `Свеча ${rangeTxt}`;
+    const oldPolicy = trace.source === "collector" && !trace.metrics?.higher_timeframes;
+    barTsEl.textContent = (oldPolicy ? "Архив · " : "") + `Свеча ${rangeTxt}`;
 
     if (trace.mode === "historical") {
       histBanner.style.display = "flex";
       const pidTxt = trace.plan_id ? ` · Plan ID ${trace.plan_id.slice(0, 10)}` : "";
-      const stTxt = trace.plan_status ? ` · ${trace.plan_status === "ACTIVE" ? "Активен" : trace.plan_status === "CONSUMED" ? trace.active_plan?.execution_status || "Нет статуса" : "Истёк"}` : "";
+      const stTxt = trace.plan_status ? ` · ${trace.plan_status === "ARCHIVED" ? "Архив" : trace.plan_status === "ACTIVE" ? "Активен" : trace.plan_status === "CONSUMED" ? trace.active_plan?.execution_status || "Нет статуса" : "Истёк"}` : "";
       histTitle.textContent = `Анализ выбранного сигнала · Свеча ${rangeTxt}${pidTxt}${stTxt}`;
     } else {
       histBanner.style.display = "none";
@@ -971,7 +981,7 @@
     if (trace.verdict === "PLAN_FORMED" && trace.active_plan) {
       const p = trace.active_plan;
       const dirCls = p.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const stBadge = formatExecutionBadge(p.execution_status, p.expires_at_ms, p.filled_amount);
+      const stBadge = planBadge(p);
       rowsHtml.push(
         `<div class="reason-row tnum" title="${p.reason} · Plan ${p.plan_id}">` +
         `<span class="reason-strat">${p.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump"}:</span>` +
@@ -1029,13 +1039,17 @@
       ? '<span class="tag-bull">ONLINE</span>'
       : '<span class="tag-warn">OFFLINE</span>';
 
+    const metrics = state.lastDecisionTrace?.metrics;
+    const frames = metrics?.higher_timeframes?.frames || [];
+    const trend = frames.map(f => f.tf.toUpperCase() + (f.trend > 0 ? " ↑" : f.trend < 0 ? " ↓" : " ·")).join("  ");
     body.innerHTML = `
       <div class="ms-row"><strong>Контекст BTC · RSI(14)</strong></div>
       ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] ? mc.btc[tf].rsi.toFixed(1) + " · " + trEnum(mc.btc[tf].trend) : "Нет данных"}</span></div>`).join("")}
+      ${trend ? `<div class="ms-row" title="Импульс монеты на момент закрытия. Точка означает отсутствие сильного импульса"><span class="ms-k">Импульс СТФ</span><span class="ms-v">${trend}</span></div>` : ""}
       <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">${fmtCompactUsd(mc.volume_24h_usdt)}${volAge}</span></div>
       <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">${oiTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">${fundTxt}</span></div>
-      <div class="ms-row"><span class="ms-k">Допуск SHORT</span><span class="ms-v">${shortTxt}</span></div>
+      <div class="ms-row"><span class="ms-k">SHORT по объёму</span><span class="ms-v">${shortTxt}</span></div>
       <div class="ms-row"><span class="ms-k">BingX Live</span><span class="ms-v">${liveTxt}</span></div>
       <div class="ms-row"><span class="ms-k">BingX VST</span><span class="ms-v">${vstTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Исполнитель</span><span class="ms-v">${execTxt}</span></div>
@@ -1066,7 +1080,8 @@
       const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · 2x Ловушка" : "";
       items.push({
         kind: `${z.tf === "1d" ? "1D · " : ""}${trEnum(z.kind)}${structLbl}${stateLbl}`,
-        range: `${fmtNum(z.bottom)} – ${fmtNum(z.top)}`,
+        range: `${fmtNum(z.bottom)} – ${fmtNum(z.top)}` + (z.kind === "PP" ? "" : " · POC " + fmtNum(z.poc)),
+        structural: true,
         price: mid,
         distPct,
         time: z.confirmed_time || z.start_time,
@@ -1087,7 +1102,7 @@
     }
 
     items.sort((a, b) => Math.abs(a.distPct) - Math.abs(b.distPct));
-    const top = items.filter((item, i) => i < 14 || item.kind.startsWith("1D · "));
+    const top = items.filter((item, i) => i < 14 || item.structural);
     cntEl.textContent = String(items.length);
 
     if (top.length === 0) {
@@ -1343,7 +1358,7 @@
     const cards = document.getElementById("signals-cards");
     const f = state.filters;
     let rows = (state.tabData.signals || []).filter((s) => {
-      if (f.activeOnly && s.expires_at_ms <= Date.now()) return false;
+      if (f.activeOnly && (!s.is_active || s.expires_at_ms <= Date.now())) return false;
       if (f.side !== "ALL" && s.direction !== f.side) return false;
       if (f.strategy !== "ALL" && s.strategy !== f.strategy) return false;
       if (f.vstOnly && !isVstSymbol(s.symbol)) return false;
@@ -1364,7 +1379,7 @@
     const mobLim = state.mobileLimit.signals || MOBILE_PAGE_SIZE;
     rows.forEach((s, idx) => {
       const cls = s.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const ttlBadge = formatExecutionBadge(s.execution_status, s.expires_at_ms, s.filled_amount);
+      const ttlBadge = planBadge(s);
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
       const stratLbl = s.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump";
       const niceReason = formatPlanDescription(s);
@@ -1723,7 +1738,7 @@
     tbody.innerHTML = "";
     cards.innerHTML = "";
     if (rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty-muted">Нет закрытых сделок</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-muted">Нет закрытых сделок</td></tr>';
       cards.innerHTML = '<div class="empty-muted">Нет закрытых сделок</div>';
       return;
     }
@@ -1732,6 +1747,9 @@
       const sideCls = item.side === "LONG" || item.side === "BUY" ? "tag-bull" : "tag-bear";
       const netCls = item.net_pnl >= 0 ? "tag-bull" : "tag-bear";
       const closedSec = Math.floor(item.closed_at_ms / 1000);
+      const setup = [item.tf, item.setup_type, item.entry_origin, item.target_source].filter(Boolean).map(trEnum).join(" · ") || "—";
+      const excursion = item.excursion_samples && Number.isFinite(item.mfe_pct) && Number.isFinite(item.mae_pct)
+        ? item.mfe_pct.toFixed(2) + "% / " + item.mae_pct.toFixed(2) + "% (" + item.excursion_samples + ")" : "—";
       const row = document.createElement("tr");
       row.className = "clickable";
       row.innerHTML = `
@@ -1742,9 +1760,11 @@
         <td>${fmtNum(item.exit_price)}</td>
         <td>${fmtNum(item.amount, 4)}</td>
         <td class="${netCls}">${item.net_pnl >= 0 ? "+" : ""}${item.net_pnl.toFixed(2)}</td>
+        <td>${setup}</td>
+        <td>${excursion}</td>
         <td>${fmtTs(closedSec)}</td>
       `;
-      row.addEventListener("click", () => selectView({ symbol: item.symbol, focusTimeSec: closedSec }));
+      row.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf || state.tf, market: "futures", focusTimeSec: closedSec }));
       tbody.appendChild(row);
 
       const card = document.createElement("div");
@@ -1759,9 +1779,10 @@
           <div class="m-card-kv"><span>Выход</span>${fmtNum(item.exit_price)}</div>
           <div class="m-card-kv"><span>Объём</span>${fmtNum(item.amount, 4)}</div>
         </div>
+        <div>${setup}</div><div>MFE / MAE · ${excursion}</div>
         <div class="m-card-foot"><span>${item.trade_id.slice(0, 10)}</span><span>${fmtTs(closedSec)}</span></div>
       `;
-      card.addEventListener("click", () => selectView({ symbol: item.symbol, focusTimeSec: closedSec }));
+      card.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf || state.tf, market: "futures", focusTimeSec: closedSec }));
       cards.appendChild(card);
     }
   }

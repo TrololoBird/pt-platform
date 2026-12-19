@@ -22,10 +22,10 @@ from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from pt_platform.strategies.common import StrategyCooldownTracker, StrategyPolicy
-from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy_detailed
+from pt_platform.strategies.higher_timeframes import Context
 from pt_platform.strategies.profile_strategy import (
-    _pick_target_and_obstacle,
     evaluate_profile_strategy_detailed,
+    structural_target,
 )
 from tests.test_indicators_v2 import _make_rich_ohlcv
 
@@ -224,7 +224,7 @@ def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:
     )
 
 
-def test_q4_near_obstacle_and_far_target_intermediate() -> None:
+def test_q4_near_obstacle_and_structural_poc() -> None:
     # Near obstacle at 0.8R, next at 5R -> nearest_obs_r == 0.8
     z_near = LiquidityZone(
         zone_id="BASE_BEAR_1_2",
@@ -260,31 +260,10 @@ def test_q4_near_obstacle_and_far_target_intermediate() -> None:
         poc=127.5,
         touches=4,
     )
-    _, _, obs_p, obs_r = _pick_target_and_obstacle(
-        direction="LONG",
-        entry_price=100.0,
-        sl_price=99.0,
-        zones=(z_near, z_far),
-        high_heatmap_prices=[],
-        all_heatmap_prices=[],
-        intermediate_targets=[103.5],
-    )
-    assert obs_p == 100.8
-    assert obs_r == 0.8
-
-    # Single far obstacle at 27R with intermediate target at 3.5R -> picks INTERMEDIATE 103.5
-    tp, src, _, _ = _pick_target_and_obstacle(
-        direction="LONG",
-        entry_price=100.0,
-        sl_price=99.0,
-        zones=(z_far,),
-        high_heatmap_prices=[],
-        all_heatmap_prices=[],
-        intermediate_targets=[103.5],
-        max_far_target_r=8.0,
-    )
-    assert src == "INTERMEDIATE"
-    assert tp == 103.5
+    target = structural_target("LONG",100,"4h",(z_far,z_near),Context())
+    assert target and target.edge == 100.8 and target.price == 101.4
+    assert target.source == "SAME_TF_POC"
+    assert structural_target("LONG",100,"4h",(),Context()) is None
 
 
 def test_q5_structured_strategy_evaluations_never_empty() -> None:
@@ -298,16 +277,6 @@ def test_q5_structured_strategy_evaluations_never_empty() -> None:
     )
     assert prof_30m.status == "NO_STRATEGY_TF"
     assert prof_30m.reason_code == "TF_NOT_ALLOWED"
-
-    pd_30m = evaluate_peak_dump_strategy_detailed(
-        symbol="BTC/USDT:USDT",
-        tf="30m",
-        ohlcv=ohlcv,
-        volume_24h_usdt=100_000_000.0,
-        now_ms=1_700_500_000_000,
-    )
-    assert pd_30m.reason_code != ""
-    assert pd_30m.detail != ""
 
     # Policy default has reject_near_obstacle=True
     pol = StrategyPolicy()

@@ -18,6 +18,7 @@ import ccxt
 from pt_platform.core.json_codec import loads
 from pt_platform.core.types import OrderState, OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import GatewayErrorKind, classify_ccxt_error
+from pt_platform.execution.entry_policy import intraday_occupied, profile_rejection
 from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
 from pt_platform.execution.protection import Coverage, Kind, exchange_ids, inspect_coverage
 from pt_platform.storage.db import DBWriter
@@ -34,6 +35,7 @@ from pt_platform.storage.execution_store import (
     update_order_status,
     upsert_order_conn,
 )
+from pt_platform.storage.trade_journal import record_entry_plan, record_position_mark
 
 LOGGER = logging.getLogger("pt_platform.execution.oms")
 
@@ -256,6 +258,7 @@ class OrderManagementSystem:
         # 2. Fetch fresh exchange open orders & positions
         open_orders = await self._gw.fetch_open_orders()
         positions = await self._gw.fetch_positions()
+        observed_ms = int(time.time() * 1000)
 
         with self._writer.transaction() as conn:
             for ord_obj in open_orders:
@@ -313,6 +316,10 @@ class OrderManagementSystem:
                 raw_mark = pos.get("markPrice")
                 mark_val = float(raw_mark) if raw_mark is not None and float(raw_mark) > 0 else None
                 ev_ts = int(pos.get("lastUpdateTimestamp") or pos.get("timestamp") or now_ms)
+                record_position_mark(
+                    conn, self.account_id, self.mode, sym, pos_side, direction,
+                    observed_ms, mark_val,
+                )
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO positions (
@@ -733,7 +740,7 @@ class OrderManagementSystem:
         pos_side = self._target_pos_side(plan.direction)
 
         async with self.symbol_lock(plan.symbol):
-            if self.auth_locked:
+            if self.auth_locked or profile_rejection(plan):
                 return OrderStatus.REJECTED
             amount, reason = await recheck_before_send()
             if amount <= 0:
@@ -752,6 +759,15 @@ class OrderManagementSystem:
             if existing is not None:
                 return OrderStatus(str(existing["status"]))
 
+            # One writer, one event loop. No await from this cross-symbol check
+            # through QUEUED persistence, including after the asynchronous quote.
+            if plan.tf in ("15m", "1h") and intraday_occupied(
+                self._writer, account_id=self.account_id, mode=self.mode
+            ):
+                LOGGER.info("Intraday slot occupied, rejecting %s", plan.plan_id)
+                return OrderStatus.REJECTED
+
+            record_entry_plan(self._writer, plan, account_id=self.account_id, mode=self.mode)
             self.persist_queued_order(
                 OrderState(
                     client_order_id=coid,
@@ -1009,6 +1025,9 @@ class OrderManagementSystem:
                 origin = str(existing["origin"]) if existing is not None else "UNKNOWN"
                 raw_mark = pos.get("markPrice")
                 mark_val = float(raw_mark) if raw_mark is not None and float(raw_mark) > 0 else None
+                record_position_mark(
+                    conn, self.account_id, self.mode, sym, pos_side, direction, ev_ts, mark_val
+                )
                 conn.execute(
                     """
                     INSERT INTO positions (
@@ -1390,6 +1409,11 @@ class OrderManagementSystem:
                     if meta is None or meta[3] != coid:
                         continue
                     mark = float(pos.get("markPrice") or 0)
+                    with self._writer.transaction() as conn:
+                        record_position_mark(
+                            conn, self.account_id, self.mode, symbol, ps, direction,
+                            int(time.time() * 1000), mark,
+                        )
                     args = (self.account_id, self.mode, symbol, ps, coid)
                     if not row["tp1_sent"]:
                         if (

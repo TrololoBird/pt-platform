@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pt_platform.core.types import OrderOwner, OrderRole, OrderState, OrderStatus
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
+from pt_platform.storage.trade_journal import enrich_closed_trade
 
 _STATUS_RANK: dict[str, int] = {
     OrderStatus.QUEUED.value: 1,
@@ -24,7 +25,7 @@ _STATUS_RANK: dict[str, int] = {
 
 
 def ensure_execution_schema(writer: DBWriter) -> None:
-    """Apply execution.db schema and idempotent v3 migrations."""
+    """Apply execution.db schema and idempotent migrations."""
     writer.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
 
 
@@ -626,6 +627,8 @@ def record_closed_trade_conn(
             closed_at_ms,
         ),
     )
+    if cur.rowcount == 1 and cur.lastrowid is not None:
+        enrich_closed_trade(conn, cur.lastrowid)
     return cur.rowcount == 1
 
 

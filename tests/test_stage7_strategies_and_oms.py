@@ -30,8 +30,7 @@ from pt_platform.strategies.common import (
     check_stop_and_net_rr,
     is_direction_allowed,
 )
-from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy
-from pt_platform.strategies.profile_strategy import evaluate_profile_strategy
+from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 
 
 def _make_plan(
@@ -40,7 +39,7 @@ def _make_plan(
     entry_mode: str = "POST_ONLY",
     entry_price: float = 100.0,
     sl_price: float = 97.0,
-    tp_price: float = 107.0,
+    tp_price: float = 109.0,
 ) -> TradePlan:
     return TradePlan(
         plan_id=TradePlan.make_plan_id(
@@ -61,8 +60,13 @@ def _make_plan(
         tp_price=tp_price,
         created_at_ms=1_700_000_001_000,
         expires_at_ms=1_700_000_901_000,
-        risk_scale=1.0,
+        risk_scale=0.5,
         reason="test",
+        meta_json=(
+            '{"policy_version":"profile-2026","setup_type":"PURE_BASE",'
+            '"setup_class":"AUTO_LIMIT","entry_origin":"FRVP_POC",'
+            '"target_source":"SAME_TF_POC","risk_scale":0.5}'
+        ),
     )
 
 
@@ -91,12 +95,12 @@ def test_strategy_short_asymmetry_stop_ceiling_and_cooldown() -> None:
         direction="LONG",
         entry_price=100.0,
         sl_price=97.0,
-        tp_price=106.0,
+        tp_price=110.0,
         is_maker=True,
         policy=policy,
     )
     assert ok_good is True
-    assert net_rr >= 1.5
+    assert net_rr >= 2.5
 
     cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
     assert cd.is_allowed(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=1_000_000)
@@ -142,48 +146,19 @@ def test_profile_and_peak_dump_strategies_signal_rules() -> None:
         quote_volume=v * c,
         taker_buy_quote_volume=v * c * 0.55,
     )
-    # 1D must be ignored by profile strategy (futures only on 15m/1h/4h)
-    assert (
-        evaluate_profile_strategy(
-            symbol="BTC/USDT:USDT",
-            tf="1d",
-            ohlcv=ohlcv,
-            volume_24h_usdt=100_000_000.0,
-            now_ms=1_700_100_000_000,
+    # No verified higher context: neither approach nor retest authorizes a limit.
+    for tf in ("15m", "1d"):
+        watch = evaluate_profile_strategy_detailed(
+            symbol="BTC/USDT:USDT", tf=tf, ohlcv=ohlcv,
+            volume_24h_usdt=100_000_000.0, now_ms=1_700_100_000_000,
         )
-        is None
-    )
-    from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
-
-    watch = evaluate_profile_strategy_detailed(
+        assert watch.plan is None and watch.reason_code == "MISSING_HTF"
+    lo[-1] = 100.6
+    retest = evaluate_profile_strategy_detailed(
         symbol="BTC/USDT:USDT", tf="15m", ohlcv=ohlcv,
         volume_24h_usdt=100_000_000.0, now_ms=1_700_100_000_000,
     )
-    assert watch.plan is None and watch.setup_class == "WATCH_REACTION"
-    # The declining channel requires an actual first-touch reaction before entry.
-    lo[-1] = 100.6
-    plan = evaluate_profile_strategy(
-        symbol="BTC/USDT:USDT",
-        tf="15m",
-        ohlcv=ohlcv,
-        volume_24h_usdt=100_000_000.0,
-        now_ms=1_700_100_000_000,
-    )
-    assert plan is not None
-    assert plan.direction == "LONG"
-    assert plan.sl_price < plan.entry_price < plan.tp_price
-
-    # 2. Peak & Dump strategy ignores 1h and skips abnormally wide candles (>= 2.0 ATR)
-    assert (
-        evaluate_peak_dump_strategy(
-            symbol="BTC/USDT:USDT",
-            tf="1h",
-            ohlcv=ohlcv,
-            volume_24h_usdt=100_000_000.0,
-            now_ms=1_700_100_000_000,
-        )
-        is None
-    )
+    assert retest.plan is None
 
 
 def test_pre_trade_risk_gate_rules() -> None:
