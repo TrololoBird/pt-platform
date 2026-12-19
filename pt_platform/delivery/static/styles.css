@@ -1144,7 +1144,7 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .chart-header { padding: 3px 10px; }
   .decision-bar.compact { padding: 3px 10px; }
   .decision-bar.compact .decision-col-head { margin-bottom: 2px; }
-  .bottom-panel { flex-basis: 150px; }
+  .bottom-panel { flex-basis: 120px; }
 }
 
 .sw-indigo { background: #818cf8; }
@@ -1188,8 +1188,8 @@ tr.clickable:hover td { background: var(--accent-dim); }
 .panel-toggle-btn { flex-shrink: 0; position: relative; z-index: 2; }
 
 @media (max-width: 640px) {
-  .chart-wrap { min-height: 310px; }
-  #chart-container { min-height: 310px; }
+  .chart-wrap { min-height: 410px; height: 410px; }
+  #chart-container { min-height: 410px; height: 410px; }
   .decision-mobile-header { display: flex; }
   .decision-bar.compact .decision-col-verdict .verdict-badge { display: none; }
 }

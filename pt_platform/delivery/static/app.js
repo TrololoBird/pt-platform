@@ -402,9 +402,9 @@
     if (chart.panes) {
       const panes = chart.panes();
       if (panes.length > 1 && panes[0].setStretchFactor) {
-        panes[0].setStretchFactor(3.4);
+        panes[0].setStretchFactor(4.5);
         for (let i = 1; i < panes.length; i++) {
-          panes[i].setStretchFactor(i === 1 && state.showVolumePane ? 0.85 : 1.0);
+          panes[i].setStretchFactor(i === 1 && state.showVolumePane ? 0.65 : 0.85);
         }
       }
     }
@@ -787,6 +787,12 @@
     clearLivePriceState();
     chartLivePriceEl.textContent = "—";
     chartChangeEl.textContent = "";
+    const nzList = document.getElementById("nearest-zones-list");
+    if (nzList) nzList.innerHTML = '<div class="empty-muted">Нет данных по зонам</div>';
+    const nzCnt = document.getElementById("nearest-zones-cnt");
+    if (nzCnt) nzCnt.textContent = "0";
+    const tabZonesCnt = document.getElementById("cnt-zones");
+    if (tabZonesCnt) tabZonesCnt.textContent = "0";
   }
 
   // Chart Header & Crosshair HUD
@@ -2382,7 +2388,7 @@
     e.currentTarget.textContent = collapsed ? "▲" : "▼";
   });
 
-  function activateTab(tabKey) {
+  function activateTab(tabKey, { syncMnav = true } = {}) {
     state.activeTab = tabKey;
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabKey));
     document.querySelectorAll(".tab-pane").forEach((p) => {
@@ -2391,7 +2397,7 @@
     syncFilterVisibility();
     rerenderActiveTab();
     renderScannerMeta();
-    if (window.innerWidth <= 640) {
+    if (syncMnav && window.innerWidth <= 640) {
       if (tabKey === "signals") syncMobileNav("signals");
       else if (tabKey === "trades") syncMobileNav("trades");
       else syncMobileNav("scanners");
@@ -2507,7 +2513,8 @@
   // Bootstrap
   async function init() {
     syncLayerCheckboxes();
-    activateTab(state.activeTab);
+    activateTab(state.activeTab, { syncMnav: false });
+    if (window.innerWidth <= 640) syncMobileNav("chart");
     document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === state.tf));
     const segKey = state.marketMode === "spot" ? "spot1d" : "futures";
     document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.market === segKey));
