@@ -55,6 +55,46 @@ CREATE TABLE IF NOT EXISTS candles (
 CREATE INDEX IF NOT EXISTS idx_candles_tf_ts
     ON candles (tf, open_ts);
 
+CREATE TABLE IF NOT EXISTS pending_evaluations (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    open_ts INTEGER NOT NULL,
+    PRIMARY KEY (symbol, tf, open_ts)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS scanner_divergences (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    bar_open_ms INTEGER NOT NULL,
+    bar_close_ms INTEGER NOT NULL,
+    items_json TEXT NOT NULL,
+    PRIMARY KEY (symbol, tf)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_scanner_divergences_tf
+    ON scanner_divergences (tf, bar_open_ms, symbol);
+
+CREATE TABLE IF NOT EXISTS scanner_peak_dump (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    bar_open_ms INTEGER NOT NULL,
+    bar_close_ms INTEGER NOT NULL,
+    items_json TEXT NOT NULL,
+    PRIMARY KEY (symbol, tf)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_scanner_peak_dump_tf
+    ON scanner_peak_dump (tf, bar_open_ms, symbol);
+
+CREATE TABLE IF NOT EXISTS scanner_reversal_1d (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    bar_open_ms INTEGER NOT NULL,
+    bar_close_ms INTEGER NOT NULL,
+    items_json TEXT NOT NULL,
+    PRIMARY KEY (symbol, tf)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_scanner_reversal_1d_tf
+    ON scanner_reversal_1d (tf, bar_open_ms, symbol);
+
 CREATE TABLE IF NOT EXISTS market_context (
     symbol TEXT NOT NULL,
     ts_ms INTEGER NOT NULL,

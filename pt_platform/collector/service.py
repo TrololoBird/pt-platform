@@ -24,6 +24,7 @@ from pt_platform.collector.backfill import (
 )
 from pt_platform.collector.binance_ws import BinanceMarketWS
 from pt_platform.collector.orderbook_worker import OrderBookWorker
+from pt_platform.collector.scanners import publish_futures, publish_spot, refresh_futures
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import (
@@ -50,8 +51,10 @@ from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     CANONICAL_CALC_WINDOW,
+    finish_evaluations,
     load_market_snapshot,
     load_median_5m_quote_volume,
+    load_pending_evaluations,
     load_recent_trade_plans,
     load_spot_market_snapshot,
     prune_auxiliary_tables,
@@ -185,6 +188,7 @@ class CollectorService:
         self._tf_batch_state: dict[str, dict[str, int]] = {}
         self._tf_ready_symbols: dict[str, tuple[int, set[str]]] = {}
         self._incomplete_eval_bars: dict[tuple[str, str, int], Candle] = {}
+        self._scanner_refresh: set[tuple[str, Timeframe]] = set()
         self._flushed_quote_ts: dict[str, tuple[int, int]] = {}
         self._inst_map: dict[str, Instrument] = {}
         self._ex_id_to_inst: dict[str, Instrument] = {}
@@ -378,6 +382,7 @@ class CollectorService:
                 asyncio.create_task(self._lag_probe_loop(), name="lag-probe"),
                 asyncio.create_task(self._health_log_loop(), name="health-log"),
                 asyncio.create_task(self._flush_loop(), name="flush-loop"),
+                asyncio.create_task(self._scanner_refresh_loop(), name="scanner-refresh"),
                 asyncio.create_task(self._latest_quotes_flush_loop(), name="latest-quotes-flush"),
                 asyncio.create_task(self._context_flush_loop(), name="context-flush"),
                 asyncio.create_task(self._oi_funding_loop(), name="oi-funding"),
@@ -429,12 +434,13 @@ class CollectorService:
                     await asyncio.gather(backfill_task, return_exceptions=True)
 
                 if not self._stop_evt.is_set():
-                    if self._ws_candle_buffer:
-                        buffered = list(self._ws_candle_buffer)
-                        written = await asyncio.to_thread(write_candles, self._writer, buffered)
-                        del self._ws_candle_buffer[: len(buffered)]
-                        self._candles_written += written
-                        LOGGER.info("Drained %d buffered WS candles after backfill", len(buffered))
+                    # Transfer on the event loop without an await so no WS closes are stranded.
+                    self._live_candles.extend(self._ws_candle_buffer)
+                    self._ws_candle_buffer.clear()
+                    self._scanner_refresh.update(
+                        (inst.symbol, tf) for inst in self._instruments if inst.is_active
+                        for tf in self._cfg.collector.timeframes
+                    )
                     self._backfill_complete = True
                     await self._run_chunked_prune()
                     await asyncio.to_thread(self._persist_health)
@@ -470,6 +476,8 @@ class CollectorService:
             await self._rest.close()
             await self._spot_rest.close()
             try:
+                self._live_candles.extend(self._ws_candle_buffer)
+                self._ws_candle_buffer.clear()
                 await asyncio.wait_for(self._flush_pending_writes(run_signals=False), timeout=10.0)
                 await asyncio.to_thread(self._persist_health)
             except Exception as exc:
@@ -510,42 +518,63 @@ class CollectorService:
             )
             self._candles_written += healed
             if healed > 0:
-                for tf in {tf for _, tf in series_list}:
-                    st = self._tf_batch_state.get(tf)
-                    if st is not None:
-                        st["tf_batch_gen"] = st.get("tf_batch_gen", 0) + 1
+                self._scanner_refresh.update(series_list)
             if not self._unhealed_series:
                 self._telemetry.clear_degraded("unhealed_series")
 
+    async def _scanner_refresh_loop(self) -> None:
+        """Compute startup and healed snapshots, leaving live closes to the signal loop."""
+        while not self._stop_evt.is_set():
+            if not self._backfill_complete or not self._scanner_refresh:
+                await asyncio.sleep(1)
+                continue
+            pending = {(sym, tf) for sym, tf, _ in self._incomplete_eval_bars}
+            ready = self._scanner_refresh.difference(self._unhealed_series, pending)
+            if not ready:
+                await asyncio.sleep(1)
+                continue
+            chunk = list(ready)[:_SIGNAL_CHUNK_SIZE]
+            self._scanner_refresh.difference_update(chunk)
+            try:
+                bars = await asyncio.to_thread(refresh_futures, self._writer, chunk)
+            except Exception:
+                self._scanner_refresh.update(chunk)
+                self._telemetry.record_error("scanner_refresh")
+                LOGGER.exception("Scanner refresh failed on %s", chunk)
+                await asyncio.sleep(5)
+                continue
+            self._record_tf_batch_progress(bars)
+            if not self._scanner_refresh:
+                await asyncio.to_thread(self._persist_health, self.health_snapshot())
+
     def _record_tf_batch_progress(self, candles: Sequence[Candle]) -> None:
         """Advance tf_last_close_ms and tf_batch_state strictly for completed candles."""
-        total_syms = len(self._instruments)
-        touched_tfs: set[str] = set()
+        total = sum(inst.is_active for inst in self._instruments)
+        touched: dict[str, int] = {}
         for c in candles:
             if not c.is_closed:
                 continue
-            prev_close = self._tf_last_close_ms.get(c.tf, 0)
-            if c.close_ts > prev_close:
-                self._tf_last_close_ms[c.tf] = c.close_ts
-            cur_open, syms = self._tf_ready_symbols.get(c.tf, (0, set()))
+            cur_open, syms = self._tf_ready_symbols.get(c.tf, (-1, set()))
+            if c.open_ts < cur_open:
+                continue
             if c.open_ts > cur_open:
-                cur_open = c.open_ts
-                syms = {c.symbol}
-                self._tf_ready_symbols[c.tf] = (cur_open, syms)
-            elif c.open_ts == cur_open:
-                syms.add(c.symbol)
-            touched_tfs.add(c.tf)
+                syms = set()
+                self._tf_ready_symbols[c.tf] = (c.open_ts, syms)
+            syms.add(c.symbol)
+            touched[c.tf] = c.close_ts
 
-        for tf in touched_tfs:
-            cur_open, syms = self._tf_ready_symbols.get(tf, (0, set()))
-            prev_st = self._tf_batch_state.get(tf)
-            prev_gen = prev_st["tf_batch_gen"] if prev_st is not None else 0
+        for tf, close in touched.items():
+            cur_open, syms = self._tf_ready_symbols[tf]
+            generation = self._tf_batch_state.get(tf, {}).get("tf_batch_gen", 0)
+            if len(syms) >= total and close > self._tf_last_close_ms.get(tf, -1):
+                generation += 1
+                self._tf_last_close_ms[tf] = close
             self._tf_batch_state[tf] = {
-                "tf_batch_gen": prev_gen + 1,
+                "tf_batch_gen": generation,
                 "ready_symbols": len(syms),
-                "total_symbols": total_syms,
+                "total_symbols": total,
                 "bar_open_ms": cur_open,
-                "bar_close_ms": self._tf_last_close_ms.get(tf, 0),
+                "bar_close_ms": close,
             }
 
     async def _flush_loop(self) -> None:
@@ -566,7 +595,9 @@ class CollectorService:
         if self._live_candles:
             batch = list(self._live_candles)
             try:
-                written = await asyncio.to_thread(write_candles, self._writer, batch)
+                written = await asyncio.to_thread(
+                    write_candles, self._writer, batch, queue_evaluation=True
+                )
             except Exception as exc:
                 self._telemetry.add_degraded("candle_write")
                 self._telemetry.record_error("candle_write")
@@ -576,38 +607,25 @@ class CollectorService:
             self._candles_written += written
             self._telemetry.clear_degraded("candle_write")
 
-        eval_candidates = list(batch)
-        if run_signals and self._backfill_complete and self._incomplete_eval_bars:
-            eval_candidates.extend(self._incomplete_eval_bars.values())
-
-        if not eval_candidates:
+        if not run_signals or not self._backfill_complete:
             return
-
-        if run_signals and self._backfill_complete:
-            # 5m candles have no strategy evaluation, so mark their progress immediately
-            completed: list[Candle] = [c for c in batch if c.is_closed and c.tf == "5m"]
-            try:
-                plans_n, alerts_n, ok_bars, failed_bars = (
-                    await self._evaluate_closed_candles_chunked(eval_candidates)
-                )
-                completed.extend(ok_bars)
-                for fb in failed_bars:
-                    if len(self._incomplete_eval_bars) < 5000:
-                        self._incomplete_eval_bars[(fb.symbol, fb.tf, fb.open_ts)] = fb
-                for okb in ok_bars:
-                    self._incomplete_eval_bars.pop((okb.symbol, okb.tf, okb.open_ts), None)
-                if plans_n > 0 or alerts_n > 0:
-                    LOGGER.info("SignalEngine emitted plans=%d alerts=%d", plans_n, alerts_n)
-            except Exception as exc:
-                for c in eval_candidates:
-                    if c.is_closed and c.tf != "5m" and len(self._incomplete_eval_bars) < 5000:
-                        self._incomplete_eval_bars[(c.symbol, c.tf, c.open_ts)] = c
-                self._telemetry.record_error("signal_engine")
-                LOGGER.exception("SignalEngine isolated error: %s", exc)
+        pending = await asyncio.to_thread(load_pending_evaluations, self._writer)
+        self._incomplete_eval_bars = {(c.symbol, c.tf, c.open_ts): c for c in pending}
+        if not pending:
+            return
+        try:
+            plans, alerts, completed, _ = await self._evaluate_closed_candles_chunked(pending)
             if completed:
+                await asyncio.to_thread(finish_evaluations, self._writer, completed)
+                for c in completed:
+                    self._incomplete_eval_bars.pop((c.symbol, c.tf, c.open_ts), None)
                 self._record_tf_batch_progress(completed)
-        elif batch:
-            self._record_tf_batch_progress(batch)
+                await asyncio.to_thread(self._persist_health, self.health_snapshot())
+            if plans or alerts:
+                LOGGER.info("SignalEngine emitted plans=%d alerts=%d", plans, alerts)
+        except Exception:
+            self._telemetry.record_error("signal_engine")
+            LOGGER.exception("SignalEngine interrupted, pending closes will be retried")
 
     async def _evaluate_closed_candles_chunked(
         self,
@@ -616,12 +634,11 @@ class CollectorService:
         max_ticker_age_ms: int = 600_000,
     ) -> tuple[int, int, list[Candle], list[Candle]]:
         """Evaluate strategies/alerts in small chunks keyed by (market, symbol, tf, open_ts)."""
-        now_ms = int(time.time() * 1000)
         targets: list[Candle] = []
         seen: set[tuple[str, str, str, int]] = set()
         # Sort by open_ts ascending so multiple bars of the same series evaluate chronologically
         for c in sorted(candles, key=lambda x: x.open_ts):
-            if not c.is_closed or c.tf == "5m":
+            if not c.is_closed:
                 continue
             if (c.symbol, c.tf) in self._unhealed_series:
                 continue
@@ -635,12 +652,13 @@ class CollectorService:
         alerts_total = 0
         ok_bars: list[Candle] = []
         failed_bars: list[Candle] = []
+        blocked: set[tuple[str, str]] = set()
         for i in range(0, len(targets), _SIGNAL_CHUNK_SIZE):
             if self._stop_evt.is_set():
                 break
             chunk = targets[i : i + _SIGNAL_CHUNK_SIZE]
             p_n, a_n, c_ok, c_fail = await asyncio.to_thread(
-                self._eval_chunk_sync, chunk, now_ms, max_ticker_age_ms
+                self._eval_chunk_sync, chunk, blocked, max_ticker_age_ms
             )
             plans_total += p_n
             alerts_total += a_n
@@ -655,7 +673,7 @@ class CollectorService:
             snap is not None
             and snap.volume_24h_usdt > 0.0
             and snap.ts_ticker_ms > 0
-            and (now_ms - snap.ts_ticker_ms) <= max_age_ms
+            and 0 <= now_ms - snap.ts_ticker_ms <= max_age_ms
         ):
             return snap.volume_24h_usdt
         return 0.0
@@ -663,7 +681,7 @@ class CollectorService:
     def _eval_chunk_sync(
         self,
         chunk: Sequence[Candle],
-        now_ms: int,
+        blocked: set[tuple[str, str]],
         max_ticker_age_ms: int,
     ) -> tuple[int, int, list[Candle], list[Candle]]:
         plans_written = 0
@@ -671,12 +689,17 @@ class CollectorService:
         ok_bars: list[Candle] = []
         failed_bars: list[Candle] = []
         for c in chunk:
+            if (c.symbol, c.tf) in blocked:
+                continue
             try:
-                p_w, a_w = self._evaluate_single_bar_sync(c, now_ms, max_ticker_age_ms)
+                p_w, a_w = self._evaluate_single_bar_sync(
+                    c, int(time.time() * 1000), max_ticker_age_ms
+                )
                 plans_written += p_w
                 alerts_written += a_w
                 ok_bars.append(c)
             except Exception as exc:
+                blocked.add((c.symbol, c.tf))
                 failed_bars.append(c)
                 self._telemetry.record_error("signal_eval_bar")
                 LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)
@@ -696,12 +719,17 @@ class CollectorService:
             c.tf,
             limit=CANONICAL_CALC_WINDOW,
             include_oi=True,
-            include_force_orders=True,
+            include_force_orders=c.tf != "5m",
             as_of_open_ts=c.open_ts,
         )
-        if snap is None or snap.n_bars < 30:
-            return 0, 0
+        if snap is None or int(snap.open_ts[-1]) != c.open_ts:
+            raise ValueError(f"Missing live bar {c.symbol} {c.tf} {c.open_ts}")
         ohlcv = OHLCVArrays.from_snapshot(snap)
+        div = compute_divergences(ohlcv)
+        pd_res = compute_peak_dump(ohlcv)
+        if c.tf == "5m" or snap.n_bars < 30:
+            publish_futures(self._writer, snap, div, pd_res)
+            return 0, 0
         fo_pairs = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
         vol_24h = self._fresh_volume_24h(c.symbol, now_ms, max_ticker_age_ms)
 
@@ -710,9 +738,6 @@ class CollectorService:
         hm = compute_liq_heatmap(ohlcv, force_orders=fo_pairs)
         neon = compute_neon_channel(ohlcv)
         disb = compute_disbalance_zones(ohlcv)
-        div = compute_divergences(ohlcv)
-        pd_res = compute_peak_dump(ohlcv)
-
         last_idx = len(ohlcv) - 1
         bar_open_ts = int(ohlcv.open_ts[last_idx])
         bar_close_ts = (
@@ -873,6 +898,7 @@ class CollectorService:
                     created_at_ms=now_ms,
                 ):
                     alerts_written += 1
+        publish_futures(self._writer, snap, div, pd_res)
         return plans_written, alerts_written
 
     async def _spot_1d_loop(self) -> None:
@@ -892,9 +918,15 @@ class CollectorService:
                 )
                 if spot_insts:
                     self._spot_instruments = spot_insts
+                    targets = (
+                        list(updated_syms) if self._spot_1d_ready
+                        else [inst.symbol for inst in spot_insts if inst.is_active]
+                    )
+                    if targets:
+                        await asyncio.to_thread(
+                            self._evaluate_spot_1d_alerts, targets, alert_symbols=set(updated_syms)
+                        )
                     self._spot_1d_ready = True
-                    if updated_syms:
-                        await asyncio.to_thread(self._evaluate_spot_1d_alerts, updated_syms)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -904,16 +936,22 @@ class CollectorService:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_evt.wait(), timeout=600.0)
 
-    def _evaluate_spot_1d_alerts(self, spot_symbols: Sequence[str]) -> int:
+    def _evaluate_spot_1d_alerts(
+        self, spot_symbols: Sequence[str], *, alert_symbols: set[str]
+    ) -> int:
         """Evaluate PT Зоны разворота strictly on real Binance Spot 1D candles (>= 180 bars)."""
         now_ms = int(time.time() * 1000)
         alerts_written = 0
+        mapping = {inst.symbol: inst.futures_symbol for inst in self._spot_instruments}
         for sym in spot_symbols:
             snap = load_spot_market_snapshot(self._writer, sym, limit=CANONICAL_CALC_WINDOW)
-            if snap is None or snap.n_bars < 180:
+            if snap is None:
                 continue
-            ohlcv = OHLCVArrays.from_snapshot(snap)
+            ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=False)
             rev = compute_reversal_zones(ohlcv)
+            publish_spot(self._writer, snap, mapping.get(sym), rev)
+            if snap.n_bars < 180 or sym not in alert_symbols:
+                continue
             last_idx = len(ohlcv) - 1
             bar_open_ts = int(ohlcv.open_ts[last_idx])
             if bool(rev.accumulation_bar[last_idx]) and write_alert(
@@ -945,63 +983,41 @@ class CollectorService:
 
     async def _layer_b_focus_loop(self) -> None:
         current_ex_id: str | None = None
-        current_sym: str | None = None
         last_5m_close = 0
         worker_task: asyncio.Task[None] | None = None
         try:
             while not self._stop_evt.is_set():
-                focus_sym = (
-                    await asyncio.to_thread(self._ob_worker.read_ui_focus_symbol)
-                    or "BTC/USDT:USDT"
-                )
-                inst = self._inst_map.get(focus_sym) or (
-                    self._instruments[0] if self._instruments else None
-                )
-                target_ex = inst.exchange_id.upper() if inst is not None else None
-                target_sym = inst.symbol if inst is not None else focus_sym
-                cur_5m_close = self._tf_last_close_ms.get("5m", 0)
-                if target_ex is not None and (
-                    target_ex != current_ex_id or (worker_task is not None and worker_task.done())
-                ):
-                    if worker_task is not None:
-                        self._ob_worker.stop()
-                        try:
-                            await asyncio.wait_for(worker_task, timeout=4.0)
-                        except (TimeoutError, asyncio.CancelledError, Exception):
-                            worker_task.cancel()
-                            await asyncio.gather(worker_task, return_exceptions=True)
-                    current_ex_id = target_ex
-                    current_sym = target_sym
-                    last_5m_close = cur_5m_close
-                    med_vol = await asyncio.to_thread(
-                        load_median_5m_quote_volume,
-                        self._writer,
-                        target_sym,
-                        fallback_24h_vol=inst.volume_24h_usdt if inst is not None else 0.0,
+                focus_sym = await asyncio.to_thread(self._ob_worker.read_ui_focus_symbol)
+                inst = self._inst_map.get(focus_sym or "")
+                target_ex = inst.exchange_id.upper() if inst else None
+                if worker_task is not None and (current_ex_id != target_ex or worker_task.done()):
+                    self._ob_worker.stop()
+                    try:
+                        await asyncio.wait_for(worker_task, timeout=4.0)
+                    except Exception as exc:
+                        LOGGER.warning("Layer B shutdown for %s: %s", current_ex_id, exc)
+                    worker_task = None
+                    current_ex_id = None
+                    last_5m_close = 0
+                if inst is not None and target_ex is not None:
+                    update = await asyncio.to_thread(
+                        load_median_5m_quote_volume, self._writer, inst.symbol,
+                        after_close_ms=last_5m_close,
                     )
-                    tick_sz = inst.tick_size if inst is not None and inst.tick_size > 0 else 0.01
-                    worker_task = asyncio.create_task(
-                        self._ob_worker.run_for_symbols(
-                            [target_ex],
-                            median_5m_vol_map={target_ex: med_vol},
-                            tick_size_map={target_ex: tick_sz},
-                        ),
-                        name=f"layer-b-{target_ex}",
-                    )
-                    LOGGER.info("Layer B focus switched to %s (med5m=%.0f)", target_ex, med_vol)
-                elif (
-                    current_ex_id is not None
-                    and current_sym is not None
-                    and cur_5m_close > last_5m_close
-                ):
-                    last_5m_close = cur_5m_close
-                    med_vol = await asyncio.to_thread(
-                        load_median_5m_quote_volume,
-                        self._writer,
-                        current_sym,
-                        fallback_24h_vol=inst.volume_24h_usdt if inst is not None else 0.0,
-                    )
-                    self._ob_worker.update_median_5m_vol(current_ex_id, med_vol)
+                    if update is not None:
+                        last_5m_close, med_vol = update
+                        self._ob_worker.update_median_5m_vol(target_ex, med_vol)
+                    if worker_task is None:
+                        current_ex_id = target_ex
+                        worker_task = asyncio.create_task(
+                            self._ob_worker.run_for_symbols(
+                                [target_ex],
+                                median_5m_vol_map={target_ex: update[1] if update else 0.0},
+                                tick_size_map={target_ex: inst.tick_size},
+                            ),
+                            name=f"layer-b-{target_ex}",
+                        )
+                        LOGGER.info("Layer B focus switched to %s", target_ex)
                 await asyncio.sleep(1.5)
         finally:
             if worker_task is not None:
@@ -1021,9 +1037,10 @@ class CollectorService:
                 ts_pair = (snap.ts_ticker_ms, snap.ts_mark_ms)
                 if self._flushed_quote_ts.get(sym) != ts_pair:
                     changed.append(snap)
-                    self._flushed_quote_ts[sym] = ts_pair
             if changed:
                 await asyncio.to_thread(write_latest_quotes_tickers, self._writer, changed)
+                for snap in changed:
+                    self._flushed_quote_ts[snap.symbol] = (snap.ts_ticker_ms, snap.ts_mark_ms)
 
     async def _context_flush_loop(self) -> None:
         interval = self._cfg.collector.context_flush_interval_s

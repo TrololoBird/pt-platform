@@ -91,18 +91,17 @@ def load_market_context(
     lookup_sym = symbol if ":" in symbol else f"{symbol}:USDT"
     inst = market_pool.fetchone(
         """
-        SELECT volume_24h_usdt, tradable_on_bingx, tradable_on_bingx_live,
+        SELECT tradable_on_bingx, tradable_on_bingx_live,
                tradable_on_bingx_vst, updated_at_ms
         FROM instruments WHERE symbol = ?;
         """,
         (lookup_sym,),
     )
-    vol_inst = float(inst["volume_24h_usdt"]) if inst is not None else 0.0
     bingx = bool(inst["tradable_on_bingx"]) if inst is not None else False
     bingx_live = bool(inst["tradable_on_bingx_live"]) if inst is not None else False
     bingx_vst = bool(inst["tradable_on_bingx_vst"]) if inst is not None else False
 
-    vol_24h = vol_inst
+    vol_24h = 0.0
     ts_ticker_ms = 0
     ts_mark_ms = 0
     ts_oi_ms = 0
@@ -113,21 +112,16 @@ def load_market_context(
     oi: float | None = None
     oi_usdt: float | None = None
 
-    lq = None
-    try:
-        lq = market_pool.fetchone(
-            """
-            SELECT last_price, price_change_pct_24h, volume_24h_usdt, ts_ticker_ms,
-                   mark_price, index_price, funding_rate, next_funding_ts, ts_mark_ms,
-                   open_interest, open_interest_usdt, ts_oi_ms
-            FROM latest_quotes
-            WHERE symbol = ?;
-            """,
-            (lookup_sym,),
-        )
-    except Exception:
-        lq = None
-
+    lq = market_pool.fetchone(
+        """
+        SELECT last_price, price_change_pct_24h, volume_24h_usdt, ts_ticker_ms,
+               mark_price, index_price, funding_rate, next_funding_ts, ts_mark_ms,
+               open_interest, open_interest_usdt, ts_oi_ms
+        FROM latest_quotes
+        WHERE symbol = ?;
+        """,
+        (lookup_sym,),
+    )
     if lq is not None:
         ts_ticker_ms = int(lq["ts_ticker_ms"] or 0)
         ts_mark_ms = int(lq["ts_mark_ms"] or 0)
@@ -146,39 +140,6 @@ def load_market_context(
             oi = float(lq["open_interest"])
         if lq["open_interest_usdt"] is not None:
             oi_usdt = float(lq["open_interest_usdt"])
-    else:
-        # Fallback for v3 DBs before latest_quotes is populated: separate channel lookups
-        t_row = market_pool.fetchone(
-            """
-            SELECT last_price, price_change_pct_24h, volume_24h_usdt, ts_ticker_ms, ts_ms
-            FROM market_context
-            WHERE symbol = ? AND last_price IS NOT NULL
-            ORDER BY ts_ms DESC LIMIT 1;
-            """,
-            (lookup_sym,),
-        )
-        if t_row is not None:
-            last_price = float(t_row["last_price"])
-            ts_ticker_ms = int(t_row["ts_ticker_ms"] or t_row["ts_ms"] or 0)
-            if t_row["price_change_pct_24h"] is not None:
-                pct_24h = float(t_row["price_change_pct_24h"])
-            if t_row["volume_24h_usdt"] is not None and float(t_row["volume_24h_usdt"]) > 0:
-                vol_24h = float(t_row["volume_24h_usdt"])
-        m_row = market_pool.fetchone(
-            """
-            SELECT funding_rate, next_funding_ts, ts_mark_ms, ts_ms
-            FROM market_context
-            WHERE symbol = ? AND funding_rate IS NOT NULL
-            ORDER BY ts_ms DESC LIMIT 1;
-            """,
-            (lookup_sym,),
-        )
-        if m_row is not None:
-            funding_rate = float(m_row["funding_rate"])
-            ts_mark_ms = int(m_row["ts_mark_ms"] or m_row["ts_ms"] or 0)
-            if m_row["next_funding_ts"] is not None:
-                next_funding_ts = int(m_row["next_funding_ts"])
-
     oi_delta_pct: float | None = None
     oi_rows = market_pool.fetchall(
         """
@@ -189,22 +150,15 @@ def load_market_context(
         """,
         (lookup_sym,),
     )
-    if oi_rows:
-        if oi is None:
-            oi = float(oi_rows[0]["open_interest"])
-        if oi_usdt is None and oi_rows[0]["open_interest_usdt"] is not None:
-            oi_usdt = float(oi_rows[0]["open_interest_usdt"])
-        if ts_oi_ms == 0:
-            ts_oi_ms = int(oi_rows[0]["ts_ms"] or 0)
-        if len(oi_rows) >= 2:
-            newest_oi = float(oi_rows[0]["open_interest"])
-            oldest_oi = float(oi_rows[-1]["open_interest"])
-            if oldest_oi > 0:
-                oi_delta_pct = round(((newest_oi - oldest_oi) / oldest_oi) * 100.0, 2)
+    if oi is not None and len(oi_rows) >= 2:
+        newest_oi = oi
+        oldest_oi = float(oi_rows[-1]["open_interest"])
+        if oldest_oi > 0:
+            oi_delta_pct = round(((newest_oi - oldest_oi) / oldest_oi) * 100.0, 2)
 
     vol_age_ms = max(now_ms - ts_ticker_ms, 0) if ts_ticker_ms > 0 else 0
     volume_fresh = (
-        ts_ticker_ms > 0
+        0 < ts_ticker_ms <= now_ms
         and vol_24h > 0.0
         and vol_age_ms <= _VOLUME_FRESHNESS_MAX_AGE_MS
     )

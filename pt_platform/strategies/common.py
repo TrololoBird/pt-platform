@@ -314,9 +314,9 @@ def publish_trade_plan_and_alert(
     title: str,
     now_ms: int,
     cooldown: StrategyCooldownTracker | None = None,
-    trace: DecisionTraceRecord | None = None,
+    trace: DecisionTraceRecord,
 ) -> tuple[bool, bool]:
-    """Atomically write Plan + Alert (+ DecisionTrace) and record cooldown AFTER COMMIT."""
+    """Atomically write Plan + Alert + DecisionTrace and record cooldown AFTER COMMIT."""
     if plan.expires_at_ms <= now_ms:
         return False, False
     key_str = f"{plan.strategy}|{plan.symbol}|{plan.tf}|{plan.strategy_bar_ts}|{plan.direction}"

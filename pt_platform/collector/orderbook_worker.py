@@ -1,8 +1,7 @@
 """Layer B isolated OrderBook worker + OrderBook & Liquidity Radar.
 
 Strict transport & single-writer discipline:
-- Subscribes to @depth@100ms, @bookTicker, @aggTrade on
-  wss://fstream.binance.com/public/stream ONLY for active focus / radar candidates (<= 8 symbols).
+- Public depth/bookTicker and market aggTrade only for focus / radar candidates.
 - Reads ui_focus from data/delivery.db strictly in mode=ro (ReadOnlyPool).
 - Explicit disconnect() + await close on old transport on focus switch (zero dangling sockets).
 - Generation-isolated callbacks & resync queue + SUBSCRIBE ACK verification.
@@ -465,14 +464,12 @@ class OrderBookWorker:
         delivery_db_path: Path | None = None,
         max_symbols: int = 8,
         min_agg_notional_usdt: float = 25_000.0,
-        on_radar_update: Callable[[str, OrderBookRadarResult], None] | None = None,
     ) -> None:
         self._ws_public_url = ws_public_url
         self._ws_market_url = ws_market_url
         self._delivery_db_path = delivery_db_path
         self._max_symbols = min(max(max_symbols, 1), 12)
         self._min_agg_notional = min_agg_notional_usdt
-        self._on_radar_update = on_radar_update
 
         self._generation = 0
         self._public_acked = False
@@ -494,7 +491,8 @@ class OrderBookWorker:
     def update_median_5m_vol(self, exchange_id: str, median_vol: float) -> None:
         """Refresh 5m median quote volume when a new 5m candle closes."""
         key = exchange_id.upper()
-        if key in self._books and median_vol > 0.0:
+        if key in self._books:
+            self._latest_radar.pop(key, None)
             self._median_5m_vol[key] = median_vol
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -582,6 +580,9 @@ class OrderBookWorker:
         if gen != self._generation:
             return
         self._market_acked = False
+        self._latest_radar.clear()
+        for tracker in self._trackers.values():
+            tracker.reset()
 
     def _handle_payload(self, gen: int, msg: Any) -> None:
         if gen != self._generation:
@@ -592,7 +593,8 @@ class OrderBookWorker:
             return
         etype = msg.get("e")
         ex_id = str(msg.get("s") or msg.get("ps") or "").upper()
-        if not ex_id:
+        # st=1 USD-M, st=2 COIN-M. Pair must never override contract symbol.
+        if msg.get("st", 1) not in (1, "1") or ex_id not in self._books:
             return
         now_ms = int(time.time() * 1000)
 
@@ -613,6 +615,7 @@ class OrderBookWorker:
                 asks=tuple((float(p), float(q)) for p, q in msg.get("a", [])),
             )
             if not book.on_ws_delta(delta):
+                self._latest_radar.pop(ex_id, None)
                 tracker = self._trackers.get(ex_id)
                 if tracker is not None:
                     tracker.reset()
@@ -649,6 +652,7 @@ class OrderBookWorker:
         self._last_book_ticker_ms = 0
         self._last_agg_trade_ms = 0
         self._last_error = ""
+        self._last_eval_ms = 0
         self._stop_evt.clear()
         self._resync_queue = asyncio.Queue()
         self._books = {ex: LocalOrderBook(ex) for ex in targets}
@@ -701,6 +705,10 @@ class OrderBookWorker:
                 for t in all_tasks:
                     t.cancel()
                 await asyncio.gather(*all_tasks, return_exceptions=True)
+                self._generation += 1
+                self._books.clear()
+                self._latest_radar.clear()
+                self._last_depth_ms = self._last_book_ticker_ms = self._last_agg_trade_ms = 0
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -725,9 +733,10 @@ class OrderBookWorker:
     def _reset_all_books_unsynced(self, gen: int) -> None:
         if gen != self._generation:
             return
+        self._latest_radar.clear()
+        self._last_eval_ms = 0
         for ex, book in self._books.items():
-            if book.synced or book.last_update_id > 0:
-                book.reset_for_resync()
+            book.reset_for_resync()
             tracker = self._trackers.get(ex)
             if tracker is not None:
                 tracker.reset()
@@ -771,8 +780,8 @@ class OrderBookWorker:
                 if is_public:
                     if self._public_transport is transport:
                         self._public_transport = None
-                    self._public_acked = False
-                    self._reset_all_books_unsynced(gen)
+                    if self._public_acked:
+                        self._on_public_disconnected(gen)
                 else:
                     if self._market_transport is transport:
                         self._market_transport = None
@@ -811,7 +820,7 @@ class OrderBookWorker:
     async def _eval_loop(self, gen: int, interval_s: float) -> None:
         while not self._stop_evt.is_set() and gen == self._generation:
             await asyncio.sleep(interval_s)
-            if not self._public_acked:
+            if not (self._public_acked and self._market_acked):
                 continue
             now_s = time.monotonic()
             for ex, book in self._books.items():
@@ -830,5 +839,3 @@ class OrderBookWorker:
                 )
                 self._latest_radar[ex] = res
                 self._last_eval_ms = int(time.time() * 1000)
-                if self._on_radar_update is not None:
-                    self._on_radar_update(ex, res)

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from pt_platform.core.json_codec import loads
-from pt_platform.core.types import TF_MS
+from pt_platform.core.types import TF_MS, DecisionTraceRecord
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
@@ -133,8 +133,17 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
 
     with DBWriter(tmp_path / "market.db") as writer:
         writer.init_schema(MARKET_SCHEMA_SQL)
+        trace = DecisionTraceRecord(
+            trace_id=DecisionTraceRecord.make_trace_id(
+                symbol=plan.symbol, market="futures", tf=plan.tf, bar_open_ts=plan.strategy_bar_ts
+            ),
+            symbol=plan.symbol, market="futures", tf=plan.tf, bar_open_ts=plan.strategy_bar_ts,
+            bar_close_ts=now_ms - 1, evaluated_at_ms=now_ms, verdict="PLAN_FORMED",
+            plan_id=plan.plan_id, expires_at_ms=plan.expires_at_ms,
+            observations_json="[]", reasons_json="[]", metrics_json="{}",
+        )
         p_ok, a_ok = publish_trade_plan_and_alert(
-            writer, plan, title="Profile LONG", now_ms=now_ms, cooldown=cd
+            writer, plan, title="Profile LONG", now_ms=now_ms, cooldown=cd, trace=trace
         )
         assert p_ok is True and a_ok is True
     # Blocked after COMMIT for the same (symbol, tf, strategy, direction, zone_id)

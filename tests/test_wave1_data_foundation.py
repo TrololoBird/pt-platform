@@ -283,6 +283,8 @@ def test_d3_latest_quotes_separate_clocks_and_short_freshness_gate(tmp_path: Pat
             assert ctx_fresh.short_block_reason == ""
             assert ctx_fresh.last_price == 4.52
             assert ctx_fresh.price_change_pct_24h == -1.2
+            writer.execute("UPDATE latest_quotes SET volume_24h_usdt = NULL")
+            assert not load_market_context(pool, "UNI/USDT:USDT").short_allowed
     finally:
         writer.close()
 

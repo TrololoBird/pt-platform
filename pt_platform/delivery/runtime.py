@@ -574,21 +574,13 @@ class DeliveryRuntime:
         if hit is not None and (now_s - hit[0]) < 5.0:
             return hit[1]
 
-        spot_set: set[str] = set()
-        try:
-            s_rows = self.market_pool.fetchall(
-                "SELECT futures_symbol FROM spot_instruments WHERE is_active = 1 "
-                "AND futures_symbol IS NOT NULL;"
-            )
-            spot_set = {str(r["futures_symbol"]) for r in s_rows}
-        except Exception:
-            spot_set = set()
-
         sql = """
             SELECT i.symbol, i.exchange_id, i.base, i.quote,
                    COALESCE(lq.volume_24h_usdt, i.volume_24h_usdt) AS volume_24h_usdt,
                    i.tradable_on_bingx, i.tradable_on_bingx_live, i.tradable_on_bingx_vst,
-                   i.price_precision, lq.last_price, lq.price_change_pct_24h
+                   i.price_precision, EXISTS(SELECT 1 FROM spot_instruments s
+                       WHERE s.futures_symbol=i.symbol AND s.is_active=1) AS has_spot,
+                   lq.last_price, lq.price_change_pct_24h
             FROM instruments i
             LEFT JOIN latest_quotes lq ON lq.symbol = i.symbol
             WHERE i.is_active = 1
@@ -604,21 +596,7 @@ class DeliveryRuntime:
             params.extend([like, like])
         sql += " ORDER BY i.tradable_on_bingx_vst DESC, i.volume_24h_usdt DESC LIMIT ?;"
         params.append(limit)
-        try:
-            rows = self.market_pool.fetchall(sql, params)
-        except Exception:
-            # Fallback if market.db is still on v3 before collector migration
-            sql_v3 = sql.replace(
-                "COALESCE(lq.volume_24h_usdt, i.volume_24h_usdt) AS volume_24h_usdt,",
-                "i.volume_24h_usdt,",
-            ).replace(
-                "lq.last_price, lq.price_change_pct_24h",
-                "NULL AS last_price, NULL AS price_change_pct_24h",
-            ).replace(
-                "LEFT JOIN latest_quotes lq ON lq.symbol = i.symbol",
-                "",
-            )
-            rows = self.market_pool.fetchall(sql_v3, params)
+        rows = self.market_pool.fetchall(sql, params)
         result = [
             InstrumentItem(
                 symbol=str(r["symbol"]),
@@ -629,7 +607,7 @@ class DeliveryRuntime:
                 tradable_on_bingx=bool(r["tradable_on_bingx"]),
                 tradable_on_bingx_live=bool(r["tradable_on_bingx_live"]),
                 tradable_on_bingx_vst=bool(r["tradable_on_bingx_vst"]),
-                has_spot_1d=str(r["symbol"]) in spot_set,
+                has_spot_1d=bool(r["has_spot"]),
                 price_precision=int(r["price_precision"]),
                 last_price=float(r["last_price"]) if r["last_price"] is not None else None,
                 price_change_pct_24h=(
@@ -802,28 +780,14 @@ class DeliveryRuntime:
         )
         if row is None:
             return None
-        lq = None
-        try:
-            lq = self.market_pool.fetchone(
-                """
-                SELECT last_price, price_change_pct_24h, ts_ticker_ms
-                FROM latest_quotes
-                WHERE symbol = ?;
-                """,
-                (symbol,),
-            )
-        except Exception:
-            lq = None
-        if lq is None or lq["last_price"] is None:
-            mc = self.market_pool.fetchone(
-                """
-                SELECT last_price, price_change_pct_24h, ts_ms, ts_ticker_ms FROM market_context
-                WHERE symbol = ? AND last_price IS NOT NULL
-                ORDER BY ts_ms DESC LIMIT 1;
-                """,
-                (symbol,),
-            )
-            lq = mc
+        lq = self.market_pool.fetchone(
+            """
+            SELECT last_price, price_change_pct_24h, ts_ticker_ms
+            FROM latest_quotes
+            WHERE symbol = ?;
+            """,
+            (symbol,),
+        )
         now_ms = int(time.time() * 1000)
         last_p: float | None = (
             float(lq["last_price"]) if lq is not None and lq["last_price"] is not None else None
@@ -836,8 +800,6 @@ class DeliveryRuntime:
         raw_ts = 0
         if lq is not None:
             raw_ts = int(lq["ts_ticker_ms"] or 0)
-            if raw_ts == 0 and "ts_ms" in set(lq.keys()):
-                raw_ts = int(lq["ts_ms"] or 0)
         price_ts: int | None = raw_ts if raw_ts > 0 else None
         price_age: int | None = max(now_ms - raw_ts, 0) if raw_ts > 0 else None
         return {

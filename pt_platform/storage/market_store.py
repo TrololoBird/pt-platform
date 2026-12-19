@@ -53,6 +53,10 @@ def prune_candles_for_tf(
                       WHERE tf = ?
                   )
                   WHERE rn > ?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM pending_evaluations p
+                  WHERE p.symbol=candles.symbol AND p.tf=candles.tf AND p.open_ts=candles.open_ts
               );
             """,
             (tf, tf, limit),
@@ -139,7 +143,9 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
     return len(rows)
 
 
-def write_candles(writer: DBWriter, candles: Sequence[Candle]) -> int:
+def write_candles(
+    writer: DBWriter, candles: Sequence[Candle], *, queue_evaluation: bool = False
+) -> int:
     rows = [
         (
             c.symbol,
@@ -170,7 +176,30 @@ def write_candles(writer: DBWriter, candles: Sequence[Candle]) -> int:
             """,
             rows,
         )
+        if queue_evaluation:
+            conn.executemany(
+                "INSERT OR IGNORE INTO pending_evaluations (symbol, tf, open_ts) VALUES (?,?,?)",
+                [row[:3] for row in rows],
+            )
     return len(rows)
+
+
+def load_pending_evaluations(writer: DBWriter) -> list[Candle]:
+    """Only live closes are queued. Historical REST backfills never create trade intents."""
+    rows = writer.fetchall(
+        """SELECT c.* FROM pending_evaluations p
+           JOIN candles c USING(symbol, tf, open_ts)
+           ORDER BY p.open_ts, p.symbol, p.tf"""
+    )
+    return [Candle(**dict(row)) for row in rows]
+
+
+def finish_evaluations(writer: DBWriter, candles: Sequence[Candle]) -> None:
+    with writer.transaction() as conn:
+        conn.executemany(
+            "DELETE FROM pending_evaluations WHERE symbol=? AND tf=? AND open_ts=?",
+            [(c.symbol, c.tf, c.open_ts) for c in candles],
+        )
 
 
 def write_ticker_snapshots(writer: DBWriter, snaps: Sequence[TickerSnapshot]) -> int:
@@ -305,36 +334,26 @@ def write_latest_quotes_tickers(writer: DBWriter, snaps: Sequence[TickerSnapshot
 
 def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
     """Upsert OI/funding points into market_context and latest_quotes atomically."""
-    rows = [
-        (
-            p.symbol,
-            p.ts_ms,
-            p.mark_price if p.mark_price > 0 else None,
-            p.index_price if p.index_price > 0 else None,
-            p.funding_rate,
-            p.next_funding_ts if p.next_funding_ts > 0 else None,
-            p.open_interest if p.open_interest > 0 else None,
-            p.open_interest_usdt if p.open_interest_usdt > 0 else None,
-            p.ts_ms if p.mark_price > 0 else 0,
-        )
-        for p in points
-    ]
+    # OI requests reuse a previously observed mark to value contracts. Only the
+    # bulk funding response is itself a mark observation with its own clock.
+    rows = []
+    lq_rows = []
+    for p in points:
+        is_mark = p.open_interest == 0 and p.mark_price > 0
+        mark = p.mark_price if is_mark else None
+        index = p.index_price if is_mark and p.index_price > 0 else None
+        funding = p.funding_rate if is_mark else None
+        next_ts = p.next_funding_ts if is_mark and p.next_funding_ts > 0 else None
+        mark_ts = p.ts_ms if is_mark else 0
+        oi = p.open_interest if p.open_interest > 0 else None
+        usdt = p.open_interest_usdt if oi and p.open_interest_usdt > 0 else None
+        if not is_mark and not oi:
+            continue
+        rows.append((p.symbol, p.ts_ms, mark, index, funding, next_ts, oi, usdt, mark_ts))
+        lq_rows.append((p.symbol, mark, index, funding, next_ts, mark_ts, oi, usdt,
+                        p.ts_ms if oi else 0))
     if not rows:
         return 0
-    lq_rows = [
-        (
-            p.symbol,
-            p.mark_price if p.mark_price > 0 else None,
-            p.index_price if p.index_price > 0 else None,
-            p.funding_rate,
-            p.next_funding_ts if p.next_funding_ts > 0 else None,
-            p.ts_ms if p.mark_price > 0 else 0,
-            p.open_interest if p.open_interest > 0 else None,
-            p.open_interest_usdt if p.open_interest_usdt > 0 else None,
-            p.ts_ms if p.open_interest > 0 else 0,
-        )
-        for p in points
-    ]
     with writer.transaction() as conn:
         conn.executemany(
             """
@@ -399,8 +418,7 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
                     ELSE latest_quotes.open_interest
                 END,
                 open_interest_usdt = CASE
-                    WHEN excluded.ts_oi_ms >= latest_quotes.ts_oi_ms
-                         AND excluded.open_interest_usdt IS NOT NULL
+                    WHEN excluded.ts_oi_ms >= latest_quotes.ts_oi_ms AND excluded.ts_oi_ms > 0
                     THEN excluded.open_interest_usdt
                     ELSE latest_quotes.open_interest_usdt
                 END,
@@ -559,10 +577,25 @@ def write_trade_plan_and_alert(
     payload_json: str,
     bar_ts: int,
     created_at_ms: int,
-    trace: DecisionTraceRecord | None = None,
+    trace: DecisionTraceRecord,
 ) -> tuple[bool, bool]:
-    """Atomically persist TradePlan, its alert, and optional DecisionTrace in one transaction."""
+    """Atomically persist TradePlan, its alert, and DecisionTrace in one transaction."""
+    if (
+        trace.plan_id != plan.plan_id or trace.verdict != "PLAN_FORMED"
+        or trace.symbol != plan.symbol or trace.tf != plan.tf
+        or trace.bar_open_ts != plan.strategy_bar_ts or trace.market != "futures"
+        or bar_ts != plan.strategy_bar_ts or trace.expires_at_ms != plan.expires_at_ms
+        or trace.trace_id != DecisionTraceRecord.make_trace_id(
+            symbol=plan.symbol, market="futures", tf=plan.tf, bar_open_ts=bar_ts
+        )
+    ):
+        raise ValueError("Plan and decision trace must describe the same closed bar")
     with writer.transaction() as conn:
+        if conn.execute(
+            "SELECT 1 FROM decision_traces WHERE trace_id=? AND verdict='PLAN_FORMED'",
+            (trace.trace_id,),
+        ).fetchone():
+            return False, False
         p_cur = conn.execute(
             """
             INSERT OR IGNORE INTO trade_plans (
@@ -594,7 +627,7 @@ def write_trade_plan_and_alert(
         if plan_inserted:
             a_cur = conn.execute(
                 """
-                INSERT OR IGNORE INTO alerts (
+                INSERT INTO alerts (
                     alert_id, plan_id, symbol, tf, module, severity, title, body,
                     payload_json, bar_ts, expires_at_ms, created_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
@@ -615,8 +648,7 @@ def write_trade_plan_and_alert(
                 ),
             )
             alert_inserted = a_cur.rowcount == 1
-            if trace is not None:
-                _insert_decision_trace_conn(conn, trace)
+            _insert_decision_trace_conn(conn, trace)
         return plan_inserted, alert_inserted
 
 
@@ -668,9 +700,15 @@ def load_median_5m_quote_volume(
     symbol: str,
     *,
     limit: int = 100,
-    fallback_24h_vol: float = 0.0,
-) -> float:
-    """Compute real median 5m quote_volume for *symbol* from market.db."""
+    after_close_ms: int = 0,
+) -> tuple[int, float] | None:
+    """Return the latest committed close and median only when this symbol advances."""
+    last = writer.fetchone(
+        "SELECT close_ts FROM candles WHERE symbol=? AND tf='5m' ORDER BY open_ts DESC LIMIT 1",
+        (symbol,),
+    )
+    if last is None or int(last["close_ts"]) <= after_close_ms:
+        return None
     rows = writer.fetchall(
         """
         SELECT quote_volume FROM candles
@@ -681,11 +719,7 @@ def load_median_5m_quote_volume(
         (symbol, limit),
     )
     vals = [float(r["quote_volume"]) for r in rows if float(r["quote_volume"]) > 0.0]
-    if vals:
-        return float(np.median(np.array(vals, dtype=np.float64)))
-    if fallback_24h_vol > 0.0:
-        return fallback_24h_vol / 288.0
-    return 100_000.0
+    return int(last["close_ts"]), float(np.median(vals)) if vals else 0.0
 
 
 def write_collector_health(
