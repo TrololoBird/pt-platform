@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Prizrak Trade Platform — Terminal v3</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <div class="app-shell">
@@ -30,14 +30,6 @@
           <button id="settings-btn" class="icon-btn" title="Настройки и пресеты" aria-label="Настройки">⚙</button>
           <div id="settings-popover" class="settings-popover">
             <div class="popover-title">Настройки терминала</div>
-            <div class="popover-section">
-              <div class="popover-label">Быстрые пресеты слоёв</div>
-              <div class="preset-row">
-                <button class="preset-btn" data-preset="structure">Структура</button>
-                <button class="preset-btn" data-preset="exhaustion">Истощение</button>
-                <button class="preset-btn" data-preset="bottom1d">Дно 1D</button>
-              </div>
-            </div>
             <div class="popover-section">
               <label class="popover-check">
                 <input id="opt-volume-pane" type="checkbox" checked />
@@ -152,6 +144,7 @@
         <!-- Main Lightweight Charts v5 Container -->
         <section class="chart-wrap">
           <div id="chart-container"></div>
+          <div id="chart-empty-state" class="chart-empty-state" style="display:none;"></div>
         </section>
 
         <!-- Bottom Panel Height Resizer -->
@@ -354,6 +347,7 @@
             </div>
             <div class="layer-list">
               <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
+              <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
               <label class="layer-item"><input id="layer-heatmap" type="checkbox" checked /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
               <label class="layer-item"><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
               <label class="layer-item"><input id="layer-disbalance" type="checkbox" checked /><span class="swatch sw-amber"></span><span>PT Disbalance Zones</span></label>
@@ -402,7 +396,7 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=7"></script>
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/primitives.js?v=8"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

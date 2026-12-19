@@ -29,6 +29,7 @@ LOGGER = logging.getLogger("pt_platform.delivery.telegram")
 TopicName = Literal[
     "signals", "liquidity_radar", "orderbook", "divergences", "spot_bottom", "orders", "system"
 ]
+SendOutcome = Literal["SENT", "RETRY", "EXPIRED", "FAILED"]
 
 PRIORITY_P0 = 0
 PRIORITY_P1 = 1
@@ -309,6 +310,25 @@ class TelegramDispatcher:
                 [(i,) for i in ids],
             )
 
+    def mark_expired(self, ids: list[int]) -> None:
+        if not ids:
+            return
+        with self._writer.transaction() as conn:
+            conn.executemany(
+                "UPDATE tg_outbox SET status = 'EXPIRED' WHERE id = ? AND status = 'PENDING';",
+                [(i,) for i in ids],
+            )
+
+    def init_cursor_if_missing(self, key: str, value: str) -> bool:
+        """Atomically set initial cursor only when not already present in tg_state."""
+        now_ms = int(time.time() * 1000)
+        with self._writer.transaction() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO tg_state (key, value, updated_at_ms) VALUES (?, ?, ?);",
+                (key, value, now_ms),
+            )
+            return cur.rowcount == 1
+
     def set_state(self, key: str, value: str) -> None:
         now_ms = int(time.time() * 1000)
         with self._writer.transaction() as conn:
@@ -330,21 +350,32 @@ class TelegramDispatcher:
         priority: int = PRIORITY_P1,
         png_bytes: bytes | None = None,
         expires_at_ms: int = 0,
-    ) -> tuple[int | None, bool]:
+    ) -> tuple[int | None, SendOutcome]:
         """Send one message/photo via Telegram Bot API.
 
-        Re-checks rate-limit in a loop and verifies TTL strictly BEFORE calling Telegram API.
-        Returns `(tg_message_id, is_terminal_error)`.
+        Re-checks rate-limit and verifies TTL strictly BEFORE calling Telegram API.
+        Returns `(tg_message_id, outcome)` where outcome is SENT | RETRY | EXPIRED | FAILED.
         """
         while True:
+            if (
+                priority > PRIORITY_P0
+                and expires_at_ms > 0
+                and int(time.time() * 1000) >= expires_at_ms
+            ):
+                LOGGER.info("Skipping expired Telegram message before quota wait (topic=%s)", topic)
+                return None, "EXPIRED"
             wait_s = self._limiter.wait_time_s(priority=priority)
             if wait_s <= 0.0:
                 break
-            await asyncio.sleep(wait_s)
+            await asyncio.sleep(min(wait_s, 1.0))
 
-        if expires_at_ms > 0 and int(time.time() * 1000) >= expires_at_ms:
+        if (
+            priority > PRIORITY_P0
+            and expires_at_ms > 0
+            and int(time.time() * 1000) >= expires_at_ms
+        ):
             LOGGER.info("Skipping expired Telegram message right before send (topic=%s)", topic)
-            return None, True
+            return None, "EXPIRED"
 
         base = f"https://api.telegram.org/bot{self._cfg.bot_token}"
         thread_id = self._cfg.topic_threads.get(topic)
@@ -381,14 +412,45 @@ class TelegramDispatcher:
                 )
                 self._limiter.apply_retry_after(retry_after)
                 LOGGER.warning("Telegram 429 retry_after=%.1fs", retry_after)
-                return None, False
+                return None, "RETRY"
             if resp.status in (400, 401, 403, 404):
                 LOGGER.error("Telegram terminal HTTP %d: %s", resp.status, data)
-                return None, True
+                return None, "FAILED"
             if resp.status >= 500 or not isinstance(data, dict) or not data.get("ok"):
                 LOGGER.warning("Telegram transient HTTP %d: %s", resp.status, data)
-                return None, False
+                return None, "RETRY"
             self._limiter.record_send()
             res = data.get("result") or {}
             msg_id = int(res.get("message_id", 0)) if isinstance(res, dict) else 0
-            return msg_id, False
+            return msg_id, "SENT"
+
+    async def dispatch_attempt(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        ids: list[int],
+        topic: TopicName,
+        text: str,
+        priority: int,
+        png_bytes: bytes | None = None,
+        expires_at_ms: int = 0,
+        retry_delay_s: float = 10.0,
+    ) -> SendOutcome:
+        """Unified single-attempt send + DB status transition (SENT/RETRY/EXPIRED/FAILED)."""
+        msg_id, outcome = await self.send_via_bot_api(
+            session,
+            topic=topic,
+            text=text,
+            priority=priority,
+            png_bytes=png_bytes,
+            expires_at_ms=expires_at_ms,
+        )
+        if outcome == "SENT" and msg_id is not None:
+            await asyncio.to_thread(self.mark_sent, ids, msg_id)
+        elif outcome == "EXPIRED":
+            await asyncio.to_thread(self.mark_expired, ids)
+        elif outcome == "FAILED":
+            await asyncio.to_thread(self.mark_failed, ids)
+        else:
+            await asyncio.to_thread(self.mark_retry, ids, delay_s=retry_delay_s)
+        return outcome

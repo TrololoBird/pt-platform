@@ -14,9 +14,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.json_codec import loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
-from pt_platform.delivery.decision_trace import build_decision_trace
+from pt_platform.delivery.decision_trace import build_decision_trace, plan_row_to_dto
 from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.delivery.schemas import (
     API_BUILD,
@@ -312,6 +311,7 @@ def create_app(
                 executor=rt.load_executor_telemetry(),
                 telegram_pending=tg_pending,
                 telegram_failed=tg_failed,
+                telegram_worker=rt.load_telegram_health(),
             )
 
         return await asyncio.to_thread(_build)
@@ -415,24 +415,26 @@ def create_app(
     @app.get("/api/divergences", response_model=DivergencesScannerResponse)
     async def get_divergences_scanner(
         tf: str = Query(default="1h"),
-        limit: int = Query(default=120, ge=10, le=450),
+        limit: int = Query(default=200, ge=10, le=500),
+        vst_only: bool = Query(default=False),
     ) -> DivergencesScannerResponse:
         _validate_tf(tf)
-        return await _run_offloaded(lambda: _rt().scan_divergences(tf, limit))
+        return await _rt().scan_divergences_async(tf, limit, vst_only=vst_only)
 
     @app.get("/api/scanners/peak-dump", response_model=PeakDumpScannerResponse)
     async def get_peak_dump_scanner(
         tf: str = Query(default="15m"),
-        limit: int = Query(default=120, ge=10, le=450),
+        limit: int = Query(default=150, ge=10, le=500),
+        vst_only: bool = Query(default=False),
     ) -> PeakDumpScannerResponse:
         _validate_tf(tf)
-        return await _run_offloaded(lambda: _rt().scan_peak_dump(tf, limit))
+        return await _rt().scan_peak_dump_async(tf, limit, vst_only=vst_only)
 
     @app.get("/api/scanners/reversal", response_model=ReversalScannerResponse)
     async def get_reversal_scanner(
-        limit: int = Query(default=120, ge=10, le=450),
+        limit: int = Query(default=150, ge=10, le=500),
     ) -> ReversalScannerResponse:
-        return await _run_offloaded(lambda: _rt().scan_reversal_zones(limit))
+        return await _rt().scan_reversal_zones_async(limit)
 
     @app.get("/api/signals", response_model=LiveSignalsResponse)
     async def get_live_signals(
@@ -452,41 +454,13 @@ def create_app(
                 """,
                 (limit,),
             )
+            plan_ids = [str(r["plan_id"]) for r in rows]
+            exec_statuses = rt.get_plans_execution_statuses(plan_ids)
             items: list[LiveSignalDto] = []
             for r in rows:
                 pid = str(r["plan_id"])
-                meta_d: dict[str, object] = {}
-                try:
-                    raw_m = loads(str(r["meta_json"] or "{}"))
-                    if isinstance(raw_m, dict):
-                        meta_d = raw_m
-                except Exception:
-                    meta_d = {}
-                exec_st = rt.get_plan_execution_status(pid)
-                items.append(
-                    LiveSignalDto(
-                        plan_id=pid,
-                        symbol=str(r["symbol"]),
-                        tf=str(r["tf"]),
-                        strategy=str(r["strategy"]),
-                        strategy_bar_ts=int(r["strategy_bar_ts"]),
-                        direction=str(r["direction"]),
-                        entry_mode=str(r["entry_mode"]),
-                        entry_price=float(r["entry_price"]),
-                        sl_price=float(r["sl_price"]),
-                        tp_price=float(r["tp_price"]),
-                        stop_pct=round(
-                            abs(float(r["entry_price"]) - float(r["sl_price"]))
-                            / max(float(r["entry_price"]), 1e-12) * 100.0, 2,
-                        ),
-                        created_at_ms=int(r["created_at_ms"]),
-                        expires_at_ms=int(r["expires_at_ms"]),
-                        is_active=(exec_st is None and int(r["expires_at_ms"]) > now_ms),
-                        execution_status=exec_st,
-                        reason=str(r["reason"]),
-                        meta=meta_d,
-                    )
-                )
+                dto, _ = plan_row_to_dto(r, now_ms, exec_statuses.get(pid))
+                items.append(dto)
             return LiveSignalsResponse(total=len(items), items=items)
 
         return await _run_offloaded(_load)

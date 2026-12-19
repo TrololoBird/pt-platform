@@ -32,6 +32,7 @@ from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
 from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
 from pt_platform.indicators.neon_channel import compute_neon_channel
 from pt_platform.indicators.peak_dump import compute_peak_dump
+from pt_platform.indicators.reversal_zones import compute_reversal_zones
 
 LOGGER = logging.getLogger("pt_platform.delivery.chart_png")
 
@@ -44,6 +45,8 @@ class ChartRenderRequest:
     tf: str
     title: str
     ohlcv: OHLCVArrays
+    market: str = "futures"
+    force_orders: tuple[tuple[int, float], ...] = ()
     theme: str = "light"
     show_liquidity: bool = True
     show_heatmap: bool = True
@@ -110,17 +113,22 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
 
     # Compute indicators on FULL window before slicing tail for display
     layer_set = set(req.layers) if req.layers is not None else None
+    is_spot = req.market == "spot"
     show_liq = ("liquidity" in layer_set) if layer_set is not None else req.show_liquidity
-    show_hm = ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
+    show_hm = (
+        ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
+    ) and not is_spot
     show_neon = ("neon" in layer_set) if layer_set is not None else req.show_neon
     show_pd = ("peak_dump" in layer_set) if layer_set is not None else req.show_peak_dump
     show_disb = ("disbalance" in layer_set) if layer_set is not None else req.show_disbalance
+    show_rev = ("reversal" in layer_set) if layer_set is not None else is_spot
 
     ld_res = compute_liquidity_detector(full) if show_liq else None
-    hm_res = compute_liq_heatmap(full) if show_hm else None
+    hm_res = compute_liq_heatmap(full, force_orders=req.force_orders) if show_hm else None
     nc_res = compute_neon_channel(full) if show_neon else None
     pd_res = compute_peak_dump(full) if show_pd else None
     dz_res = compute_disbalance_zones(full) if show_disb else None
+    rv_res = compute_reversal_zones(full) if show_rev else None
 
     start_off = max(total_n - req.max_bars, 0)
     view = _slice_tail(full, req.max_bars)
@@ -133,7 +141,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     up_col = "#0f8a5f" if is_dark else "#1f5f46"
     dn_col = "#dc2626" if is_dark else "#1b1f26"
 
-    has_subpane = show_disb
+    has_subpane = show_disb or show_rev
     if has_subpane:
         fig, axes = plt.subplots(
             2,
@@ -305,7 +313,13 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     zorder=7,
                 )
 
-        # 7. PT Disbalance Zones lower subplot
+        # 6b. Spot 1D Macro Floor overlay
+        if rv_res is not None:
+            fl = rv_res.macro_floor[start_off:]
+            ax.plot(x, fl, color="#f59e0b", linewidth=1.4, linestyle="-", alpha=0.9, zorder=5)
+            y_lo = min(y_lo, float(np.min(fl)) - 0.04 * p_span)
+
+        # 7. PT Disbalance Zones or Spot Capitulation lower subplot
         if has_subpane and ax_sub is not None and dz_res is not None:
             dz_score = dz_res.score[start_off:]
             dz_sig = dz_res.signal[start_off:]
@@ -339,6 +353,17 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     s=55,
                     zorder=6,
                 )
+            _format_utc_ticks(ax_sub, view.open_ts)
+        elif has_subpane and ax_sub is not None and rv_res is not None:
+            cap_arr = rv_res.capitulation_index[start_off:]
+            cap_ema = rv_res.capitulation_ema[start_off:]
+            ax_sub.set_facecolor(bg)
+            ax_sub.tick_params(colors=fg)
+            ax_sub.plot(x, cap_arr, color="#f59e0b", linewidth=1.2, zorder=3)
+            ax_sub.plot(x, cap_ema, color="#38bdf8", linewidth=1.0, linestyle="--", zorder=2)
+            ax_sub.axhline(55.0, color="#ef4444", linestyle=":", linewidth=0.8)
+            ax_sub.set_ylim(0.0, 105.0)
+            ax_sub.grid(True, alpha=0.15)
             _format_utc_ticks(ax_sub, view.open_ts)
         else:
             _format_utc_ticks(ax, view.open_ts)

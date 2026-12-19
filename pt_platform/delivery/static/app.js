@@ -79,10 +79,77 @@
   };
 
   const PRESETS = {
-    structure: { liquidity: true, heatmap: true, neon: false, disbalance: true, peak_dump: false, reversal: false, divergences: true },
-    exhaustion: { liquidity: false, heatmap: true, neon: true, disbalance: true, peak_dump: true, reversal: false, divergences: true },
-    bottom1d: { liquidity: true, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
+    structure: { liquidity: true, htf_1d: false, heatmap: true, neon: false, disbalance: true, peak_dump: false, reversal: false, divergences: true },
+    exhaustion: { liquidity: false, htf_1d: false, heatmap: true, neon: true, disbalance: true, peak_dump: true, reversal: false, divergences: true },
+    bottom1d: { liquidity: true, htf_1d: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
   };
+
+  const ENUM_RU = {
+    REGULAR_BULL: "Бычья дивергенция",
+    REGULAR_BEAR: "Медвежья дивергенция",
+    HIDDEN_BULL: "Скрытая бычья",
+    HIDDEN_BEAR: "Скрытая медвежья",
+    ABOVE_FLOOR: "Выше Macro Floor",
+    NEAR_FLOOR: "У Macro Floor",
+    BELOW_FLOOR: "Ниже Macro Floor",
+    RECLAIM: "Возврат выше Floor",
+    NEUTRAL: "Нейтрально",
+    DIAMOND: "Алмаз",
+    GOLDEN: "Золотой",
+    SNIPER: "Снайпер",
+    PEAK: "Пик (SHORT)",
+    DUMP: "Дамп (LONG)",
+    BASE: "База",
+    MICRO_BASE: "Микро-база",
+    RANGE: "Диапазон",
+    PP: "ПереПриор",
+    PURE_BASE: "Чистая база",
+    BASE_IN_BASE: "База в базе",
+    BASE_ON_BASE: "База на базе",
+    BASE_PLUS_BASE: "База + база",
+    RANGE_BOX: "Рейндж",
+    PP_WICK: "Фитиль ПП",
+    ACTIVE: "Активна",
+    MITIGATED: "Снята",
+    TRAP: "Ловушка",
+    DOUBLE_TRAP: "2x ловушка",
+    FIRST_TOUCH: "Первое касание зоны",
+    BREAKOUT_LIMIT: "Лимит у зоны",
+    STRUCTURAL: "встречная зона",
+    HEATMAP: "пул ликвидности",
+    INTERMEDIATE: "промежуточный ориентир",
+    FALLBACK: "расчётная 2.2R",
+  };
+
+  function trEnum(code) {
+    if (!code) return "—";
+    return ENUM_RU[code] || String(code);
+  }
+
+  function formatExecutionBadge(execStatus, expiresAtMs) {
+    if (execStatus) {
+      const st = String(execStatus).toUpperCase();
+      const map = {
+        CLAIMED: { lbl: "Взят", cls: "badge-active" },
+        QUEUED: { lbl: "В очереди", cls: "badge-active" },
+        IN_FLIGHT: { lbl: "Отправка", cls: "badge-active" },
+        SUBMITTED: { lbl: "Отправлен", cls: "badge-active" },
+        WORKING: { lbl: "В работе", cls: "badge-active" },
+        PARTIALLY_FILLED: { lbl: "Частично", cls: "badge-active" },
+        FILLED: { lbl: "Исполнен", cls: "badge-active" },
+        CANCELLED: { lbl: "Отменён", cls: "badge-expired" },
+        REJECTED: { lbl: "Отклонён", cls: "badge-expired" },
+        EXPIRED: { lbl: "Истёк", cls: "badge-expired" },
+        ERROR: { lbl: "Ошибка", cls: "badge-expired" },
+        UNAVAILABLE: { lbl: "Нет статуса", cls: "badge-expired" },
+      };
+      const entry = map[st] || { lbl: st, cls: "badge-expired" };
+      return `<span class="${entry.cls}">${entry.lbl}</span>`;
+    }
+    const ttlStr = fmtTtl(expiresAtMs);
+    if (ttlStr) return `<span class="badge-active" data-ttl-exp="${expiresAtMs}">${ttlStr}</span>`;
+    return '<span class="badge-expired">Истёк</span>';
+  }
 
   const savedTheme = localStorage.getItem(LS.theme) === "light" ? "light" : "dark";
   const savedVolPane = localStorage.getItem(LS.volumePane) !== "0";
@@ -154,8 +221,11 @@
     filters: savedFilters,
     livePriceLine: null,
     focusPriceLine: null,
+    planLines: { planId: null, entry: null, sl: null, tp: null },
     lastPrice: null,
+    lastPricePct24h: null,
     lastPriceTsMs: 0,
+    lastRefreshedCloseKey: {},
     lastHealth: null,
     lastHealthTsMs: 0,
     ws: null,
@@ -250,11 +320,22 @@
   }
 
   function ensureSubPanes() {
-    const showDisb = state.layers.disbalance && !state.oscHidden;
-    const showRev = state.layers.reversal && !state.oscHidden;
-    const showVol = state.showVolumePane && !state.oscHidden;
+    const showDisb = state.layers.disbalance;
+    const showRev = state.layers.reversal && state.marketMode === "spot";
+    const showVol = state.showVolumePane;
     const wantSig = `${showVol ? "V" : ""}|${showDisb ? "D" : ""}|${showRev ? "R" : ""}`;
-    if (wantSig === panesSig) return;
+    if (wantSig === panesSig) {
+      // Use Lightweight Charts v5.4.0 IPaneApi.setVisible instead of destroying/recreating panes
+      if (chart.panes) {
+        const panes = chart.panes();
+        for (let i = 1; i < panes.length; i++) {
+          if (panes[i] && typeof panes[i].setVisible === "function") {
+            panes[i].setVisible(!state.oscHidden);
+          }
+        }
+      }
+      return;
+    }
     panesSig = wantSig;
 
     if (volSeries) { chart.removeSeries(volSeries); volSeries = null; }
@@ -405,28 +486,79 @@
     return Boolean(inst && inst.tradable_on_bingx_vst === true);
   }
 
-  function humanizeReason(raw) {
-    if (!raw) return "—";
-    const s = String(raw);
-    const rrMatch = s.match(/net_rr=([0-9.]+)/);
-    const rrTxt = rrMatch ? ` · R:R ${rrMatch[1].replace(".", ",")}` : "";
-    const parts = [];
-    if (s.includes("PURE_BASE")) parts.push("Чистая база");
-    else if (s.includes("BASE_IN_BASE")) parts.push("База в базе");
-    else if (s.includes("BASE_ON_BASE")) parts.push("База на базе");
-    else if (s.includes("BASE_PLUS_BASE")) parts.push("База + база");
-    else if (s.includes("RANGE_BOX")) parts.push("Рейндж");
-    else if (s.includes("PP_WICK")) parts.push("ПереПриор (ПП)");
+  function formatPlanDescription(plan) {
+    if (!plan) return "—";
+    const meta = plan.meta && typeof plan.meta === "object" ? plan.meta : {};
+    if (meta.trigger_type || meta.kind || meta.grade) {
+      const parts = [];
+      if (meta.trigger_type) parts.push(trEnum(meta.trigger_type));
+      if (meta.kind) parts.push(trEnum(meta.kind));
+      if (meta.state && meta.state !== "ACTIVE") parts.push(trEnum(meta.state));
+      if (meta.grade) parts.push(`Peak&Dump ${trEnum(meta.grade)}`);
+      if (meta.tp_source) parts.push(`цель: ${trEnum(meta.tp_source)}`);
+      if (Number.isFinite(Number(meta.net_rr))) {
+        parts.push(`R:R ${Number(meta.net_rr).toFixed(2).replace(".", ",")}`);
+      }
+      if (parts.length > 0) return parts.join(" · ");
+    }
+    return plan.reason ? String(plan.reason) : "—";
+  }
 
-    if (s.includes("FIRST_TOUCH")) parts.push("Первое касание зоны");
-    else if (s.includes("BREAKOUT_LIMIT")) parts.push("Лимитный вход после пробоя");
-    else if (s.includes("SNIPER")) parts.push("Пик/Дамп SNIPER");
-    else if (s.includes("GOLDEN")) parts.push("Пик/Дамп GOLDEN");
+  function clearPlanLines() {
+    for (const k of ["entry", "sl", "tp"]) {
+      if (state.planLines[k]) {
+        try { candleSeries.removePriceLine(state.planLines[k]); } catch (_e) { /* ignore */ }
+        state.planLines[k] = null;
+      }
+    }
+    state.planLines.planId = null;
+    updateReservedLabelPrices();
+  }
 
-    if (s.includes("DOUBLE_TRAP")) parts.push("2x ловушка");
-    else if (s.includes("TRAP")) parts.push("Ловушка");
+  function syncPlanPriceLines(plan, planStatus) {
+    if (!plan || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
+      clearPlanLines();
+      return;
+    }
+    const suffix = planStatus === "EXPIRED" ? " (истёк)" : "";
+    const specs = [
+      { key: "entry", price: plan.entry_price, color: "#38bdf8", title: `Entry ${plan.direction}${suffix}`, style: LightweightCharts.LineStyle.Solid },
+      { key: "sl", price: plan.sl_price, color: "#ef4444", title: `SL${suffix}`, style: LightweightCharts.LineStyle.Dashed },
+      { key: "tp", price: plan.tp_price, color: "#14b8a6", title: `TP${suffix}`, style: LightweightCharts.LineStyle.Dashed },
+    ];
+    if (state.planLines.planId === plan.plan_id && state.planLines.entry) {
+      for (const s of specs) {
+        if (state.planLines[s.key]) {
+          state.planLines[s.key].applyOptions({ price: s.price, title: s.title });
+        }
+      }
+    } else {
+      clearPlanLines();
+      state.planLines.planId = plan.plan_id;
+      for (const s of specs) {
+        state.planLines[s.key] = candleSeries.createPriceLine({
+          price: s.price,
+          color: s.color,
+          lineWidth: 1,
+          lineStyle: s.style,
+          axisLabelVisible: true,
+          title: s.title,
+        });
+      }
+    }
+    updateReservedLabelPrices();
+  }
 
-    return parts.length > 0 ? `${parts.join(" · ")}${rrTxt}` : s;
+  function updateReservedLabelPrices() {
+    const prices = [];
+    if (state.lastPrice && state.lastPrice > 0) prices.push(state.lastPrice);
+    const trace = state.lastDecisionTrace;
+    if (trace && trace.active_plan && state.planLines.planId) {
+      prices.push(trace.active_plan.entry_price, trace.active_plan.sl_price, trace.active_plan.tp_price);
+    }
+    if (pdPrim && typeof pdPrim.setReservedPrices === "function") {
+      pdPrim.setReservedPrices(prices);
+    }
   }
 
   function fmtTimeRangeUtc(openSec, closeSec) {
@@ -515,7 +647,11 @@
 
   async function apiJson(url, opts) {
     const res = await fetch(url, opts);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return res.json();
   }
 
@@ -581,13 +717,88 @@
     });
   }
 
+  // Unified LIVE freshness coloring (<15s green, 15-60s yellow, >60s STALE)
+  function applyLiveFreshness(ageMs) {
+    if (state.marketMode !== "futures" || !state.lastPriceTsMs) return;
+    chartAgeEl.textContent = fmtAge(ageMs);
+    chartLiveBadge.classList.remove("stale", "warn");
+    if (ageMs > 60_000) {
+      chartLiveBadge.classList.add("stale");
+      chartLiveBadge.innerHTML = '<span class="dot dot-off"></span> STALE';
+    } else if (ageMs >= 15_000) {
+      chartLiveBadge.classList.add("warn");
+      chartLiveBadge.innerHTML = '<span class="dot dot-warn"></span> LIVE';
+    } else {
+      chartLiveBadge.innerHTML = '<span class="dot dot-live"></span> LIVE';
+    }
+  }
+
+  function showChartEmptyState(title, sub, { showFuturesBtn = false, retryFn = null } = {}) {
+    const el = document.getElementById("chart-empty-state");
+    if (!el) return;
+    el.innerHTML = `
+      <div class="chart-empty-title">${title}</div>
+      <div class="chart-empty-sub">${sub}</div>
+      <div class="chart-empty-actions"></div>
+    `;
+    const actions = el.querySelector(".chart-empty-actions");
+    if (showFuturesBtn) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost-btn";
+      btn.textContent = "Открыть на Futures";
+      btn.addEventListener("click", () => selectView({ tf: state.prevFuturesTf || "1h", market: "futures" }));
+      actions.appendChild(btn);
+    }
+    if (retryFn) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost-btn";
+      btn.textContent = "Повторить";
+      btn.addEventListener("click", () => retryFn());
+      actions.appendChild(btn);
+    }
+    el.style.display = "flex";
+  }
+
+  function hideChartEmptyState() {
+    const el = document.getElementById("chart-empty-state");
+    if (el) el.style.display = "none";
+  }
+
+  function clearChartScene() {
+    state.lastBars = [];
+    state.barByTime = new Map();
+    state.lastIndicators = null;
+    state.loadedLayers = new Set();
+    candleSeries.setData([]);
+    if (volSeries) volSeries.setData([]);
+    if (disbSeries) disbSeries.setData([]);
+    if (capAreaSeries) capAreaSeries.setData([]);
+    if (capEmaSeries) capEmaSeries.setData([]);
+    liqPrim.setData([], false, [], false);
+    hmPrim.setData([], false);
+    divPrim.setData([], false);
+    neonPrim.setData([], false);
+    pdPrim.setData(null, false);
+    revPrim.setData([], false);
+    disbMarkerPrim.setData([], false);
+    clearPlanLines();
+    clearLivePriceState();
+    chartLivePriceEl.textContent = "—";
+    chartChangeEl.textContent = "";
+  }
+
   // Chart Header & Crosshair HUD
   function updateChartHeader() {
     const inst = state.instBySymbol.get(state.symbol);
     const tfLbl = state.tf === "1d" ? "1D" : state.tf;
     const mktLbl = state.marketMode === "spot" ? "BINANCE SPOT" : "BINANCE FUTURES";
     chartTitleEl.textContent = `${shortTicker(state.symbol)} · ${tfLbl} · ${mktLbl}`;
-    chartBingxEl.style.display = inst && inst.tradable_on_bingx_vst === true ? "inline-block" : "none";
+    chartBingxEl.style.display =
+      state.marketMode === "futures" && inst && inst.tradable_on_bingx_vst === true
+        ? "inline-block"
+        : "none";
     chartBingxEl.textContent = "VST";
 
     const closeP = state.lastBars.length ? state.lastBars[state.lastBars.length - 1].close : null;
@@ -595,11 +806,12 @@
     if (state.lastPrice !== null && state.lastPrice > 0 && state.marketMode === "futures") {
       chartLivePriceEl.textContent = fmtNum(state.lastPrice, prec);
       chartLivePriceEl.title = closeP ? `Last (Close: ${fmtNum(closeP, prec)})` : "Last";
-      chartLiveBadge.innerHTML = '<span class="dot dot-live"></span> LIVE';
-      chartLiveBadge.classList.remove("stale");
+      const ageMs = state.lastPriceTsMs > 0 ? Math.max(0, Date.now() - state.lastPriceTsMs) : 0;
+      applyLiveFreshness(ageMs);
     } else if (closeP !== null) {
       chartLivePriceEl.textContent = `C ${fmtNum(closeP, prec)}`;
-      chartLivePriceEl.title = "Цена закрытия последнего бара (живой котировки нет)";
+      chartLivePriceEl.title = "Цена закрытия последнего бара";
+      chartLiveBadge.classList.remove("stale", "warn");
       chartLiveBadge.innerHTML = state.marketMode === "spot"
         ? '<span class="dot dot-muted"></span> SPOT 1D'
         : '<span class="dot dot-muted"></span> CLOSE';
@@ -607,9 +819,16 @@
     } else {
       chartLivePriceEl.textContent = "—";
       chartAgeEl.textContent = "—";
+      chartLiveBadge.classList.remove("stale", "warn");
+      chartLiveBadge.innerHTML = state.marketMode === "spot"
+        ? '<span class="dot dot-muted"></span> SPOT 1D'
+        : '<span class="dot dot-muted"></span> —';
     }
-    const pct = inst ? inst.price_change_pct_24h : null;
-    if (pct !== null && pct !== undefined) {
+    // Never show Futures 24h % on Spot 1D
+    const pct = state.marketMode === "futures"
+      ? (state.lastPricePct24h !== null ? state.lastPricePct24h : (inst ? inst.price_change_pct_24h : null))
+      : null;
+    if (pct !== null && pct !== undefined && state.lastBars.length > 0) {
       chartChangeEl.textContent = `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
       chartChangeEl.className = "live-change " + (pct >= 0 ? "tag-bull" : "tag-bear");
     } else {
@@ -747,17 +966,16 @@
     if (trace.verdict === "PLAN_FORMED" && trace.active_plan) {
       const p = trace.active_plan;
       const dirCls = p.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const stBadge = trace.plan_status === "ACTIVE"
-        ? `<span class="badge-active" data-ttl-exp="${p.expires_at_ms}">${fmtTtl(p.expires_at_ms) || "Активен"}</span>`
-        : trace.plan_status === "CONSUMED"
-          ? '<span class="badge-active">Исполнен</span>'
-          : '<span class="badge-expired">Истёк</span>';
+      const stBadge = formatExecutionBadge(p.execution_status, p.expires_at_ms);
       rowsHtml.push(
         `<div class="reason-row tnum" title="${p.reason} · Plan ${p.plan_id}">` +
         `<span class="reason-strat">${p.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump"}:</span>` +
         `<span class="${dirCls}">${p.direction}</span> Вход ${fmtNum(p.entry_price)} / SL ${fmtNum(p.sl_price)} / TP ${fmtNum(p.tp_price)} · ` +
-        `${humanizeReason(p.reason)} ${stBadge}</div>`
+        `${formatPlanDescription(p)} ${stBadge}</div>`
       );
+      syncPlanPriceLines(p, trace.plan_status);
+    } else {
+      clearPlanLines();
     }
     for (const s of (trace.strategies || [])) {
       if (s.status === "PLAN_FORMED") continue;
@@ -788,9 +1006,11 @@
       fundTxt = `<span class="${fCls}">${fPct >= 0 ? "+" : ""}${fPct.toFixed(4)}%</span>${nextRem}`;
     }
 
-    const shortTxt = mc.short_allowed
-      ? '<span class="tag-bull">Разрешён</span>'
-      : `<span class="tag-bear">Блок (&lt;${fmtCompactUsd(mc.short_min_volume_usdt)})</span>`;
+    const shortTxt = !mc.volume_fresh
+      ? '<span class="tag-warn">Нет свежих данных (блок)</span>'
+      : mc.short_allowed
+        ? '<span class="tag-bull">Разрешён</span>'
+        : `<span class="tag-bear">Блок (&lt;${fmtCompactUsd(mc.short_min_volume_usdt)})</span>`;
 
     const exOnline = Boolean(state.lastHealth && state.lastHealth.executor && state.lastHealth.executor.status === "ONLINE");
     const liveTxt = mc.tradable_on_bingx_live === true
@@ -899,12 +1119,13 @@
     }
 
     if (!ind) return;
-    liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity);
-    hmPrim.setData(ind.heatmap_bands || [], state.layers.heatmap);
+    const htfVisible = state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h") && Boolean(state.layers.htf_1d);
+    liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible);
+    hmPrim.setData(state.marketMode === "spot" ? [] : (ind.heatmap_bands || []), state.layers.heatmap && state.marketMode !== "spot");
     divPrim.setData(ind.divergences || [], state.layers.divergences);
     neonPrim.setData(ind.neon_channel ? ind.neon_channel.points : [], state.layers.neon);
     pdPrim.setData(ind.peak_dump || null, state.layers.peak_dump);
-    revPrim.setData(ind.reversal ? ind.reversal.points : [], state.layers.reversal);
+    revPrim.setData(state.marketMode === "spot" && ind.reversal ? ind.reversal.points : [], state.layers.reversal && state.marketMode === "spot");
 
     if (state.layers.disbalance && ind.disbalance && disbSeries) {
       disbSeries.setData(
@@ -945,16 +1166,20 @@
     const ac = new AbortController();
     state.chartAbort = ac;
 
-    const prevRange = preserveRange ? chart.timeScale().getVisibleLogicalRange() : null;
-    const prevBarsLen = state.lastBars.length;
+    // Preserve visible range by TIME (not shifting logical index!) on live close
+    const prevTimeRange = preserveRange ? chart.timeScale().getVisibleRange() : null;
 
-    // Always include liquidity + heatmap so "БЛИЖАЙШИЕ ЗОНЫ" is always populated
+    // Always include liquidity + heatmap (for Futures) so "БЛИЖАЙШИЕ ЗОНЫ" is populated
     const reqSet = new Set(enabledLayersList());
     reqSet.add("liquidity");
-    reqSet.add("heatmap");
+    if (market !== "spot") reqSet.add("heatmap");
+    if (market === "futures" && (tf === "1h" || tf === "4h") && state.layers.htf_1d) {
+      reqSet.add("htf_1d");
+    }
     const reqLayers = Array.from(reqSet);
 
     if (!preserveRange) {
+      hideChartEmptyState();
       crosshairHud.textContent = `${shortTicker(sym)} · ${tf} · загрузка...`;
       updateChartHeader();
     }
@@ -968,15 +1193,29 @@
       ]);
     } catch (err) {
       if (err && err.name === "AbortError") return;
-      if (market === "spot") {
+      if (seq !== state.chartSeq) return;
+      clearChartScene();
+      updateChartHeader();
+      if (err && err.status === 404 && market === "spot") {
         crosshairHud.textContent = `${shortTicker(sym)} · Пара недоступна на Binance Spot 1D`;
+        showChartEmptyState(
+          `${shortTicker(sym)} — недоступна на Binance Spot 1D`,
+          "Для этой монеты нет дневной спотовой серии на Binance. Вы можете открыть её фьючерсный график.",
+          { showFuturesBtn: true }
+        );
       } else {
-        crosshairHud.textContent = `Ошибка загрузки графика: ${err.message}`;
+        crosshairHud.textContent = `Ошибка загрузки графика: ${err ? err.message : "network"}`;
+        showChartEmptyState(
+          "Не удалось загрузить график",
+          `Ошибка сети или сервера (${err ? err.message : "network"}).`,
+          { retryFn: () => loadChart(state.chartSeq, sym, tf, focusTimeSec, { market }) }
+        );
       }
       return;
     }
     if (seq !== state.chartSeq) return;
 
+    hideChartEmptyState();
     const inst = state.instBySymbol.get(sym);
     const priceFmt = calcPriceFormat(candlesData.bars, inst ? inst.price_precision : 4);
     candleSeries.applyOptions({ priceFormat: priceFmt });
@@ -985,29 +1224,29 @@
     candleSeries.setData(candlesData.bars);
     state.lastIndicators = indData;
     state.loadedLayers = reqSet;
+    // Persist selection ONLY after successful commit!
+    persistState();
     applyOverlays();
     updateChartHeader();
 
-    if (preserveRange && prevRange) {
-      const delta = Math.max(0, state.lastBars.length - prevBarsLen);
-      const pinnedRight = prevRange.to >= prevBarsLen - 2;
-      chart.timeScale().setVisibleLogicalRange({
-        from: prevRange.from + (pinnedRight ? delta : 0),
-        to: prevRange.to + (pinnedRight ? delta : 0),
-      });
+    if (preserveRange && prevTimeRange && prevTimeRange.from && prevTimeRange.to) {
+      try {
+        chart.timeScale().setVisibleRange(prevTimeRange);
+      } catch (_e) { /* ignore */ }
     } else if (focusTimeSec) {
       centerOnTime(focusTimeSec);
     } else {
       resetAutoScale(150);
     }
-    syncLiveWs();
-
-    if (!preserveRange && market === "futures") {
-      fetch("/api/focus", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ symbol: sym, tf }),
-      }).catch(() => {});
+    if (!preserveRange) {
+      syncLiveWs();
+      if (market === "futures") {
+        fetch("/api/focus", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ symbol: sym, tf }),
+        }).catch(() => {});
+      }
     }
   }
 
@@ -1039,6 +1278,7 @@
     const data = await apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${mkt}&tf=${tf}&limit=500&layers=${layerKey}`);
     if (seq !== state.chartSeq || !state.lastIndicators) return;
     if (layerKey === "liquidity") state.lastIndicators.liquidity_zones = data.liquidity_zones;
+    if (layerKey === "htf_1d") state.lastIndicators.htf_liquidity_zones = data.htf_liquidity_zones;
     if (layerKey === "heatmap") state.lastIndicators.heatmap_bands = data.heatmap_bands;
     if (layerKey === "divergences") state.lastIndicators.divergences = data.divergences;
     if (layerKey === "neon") state.lastIndicators.neon_channel = data.neon_channel;
@@ -1101,15 +1341,10 @@
     const mobLim = state.mobileLimit.signals || MOBILE_PAGE_SIZE;
     rows.forEach((s, idx) => {
       const cls = s.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const ttlStr = fmtTtl(s.expires_at_ms);
-      const ttlBadge = s.execution_status
-        ? '<span class="badge-active">Исполнен</span>'
-        : ttlStr
-          ? `<span class="badge-active" data-ttl-exp="${s.expires_at_ms}">${ttlStr}</span>`
-          : '<span class="badge-expired">Истёк</span>';
+      const ttlBadge = formatExecutionBadge(s.execution_status, s.expires_at_ms);
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
       const stratLbl = s.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump";
-      const niceReason = humanizeReason(s.reason);
+      const niceReason = formatPlanDescription(s);
       const openSignal = () => selectView({
         symbol: s.symbol, tf: s.tf, market: "futures", focusTimeSec: evTimeSec, planId: s.plan_id,
       });
@@ -1212,7 +1447,7 @@
       tr.innerHTML = `
         <td>${tickerHtml(d.symbol)}</td>
         <td>${d.tf}</td>
-        <td class="${cls}">${d.kind}</td>
+        <td class="${cls}">${trEnum(d.kind)}</td>
         <td>${d.metric}</td>
         <td>${fmtNum(d.price1)} → ${fmtNum(d.price2)}</td>
         <td>${d.strength.toFixed(1)}</td>
@@ -1226,7 +1461,7 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title">${tickerHtml(d.symbol)} <span>${d.tf}</span> <span class="${cls}">${d.kind}</span></div>
+            <div class="m-card-title">${tickerHtml(d.symbol)} <span>${d.tf}</span> <span class="${cls}">${trEnum(d.kind)}</span></div>
             <span>${d.metric} · ${d.strength.toFixed(1)}</span>
           </div>
           <div class="m-card-foot"><span>${fmtNum(d.price1)} → ${fmtNum(d.price2)}</span><span>${fmtTs(d.confirmed_time)}</span></div>
@@ -1270,8 +1505,8 @@
       tr.innerHTML = `
         <td>${tickerHtml(item.symbol)}</td>
         <td>${item.tf}</td>
-        <td class="${cls}">${item.side}</td>
-        <td><strong>${item.grade}</strong></td>
+        <td class="${cls}">${trEnum(item.side)}</td>
+        <td><strong>${trEnum(item.grade)}</strong></td>
         <td>${item.z_dev.toFixed(2)}</td>
         <td>${item.rsi7.toFixed(1)}</td>
         <td>${item.v_spike.toFixed(2)}x</td>
@@ -1285,8 +1520,8 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title">${tickerHtml(item.symbol)} <span>${item.tf}</span> <span class="${cls}">${item.side}</span></div>
-            <strong>${item.grade}</strong>
+            <div class="m-card-title">${tickerHtml(item.symbol)} <span>${item.tf}</span> <span class="${cls}">${trEnum(item.side)}</span></div>
+            <strong>${trEnum(item.grade)}</strong>
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Z-dev</span>${item.z_dev.toFixed(2)}</div>
@@ -1388,10 +1623,10 @@
       const tr = document.createElement("tr");
       tr.className = "clickable";
       tr.innerHTML = `
-        <td>${z.kind}</td>
-        <td>${z.structure}</td>
+        <td>${trEnum(z.kind)}</td>
+        <td>${trEnum(z.structure)}</td>
         <td class="${cls}">${z.direction}</td>
-        <td>${z.state}</td>
+        <td>${trEnum(z.state)}</td>
         <td>${fmtNum(z.bottom)} – ${fmtNum(z.top)}</td>
         <td>${fmtNum(z.poc)}</td>
         <td>${z.touches}</td>
@@ -1442,7 +1677,12 @@
       <div class="kpi-card"><div class="kpi-label">Net PnL</div><div class="kpi-value ${pnlCls}">${tr.net_pnl_usdt >= 0 ? "+" : ""}${tr.net_pnl_usdt.toFixed(2)}</div></div>
     `;
     const recTxt = tr.last_reconcile_ms ? fmtTs(Math.floor(tr.last_reconcile_ms / 1000)) + " UTC" : "нет";
-    const dbTxt = tr.execution_available ? "execution.db (ro)" : "execution.db отсутствует";
+    const schemaTxt = tr.schema_version > 0 ? `схема v${tr.schema_version}` : "нет БД";
+    const dbTxt = !tr.execution_available
+      ? "execution.db отсутствует"
+      : (tr.schema_version > 0 && tr.schema_version < 3)
+        ? `Схема v${tr.schema_version}, исполнитель выключен`
+        : `execution.db (${schemaTxt})`;
     const exCls = tr.executor_status === "ONLINE" ? "tag-bull" : "tag-bear";
     summaryEl.innerHTML = `${dbTxt} · pt-executor: <span class="${exCls}">${tr.executor_status}</span> (${tr.executor_mode}) · Сверка: ${recTxt}`;
 
@@ -1616,23 +1856,50 @@
     const colDot = colFresh ? "dot-live" : "dot-warn";
     collectorPill.innerHTML = `<span class="dot ${colDot}"></span> <strong class="tnum">${h.market_symbols}</strong> пар · бар <span class="tnum">${fmtAge(barAge)}</span>`;
 
-    const ex = h.executor || { status: "OFFLINE", mode: "UNKNOWN" };
+    const ex = h.executor || { status: "OFFLINE", mode: "UNKNOWN", schema_version: 0 };
     const exOnline = ex.status === "ONLINE";
     const exDot = exOnline ? "dot-live" : "dot-off";
-    executorPill.innerHTML = `<span class="dot ${exDot}"></span> VST <strong>${ex.status}</strong> (${ex.mode})`;
+    const modeLbl = ex.mode && ex.mode !== "UNKNOWN" ? ex.mode : (ex.schema_version > 0 && ex.schema_version < 3 ? `v${ex.schema_version}` : "OMS");
+    executorPill.innerHTML = `<span class="dot ${exDot}"></span> ${modeLbl} <strong>${ex.status}</strong>`;
   }
 
   function clearLivePriceState() {
     state.lastPrice = null;
+    state.lastPricePct24h = null;
     state.lastPriceTsMs = 0;
     if (state.livePriceLine) {
       try { candleSeries.removePriceLine(state.livePriceLine); } catch (_e) { /* ignore */ }
       state.livePriceLine = null;
     }
     chartAgeEl.textContent = "—";
+    updateReservedLabelPrices();
   }
 
-  // Unified view selector
+  function syncPresetHighlight() {
+    const keys = ["liquidity", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"];
+    let matched = null;
+    for (const [name, mask] of Object.entries(PRESETS)) {
+      if (keys.every((k) => Boolean(state.layers[k]) === Boolean(mask[k]))) {
+        matched = name;
+        break;
+      }
+    }
+    document.querySelectorAll(".preset-btn").forEach((b) => {
+      b.classList.toggle("active", matched !== null && b.dataset.preset === matched);
+    });
+    const htfWrap = document.getElementById("layer-htf-1d-wrap");
+    if (htfWrap) {
+      htfWrap.style.display = (state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h")) ? "" : "none";
+    }
+  }
+
+  function syncMobileNav(section) {
+    document.querySelectorAll(".mnav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mnav === section);
+    });
+  }
+
+  // Unified view selector (intent -> generation -> fetch -> validate -> commit)
   function selectView({
     symbol = state.symbol,
     tf = state.tf,
@@ -1663,18 +1930,24 @@
     state.historicalPlanId = planId;
     state.historicalBarTs = barTs;
 
-    if (symChanged || marketChanged) {
-      clearLivePriceState();
+    if (symChanged || marketChanged || tfChanged) {
+      clearChartScene();
     }
 
     state.chartSeq += 1;
     const seq = state.chartSeq;
-    persistState();
 
     searchInput.value = shortTicker(symbol);
     document.querySelectorAll(".tf-btn").forEach((b) => b.classList.toggle("active", b.dataset.tf === effTf));
     const segKey = normMarket === "spot" ? "spot1d" : "futures";
     document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.market === segKey));
+    syncPresetHighlight();
+
+    // On mobile, jumping to any symbol/card opens the chart and highlights "График"
+    if (window.innerWidth <= 640) {
+      syncMobileNav("chart");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
 
     loadChart(seq, symbol, effTf, focusTimeSec, { market: normMarket }).catch(console.error);
     loadDecisionTrace(symbol, effTf, { market: normMarket, planId, barTs }).catch(console.error);
@@ -1723,8 +1996,11 @@
       };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
-        // Handle explicit collector bar_closed broadcast -> refresh active scanners immediately
+        // Handle explicit collector bar_closed broadcast (deduped by TF + close key!)
         if (msg.event === "bar_closed") {
+          const closeKey = `${msg.tf}:${msg.bar_close_ts}`;
+          if (state.lastRefreshedCloseKey[msg.tf] === closeKey) return;
+          state.lastRefreshedCloseKey[msg.tf] = closeKey;
           loadSignalsTab();
           if (msg.tf === state.tf && state.marketMode === "futures") {
             loadDivergencesTab(state.tf);
@@ -1735,13 +2011,22 @@
           }
           return;
         }
-        if (msg.symbol !== state.symbol || msg.tf !== state.tf) return;
+        // Strictly validate market + symbol + tf
+        const msgMarket = msg.market || "futures";
+        if (msgMarket !== state.marketMode || msg.symbol !== state.symbol || msg.tf !== state.tf) return;
         if (msg.last_price !== null && msg.last_price !== undefined && msg.last_price > 0) {
           state.lastPrice = msg.last_price;
+          if (msg.price_change_pct_24h !== null && msg.price_change_pct_24h !== undefined) {
+            state.lastPricePct24h = msg.price_change_pct_24h;
+          }
           state.lastPriceTsMs = msg.price_ts_ms || (Date.now() - (msg.price_age_ms || 0));
           updateLivePriceLine(msg.last_price, msg.price_age_ms);
+          updateReservedLabelPrices();
           const inst = state.instBySymbol.get(msg.symbol);
-          if (inst) inst.last_price = msg.last_price;
+          if (inst) {
+            inst.last_price = msg.last_price;
+            if (state.lastPricePct24h !== null) inst.price_change_pct_24h = state.lastPricePct24h;
+          }
           updateChartHeader();
           renderNearestZones();
         }
@@ -1749,7 +2034,6 @@
         if (cb && state.lastBars.length > 0) {
           const prevLast = state.lastBars[state.lastBars.length - 1];
           if (cb.time > prevLast.time) {
-            // In-place update strictly preserving user zoom/scroll range
             candleSeries.update(cb);
             if (volSeries) {
               volSeries.update({
@@ -1760,6 +2044,8 @@
             }
             state.lastBars.push(cb);
             state.barByTime.set(cb.time, cb);
+            const closeKey = `${state.tf}:${cb.close_ts_ms || cb.time}`;
+            state.lastRefreshedCloseKey[state.tf] = closeKey;
             loadChart(state.chartSeq, state.symbol, state.tf, null, {
               preserveRange: true,
               market: state.marketMode,
@@ -1783,11 +2069,10 @@
     } catch (e) { console.error("WS init error:", e); }
   }
 
-  // Presets helper
+  // Presets helper (derived strictly from mask via syncPresetHighlight)
   function applyPreset(name) {
     const preset = PRESETS[name];
     if (!preset) return;
-    document.querySelectorAll(".preset-btn").forEach((b) => b.classList.toggle("active", b.dataset.preset === name));
     const missing = [];
     for (const [k, v] of Object.entries(preset)) {
       state.layers[k] = v;
@@ -1796,6 +2081,7 @@
       if (v && !state.loadedLayers.has(k)) missing.push(k);
     }
     state.layersByMarket[state.marketMode] = { ...state.layers };
+    syncPresetHighlight();
     persistState();
     if (name === "bottom1d" && state.marketMode !== "spot") {
       selectView({ tf: "1d", market: "spot" });
@@ -1920,13 +2206,14 @@
     btn.addEventListener("click", () => selectView({ tf: btn.dataset.tf, market: "futures" }));
   });
 
-  ["liquidity", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
+  ["liquidity", "htf_1d", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
     const el = document.getElementById(`layer-${key}`);
+    if (!el) return;
     el.addEventListener("change", () => {
       state.layers[key] = el.checked;
       state.layersByMarket[state.marketMode] = { ...state.layers };
       persistState();
-      document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
+      syncPresetHighlight();
       if (el.checked && !state.loadedLayers.has(key)) {
         fetchMissingLayer(key).catch(console.error);
       } else {
@@ -2104,6 +2391,11 @@
     syncFilterVisibility();
     rerenderActiveTab();
     renderScannerMeta();
+    if (window.innerWidth <= 640) {
+      if (tabKey === "signals") syncMobileNav("signals");
+      else if (tabKey === "trades") syncMobileNav("trades");
+      else syncMobileNav("scanners");
+    }
     persistState();
   }
 
@@ -2199,10 +2491,9 @@
         el.removeAttribute("data-ttl-exp");
       }
     });
-    if (state.lastPriceTsMs > 0) {
+    if (state.lastPriceTsMs > 0 && state.marketMode === "futures") {
       const ageMs = Math.max(0, Date.now() - state.lastPriceTsMs);
-      chartAgeEl.textContent = fmtAge(ageMs);
-      chartLiveBadge.classList.toggle("stale", ageMs > 90_000);
+      applyLiveFreshness(ageMs);
     }
     if (state.lastHealth) renderStatusPills();
   }, 1000);

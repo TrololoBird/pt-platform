@@ -85,6 +85,8 @@ class LiquidityDetectorPrimitive {
     this._requestUpdate = null;
     this._zones = [];
     this._visible = true;
+    this._htfZones = [];
+    this._htfVisible = false;
     this._paneView = {
       zOrder: () => "bottom",
       renderer: () => ({ draw: (target) => this._draw(target) }),
@@ -96,16 +98,19 @@ class LiquidityDetectorPrimitive {
     this._requestUpdate = param.requestUpdate;
   }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
-  setData(zones, visible) {
+  setData(zones, visible, htfZones = [], htfVisible = false) {
     this._zones = Array.isArray(zones) ? zones : [];
     this._visible = Boolean(visible);
+    this._htfZones = Array.isArray(htfZones) ? htfZones : [];
+    this._htfVisible = Boolean(htfVisible);
     if (this._requestUpdate) this._requestUpdate();
   }
   updateAllViews() {}
-  paneViews() { return this._visible ? [this._paneView] : []; }
+  paneViews() { return (this._visible || this._htfVisible) ? [this._paneView] : []; }
 
   _draw(target) {
-    if (!this._visible || !this._chart || !this._series || this._zones.length === 0) return;
+    if ((!this._visible && !this._htfVisible) || !this._chart || !this._series) return;
+    if (this._zones.length === 0 && this._htfZones.length === 0) return;
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
       const hpr = scope.horizontalPixelRatio;
@@ -116,6 +121,57 @@ class LiquidityDetectorPrimitive {
 
       ctx.save();
       const pendingTags = [];
+
+      // Draw causal HTF (1D) zones when enabled (subtle dashed indigo/amber outline, never stretches scale)
+      if (this._htfVisible && this._htfZones.length > 0) {
+        const activeHtf = this._htfZones.filter((z) => z.state !== "MITIGATED");
+        for (const z of activeHtf) {
+          const yTop = this._series.priceToCoordinate(z.top);
+          const yBot = this._series.priceToCoordinate(z.bottom);
+          if (yTop === null || yBot === null) continue;
+          const topPx = Math.min(yTop, yBot) * vpr;
+          const botPx = Math.max(yTop, yBot) * vpr;
+          if (botPx < 0 || topPx > hPx) continue;
+          const xStart = toX(this._chart, this._series, z.confirmed_time || z.start_time, widthCss);
+          const x1Px = Math.max((xStart !== null ? xStart : 0) * hpr, 0);
+          const boxH = Math.max(botPx - topPx, 2 * vpr);
+          const isBull = z.direction === "BULL";
+          const fillH = isBull ? "rgba(99, 102, 241, 0.11)" : "rgba(245, 158, 11, 0.11)";
+          const strokeH = isBull ? "rgba(129, 140, 248, 0.85)" : "rgba(251, 191, 36, 0.85)";
+          ctx.fillStyle = fillH;
+          ctx.fillRect(x1Px, topPx, Math.max(rightPx - x1Px, 4 * hpr), boxH);
+          ctx.setLineDash([5 * hpr, 4 * hpr]);
+          ctx.strokeStyle = strokeH;
+          ctx.lineWidth = 1.1 * hpr;
+          ctx.strokeRect(x1Px, topPx, Math.max(rightPx - x1Px, 4 * hpr), boxH);
+          pendingTags.push({
+            rawY: topPx + boxH * 0.5,
+            x: Math.min(x1Px + 6 * hpr, rightPx - 78 * hpr),
+            tag: `1D ${z.kind === "PP" ? "ПП" : "База"}`,
+            stroke: strokeH,
+          });
+        }
+      }
+
+      if (!this._visible) {
+        const placedH = spreadLabels(pendingTags.slice(-10), 16 * vpr, 14 * vpr, hPx - 14 * vpr);
+        ctx.setLineDash([]);
+        ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
+        for (const t of placedH) {
+          const tw = ctx.measureText(t.tag).width + 8 * hpr;
+          const bh = 14 * vpr;
+          drawRoundedPill(ctx, t.x, t.y - bh * 0.5, tw, bh, 3 * vpr);
+          ctx.fillStyle = "rgba(11, 18, 32, 0.80)";
+          ctx.fill();
+          ctx.strokeStyle = t.stroke;
+          ctx.lineWidth = 0.8 * hpr;
+          ctx.stroke();
+          ctx.fillStyle = "#e6edf7";
+          ctx.fillText(t.tag, t.x + 4 * hpr, t.y + 3 * vpr);
+        }
+        ctx.restore();
+        return;
+      }
 
       for (const z of this._zones) {
         const yTop = this._series.priceToCoordinate(z.top);
@@ -234,7 +290,13 @@ class HeatmapPrimitive {
   attached(param) { this._chart = param.chart; this._series = param.series; this._requestUpdate = param.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(bands, visible) {
-    this._bands = Array.isArray(bands) ? bands : [];
+    const raw = Array.isArray(bands) ? bands : [];
+    const activeBands = raw.filter((b) => b.state === "ACTIVE");
+    const sweptBands = raw.filter((b) => b.state === "SWEPT").slice(-8);
+    this._bands = [
+      ...activeBands.sort((a, b) => b.intensity - a.intensity).slice(0, 12),
+      ...sweptBands,
+    ];
     this._visible = Boolean(visible);
     if (this._requestUpdate) this._requestUpdate();
   }
@@ -250,12 +312,7 @@ class HeatmapPrimitive {
       const widthCss = scope.mediaSize.width;
 
       ctx.save();
-      const activeBands = this._bands.filter((b) => b.state === "ACTIVE");
-      const sweptBands = this._bands.filter((b) => b.state === "SWEPT").slice(-8);
-      const visibleBands = [
-        ...activeBands.sort((a, b) => b.intensity - a.intensity).slice(0, 12),
-        ...sweptBands,
-      ];
+      const visibleBands = this._bands;
 
       const bars = this._series.data ? this._series.data() : [];
       const refPrice = bars && bars.length > 0 ? Number(bars[bars.length - 1].close || 0) : 0;
@@ -471,7 +528,14 @@ class PeakDumpPrimitive {
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
   setData(data, visible) {
     this._data = data || null;
+    this._sortedEvents = (data && Array.isArray(data.events))
+      ? data.events.slice().sort((a, b) => a.time - b.time)
+      : [];
     this._visible = Boolean(visible);
+    if (this._requestUpdate) this._requestUpdate();
+  }
+  setReservedPrices(prices) {
+    this._reservedPrices = Array.isArray(prices) ? prices.filter((p) => Number.isFinite(p) && p > 0) : [];
     if (this._requestUpdate) this._requestUpdate();
   }
   updateAllViews() {}
@@ -491,7 +555,7 @@ class PeakDumpPrimitive {
       // 1. Merge adjacent events of the same episode (same side within <= 3 bars) into a single soft block
       const stepSec = estimateBarStepSec(this._series);
       const maxGapSec = stepSec * 3;
-      const events = (this._data.events || []).slice().sort((a, b) => a.time - b.time);
+      const events = this._sortedEvents || [];
       const episodes = [];
       for (const ev of events) {
         const x = toX(this._chart, this._series, ev.time, wCss);
@@ -548,11 +612,18 @@ class PeakDumpPrimitive {
         { p: this._data.threshold_star_low, txt: "Золотой", bg: "#3b2f0b", border: "#eab308", fg: "#fef08a" },
       ];
       const candidates = [];
+      const reservedYs = [];
+      for (const rp of (this._reservedPrices || [])) {
+        const ry = this._series.priceToCoordinate(rp);
+        if (ry !== null) reservedYs.push(ry * vpr);
+      }
       for (const item of rawLabels) {
         if (!item.p || !Number.isFinite(item.p)) continue;
         const y = this._series.priceToCoordinate(item.p);
         if (y === null) continue;
-        candidates.push({ ...item, rawY: y * vpr });
+        const rawY = y * vpr;
+        if (reservedYs.some((ry) => Math.abs(ry - rawY) < 18 * vpr)) continue;
+        candidates.push({ ...item, rawY });
       }
 
       const badgeH = 16 * vpr;

@@ -1096,6 +1096,8 @@ tr.clickable:hover td { background: var(--accent-dim); }
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .ghost-btn-sm:hover, .expand-btn:hover { color: var(--text); border-color: var(--accent); }
 
@@ -1137,11 +1139,59 @@ tr.clickable:hover td { background: var(--accent-dim); }
 
 /* Compact desktop mode for 1366x768 and heights < 800px */
 @media (max-height: 800px) and (min-width: 961px) {
-  .status-bar { padding: 4px 10px; }
-  .toolbar { padding: 4px 10px; }
-  .chart-header { padding: 4px 10px; }
-  .decision-bar.compact { padding: 4px 10px; }
-  .bottom-panel { flex-basis: 175px; }
+  .status-bar { padding: 3px 10px; }
+  .toolbar { padding: 3px 10px; }
+  .chart-header { padding: 3px 10px; }
+  .decision-bar.compact { padding: 3px 10px; }
+  .decision-bar.compact .decision-col-head { margin-bottom: 2px; }
+  .bottom-panel { flex-basis: 150px; }
+}
+
+.sw-indigo { background: #818cf8; }
+
+.chart-wrap { position: relative; }
+.chart-empty-state {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  background: var(--bg);
+  color: var(--text);
+}
+.chart-empty-title { font-size: 15px; font-weight: 700; }
+.chart-empty-sub { font-size: 12.5px; color: var(--muted); max-width: 360px; }
+.chart-empty-actions { display: flex; gap: 8px; margin-top: 4px; }
+
+.live-badge.warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--warn);
+}
+
+.tabs-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.tabs-list {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs-list::-webkit-scrollbar { display: none; }
+.panel-toggle-btn { flex-shrink: 0; position: relative; z-index: 2; }
+
+@media (max-width: 640px) {
+  .chart-wrap { min-height: 310px; }
+  #chart-container { min-height: 310px; }
+  .decision-mobile-header { display: flex; }
+  .decision-bar.compact .decision-col-verdict .verdict-badge { display: none; }
 }
 
 /* Fullscreen chart mode */

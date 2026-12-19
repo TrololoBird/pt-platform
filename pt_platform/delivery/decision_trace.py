@@ -243,7 +243,7 @@ def load_market_context(
     )
 
 
-def _plan_row_to_dto(
+def plan_row_to_dto(
     row: sqlite3.Row,
     now_ms: int,
     exec_status: str | None = None,
@@ -496,7 +496,7 @@ def build_decision_trace(
         plan_status: str | None = None
         expires_at_ms = 0
         if plan_row is not None:
-            active_plan, plan_status = _plan_row_to_dto(plan_row, now_ms, exec_status)
+            active_plan, plan_status = plan_row_to_dto(plan_row, now_ms, exec_status)
             expires_at_ms = active_plan.expires_at_ms
 
         if trace_row is not None:
@@ -612,7 +612,7 @@ def build_decision_trace(
             )
             if plan_row is not None:
                 exec_status = rt.get_plan_execution_status(tr_plan_id)
-                active_plan, plan_status = _plan_row_to_dto(plan_row, now_ms, exec_status)
+                active_plan, plan_status = plan_row_to_dto(plan_row, now_ms, exec_status)
                 expires_at_ms = active_plan.expires_at_ms
             else:
                 # Hard invariant: never show PLAN_FORMED if the plan row doesn't exist in market.db
@@ -659,7 +659,7 @@ def build_decision_trace(
     if plan_row is not None:
         pid = str(plan_row["plan_id"])
         exec_status = rt.get_plan_execution_status(pid)
-        active_plan, plan_status = _plan_row_to_dto(plan_row, now_ms, exec_status)
+        active_plan, plan_status = plan_row_to_dto(plan_row, now_ms, exec_status)
         return DecisionTraceResponse(
             symbol=symbol,
             market="futures",

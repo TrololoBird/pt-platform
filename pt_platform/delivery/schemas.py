@@ -176,6 +176,8 @@ class DivergencesScannerResponse(BaseModel):
     scanned_symbols: int
     total_symbols: int = 0
     closed_bar_ts: int = 0
+    bar_open_ms: int = 0
+    bar_close_ms: int = 0
     computed_at_ms: int = 0
     items: list[DivergenceDto]
 
@@ -199,6 +201,8 @@ class PeakDumpScannerResponse(BaseModel):
     scanned_symbols: int
     total_symbols: int = 0
     closed_bar_ts: int = 0
+    bar_open_ms: int = 0
+    bar_close_ms: int = 0
     computed_at_ms: int = 0
     items: list[PeakDumpScannerItemDto]
 
@@ -222,6 +226,8 @@ class ReversalScannerResponse(BaseModel):
     scanned_symbols: int
     total_symbols: int = 0
     closed_bar_ts: int = 0
+    bar_open_ms: int = 0
+    bar_close_ms: int = 0
     computed_at_ms: int = 0
     items: list[ReversalScannerItemDto]
 
@@ -250,6 +256,7 @@ class TradeRowDto(BaseModel):
 
 class TradesSummaryResponse(BaseModel):
     execution_available: bool
+    schema_version: int = 0
     executor_status: str = "OFFLINE"
     executor_mode: str = "UNKNOWN"
     last_reconcile_ms: int = 0
@@ -311,12 +318,17 @@ class CollectorTelemetryDto(BaseModel):
 class ExecutorTelemetryDto(BaseModel):
     status: str = "OFFLINE"
     mode: str = "UNKNOWN"
+    schema_version: int = 0
+    entry_allowed: bool = False
+    block_reason: str = ""
+    auth_locked: bool = False
     reconciled: bool = False
     last_reconcile_ms: int = 0
     ws_orders_ok: bool = False
     ws_positions_ok: bool = False
     position_mode_synced: bool = False
     free_balance_usdt: float = 0.0
+    balance_age_ms: int = 0
     updated_at_ms: int = 0
     last_error: str = ""
 
@@ -334,6 +346,7 @@ class HealthResponse(BaseModel):
     executor: ExecutorTelemetryDto = ExecutorTelemetryDto()
     telegram_pending: int = 0
     telegram_failed: int = 0
+    telegram_worker: dict[str, Any] = {}
 
 
 class DecisionFactDto(BaseModel):
