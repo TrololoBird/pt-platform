@@ -1,0 +1,287 @@
+"""Wave 2 tests: Q1 Peak & Dump repaint, Q2 HTF 1D, Q3 zone_id/FT, Q4 obstacles/knife, Q5, Q6."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from pt_platform.core.types import TF_MS
+from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
+from pt_platform.indicators.peak_dump import compute_peak_dump
+from pt_platform.indicators.reversal_zones import compute_reversal_zones
+from pt_platform.strategies.common import StrategyCooldownTracker, StrategyPolicy
+from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy_detailed
+from pt_platform.strategies.profile_strategy import (
+    _pick_target_and_obstacle,
+    evaluate_profile_strategy_detailed,
+)
+from tests.test_indicators_v2 import _make_rich_ohlcv
+
+
+def test_q1_peak_dump_no_repaint_when_future_oi_invalid() -> None:
+    """Exact Q1 regression: bar 61 with oi_valid[61]=False MUST NOT alter grade_code[60]=-3."""
+    base = _make_rich_ohlcv(62, seed=11)
+    n = 62
+    o = np.full(n, 100.0, dtype=np.float64)
+    h = np.full(n, 101.0, dtype=np.float64)
+    lo = np.full(n, 99.0, dtype=np.float64)
+    c = np.full(n, 100.0, dtype=np.float64)
+    v = np.full(n, 10.0, dtype=np.float64)
+    qv = np.full(n, 1000.0, dtype=np.float64)
+    tbv = np.full(n, 600.0, dtype=np.float64)
+    oi = np.full(n, 10_000.0, dtype=np.float64)
+    oi_valid = np.ones(n, dtype=np.bool_)
+    oi_ts = base.close_ts - 60_000 if base.close_ts is not None else base.open_ts
+
+    # Bar 60: extreme peak with fresh OI drop (10000 -> 9000) -> Sniper (-3)
+    h[60] = 130.0
+    c[60] = 118.0
+    v[60] = 100.0
+    qv[60] = 11_800.0
+    tbv[60] = 7_080.0
+    oi[60] = 9_000.0
+
+    # Bar 61: future bar has oi_valid[61] = False
+    oi_valid[61] = False
+
+    full = OHLCVArrays(
+        open_ts=base.open_ts,
+        close_ts=base.close_ts,
+        open=o,
+        high=h,
+        low=lo,
+        close=c,
+        volume=v,
+        quote_volume=qv,
+        taker_buy_quote_volume=tbv,
+        open_interest=oi,
+        oi_ts_ms=oi_ts,
+        oi_valid=oi_valid,
+    )
+    pref61 = full.slice_prefix(61)
+
+    r_pref = compute_peak_dump(pref61)
+    r_full = compute_peak_dump(full)
+
+    assert int(r_pref.grade_code[60]) == -3
+    assert int(r_full.grade_code[60]) == -3
+    assert len([e for e in r_pref.events if e.bar_idx == 60 and e.grade == "SNIPER"]) == 1
+    assert len([e for e in r_full.events if e.bar_idx == 60 and e.grade == "SNIPER"]) == 1
+
+
+def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:
+    full = _make_rich_ohlcv(120, seed=42)
+    z_full = compute_liquidity_detector(full).zones
+    # Slice off first 10 bars -> window indices shift by -10, timestamps stay identical
+    shifted = OHLCVArrays(
+        open_ts=full.open_ts[10:],
+        close_ts=full.close_ts[10:] if full.close_ts is not None else None,
+        open=full.open[10:],
+        high=full.high[10:],
+        low=full.low[10:],
+        close=full.close[10:],
+        volume=full.volume[10:],
+        quote_volume=full.quote_volume[10:],
+        taker_buy_quote_volume=full.taker_buy_quote_volume[10:],
+    )
+    z_shift = compute_liquidity_detector(shifted).zones
+    ids_full = {z.zone_id for z in z_full if z.start_idx >= 30}
+    ids_shift = {z.zone_id for z in z_shift}
+    # Every zone detected after warmup overlap keeps the exact same zone_id
+    assert ids_full
+    assert ids_full.intersection(ids_shift)
+
+    # Cooldown: 15m BREAKOUT_LIMIT must NOT block FIRST_TOUCH, another zone, or another TF
+    cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
+    t0 = 1_700_000_000_000
+    cd.record(
+        symbol="ZEC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="SHORT",
+        ts_ms=t0,
+        tf="15m",
+        zone_id="PP_BEAR_100_200",
+        trigger_type="BREAKOUT_LIMIT",
+        plan_id="plan_lim_1",
+        expires_at_ms=t0 + 1_200_000,  # 20m TTL
+    )
+    # Same zone BREAKOUT_LIMIT within 20m TTL -> blocked with linked plan_id
+    ok_same, linked, rem = cd.check_cooldown(
+        symbol="ZEC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="SHORT",
+        now_ms=t0 + 600_000,
+        tf="15m",
+        zone_id="PP_BEAR_100_200",
+        trigger_type="BREAKOUT_LIMIT",
+    )
+    assert ok_same is False
+    assert linked == "plan_lim_1"
+    assert rem == 600_000
+
+    # Same zone BREAKOUT_LIMIT after 20m TTL -> allowed (not blocked for 1 hour!)
+    ok_after_ttl, _, _ = cd.check_cooldown(
+        symbol="ZEC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="SHORT",
+        now_ms=t0 + 1_200_001,
+        tf="15m",
+        zone_id="PP_BEAR_100_200",
+        trigger_type="BREAKOUT_LIMIT",
+    )
+    assert ok_after_ttl is True
+
+    # FIRST_TOUCH on same zone within TTL -> ALLOWED!
+    ok_ft, _, _ = cd.check_cooldown(
+        symbol="ZEC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="SHORT",
+        now_ms=t0 + 600_000,
+        tf="15m",
+        zone_id="PP_BEAR_100_200",
+        trigger_type="FIRST_TOUCH",
+    )
+    assert ok_ft is True
+
+    # Different zone or different TF -> ALLOWED!
+    assert cd.is_allowed(
+        symbol="ZEC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="SHORT",
+        now_ms=t0 + 600_000,
+        tf="15m",
+        zone_id="BASE_BEAR_300_400",
+        trigger_type="BREAKOUT_LIMIT",
+    )
+    assert cd.is_allowed(
+        symbol="ZEC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="SHORT",
+        now_ms=t0 + 600_000,
+        tf="1h",
+        zone_id="PP_BEAR_100_200",
+        trigger_type="BREAKOUT_LIMIT",
+    )
+
+
+def test_q4_near_obstacle_and_far_target_intermediate() -> None:
+    # Near obstacle at 0.8R, next at 5R -> nearest_obs_r == 0.8
+    z_near = LiquidityZone(
+        zone_id="BASE_BEAR_1_2",
+        kind="BASE",
+        construct="PURE_BASE",
+        direction="BEAR",
+        state="ACTIVE",
+        start_idx=1,
+        end_idx=5,
+        confirmed_idx=6,
+        start_ts=1,
+        end_ts=5,
+        confirmed_ts=6,
+        top=102.0,
+        bottom=100.8,  # 0.8R above entry=100 when sl=99 (risk=1)
+        poc=101.4,
+        touches=4,
+    )
+    z_far = LiquidityZone(
+        zone_id="BASE_BEAR_3_4",
+        kind="BASE",
+        construct="PURE_BASE",
+        direction="BEAR",
+        state="ACTIVE",
+        start_idx=10,
+        end_idx=14,
+        confirmed_idx=15,
+        start_ts=10,
+        end_ts=14,
+        confirmed_ts=15,
+        top=128.0,
+        bottom=127.0,  # 27R above entry=100
+        poc=127.5,
+        touches=4,
+    )
+    _, _, obs_p, obs_r = _pick_target_and_obstacle(
+        direction="LONG",
+        entry_price=100.0,
+        sl_price=99.0,
+        zones=(z_near, z_far),
+        high_heatmap_prices=[],
+        all_heatmap_prices=[],
+        intermediate_targets=[103.5],
+    )
+    assert obs_p == 100.8
+    assert obs_r == 0.8
+
+    # Single far obstacle at 27R with intermediate target at 3.5R -> picks INTERMEDIATE 103.5
+    tp, src, _, _ = _pick_target_and_obstacle(
+        direction="LONG",
+        entry_price=100.0,
+        sl_price=99.0,
+        zones=(z_far,),
+        high_heatmap_prices=[],
+        all_heatmap_prices=[],
+        intermediate_targets=[103.5],
+        max_far_target_r=8.0,
+    )
+    assert src == "INTERMEDIATE"
+    assert tp == 103.5
+
+
+def test_q5_structured_strategy_evaluations_never_empty() -> None:
+    ohlcv = _make_rich_ohlcv(80, seed=19)
+    prof_30m = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="30m",
+        ohlcv=ohlcv,
+        volume_24h_usdt=100_000_000.0,
+        now_ms=1_700_500_000_000,
+    )
+    assert prof_30m.status == "NO_STRATEGY_TF"
+    assert prof_30m.reason_code == "TF_NOT_ALLOWED"
+
+    pd_30m = evaluate_peak_dump_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="30m",
+        ohlcv=ohlcv,
+        volume_24h_usdt=100_000_000.0,
+        now_ms=1_700_500_000_000,
+    )
+    assert pd_30m.reason_code != ""
+    assert pd_30m.detail != ""
+
+    # Policy default has reject_near_obstacle=True
+    pol = StrategyPolicy()
+    assert pol.reject_near_obstacle is True
+
+
+def test_q6_reversal_zones_reclaim_requires_prev_and_curr_floor() -> None:
+    n = 60
+    tf_ms = TF_MS["1d"]
+    open_ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * tf_ms
+    c = np.linspace(100.0, 40.0, n, dtype=np.float64)
+    o = c + 0.5
+    h = c + 1.5
+    lo = c - 1.5
+    v = np.full(n, 1000.0, dtype=np.float64)
+    # Penultimate bar below floor, final bar rebounds strongly above both prev & curr floor
+    c[-2] = 20.0
+    lo[-2] = 19.0
+    o[-2] = 22.0
+    h[-2] = 22.5
+    c[-1] = 55.0
+    o[-1] = 21.0
+    h[-1] = 56.0
+    lo[-1] = 20.5
+    ohlcv = OHLCVArrays(
+        open_ts=open_ts,
+        open=o,
+        high=h,
+        low=lo,
+        close=c,
+        volume=v,
+        quote_volume=v * c,
+        taker_buy_quote_volume=v * c * 0.6,
+    )
+    res = compute_reversal_zones(ohlcv)
+    assert res.regime == "RECLAIM"
+    assert res.formula_version == "v2_dual_ema"

@@ -137,7 +137,14 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
             writer, plan, title="Profile LONG", now_ms=now_ms, cooldown=cd
         )
         assert p_ok is True and a_ok is True
-    # Blocked after COMMIT
+    # Blocked after COMMIT for the same (symbol, tf, strategy, direction, zone_id)
+    plan_meta = loads(plan.meta_json)
+    plan_zone_id = str(plan_meta.get("zone_id", ""))
     assert not cd.is_allowed(
-        symbol="BTC/USDT:USDT", strategy="profile_strategy", direction="LONG", now_ms=now_ms + 1000
+        symbol="BTC/USDT:USDT",
+        strategy="profile_strategy",
+        direction="LONG",
+        now_ms=now_ms + 1000,
+        tf=plan.tf,
+        zone_id=plan_zone_id,
     )

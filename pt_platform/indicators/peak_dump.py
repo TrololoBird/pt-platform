@@ -67,7 +67,6 @@ class PeakDumpResult:
 def compute_peak_dump(
     ohlcv: OHLCVArrays,
     *,
-    oi_fresh: bool = True,
     z_diamond: float = 2.5,
     z_sniper: float = 3.2,
     v_spike_golden: float = 2.2,
@@ -106,9 +105,9 @@ def compute_peak_dump(
 
     bar_delta = 2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume
 
-    # Per-bar OI drop requiring two valid points AND OI age <= 600s on the event bar
+    # Strictly causal per-bar OI drop: two distinct valid positive OI points & age <= 600s at bar t
     oi_drop = np.zeros(n, dtype=np.bool_)
-    if oi_fresh and ohlcv.open_interest is not None and n >= 2:
+    if ohlcv.open_interest is not None and n >= 2:
         oi = ohlcv.open_interest
         valid_pair = np.isfinite(oi[1:]) & np.isfinite(oi[:-1]) & (oi[1:] > 0.0) & (oi[:-1] > 0.0)
         if ohlcv.oi_valid is not None:
@@ -116,7 +115,8 @@ def compute_peak_dump(
         if ohlcv.oi_ts_ms is not None:
             ref_ts = ohlcv.close_ts if ohlcv.close_ts is not None else ohlcv.open_ts
             age_ms = ref_ts[1:] - ohlcv.oi_ts_ms[1:]
-            valid_pair = valid_pair & (age_ms >= 0) & (age_ms <= OI_MAX_AGE_MS)
+            distinct_pts = (ohlcv.oi_ts_ms[1:] > 0) & (ohlcv.oi_ts_ms[1:] != ohlcv.oi_ts_ms[:-1])
+            valid_pair = valid_pair & distinct_pts & (age_ms >= 0) & (age_ms <= OI_MAX_AGE_MS)
         oi_drop[1:] = valid_pair & (oi[1:] < oi[:-1])
 
     peak_diamond = (z_dev > z_diamond) & (rsi7 > 78.0)

@@ -748,14 +748,30 @@ def write_collector_health(
         )
 
 
+def load_recent_trade_plans(
+    writer: DBWriter,
+    since_ms: int,
+) -> list[sqlite3.Row]:
+    """Load recent trade_plans for restoring cooldown state after collector restart."""
+    return writer.fetchall(
+        """
+        SELECT plan_id, symbol, tf, strategy, direction, created_at_ms, expires_at_ms, meta_json
+        FROM trade_plans
+        WHERE created_at_ms >= ? OR expires_at_ms >= ?
+        ORDER BY created_at_ms ASC;
+        """,
+        (since_ms, since_ms),
+    )
+
+
 def prune_auxiliary_tables(
     writer: DBWriter,
     now_ms: int,
 ) -> tuple[int, tuple[int, int, int]]:
     """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
     ticker_cutoff = now_ms - 1_800_000          # 30m of ticker-only rows
-    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding, force_orders & decision_traces
-    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts/plans
+    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding & force_orders
+    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts, trade_plans & decision_traces
     deleted = 0
     with writer.transaction() as conn:
         for sql, param in (
@@ -765,7 +781,7 @@ def prune_auxiliary_tables(
             ),
             ("DELETE FROM market_context WHERE ts_ms < ?;", oi_cutoff),
             ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
-            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", oi_cutoff),
+            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", alerts_cutoff),
             ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
             ("DELETE FROM trade_plans WHERE created_at_ms < ?;", alerts_cutoff),
         ):

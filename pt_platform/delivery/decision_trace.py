@@ -32,7 +32,11 @@ from pt_platform.storage.market_store import (
     load_decision_trace_by_plan_id,
     load_latest_decision_trace,
 )
-from pt_platform.strategies.common import StrategyPolicy, is_direction_allowed
+from pt_platform.strategies.common import (
+    StrategyPolicy,
+    build_indicator_facts_and_metrics,
+    is_direction_allowed,
+)
 
 if TYPE_CHECKING:
     from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle
@@ -40,14 +44,23 @@ if TYPE_CHECKING:
 TRADING_TFS: frozenset[str] = frozenset({"15m", "30m", "1h", "4h"})
 
 _REASON_LABELS: dict[str, str] = {
-    "SHORT_LOW_VOL": "SHORT заблокирован: объём 24ч ниже порога ликвидности",
+    "SHORT_LOW_VOL": "SHORT заблокирован: объём 24ч ниже порога или устарел",
     "NO_CONFLUENCE": "Зона TRAP без подтверждения (нет дивергенции / Neon / Disbalance)",
     "INVALIDATED_WICK": "Свеча уже пробила стоп-уровень зоны",
     "STOP_OR_RR": "Стоп-лосс вне [0.5%..7%] или чистый R:R ниже 1.5",
-    "COOLDOWN": "Активен анти-спам кулдаун по паре и направлению",
+    "NEAR_OBSTACLE": "Близкое встречное препятствие не даёт требуемого R:R",
+    "FALLING_KNIFE": "Защита от контртрендового LONG на свече обвала без удержания",
+    "COOLDOWN": "Активен кулдаун по зоне/направлению",
     "WIDE_CANDLE": "Аномально широкая свеча относительно предыдущего ATR",
     "CONFLICT_RESOLVED": "Конфликт стратегий разрешён в пользу более приоритетного плана",
     "EXPIRED_BEFORE_PUBLISH": "Срок сигнала истёк до публикации",
+    "ZONE_TOO_FAR": "Цена далеко от активных зон (ожидание подхода)",
+    "MICRO_BASE_SKIPPED": "Только микро-базы вне старшей конструкции",
+    "WEAK_REACTION": "Первое касание зоны без подтверждённой свечной реакции",
+    "NO_CANDIDATE_ZONES": "Нет активных нерасторгованных зон ликвидности",
+    "DIAMOND_ONLY": "Только грейд DIAMOND (вход от GOLDEN/SNIPER)",
+    "NO_PEAK_DUMP_EVENT": "Нет экстремума истощения Peak & Dump",
+    "TF_NOT_ALLOWED": "Таймфрейм не используется стратегией",
 }
 
 _VERDICT_LABELS: dict[str, str] = {
@@ -277,125 +290,28 @@ def _plan_row_to_dto(
 
 
 def _facts_from_bundle(bundle: IndicatorBundle) -> tuple[list[DecisionFactDto], dict[str, Any]]:
-    """Build exact indicator observations & metrics from the shared canonical 500-bar bundle."""
-    ohlcv = bundle.ohlcv
-    last_idx = len(ohlcv) - 1
-    facts: list[DecisionFactDto] = []
-
-    active_zones = [z for z in bundle.liq.zones if z.state != "MITIGATED"]
-    ft_last = [ft for ft in bundle.liq.first_touch_events if ft.bar_idx == last_idx]
-    if ft_last:
-        ft0 = ft_last[-1]
-        facts.append(
-            DecisionFactDto(
-                module="Liquidity",
-                label="Первое касание зоны",
-                detail=f"{ft0.zone.kind} ({ft0.zone.construct}, {ft0.zone.direction})",
-                tone="bull" if ft0.zone.direction == "BULL" else "bear",
-            )
-        )
-    elif active_zones:
-        traps = sum(1 for z in active_zones if "TRAP" in z.state)
-        facts.append(
-            DecisionFactDto(
-                module="Liquidity",
-                label="Активные зоны",
-                detail=f"{len(active_zones)} нерасторгованных (ловушек: {traps})",
-                tone="neutral",
-            )
-        )
-
-    active_hm = [b for b in bundle.hm.bands if b.state == "ACTIVE"]
-    if active_hm:
-        high_cnt = sum(1 for b in active_hm if b.tier == "HIGH")
-        facts.append(
-            DecisionFactDto(
-                module="Heatmap",
-                label="Пулы ликвидности",
-                detail=f"{len(active_hm)} активных (HIGH: {high_cnt})",
-                tone="warn" if high_cnt > 0 else "neutral",
-            )
-        )
-
-    disb_val = round(float(bundle.disb.score[last_idx]), 2)
-    disb_sig = int(bundle.disb.signal[last_idx])
-    disb_tone = "bull" if disb_val <= -55.0 else ("bear" if disb_val >= 55.0 else "neutral")
-    facts.append(
-        DecisionFactDto(
-            module="Disbalance",
-            label=f"Дисбаланс {disb_val:+.1f}",
-            detail=bundle.disb.status + (" (сигнал)" if disb_sig != 0 else ""),
-            tone=disb_tone,
-        )
+    """Build exact indicator observations & metrics via the single canonical projection."""
+    raw_facts, metrics = build_indicator_facts_and_metrics(
+        ohlcv=bundle.ohlcv,
+        liq=bundle.liq,
+        hm=bundle.hm,
+        neon=bundle.neon,
+        disb=bundle.disb,
+        div=bundle.div,
+        pd_res=bundle.pd_res,
+        oi_valid_last=bool(bundle.oi_available),
+        rev=bundle.rev,
+        market=bundle.market,
     )
-
-    neon_low = bundle.neon.status.lower()
-    neon_tone = "bull" if "ниже" in neon_low else ("bear" if "выше" in neon_low else "neutral")
-    facts.append(
+    facts = [
         DecisionFactDto(
-            module="Neon",
-            label="Неоновый канал",
-            detail=bundle.neon.status,
-            tone=neon_tone,
+            module=str(f["module"]),
+            label=str(f["label"]),
+            detail=str(f["detail"]),
+            tone=str(f.get("tone", "neutral")),
         )
-    )
-
-    pd_code = int(bundle.pd_res.grade_code[last_idx])
-    if pd_code != 0:
-        grade_map = {1: "DIAMOND", 2: "GOLDEN", 3: "SNIPER"}
-        side_lbl = "LONG" if pd_code > 0 else "SHORT"
-        z_val = float(bundle.pd_res.z_dev[last_idx])
-        vs_val = float(bundle.pd_res.v_spike[last_idx])
-        facts.append(
-            DecisionFactDto(
-                module="Peak & Dump",
-                label=f"{grade_map.get(abs(pd_code), 'EVENT')} {side_lbl}",
-                detail=f"Z={z_val:+.2f}, V={vs_val:.1f}x",
-                tone="bull" if pd_code > 0 else "bear",
-            )
-        )
-
-    div_last = [s for s in bundle.div.signals if s.confirmed_idx == last_idx]
-    if div_last:
-        d0 = div_last[-1]
-        facts.append(
-            DecisionFactDto(
-                module="Дивергенции",
-                label=f"{d0.kind} ({d0.metric})",
-                detail=f"Сила {d0.strength:.1f}",
-                tone="bull" if "BULL" in d0.kind else "bear",
-            )
-        )
-
-    if bundle.rev is not None:
-        rv = bundle.rev
-        cap = float(rv.capitulation_index[last_idx])
-        dist = float(rv.distance_atr[last_idx])
-        extra = "" if len(ohlcv) >= 180 else f" (мало истории: {len(ohlcv)}/180 дн.)"
-        facts.append(
-            DecisionFactDto(
-                module="Зоны разворота",
-                label=f"Макро-дно ({'Spot 1D' if bundle.market == 'spot' else '1D'})",
-                detail=(
-                    f"Капитуляция {cap:.1f} · {rv.regime} ({dist:+.2f} ATR) · "
-                    f"{rv.status}{extra}"
-                ),
-                tone="bull" if bool(rv.accumulation_bar[last_idx]) else "neutral",
-            )
-        )
-
-    metrics: dict[str, Any] = {
-        "close": float(ohlcv.close[last_idx]),
-        "disbalance": disb_val,
-        "rsi": round(float(bundle.div.rsi[last_idx]), 2),
-        "neon_mid": round(float(bundle.neon.mid[last_idx]), 6),
-        "neon_status": bundle.neon.status,
-        "active_zones": len(active_zones),
-        "active_heatmap": len(active_hm),
-        "peak_dump_code": pd_code,
-        "oi_valid": bool(bundle.oi_available),
-        "bars_used": len(ohlcv),
-    }
+        for f in raw_facts
+    ]
     return facts, metrics
 
 
@@ -441,28 +357,24 @@ def _build_strategy_summaries(
     reasons: list[dict[str, Any]],
     active_plan: LiveSignalDto | None,
 ) -> list[StrategyDecisionDto]:
-    """Translate collector verdict + reasons into human-readable per-strategy cards."""
+    """Translate structured per-strategy collector decisions into human-readable cards."""
     out: list[StrategyDecisionDto] = []
-    reason_codes = [str(r.get("code", "")) for r in reasons if r.get("code")]
+    by_strategy: dict[str, dict[str, Any]] = {}
+    legacy_codes: list[str] = []
+    for r in reasons:
+        strat = r.get("strategy")
+        if isinstance(strat, str) and strat:
+            by_strategy[strat] = r
+        elif r.get("code"):
+            legacy_codes.append(str(r["code"]))
     fallback_code = "NO_SETUP" if verdict == "NO_SETUP" else "WATCH"
-    top_code = reason_codes[0] if reason_codes else fallback_code
-    top_text = _REASON_LABELS.get(top_code, _VERDICT_LABELS.get(verdict, verdict))
+    legacy_top = legacy_codes[0] if legacy_codes else fallback_code
 
     for strat_key, label, allowed in (
         ("profile_strategy", "Профиль рынка", ("15m", "1h", "4h")),
         ("peak_dump_strategy", "Peak & Dump", ("15m", "30m")),
     ):
-        if tf not in allowed:
-            out.append(
-                StrategyDecisionDto(
-                    strategy=strat_key,
-                    label=label,
-                    status="NO_STRATEGY_TF",
-                    reason_code="TF_NOT_ALLOWED",
-                    reason_text=f"ТФ {tf} не используется стратегией ({'/'.join(allowed)})",
-                )
-            )
-        elif active_plan is not None and active_plan.strategy == strat_key:
+        if active_plan is not None and active_plan.strategy == strat_key:
             net_rr_raw = active_plan.meta.get("net_rr")
             net_rr = float(net_rr_raw) if isinstance(net_rr_raw, (int, float)) else None
             out.append(
@@ -477,6 +389,51 @@ def _build_strategy_summaries(
                     sl_price=active_plan.sl_price,
                     tp_price=active_plan.tp_price,
                     net_rr=net_rr,
+                    zone_id=(
+                        str(active_plan.meta["zone_id"])
+                        if active_plan.meta.get("zone_id")
+                        else None
+                    ),
+                    trigger_type=(
+                        str(active_plan.meta["trigger_type"])
+                        if active_plan.meta.get("trigger_type")
+                        else None
+                    ),
+                    linked_plan_id=active_plan.plan_id,
+                )
+            )
+            continue
+
+        rec = by_strategy.get(strat_key)
+        if rec is not None:
+            code = str(rec.get("code") or fallback_code)
+            detail = str(rec.get("detail") or "") or _REASON_LABELS.get(
+                code, _VERDICT_LABELS.get(verdict, verdict)
+            )
+            out.append(
+                StrategyDecisionDto(
+                    strategy=strat_key,
+                    label=label,
+                    status=str(rec.get("status") or "WATCH"),
+                    direction=str(rec["direction"]) if rec.get("direction") else None,
+                    reason_code=code,
+                    reason_text=detail,
+                    zone_id=str(rec["zone_id"]) if rec.get("zone_id") else None,
+                    trigger_type=str(rec["trigger_type"]) if rec.get("trigger_type") else None,
+                    linked_plan_id=(
+                        str(rec["linked_plan_id"]) if rec.get("linked_plan_id") else None
+                    ),
+                    cooldown_remaining_ms=int(rec.get("cooldown_remaining_ms") or 0),
+                )
+            )
+        elif tf not in allowed:
+            out.append(
+                StrategyDecisionDto(
+                    strategy=strat_key,
+                    label=label,
+                    status="NO_STRATEGY_TF",
+                    reason_code="TF_NOT_ALLOWED",
+                    reason_text=f"ТФ {tf} не используется стратегией ({'/'.join(allowed)})",
                 )
             )
         else:
@@ -485,8 +442,10 @@ def _build_strategy_summaries(
                     strategy=strat_key,
                     label=label,
                     status=verdict if verdict in ("REJECTED", "COOLDOWN", "CONFLICT") else "WATCH",
-                    reason_code=top_code,
-                    reason_text=top_text,
+                    reason_code=legacy_top,
+                    reason_text=_REASON_LABELS.get(
+                        legacy_top, _VERDICT_LABELS.get(verdict, verdict)
+                    ),
                 )
             )
     return out
@@ -563,12 +522,13 @@ def build_decision_trace(
             evaluated_at_ms = int(plan_row["created_at_ms"]) if plan_row is not None else 0
             calc_window = CANONICAL_CALC_WINDOW
 
+        trace_source = "collector" if trace_row is not None else "reconstructed"
         return DecisionTraceResponse(
             symbol=eff_sym,
             market=eff_market,
             tf=eff_tf,
             mode="historical",
-            source="collector",
+            source=trace_source,
             bar_time=bar_open_ms // 1000,
             bar_close_time=bar_close_ms // 1000,
             evaluated_at_ms=evaluated_at_ms,

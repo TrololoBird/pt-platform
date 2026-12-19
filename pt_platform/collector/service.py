@@ -52,6 +52,7 @@ from pt_platform.storage.market_store import (
     CANONICAL_CALC_WINDOW,
     load_market_snapshot,
     load_median_5m_quote_volume,
+    load_recent_trade_plans,
     load_spot_market_snapshot,
     prune_auxiliary_tables,
     prune_candles_for_tf,
@@ -69,11 +70,12 @@ from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyCooldownTracker,
     StrategyPolicy,
+    build_indicator_facts_and_metrics,
     publish_trade_plan_and_alert,
     resolve_conflicting_plans,
 )
-from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy
-from pt_platform.strategies.profile_strategy import evaluate_profile_strategy
+from pt_platform.strategies.peak_dump_strategy import evaluate_peak_dump_strategy_detailed
+from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 
 LOGGER = logging.getLogger("pt_platform.collector.service")
 
@@ -321,6 +323,13 @@ class CollectorService:
     async def run(self, *, duration_s: float | None = None) -> None:
         """Start collector, supervise background tasks from launch, and run zero-gap backfill."""
         self._writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        now_boot_ms = int(time.time() * 1000)
+        recent_plans = load_recent_trade_plans(
+            self._writer, now_boot_ms - max(self._policy.cooldown_ms, 7_200_000)
+        )
+        restored_cd = self._cooldown.restore_from_plans(recent_plans)
+        if restored_cd > 0:
+            LOGGER.info("Restored %d cooldown entries from market.db trade_plans", restored_cd)
         self._telemetry.install_gc_hook()
         bg_tasks: list[asyncio.Task[None]] = []
         try:
@@ -702,7 +711,7 @@ class CollectorService:
         neon = compute_neon_channel(ohlcv)
         disb = compute_disbalance_zones(ohlcv)
         div = compute_divergences(ohlcv)
-        pd_res = compute_peak_dump(ohlcv, oi_fresh=snap.oi_available)
+        pd_res = compute_peak_dump(ohlcv)
 
         last_idx = len(ohlcv) - 1
         bar_open_ts = int(ohlcv.open_ts[last_idx])
@@ -712,132 +721,68 @@ class CollectorService:
             else bar_open_ts + TF_MS[c.tf] - 1
         )
 
-        # Evaluate trading strategies on trading TFs (15m, 30m, 1h, 4h) with per-bar funnel
+        # Evaluate both strategies with structured StrategyEvaluation (Q5)
         bar_funnel = RejectionFunnel()
         bar_plans: list[TradePlan] = []
-        if c.tf in ("15m", "1h", "4h"):
-            plan = evaluate_profile_strategy(
-                symbol=c.symbol,
-                tf=c.tf,
-                ohlcv=ohlcv,
-                volume_24h_usdt=vol_24h,
-                now_ms=now_ms,
-                policy=self._policy,
-                cooldown=self._cooldown,
-                funnel=bar_funnel,
-                force_orders=fo_pairs,
-                precomputed_liq=liq,
-                precomputed_hm=hm,
-                precomputed_neon=neon,
-                precomputed_disb=disb,
-                precomputed_div=div,
-            )
-            if plan is not None:
-                bar_plans.append(plan)
+        prof_eval = evaluate_profile_strategy_detailed(
+            symbol=c.symbol,
+            tf=c.tf,
+            ohlcv=ohlcv,
+            volume_24h_usdt=vol_24h,
+            now_ms=now_ms,
+            policy=self._policy,
+            cooldown=self._cooldown,
+            funnel=bar_funnel,
+            force_orders=fo_pairs,
+            precomputed_liq=liq,
+            precomputed_hm=hm,
+            precomputed_neon=neon,
+            precomputed_disb=disb,
+            precomputed_div=div,
+        )
+        if prof_eval.plan is not None:
+            bar_plans.append(prof_eval.plan)
 
-        if c.tf in ("15m", "30m"):
-            pd_plan = evaluate_peak_dump_strategy(
-                symbol=c.symbol,
-                tf=c.tf,
-                ohlcv=ohlcv,
-                volume_24h_usdt=vol_24h,
-                now_ms=now_ms,
-                oi_fresh=snap.oi_available,
-                policy=self._policy,
-                cooldown=self._cooldown,
-                funnel=bar_funnel,
-                precomputed_pd=pd_res,
-            )
-            if pd_plan is not None:
-                bar_plans.append(pd_plan)
+        pd_eval = evaluate_peak_dump_strategy_detailed(
+            symbol=c.symbol,
+            tf=c.tf,
+            ohlcv=ohlcv,
+            volume_24h_usdt=vol_24h,
+            now_ms=now_ms,
+            policy=self._policy,
+            cooldown=self._cooldown,
+            funnel=bar_funnel,
+            precomputed_pd=pd_res,
+        )
+        if pd_eval.plan is not None:
+            bar_plans.append(pd_eval.plan)
 
         for k, cnt in bar_funnel.counts.items():
             self._funnel.counts[k] = self._funnel.counts.get(k, 0) + cnt
 
-        # Build structured observations & exact indicator metrics
-        active_zones = [z for z in liq.zones if z.state != "MITIGATED"]
+        # Single canonical fact & metric projection shared with delivery (A2)
+        observations, metrics = build_indicator_facts_and_metrics(
+            ohlcv=ohlcv,
+            liq=liq,
+            hm=hm,
+            neon=neon,
+            disb=disb,
+            div=div,
+            pd_res=pd_res,
+            oi_valid_last=bool(snap.oi_available),
+            market="futures",
+            volume_24h_usdt=vol_24h,
+        )
         ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
-        active_hm = [b for b in hm.bands if b.state == "ACTIVE"]
-        disb_val = round(float(disb.score[last_idx]), 2)
-        pd_code = int(pd_res.grade_code[last_idx])
+        disb_val = float(metrics["disbalance"])
+        pd_code = int(metrics["peak_dump_code"])
         div_last = [s for s in div.signals if s.confirmed_idx == last_idx]
-
-        observations: list[dict[str, Any]] = []
-        if ft_last:
-            ft0 = ft_last[-1]
-            observations.append({
-                "module": "Liquidity",
-                "label": "Первое касание зоны",
-                "detail": f"{ft0.zone.kind} ({ft0.zone.construct}, {ft0.zone.direction})",
-                "tone": "bull" if ft0.zone.direction == "BULL" else "bear",
-            })
-        elif active_zones:
-            traps = sum(1 for z in active_zones if "TRAP" in z.state)
-            observations.append({
-                "module": "Liquidity",
-                "label": "Активные зоны",
-                "detail": f"{len(active_zones)} нерасторгованных (ловушек: {traps})",
-                "tone": "neutral",
-            })
-        if active_hm:
-            high_cnt = sum(1 for b in active_hm if b.tier == "HIGH")
-            observations.append({
-                "module": "Heatmap",
-                "label": "Пулы ликвидности",
-                "detail": f"{len(active_hm)} активных (HIGH: {high_cnt})",
-                "tone": "warn" if high_cnt > 0 else "neutral",
-            })
-        neon_low = neon.status.lower()
-        neon_tone = "bull" if "ниже" in neon_low else ("bear" if "выше" in neon_low else "neutral")
-        observations.append({
-            "module": "Neon",
-            "label": "Неоновый канал",
-            "detail": neon.status,
-            "tone": neon_tone,
-        })
-        observations.append({
-            "module": "Disbalance",
-            "label": f"Дисбаланс {disb_val:+.1f}",
-            "detail": disb.status,
-            "tone": "bull" if disb_val <= -55.0 else ("bear" if disb_val >= 55.0 else "neutral"),
-        })
-        if div_last:
-            d0 = div_last[-1]
-            observations.append({
-                "module": "Дивергенции",
-                "label": f"{d0.kind} ({d0.metric})",
-                "detail": f"Сила {d0.strength:.1f}",
-                "tone": "bull" if "BULL" in d0.kind else "bear",
-            })
-        if pd_code != 0:
-            grade_lbl = {1: "DIAMOND", 2: "GOLDEN", 3: "SNIPER"}.get(abs(pd_code), "")
-            z_v = float(pd_res.z_dev[last_idx])
-            v_sp = float(pd_res.v_spike[last_idx])
-            observations.append({
-                "module": "Peak & Dump",
-                "label": f"{grade_lbl} {'LONG' if pd_code > 0 else 'SHORT'}",
-                "detail": f"Z={z_v:+.2f}, V={v_sp:.1f}x",
-                "tone": "bull" if pd_code > 0 else "bear",
-            })
-
-        metrics = {
-            "close": float(ohlcv.close[last_idx]),
-            "disbalance": disb_val,
-            "rsi": round(float(div.rsi[last_idx]), 2),
-            "neon_mid": round(float(neon.mid[last_idx]), 6),
-            "neon_status": neon.status,
-            "active_zones": len(active_zones),
-            "active_heatmap": len(active_hm),
-            "peak_dump_code": pd_code,
-            "oi_valid": bool(snap.oi_available),
-            "volume_24h_usdt": round(vol_24h, 2),
-            "bars_used": snap.n_bars,
-        }
 
         chosen = resolve_conflicting_plans(bar_plans)
         had_conflict = len(bar_plans) > 1
         reasons: list[dict[str, Any]] = [
-            {"code": code, "count": cnt} for code, cnt in sorted(bar_funnel.counts.items())
+            prof_eval.to_reason_dict(),
+            pd_eval.to_reason_dict(),
         ]
         if had_conflict and chosen is not None:
             dropped_strats = [p.strategy for p in bar_plans if p.plan_id != chosen.plan_id]

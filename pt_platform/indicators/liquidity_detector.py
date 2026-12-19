@@ -365,7 +365,7 @@ def _detect_base_at_bar(
             highs, lows, closes, volumes, start, t, bottom, top
         )
         return LiquidityZone(
-            zone_id=f"{kind}_{open_ts[start]}_{t}",
+            zone_id=f"{kind}_{direction}_{open_ts[start]}_{open_ts[t]}",
             kind=kind,
             construct="RANGE_BOX" if kind == "RANGE" else "PURE_BASE",
             direction=direction,
@@ -448,7 +448,7 @@ def _detect_pp_at_bar(
     direction, top, bottom = pp_spec
     ts_p = open_ts[p]
     return LiquidityZone(
-        zone_id=f"PP_{direction}_{ts_p}_{t}",
+        zone_id=f"PP_{direction}_{ts_p}_{open_ts[t]}",
         kind="PP",
         construct="PP_WICK",
         direction=direction,

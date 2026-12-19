@@ -40,6 +40,7 @@ class ReversalZonesResult:
     distance_atr: FloatArr
     regime: ReversalRegime
     status: str
+    formula_version: str = "v2_dual_ema"
 
 
 def _causal_rolling_max(arr: FloatArr, window: int) -> FloatArr:
@@ -157,26 +158,29 @@ def compute_reversal_zones(
 
     accumulation_bar = touch_signal & fading_sell & (capitulation_index >= 55.0)
 
-    # Determine final regime & status
+    # Determine final regime & status using both previous and current dynamic Macro Floor
     last_atr = float(atr14[-1])
     last_vol = float(ohlcv.quote_volume[-1])
     last_close = float(ohlcv.close[-1])
     last_floor = float(macro_floor[-1])
     last_dist_atr = float(distance_atr[-1])
-    prev_below = n >= 2 and float(ohlcv.close[-2]) < float(macro_floor[-2])
+    prev_floor = float(macro_floor[-2]) if n >= 2 else last_floor
+    prev_below = n >= 2 and float(ohlcv.close[-2]) < prev_floor
 
     if last_atr <= 1e-12 or last_vol <= 1e-12:
         regime: ReversalRegime = "NEUTRAL"
         status = "Вне зоны дна"
-    elif prev_below and last_close >= last_floor:
+    elif prev_below and last_close >= last_floor and last_close >= prev_floor:
         regime = "RECLAIM"
-        status = "Возврат выше Macro Floor"
+        status = "Возврат выше динамического Macro Floor"
     elif last_close < last_floor:
         regime = "BELOW_FLOOR"
-        status = "Провал ниже Macro Floor"
+        status = "Провал ниже динамического Macro Floor"
     elif last_dist_atr <= 0.6 or float(ohlcv.low[-1]) <= 1.03 * last_floor:
         regime = "NEAR_FLOOR"
-        status = "Зона набора дна" if bool(accumulation_bar[-1]) else "Касание Macro Floor"
+        status = (
+            "Зона набора дна" if bool(accumulation_bar[-1]) else "У динамического Macro Floor"
+        )
     else:
         regime = "ABOVE_FLOOR"
         status = "Высокая капитуляция" if float(capitulation_index[-1]) >= 55.0 else "Вне зоны дна"

@@ -430,8 +430,8 @@ class DeliveryRuntime:
             neon = compute_neon_channel(ohlcv)
             disb = compute_disbalance_zones(ohlcv)
             div = compute_divergences(ohlcv)
-            pd_res = compute_peak_dump(ohlcv, oi_fresh=oi_available)
-            rev = compute_reversal_zones(ohlcv) if (tf_lit == "1d" or market == "spot") else None
+            pd_res = compute_peak_dump(ohlcv)
+            rev = compute_reversal_zones(ohlcv) if market == "spot" else None
             bundle = IndicatorBundle(
                 symbol=symbol,
                 market=market,

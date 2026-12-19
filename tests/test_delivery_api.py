@@ -188,7 +188,7 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert ind["neon_channel"] is not None
                     assert ind["disbalance"] is not None
                     assert ind["peak_dump"] is not None
-                    assert ind["reversal"] is not None
+                    assert ind["reversal"] is None
 
                 # Without a collector trace/plan, delivery must NEVER invent PLAN_FORMED
                 async with session.get(

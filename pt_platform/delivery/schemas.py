@@ -59,6 +59,7 @@ class LiquidityZoneDto(BaseModel):
     bottom: float
     poc: float
     touches: int
+    tf: str | None = None
 
 
 class HeatmapBandDto(BaseModel):
@@ -160,6 +161,7 @@ class IndicatorsResponse(BaseModel):
     oi_available: bool = False
     oi_valid: bool = False
     liquidity_zones: list[LiquidityZoneDto]
+    htf_liquidity_zones: list[LiquidityZoneDto] = []
     heatmap_bands: list[HeatmapBandDto]
     divergences: list[DivergenceDto]
     neon_channel: NeonChannelDto | None = None
@@ -352,6 +354,10 @@ class StrategyDecisionDto(BaseModel):
     sl_price: float | None = None
     tp_price: float | None = None
     net_rr: float | None = None
+    zone_id: str | None = None
+    trigger_type: str | None = None
+    linked_plan_id: str | None = None
+    cooldown_remaining_ms: int = 0
 
 
 class MarketContextDto(BaseModel):

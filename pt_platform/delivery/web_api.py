@@ -89,12 +89,44 @@ def _compute_indicators_sync(
                     start_time=z.start_ts // 1000, end_time=z.end_ts // 1000,
                     confirmed_time=z.confirmed_ts // 1000,
                     swept_time=z.swept_ts // 1000 if z.swept_ts is not None else None,
-                    top=z.top, bottom=z.bottom, poc=z.poc, touches=z.touches,
+                    top=z.top, bottom=z.bottom, poc=z.poc, touches=z.touches, tf=bundle.tf,
                 )
             )
 
+    htf_liq_dtos: list[LiquidityZoneDto] = []
+    if market == "futures" and bundle.tf in ("1h", "4h") and "htf_1d" in enabled:
+        try:
+            htf_bundle = rt.get_or_compute_indicators(
+                symbol, "1d", market="futures", limit=CANONICAL_CALC_WINDOW
+            )
+            tf_1d_ms = TF_MS["1d"]
+            for z in htf_bundle.liq.zones:
+                # Strictly causal: 1D zone is visible only once its confirmation 1D bar closed
+                confirmed_close_ms = z.confirmed_ts + tf_1d_ms - 1
+                if confirmed_close_ms <= bundle.bar_close_ts:
+                    htf_liq_dtos.append(
+                        LiquidityZoneDto(
+                            zone_id=f"1d:{z.zone_id}",
+                            kind=z.kind,
+                            structure=z.construct,
+                            direction=z.direction,
+                            state=z.state,
+                            start_time=z.start_ts // 1000,
+                            end_time=z.end_ts // 1000,
+                            confirmed_time=confirmed_close_ms // 1000,
+                            swept_time=z.swept_ts // 1000 if z.swept_ts is not None else None,
+                            top=z.top,
+                            bottom=z.bottom,
+                            poc=z.poc,
+                            touches=z.touches,
+                            tf="1d",
+                        )
+                    )
+        except HTTPException:
+            htf_liq_dtos = []
+
     hm_dtos: list[HeatmapBandDto] = []
-    if "heatmap" in enabled:
+    if "heatmap" in enabled and market != "spot":
         for b in bundle.hm.bands:
             hm_dtos.append(
                 HeatmapBandDto(
@@ -171,12 +203,8 @@ def _compute_indicators_sync(
         )
 
     rev_dto: ReversalDto | None = None
-    if "reversal" in enabled:
+    if "reversal" in enabled and market == "spot" and bundle.rev is not None:
         rv = bundle.rev
-        if rv is None:
-            from pt_platform.indicators.reversal_zones import compute_reversal_zones
-
-            rv = compute_reversal_zones(ohlcv)
         rev_dto = ReversalDto(
             status=rv.status,
             points=[
@@ -202,6 +230,7 @@ def _compute_indicators_sync(
         oi_available=bundle.oi_available,
         oi_valid=bundle.oi_available,
         liquidity_zones=liq_dtos,
+        htf_liquidity_zones=htf_liq_dtos,
         heatmap_bands=hm_dtos,
         divergences=div_dtos,
         neon_channel=neon_dto,
