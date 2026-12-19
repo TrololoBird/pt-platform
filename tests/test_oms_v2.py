@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pt_platform.core.types import OrderState, OrderStatus
-from pt_platform.execution.oms import OrderManagementSystem, reconstruct_trades_pnl_from_fills
+from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
+from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import (
     ensure_execution_schema,
@@ -54,7 +55,15 @@ class _StubGateway:
         post_only: bool,
     ) -> dict[str, Any]:
         _ = (
-            symbol, side, order_type, amount, price, sl_price, tp_price, client_order_id, post_only
+            symbol,
+            side,
+            order_type,
+            amount,
+            price,
+            sl_price,
+            tp_price,
+            client_order_id,
+            post_only,
         )
         return {}
 
@@ -164,6 +173,27 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
             raise RuntimeError("P0 callback crash!")
 
         oms = OrderManagementSystem(writer=writer, gateway=gw, on_p0_alert=_exploding_p0)
+        writer.execute("""INSERT INTO orders(client_order_id,
+            exchange_order_id,account_id,plan_id,symbol,
+        side,order_type,status,amount,filled,sl_price,tp_price,
+            owner,role,created_at_ms,updated_at_ms)
+        VALUES ('entry','oid','bingx_vst','plan1','BTC/USDT:USDT',
+            'BUY','LIMIT','FILLED',1,1,95,110,'BOT','ENTRY',1,1)""")
+        record_fill(
+            writer,
+            fill_id="f",
+            client_order_id="entry",
+            exchange_order_id="oid",
+            symbol="BTC/USDT:USDT",
+            account_id="bingx_vst",
+            mode="VST",
+            side="BUY",
+            price=100,
+            amount=1,
+            fee=0,
+            fee_currency="USDT",
+            ts_ms=10,
+        )
         # Register one BOT SL order and one EXTERNAL SL order
         oms.persist_queued_order(
             OrderState(
@@ -237,7 +267,7 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
                 plan_id="plan1",
             )
         )
-        assert ok is True
+        assert ok is True  # Verified SL permits entries while only the TP retries.
         assert gw.cancelled == []
         assert len(gw.placed_prot) == 1
         assert gw.placed_prot[0][0] == "TAKE_PROFIT_MARKET"
@@ -354,25 +384,65 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
         )
         # BOT fills
         record_fill(
-            writer, fill_id="f1", client_order_id="pt_bot_e", exchange_order_id="ex_bot_e",
-            symbol="ETH/USDT:USDT", side="BUY", price=2000.0, amount=1.0, fee=0.4,
-            fee_currency="USDT", ts_ms=1000, account_id="bingx_vst", mode="VST",
+            writer,
+            fill_id="f1",
+            client_order_id="pt_bot_e",
+            exchange_order_id="ex_bot_e",
+            symbol="ETH/USDT:USDT",
+            side="BUY",
+            price=2000.0,
+            amount=1.0,
+            fee=0.4,
+            fee_currency="USDT",
+            ts_ms=1000,
+            account_id="bingx_vst",
+            mode="VST",
         )
         record_fill(
-            writer, fill_id="f2", client_order_id="pt_bot_tp", exchange_order_id="ex_bot_tp",
-            symbol="ETH/USDT:USDT", side="SELL", price=2100.0, amount=1.0, fee=1.0,
-            fee_currency="USDT", ts_ms=2000, account_id="bingx_vst", mode="VST",
+            writer,
+            fill_id="f2",
+            client_order_id="pt_bot_tp",
+            exchange_order_id="ex_bot_tp",
+            symbol="ETH/USDT:USDT",
+            side="SELL",
+            price=2100.0,
+            amount=1.0,
+            fee=1.0,
+            fee_currency="USDT",
+            ts_ms=2000,
+            account_id="bingx_vst",
+            mode="VST",
         )
         # EXTERNAL manual fills (must be excluded from bot trades_pnl!)
         record_fill(
-            writer, fill_id="f_ext_1", client_order_id="manual_1", exchange_order_id="ex_m1",
-            symbol="ETH/USDT:USDT", side="BUY", price=1900.0, amount=5.0, fee=1.0,
-            fee_currency="USDT", ts_ms=3000, account_id="bingx_vst", mode="VST",
+            writer,
+            fill_id="f_ext_1",
+            client_order_id="manual_1",
+            exchange_order_id="ex_m1",
+            symbol="ETH/USDT:USDT",
+            side="BUY",
+            price=1900.0,
+            amount=5.0,
+            fee=1.0,
+            fee_currency="USDT",
+            ts_ms=3000,
+            account_id="bingx_vst",
+            mode="VST",
         )
         record_fill(
-            writer, fill_id="f_ext_2", client_order_id="manual_2", exchange_order_id="ex_m2",
-            symbol="ETH/USDT:USDT", side="SELL", price=1800.0, amount=5.0, fee=1.0,
-            fee_currency="USDT", ts_ms=4000, account_id="bingx_vst", mode="VST",
+            writer,
+            fill_id="f_ext_2",
+            client_order_id="manual_2",
+            exchange_order_id="ex_m2",
+            symbol="ETH/USDT:USDT",
+            side="SELL",
+            price=1800.0,
+            amount=5.0,
+            fee=1.0,
+            fee_currency="USDT",
+            ts_ms=4000,
+            account_id="bingx_vst",
+            mode="VST",
         )
 
         written = reconstruct_trades_pnl_from_fills(

@@ -272,22 +272,26 @@ CREATE TABLE IF NOT EXISTS spot_candles_1d (
 """
 
 EXECUTION_SCHEMA_SQL = """
-PRAGMA user_version = 3;
+
 
 CREATE TABLE IF NOT EXISTS consumed_plans (
-    plan_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'VST',
     status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
-    ts_ms INTEGER NOT NULL
+    ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (account_id, mode, plan_id)
 );
 
 CREATE TABLE IF NOT EXISTS orders (
-    client_order_id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'VST',
     exchange_order_id TEXT,
+    trigger_order_id TEXT,
+    tp1_price REAL,
+    tp1_sent INTEGER NOT NULL DEFAULT 0,
     plan_id TEXT,
     symbol TEXT NOT NULL,
     side TEXT NOT NULL,
@@ -308,7 +312,8 @@ CREATE TABLE IF NOT EXISTS orders (
     event_ts_ms INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    raw_error TEXT NOT NULL DEFAULT ''
+    raw_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account_id, mode, symbol, position_side, client_order_id)
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -332,7 +337,7 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 
 CREATE TABLE IF NOT EXISTS fills (
-    fill_id TEXT PRIMARY KEY,
+    fill_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'VST',
     client_order_id TEXT,
@@ -344,7 +349,8 @@ CREATE TABLE IF NOT EXISTS fills (
     amount REAL NOT NULL,
     fee REAL NOT NULL DEFAULT 0.0,
     fee_currency TEXT NOT NULL DEFAULT 'USDT',
-    ts_ms INTEGER NOT NULL
+    ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (account_id, mode, symbol, position_side, fill_id)
 );
 
 CREATE TABLE IF NOT EXISTS fills_cursor (
@@ -368,7 +374,7 @@ CREATE TABLE IF NOT EXISTS position_close_watermarks (
 );
 
 CREATE TABLE IF NOT EXISTS trades_pnl (
-    trade_id TEXT PRIMARY KEY,
+    trade_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
     mode TEXT NOT NULL DEFAULT 'VST',
     plan_id TEXT,
@@ -385,7 +391,8 @@ CREATE TABLE IF NOT EXISTS trades_pnl (
     close_origin TEXT NOT NULL DEFAULT 'BOT',
     net_pnl REAL NOT NULL,
     opened_at_ms INTEGER NOT NULL,
-    closed_at_ms INTEGER NOT NULL
+    closed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (account_id, mode, symbol, position_side, trade_id)
 );
 
 CREATE TABLE IF NOT EXISTS executor_heartbeat (
@@ -393,6 +400,8 @@ CREATE TABLE IF NOT EXISTS executor_heartbeat (
     account_id TEXT NOT NULL DEFAULT 'default',
     updated_at_ms INTEGER NOT NULL,
     mode TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 3,
+    balance_age_ms INTEGER,
     entry_allowed INTEGER NOT NULL DEFAULT 0,
     block_reason TEXT NOT NULL DEFAULT '',
     reconciled INTEGER NOT NULL,
@@ -500,9 +509,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(
         conn, "collector_health", "orderbook_status_json", "TEXT NOT NULL DEFAULT '{}'"
     )
-    _add_column_if_missing(
-        conn, "collector_health", "spot_1d_ready", "INTEGER NOT NULL DEFAULT 0"
-    )
+    _add_column_if_missing(conn, "collector_health", "spot_1d_ready", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(
         conn, "collector_health", "spot_symbols_total", "INTEGER NOT NULL DEFAULT 0"
     )
@@ -559,8 +566,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         "ON decision_traces (symbol, market, tf, bar_open_ts DESC);"
     )
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_decision_traces_plan "
-        "ON decision_traces (plan_id);"
+        "CREATE INDEX IF NOT EXISTS idx_decision_traces_plan ON decision_traces (plan_id);"
     )
     conn.execute(
         """
@@ -676,130 +682,39 @@ def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str
 
 def migrate_execution_schema(conn: sqlite3.Connection) -> None:
     """Idempotently migrate existing execution.db tables from v1 or v2 to v3."""
-    _add_column_if_missing(conn, "consumed_plans", "account_id", "TEXT NOT NULL DEFAULT 'default'")
-    _add_column_if_missing(conn, "consumed_plans", "mode", "TEXT NOT NULL DEFAULT 'VST'")
-
-    # Support v1 -> v3 orders table upgrade (v1 lacked owner/role/reduce_only/position_side/expires)
-    _add_column_if_missing(conn, "orders", "account_id", "TEXT NOT NULL DEFAULT 'default'")
-    _add_column_if_missing(conn, "orders", "mode", "TEXT NOT NULL DEFAULT 'VST'")
-    _add_column_if_missing(conn, "orders", "owner", "TEXT NOT NULL DEFAULT 'EXTERNAL'")
-    _add_column_if_missing(conn, "orders", "role", "TEXT NOT NULL DEFAULT 'ENTRY'")
-    _add_column_if_missing(conn, "orders", "reduce_only", "INTEGER NOT NULL DEFAULT 0")
-    _add_column_if_missing(conn, "orders", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
-    _add_column_if_missing(conn, "orders", "expires_at_ms", "INTEGER")
-    _add_column_if_missing(conn, "orders", "protection_pending", "INTEGER NOT NULL DEFAULT 0")
-    _add_column_if_missing(conn, "orders", "event_ts_ms", "INTEGER NOT NULL DEFAULT 0")
-
-    _add_column_if_missing(conn, "fills", "account_id", "TEXT NOT NULL DEFAULT 'default'")
-    _add_column_if_missing(conn, "fills", "mode", "TEXT NOT NULL DEFAULT 'VST'")
-    _add_column_if_missing(conn, "fills", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
-    _add_column_if_missing(conn, "trades_pnl", "account_id", "TEXT NOT NULL DEFAULT 'default'")
-    _add_column_if_missing(conn, "trades_pnl", "mode", "TEXT NOT NULL DEFAULT 'VST'")
-    _add_column_if_missing(conn, "trades_pnl", "position_side", "TEXT NOT NULL DEFAULT 'BOTH'")
-    _add_column_if_missing(conn, "trades_pnl", "fee_currency", "TEXT NOT NULL DEFAULT 'USDT'")
-    _add_column_if_missing(conn, "trades_pnl", "fee_incomplete", "INTEGER NOT NULL DEFAULT 0")
-    _add_column_if_missing(conn, "trades_pnl", "close_origin", "TEXT NOT NULL DEFAULT 'BOT'")
-    _add_column_if_missing(
-        conn, "executor_heartbeat", "account_id", "TEXT NOT NULL DEFAULT 'default'"
-    )
-    _add_column_if_missing(
-        conn, "executor_heartbeat", "entry_allowed", "INTEGER NOT NULL DEFAULT 0"
-    )
-    _add_column_if_missing(
-        conn, "executor_heartbeat", "block_reason", "TEXT NOT NULL DEFAULT ''"
-    )
-    _add_column_if_missing(conn, "executor_heartbeat", "auth_locked", "INTEGER NOT NULL DEFAULT 0")
-    _add_column_if_missing(
-        conn, "executor_heartbeat", "balance_updated_ms", "INTEGER NOT NULL DEFAULT 0"
-    )
-    _add_column_if_missing(conn, "fills_cursor", "pnl_dirty", "INTEGER NOT NULL DEFAULT 0")
+    # Reuse the canonical DDL so legacy primary keys and defaults are replaced atomically.
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version > 4:
+        raise RuntimeError(f"Unsupported execution schema v{version}")
+    for table in (
+        "consumed_plans",
+        "orders",
+        "positions",
+        "fills",
+        "trades_pnl",
+        "fills_cursor",
+        "executor_heartbeat",
+        "oms_events",
+    ):
+        start = EXECUTION_SCHEMA_SQL.index(f"CREATE TABLE IF NOT EXISTS {table} (")
+        ddl = EXECUTION_SCHEMA_SQL[start : EXECUTION_SCHEMA_SQL.index(";", start)]
+        current = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        conn.execute(ddl.replace(f" {table} (", f" {table}_new (", 1))
+        desired = conn.execute(f"PRAGMA table_info({table}_new)").fetchall()
+        if [tuple(r) for r in desired] == [tuple(r) for r in current]:
+            conn.execute(f"DROP TABLE {table}_new")
+            continue
+        common = {r[1] for r in current} & {r[1] for r in desired}
+        cols = ", ".join(r[1] for r in desired if r[1] in common)
+        conn.execute(f"INSERT INTO {table}_new ({cols}) SELECT {cols} FROM {table}")
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_oms_events_id ON oms_events(id)")
     conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS position_close_watermarks (
-            account_id TEXT NOT NULL DEFAULT 'default',
-            mode TEXT NOT NULL DEFAULT 'VST',
-            symbol TEXT NOT NULL,
-            position_side TEXT NOT NULL DEFAULT 'BOTH',
-            last_closed_ts_ms INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (account_id, mode, symbol, position_side)
-        );
-        """
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_exchange_scope "
+        "ON orders(account_id,mode,symbol,position_side,exchange_order_id) "
+        "WHERE exchange_order_id IS NOT NULL AND exchange_order_id <> ''"
     )
-    _add_column_if_missing(conn, "oms_events", "account_id", "TEXT NOT NULL DEFAULT 'default'")
-    _add_column_if_missing(conn, "oms_events", "mode", "TEXT NOT NULL DEFAULT 'VST'")
-
-    pos_cols = _table_columns(conn, "positions")
-    if "account_id" not in pos_cols:
-        conn.execute("ALTER TABLE positions RENAME TO positions_old;")
-        conn.execute(
-            """
-            CREATE TABLE positions (
-                account_id TEXT NOT NULL DEFAULT 'default',
-                mode TEXT NOT NULL DEFAULT 'VST',
-                symbol TEXT NOT NULL,
-                position_side TEXT NOT NULL DEFAULT 'BOTH',
-                side TEXT NOT NULL,
-                amount REAL NOT NULL,
-                entry_price REAL NOT NULL,
-                mark_price REAL,
-                unrealized_pnl REAL NOT NULL DEFAULT 0.0,
-                leverage REAL NOT NULL DEFAULT 1.0,
-                sl_price REAL,
-                tp_price REAL,
-                origin TEXT NOT NULL DEFAULT 'UNKNOWN',
-                opened_at_ms INTEGER NOT NULL DEFAULT 0,
-                event_ts_ms INTEGER NOT NULL DEFAULT 0,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (account_id, mode, symbol, position_side)
-            );
-            """
-        )
-        ps_expr = "position_side" if "position_side" in pos_cols else "'BOTH'"
-        sl_expr = "sl_price" if "sl_price" in pos_cols else "NULL"
-        tp_expr = "tp_price" if "tp_price" in pos_cols else "NULL"
-        orig_expr = "origin" if "origin" in pos_cols else "'UNKNOWN'"
-        open_expr = "opened_at_ms" if "opened_at_ms" in pos_cols else "0"
-        conn.execute(
-            f"""
-            INSERT INTO positions (
-                account_id, mode, symbol, position_side, side, amount, entry_price,
-                mark_price, unrealized_pnl, leverage, sl_price, tp_price, origin,
-                opened_at_ms, event_ts_ms, updated_at_ms
-            )
-            SELECT 'default', 'VST', symbol, {ps_expr}, side, amount, entry_price,
-                   mark_price, unrealized_pnl, leverage, {sl_expr}, {tp_expr}, {orig_expr},
-                   {open_expr}, 0, updated_at_ms
-            FROM positions_old;
-            """
-        )
-        conn.execute("DROP TABLE positions_old;")
-
-    cur_cols = _table_columns(conn, "fills_cursor")
-    if "account_id" not in cur_cols:
-        conn.execute("ALTER TABLE fills_cursor RENAME TO fills_cursor_old;")
-        conn.execute(
-            """
-            CREATE TABLE fills_cursor (
-                account_id TEXT NOT NULL DEFAULT 'default',
-                mode TEXT NOT NULL DEFAULT 'VST',
-                symbol TEXT NOT NULL,
-                last_ts_ms INTEGER NOT NULL,
-                last_fill_id TEXT NOT NULL DEFAULT '',
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (account_id, mode, symbol)
-            );
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO fills_cursor (
-                account_id, mode, symbol, last_ts_ms, last_fill_id, updated_at_ms
-            )
-            SELECT 'default', 'VST', symbol, last_ts_ms, last_fill_id, updated_at_ms
-            FROM fills_cursor_old;
-            """
-        )
-        conn.execute("DROP TABLE fills_cursor_old;")
 
     # Recreate v3 composite indexes if legacy v1/v2 indexes exist without account_id prefix
     if not _index_starts_with(conn, "idx_orders_symbol_status", "account_id"):
@@ -820,7 +735,8 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_trades_pnl_closed "
         "ON trades_pnl (account_id, mode, closed_at_ms DESC);"
     )
-    conn.execute("PRAGMA user_version = 4;")
+    if version < 3:
+        conn.execute("PRAGMA user_version = 3;")
 
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:

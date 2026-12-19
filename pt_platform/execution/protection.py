@@ -1,0 +1,88 @@
+"""Match exchange protection to persisted order IDs within one account/side/plan."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pt_platform.storage.execution_store import infer_order_meta
+
+Kind = Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"]
+
+
+def exchange_ids(order: dict[str, Any]) -> tuple[str, str]:
+    info = order.get("info") or {}
+    oid = str(order.get("id") or info.get("orderId") or "")
+    trigger = str(info.get("triggerOrderId") or order.get("triggerOrderId") or "")
+    return oid, "" if trigger == "0" else trigger
+
+
+@dataclass(frozen=True)
+class Coverage:
+    valid: bool
+    owned: tuple[str, ...]
+    foreign: bool
+
+
+def inspect_coverage(
+    orders: list[dict[str, Any]],
+    *,
+    symbol: str,
+    position_side: str,
+    close_side: str,
+    kind: Kind,
+    price: float,
+    qty: float,
+    known_ids: set[str],
+    entry_ids: set[str],
+) -> Coverage:
+    owned: list[str] = []
+    valid = False
+    foreign = False
+    for order in orders:
+        info = order.get("info") or {}
+        if (
+            order.get("symbol") != symbol
+            or str(order.get("side") or info.get("side")).lower() != close_side
+        ):
+            continue
+        if str(info.get("type") or order.get("type")).upper() != kind:
+            continue
+        raw_ps = str(
+            info.get("positionSide") or info.get("ps") or order.get("positionSide") or ""
+        ).upper()
+        if raw_ps and raw_ps != position_side:
+            continue
+        _, _, reducing, _ = infer_order_meta(
+            order, known_bot_coids=set(), hedged=position_side != "BOTH"
+        )
+        oid, trigger = exchange_ids(order)
+        if (
+            not oid
+            or not raw_ps
+            or not (oid in known_ids or trigger in known_ids or trigger in entry_ids)
+        ):
+            foreign = True
+            continue
+        owned.append(oid)
+        trigger_key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
+        stop = float(
+            info.get("stopPrice")
+            or order.get(trigger_key)
+            or order.get("stopPrice")
+            or order.get("triggerPrice")
+            or 0
+        )
+        remaining = order.get("remaining")
+        amount = float(
+            remaining
+            if remaining is not None
+            else info.get("origQty") or info.get("quantity") or order.get("amount") or 0
+        )
+        valid = (
+            reducing
+            and stop == price
+            and amount == qty
+            and str(order.get("status") or "open").lower() == "open"
+        )
+    return Coverage(len(owned) == 1 and valid, tuple(owned), foreign)

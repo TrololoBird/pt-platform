@@ -82,6 +82,7 @@ class ExecutionConfig:
     min_short_volume_24h_usdt: float = 25_000_000.0
     strategy_cooldown_ms: int = 3_600_000
     plan_poll_interval_s: float = 2.0
+    enable_tp1_breakeven: bool = False
     kill_switch: bool = False
     listen_key_refresh_ms: int = 1_500_000
     ws_keep_alive_ms: int = 25_000
@@ -251,6 +252,7 @@ def load_config(
         max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.07)),
         min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
         strategy_cooldown_ms=int(ex_cfg.get("strategy_cooldown_ms", 3_600_000)),
+        enable_tp1_breakeven=ex_cfg.get("enable_tp1_breakeven") is True,
         plan_poll_interval_s=max(float(ex_cfg.get("plan_poll_interval_s", 2.0)), 0.25),
         kill_switch=kill_raw.strip().lower() in ("1", "true", "yes"),
     )

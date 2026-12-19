@@ -1,0 +1,170 @@
+"""FIFO lot accounting and transactional realized PnL reconstruction."""
+
+from collections import deque
+from dataclasses import dataclass
+
+from pt_platform.storage.db import DBWriter
+from pt_platform.storage.execution_store import record_closed_trade_conn
+
+
+@dataclass
+class _OpenLot:
+    side: str  # "LONG" or "SHORT"
+    qty: float
+    price: float
+    fee_per_unit: float
+    opened_at_ms: int
+    plan_id: str | None
+    fee_currency: str
+    fee_incomplete: bool
+    bot_entry: bool
+
+
+def reconstruct_trades_pnl_from_fills(
+    writer: DBWriter,
+    symbol: str,
+    *,
+    account_id: str = "default",
+    mode: str = "VST",
+) -> int:
+    """Atomically rebuild FIFO closed-trade PnL strictly scoped to (account_id, mode, symbol)."""
+    rows = writer.fetchall(
+        """
+        SELECT f.fill_id, f.position_side, f.side, f.price, f.amount,
+               f.fee, f.fee_currency, f.ts_ms,
+               COALESCE(o1.plan_id, o2.plan_id) AS plan_id,
+               COALESCE(o1.owner, o2.owner, 'EXTERNAL') AS owner,
+               COALESCE(o1.role, o2.role) AS role
+        FROM fills f
+        LEFT JOIN orders o1
+               ON o1.account_id = f.account_id AND o1.mode = f.mode AND o1.symbol = f.symbol
+              AND o1.position_side=f.position_side
+                  AND f.exchange_order_id IS NULL AND o1.client_order_id = f.client_order_id
+        LEFT JOIN orders o2
+               ON o2.account_id = f.account_id AND o2.mode = f.mode AND o2.symbol = f.symbol
+              AND o2.position_side=f.position_side AND o2.exchange_order_id = f.exchange_order_id
+        WHERE f.account_id = ? AND f.mode = ? AND f.symbol = ?
+        ORDER BY f.ts_ms, length(f.fill_id), f.fill_id;
+        """,
+        (account_id, mode, symbol),
+    )
+
+    quote_ccy = symbol.split(":")[-1] if ":" in symbol else "USDT"
+    lots_by_ps: dict[str, deque[_OpenLot]] = {}
+    closed_records: list[
+        tuple[str, str | None, str, str, float, float, float, float, str, bool, str, int, int]
+    ] = []
+
+    for r in rows:
+        fill_id = str(r["fill_id"])
+        ps = str(r["position_side"] or "BOTH")
+        side_raw = str(r["side"]).upper()
+        fill_dir = "LONG" if side_raw == "BUY" else "SHORT"
+        qty = float(r["amount"])
+        price = float(r["price"])
+        fee = float(r["fee"])
+        fee_ccy = str(r["fee_currency"] or "UNKNOWN").upper()
+        ts_ms = int(r["ts_ms"])
+        plan_id = str(r["plan_id"]) if r["plan_id"] is not None else None
+        is_bot = str(r["owner"]) == "BOT"
+        if qty <= 0.0 or price <= 0.0:
+            continue
+        fee_in_quote = fee_ccy == quote_ccy
+        fee_per_unit = (fee / qty) if fee_in_quote else 0.0
+        fee_incomplete = (fee != 0.0) and (not fee_in_quote)
+        lots = lots_by_ps.setdefault(ps, deque())
+
+        # Consume every lot in FIFO order, but report only bot entries.
+        remaining = qty
+        match_idx = 0
+        while remaining > 1e-12 and lots and lots[0].side != fill_dir:
+            lot = lots[0]
+            closed_qty = min(remaining, lot.qty)
+            total_fee = closed_qty * (lot.fee_per_unit + fee_per_unit)
+            trade_id = f"{account_id}_{mode}_{symbol}_{ps}_{fill_id}_{match_idx}"
+            close_origin = "BOT" if is_bot else "EXTERNAL"
+            if lot.bot_entry:
+                closed_records.append(
+                    (
+                        trade_id,
+                        lot.plan_id or plan_id,
+                        ps,
+                        lot.side,
+                        lot.price,
+                        price,
+                        closed_qty,
+                        total_fee,
+                        lot.fee_currency if lot.fee_incomplete else fee_ccy,
+                        lot.fee_incomplete or fee_incomplete,
+                        close_origin,
+                        lot.opened_at_ms,
+                        ts_ms,
+                    )
+                )
+            lot.qty -= closed_qty
+            remaining -= closed_qty
+            match_idx += 1
+            if lot.qty <= 1e-12:
+                lots.popleft()
+
+        if remaining > 1e-12:
+            lots.append(
+                _OpenLot(
+                    side=fill_dir,
+                    bot_entry=is_bot and r["role"] == "ENTRY",
+                    qty=remaining,
+                    price=price,
+                    fee_per_unit=fee_per_unit,
+                    fee_currency=fee_ccy,
+                    fee_incomplete=fee_incomplete,
+                    opened_at_ms=ts_ms,
+                    plan_id=plan_id,
+                )
+            )
+
+    written = 0
+    with writer.transaction() as conn:
+        conn.execute(
+            "DELETE FROM trades_pnl WHERE account_id = ? AND mode = ? AND symbol = ?;",
+            (account_id, mode, symbol),
+        )
+        for (
+            trade_id,
+            plan_id,
+            ps,
+            side,
+            ep,
+            xp,
+            amt,
+            fee_tot,
+            f_ccy,
+            f_inc,
+            c_orig,
+            open_ms,
+            close_ms,
+        ) in closed_records:
+            if record_closed_trade_conn(
+                conn,
+                trade_id=trade_id,
+                plan_id=plan_id,
+                symbol=symbol,
+                position_side=ps,
+                side=side,
+                entry_price=ep,
+                exit_price=xp,
+                amount=amt,
+                fee_total=fee_tot,
+                fee_currency=f_ccy,
+                fee_incomplete=f_inc,
+                close_origin=c_orig,
+                opened_at_ms=open_ms,
+                closed_at_ms=close_ms,
+                account_id=account_id,
+                mode=mode,
+            ):
+                written += 1
+        conn.execute(
+            "UPDATE fills_cursor SET pnl_dirty=0 WHERE account_id=? AND mode=? AND symbol=?",
+            (account_id, mode, symbol),
+        )
+    return written

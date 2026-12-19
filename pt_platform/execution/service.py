@@ -13,6 +13,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.types import Direction, EntryMode, Timeframe, TradePlan
@@ -49,6 +50,7 @@ class ExecutorService:
             writer=self._writer,
             gateway=self._gw,
             on_p0_alert=on_p0_alert,
+            enable_tp1_breakeven=config.execution.enable_tp1_breakeven,
         )
         self._stop_evt = asyncio.Event()
         self._reconcile_lock = asyncio.Lock()
@@ -68,11 +70,13 @@ class ExecutorService:
             conn.execute(
                 """
                 DELETE FROM consumed_plans
-                WHERE status = 'CLAIMED'
+                WHERE account_id=? AND mode=? AND status = 'CLAIMED'
                   AND plan_id NOT IN (
                       SELECT DISTINCT plan_id FROM orders WHERE plan_id IS NOT NULL
+                          AND account_id=? AND mode=?
                   );
-                """
+                """,
+                (self._gw.account_id, self._gw.mode_label) * 2,
             )
 
     def _write_heartbeat(self) -> None:
@@ -101,8 +105,8 @@ class ExecutorService:
         self._balance_updated_ms = int(time.time() * 1000)
 
     async def _reconcile_after_disconnect(self, reason: str) -> None:
+        self._oms.reconciled = False
         async with self._reconcile_lock:
-            self._oms.reconciled = False
             self._last_error = reason
             self._write_heartbeat()
             try:
@@ -144,14 +148,15 @@ class ExecutorService:
 
             stop_task = asyncio.create_task(self._stop_evt.wait(), name="stop-wait")
             try:
+                active = set(tasks)
                 while not stop_task.done():
-                    active = [t for t in tasks if not t.done()]
                     if not active:
                         break
                     done, _ = await asyncio.wait(
                         [*active, stop_task],
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                    active.difference_update(done)
                     for t in done:
                         if t is stop_task or t.get_name() == "stop-timer":
                             continue
@@ -192,9 +197,16 @@ class ExecutorService:
         last_fill_sync = time.monotonic()
         while not self._stop_evt.is_set():
             try:
-                if not self._reconcile_lock.locked():
-                    await self._oms.process_protection_pending()
+                async with self._reconcile_lock:
+                    if not await self._oms.process_protection_pending():
+                        self._oms.reconciled = False
                     await self._oms.poll_and_expire_orders()
+                    if self._cfg.execution.enable_tp1_breakeven:
+                        await self._oms.process_tp1()
+                    if not self._oms.reconciled and not self._oms.auth_locked:
+                        await self._oms.startup_reconciliation()
+                    if int(time.time() * 1000) - self._balance_updated_ms > 60_000:
+                        await self._refresh_balance()
                     if time.monotonic() - last_fill_sync >= 30.0:
                         await self._oms.sync_recent_fills()
                         last_fill_sync = time.monotonic()
@@ -209,20 +221,21 @@ class ExecutorService:
         while not self._stop_evt.is_set():
             try:
                 orders = await self._gw.watch_orders()
-                self._ws_orders_ok = True
-                if orders:
-                    triggers = self._oms.handle_ws_orders(orders)
-                    for sym, direction, filled_qty, sl_p, tp_p, plan_id, coid in triggers:
-                        async with self._oms.symbol_lock(sym):
-                            await self._oms.verify_or_repair_protection(
-                                symbol=sym,
-                                direction=direction,
-                                expected_qty=filled_qty,
-                                sl_price=sl_p,
-                                tp_price=tp_p,
-                                plan_id=plan_id,
-                                entry_coid=coid,
-                            )
+                async with self._reconcile_lock:
+                    self._ws_orders_ok = True
+                    if orders:
+                        triggers = self._oms.handle_ws_orders(orders)
+                        for sym, direction, filled_qty, sl_p, tp_p, plan_id, coid in triggers:
+                            async with self._oms.symbol_lock(sym):
+                                await self._oms.verify_or_repair_protection(
+                                    symbol=sym,
+                                    direction=direction,
+                                    expected_qty=filled_qty,
+                                    sl_price=sl_p,
+                                    tp_price=tp_p,
+                                    plan_id=plan_id,
+                                    entry_coid=coid,
+                                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -238,11 +251,12 @@ class ExecutorService:
         while not self._stop_evt.is_set():
             try:
                 positions = await self._gw.watch_positions()
-                self._ws_positions_ok = True
-                if positions:
-                    closed_syms = self._oms.handle_ws_positions(positions)
-                    for c_sym in closed_syms:
-                        await self._oms.sync_recent_fills(c_sym)
+                async with self._reconcile_lock:
+                    self._ws_positions_ok = True
+                    if positions:
+                        closed_syms = self._oms.handle_ws_positions(positions)
+                        for c_sym in closed_syms:
+                            await self._oms.sync_recent_fills(c_sym)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -297,6 +311,8 @@ class ExecutorService:
             return False, "AUTH_LOCKED"
         if not self._gw.position_mode_synced:
             return False, "POS_MODE_UNSYNCED"
+        if self._oms.fill_gaps:
+            return False, "FILL_HISTORY_GAP"
         if not self._oms.reconciled:
             return False, "NOT_RECONCILED"
         if (now_ms - self._balance_updated_ms) > _MAX_BALANCE_AGE_MS:
@@ -319,7 +335,7 @@ class ExecutorService:
                 """
                 SELECT plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
                        entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
-                       risk_scale, reason
+                       risk_scale, reason, meta_json
                 FROM trade_plans
                 WHERE expires_at_ms > ?
                   AND (created_at_ms > ? OR (created_at_ms = ? AND plan_id > ?))
@@ -333,7 +349,10 @@ class ExecutorService:
             for r in rows:
                 cursor_ts = int(r["created_at_ms"])
                 cursor_id = str(r["plan_id"])
-                await self._process_single_plan(r)
+                async with self._reconcile_lock:
+                    if not self._can_accept_new_entries(int(time.time() * 1000))[0]:
+                        return
+                    await self._process_single_plan(r)
             if len(rows) < page_size:
                 break
 
@@ -372,6 +391,7 @@ class ExecutorService:
             expires_at_ms=int(row["expires_at_ms"]),  # type: ignore[arg-type]
             risk_scale=float(row["risk_scale"]),  # type: ignore[arg-type]
             reason=str(row["reason"]),
+            meta_json=str(row["meta_json"]),
         )
 
         try:
@@ -387,90 +407,64 @@ class ExecutorService:
                 )
                 return
 
-            min_qty, step_size, tick_size, min_notional = self._gw.market_rules(sym)
-            bid, ask, mark, quote_ts, mark_ts = await self._gw.fetch_quote(sym)
-            quote = BingXQuote(bid=bid, ask=ask, mark=mark, ts_ms=quote_ts, mark_ts_ms=mark_ts)
-            target_ps = dir_val if self._gw.hedged else "BOTH"
-
-            exp_known, open_slots, open_exp, has_conflict = self._oms.compute_reserved_risk(
-                symbol=sym, target_pos_side=target_ps, quote_mark=mark
+            plan = replace(
+                plan,
+                entry_price=self._gw.format_price(sym, plan.entry_price),
+                sl_price=self._gw.format_price(sym, plan.sl_price),
+                tp_price=self._gw.format_price(sym, plan.tp_price),
             )
-            if not exp_known:
-                update_consumed_plan(
-                    self._writer,
-                    plan_id=plan_id,
-                    status="REJECTED",
-                    reason="UNKNOWN_OPEN_EXPOSURE",
-                    ts_ms=int(time.time() * 1000),
-                    account_id=self._gw.account_id,
-                    mode=self._gw.mode_label,
-                )
-                return
+            rejection = ""
 
-            ev = evaluate_pre_trade_risk(
-                plan=plan,
-                quote=quote,
-                free_balance_usdt=self._free_balance_usdt,
-                open_positions_count=open_slots,
-                open_exposure_usdt=open_exp,
-                has_symbol_position=has_conflict,
-                min_qty=min_qty,
-                min_notional=min_notional,
-                cfg=self._cfg.execution,
-                now_ms=int(time.time() * 1000),
-                step_size=step_size,
-                tick_size=tick_size,
-            )
-            if not ev.approved:
-                update_consumed_plan(
-                    self._writer,
-                    plan_id=plan_id,
-                    status="REJECTED",
-                    reason=ev.reason,
-                    ts_ms=int(time.time() * 1000),
-                    account_id=self._gw.account_id,
-                    mode=self._gw.mode_label,
+            async def _locked_recheck() -> tuple[float, str]:
+                nonlocal rejection
+                min_qty, step_size, _, min_notional = self._gw.market_rules(sym)
+                bid, ask, mark, ts, mark_ts = await self._gw.fetch_quote(sym)
+                now = int(time.time() * 1000)
+                allowed, reason = self._can_accept_new_entries(now)
+                if not allowed or plan.expires_at_ms <= now:
+                    rejection = reason if not allowed else "EXPIRED_BEFORE_SEND"
+                    return 0.0, rejection
+                known, slots, exposure, conflict = self._oms.compute_reserved_risk(
+                    symbol=sym,
+                    target_pos_side=dir_val if self._gw.hedged else "BOTH",
+                    quote_mark=mark,
                 )
-                return
-
-            def _locked_recheck() -> tuple[bool, str]:
-                t_now = int(time.time() * 1000)
-                if plan.expires_at_ms <= t_now:
-                    return False, "EXPIRED_BEFORE_SEND"
-                ok_g, rsn_g = self._can_accept_new_entries(t_now)
-                if not ok_g:
-                    return False, rsn_g
-                k2, slots2, exp2, conflict2 = self._oms.compute_reserved_risk(
-                    symbol=sym, target_pos_side=target_ps, quote_mark=mark
-                )
-                if not k2:
-                    return False, "UNKNOWN_OPEN_EXPOSURE"
-                ev2 = evaluate_pre_trade_risk(
+                if not known:
+                    rejection = "UNKNOWN_OPEN_EXPOSURE"
+                    return 0.0, rejection
+                decision = evaluate_pre_trade_risk(
                     plan=plan,
-                    quote=quote,
+                    quote=BingXQuote(bid, ask, mark, ts, mark_ts),
                     free_balance_usdt=self._free_balance_usdt,
-                    open_positions_count=slots2,
-                    open_exposure_usdt=exp2,
-                    has_symbol_position=conflict2,
+                    open_positions_count=slots,
+                    open_exposure_usdt=exposure,
+                    has_symbol_position=conflict,
                     min_qty=min_qty,
                     min_notional=min_notional,
                     cfg=self._cfg.execution,
-                    now_ms=t_now,
+                    now_ms=now,
                     step_size=step_size,
-                    tick_size=tick_size,
+                    tradable_on_bingx=self._gw.has_market(sym),
                 )
-                return ev2.approved, ev2.reason
+                if not decision.approved:
+                    rejection = decision.reason
+                    return 0.0, rejection
+                amount = self._gw.format_amount(sym, decision.amount)
+                if (
+                    amount > decision.amount
+                    or amount < min_qty
+                    or amount * decision.notional_usdt / decision.amount < max(5, min_notional)
+                ):
+                    rejection = "INVALID_ROUNDED_AMOUNT"
+                    return 0.0, rejection
+                return amount, "OK"
 
-            status = await self._oms.execute_plan(
-                plan=plan,
-                amount=ev.amount,
-                recheck_before_send=_locked_recheck,
-            )
+            status = await self._oms.execute_plan(plan=plan, recheck_before_send=_locked_recheck)
             update_consumed_plan(
                 self._writer,
                 plan_id=plan_id,
                 status=status.value,
-                reason="",
+                reason=rejection,
                 ts_ms=int(time.time() * 1000),
                 account_id=self._gw.account_id,
                 mode=self._gw.mode_label,

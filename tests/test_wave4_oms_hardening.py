@@ -8,7 +8,8 @@ from typing import Any, Literal
 
 from pt_platform.config import ExecutionConfig
 from pt_platform.core.types import OrderState, OrderStatus, TradePlan
-from pt_platform.execution.oms import OrderManagementSystem, reconstruct_trades_pnl_from_fills
+from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
+from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import (
@@ -80,9 +81,7 @@ class _StubGateway:
                 "type": kind,
                 "stopPrice": str(trigger_price),
                 "positionSide": (
-                    "BOTH"
-                    if not self.hedged
-                    else ("LONG" if close_side == "sell" else "SHORT")
+                    "BOTH" if not self.hedged else ("LONG" if close_side == "sell" else "SHORT")
                 ),
                 "reduceOnly": True,
             },
@@ -158,12 +157,26 @@ def test_e1_v1_to_v3_migration_preserves_data_and_adds_columns(tmp_path: Path) -
                 "side TEXT, entry_price REAL, exit_price REAL, amount REAL, gross_pnl REAL, "
                 "fee_total REAL, net_pnl REAL, opened_at_ms INT, closed_at_ms INT);"
             )
+            conn.execute(
+                "INSERT INTO positions VALUES ('S','SHORT',1,100,101,-1,1,102,96,'EXTERNAL',50)"
+            )
         ensure_execution_schema(w)
+        ensure_execution_schema(w)
+        assert [
+            r["name"]
+            for r in sorted(w.fetchall("PRAGMA table_info(positions)"), key=lambda r: r["pk"])
+            if r["pk"]
+        ] == ["account_id", "mode", "symbol", "position_side"]
+        assert tuple(w.fetchall("SELECT symbol,side,amount,origin FROM positions")[0]) == (
+            "S",
+            "SHORT",
+            1,
+            "EXTERNAL",
+        )
         uv = w.fetchone("PRAGMA user_version;")
-        assert uv is not None and int(uv[0]) == 4
+        assert uv is not None and int(uv[0]) == 3
         tables = {
-            str(r[0])
-            for r in w.fetchall("SELECT name FROM sqlite_master WHERE type='table';")
+            str(r[0]) for r in w.fetchall("SELECT name FROM sqlite_master WHERE type='table';")
         }
         assert {
             "executor_heartbeat",
@@ -280,6 +293,7 @@ def test_e3_tp_failure_with_live_sl_never_emergency_closes_and_p0_isolated(tmp_p
     with DBWriter(db_path) as w:
         ensure_execution_schema(w)
         gw = _StubGateway()
+        _seed_entry(w)
         gw.fail_tp = True
         gw.positions = [
             {
@@ -301,8 +315,16 @@ def test_e3_tp_failure_with_live_sl_never_emergency_closes_and_p0_isolated(tmp_p
                 plan_id="plan_eth_1",
             )
         )
-        assert ok is False
+        assert ok is True
         assert gw.emergency_closed == []
+        assert asyncio.run(oms.process_protection_pending()) is True
+        assert not gw.cancelled
+        assert len(gw.open_orders) == 1
+        assert w.fetchall("SELECT protection_pending FROM orders WHERE role='ENTRY'")[0][0] == 1
+        gw.fail_tp = False
+        assert asyncio.run(oms.process_protection_pending()) is True
+        assert len(gw.open_orders) == 2
+        assert w.fetchall("SELECT protection_pending FROM orders WHERE role='ENTRY'")[0][0] == 0
 
         # Now SL fails AND P0 callback raises -> emergency_close MUST STILL run!
         gw2 = _StubGateway()
@@ -320,7 +342,7 @@ def test_e3_tp_failure_with_live_sl_never_emergency_closes_and_p0_isolated(tmp_p
                 expected_qty=1.0,
                 sl_price=2900.0,
                 tp_price=3300.0,
-                plan_id="plan_eth_2",
+                plan_id="plan_eth_1",
             )
         )
         assert ok2 is False
@@ -347,6 +369,7 @@ def test_e4_missing_timestamp_quote_rejected() -> None:
     )
     ev = evaluate_pre_trade_risk(
         plan=plan,
+        tradable_on_bingx=True,
         quote=BingXQuote(bid=100.1, ask=100.2, mark=100.15, ts_ms=0, mark_ts_ms=0),
         free_balance_usdt=1000.0,
         open_positions_count=0,
@@ -429,3 +452,170 @@ def test_e5_fifo_external_close_and_non_usdt_fee_incomplete(tmp_path: Path) -> N
         assert str(tr["close_origin"]) == "EXTERNAL"
         assert int(tr["fee_incomplete"]) == 1
         assert str(tr["fee_currency"]) == "BNB"
+
+
+def _seed_entry(w: DBWriter) -> None:
+    w.execute("""INSERT INTO orders(client_order_id,exchange_order_id,
+        account_id,mode,plan_id,symbol,
+        side,order_type,status,amount,filled,sl_price,tp_price,
+            owner,role,created_at_ms,updated_at_ms,protection_pending)
+        VALUES ('entry','oid','test_acc','VST','plan_eth_1',
+            'ETH/USDT:USDT','BUY','LIMIT','FILLED',1,1,2900,3300,'BOT','ENTRY',1,1,1)""")
+    record_fill(
+        w,
+        fill_id="f",
+        client_order_id="entry",
+        exchange_order_id="oid",
+        symbol="ETH/USDT:USDT",
+        account_id="test_acc",
+        mode="VST",
+        side="BUY",
+        price=3000,
+        amount=1,
+        fee=0,
+        fee_currency="USDT",
+        ts_ms=10,
+    )
+
+
+def test_scoped_fill_ids_and_atomic_dirty(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as w:
+        ensure_execution_schema(w)
+        for account, mode, ps in [
+            ("a", "LIVE", "SHORT"),
+            ("a", "LIVE", "LONG"),
+            ("a", "VST", "LONG"),
+            ("b", "VST", "LONG"),
+        ]:
+            assert record_fill(
+                w,
+                fill_id="same",
+                client_order_id=None,
+                exchange_order_id="id",
+                symbol="S",
+                account_id=account,
+                mode=mode,
+                position_side=ps,
+                side="BUY",
+                price=1,
+                amount=1,
+                fee=0,
+                fee_currency="USDT",
+                ts_ms=11,
+            )
+            assert (
+                w.fetchall(
+                    "SELECT pnl_dirty FROM fills_cursor WHERE account_id=? "
+                    "AND mode=? AND symbol='S'",
+                    (account, mode),
+                )[0][0]
+                == 1
+            )
+        assert w.try_consume_plan(plan_id="p", status="CLAIMED", ts_ms=1, mode="VST")
+        assert w.try_consume_plan(plan_id="p", status="CLAIMED", ts_ms=1, mode="LIVE")
+
+
+def test_cancel_replace_by_id_and_exact_ownership(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as w:
+        ensure_execution_schema(w)
+        gw = _StubGateway()
+        oms = OrderManagementSystem(writer=w, gateway=gw)
+        gw.positions = [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1}]
+
+        def check() -> bool:
+            return asyncio.run(
+                oms.verify_or_repair_protection(
+                    symbol="ETH/USDT:USDT",
+                    direction="LONG",
+                    expected_qty=1,
+                    sl_price=2900,
+                    tp_price=3300,
+                    plan_id="plan_eth_1",
+                    entry_coid="entry",
+                )
+            )
+
+        assert not check()
+        assert not gw.open_orders and not gw.emergency_closed
+        _seed_entry(w)
+        assert check()
+        for order in gw.open_orders:
+            order.pop("clientOrderId", None)
+        assert check()
+        assert not gw.cancelled
+        old = gw.open_orders[0]
+        old["triggerPrice"] = old["stopPrice"] = old["info"]["stopPrice"] = 2880
+        assert check()
+        assert gw.cancelled == [old["id"]]
+        assert len(gw.open_orders) == 2
+        gw.positions[0]["contracts"] = 0.999
+        assert not check()
+        assert len(gw.cancelled) == 1 and not gw.emergency_closed
+
+
+def test_all_fill_orders_without_side_uses_scoped_order(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as w:
+        ensure_execution_schema(w)
+        _seed_entry(w)
+        oms = OrderManagementSystem(writer=w, gateway=_StubGateway())
+        assert asyncio.run(oms._fill_direction("ETH/USDT:USDT", "oid", "", "")) == ("BUY", "BOTH")
+        import pytest
+
+        with pytest.raises(ValueError):
+            asyncio.run(oms._fill_direction("BTC/USDT:USDT", "oid", "", ""))
+
+
+def test_manual_lot_precedes_bot_in_fifo(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as w:
+        ensure_execution_schema(w)
+        _seed_entry(w)
+        for ts, side in [(9, "BUY"), (11, "SELL")]:
+            record_fill(
+                w,
+                fill_id=str(ts),
+                client_order_id=None,
+                exchange_order_id=str(ts),
+                symbol="ETH/USDT:USDT",
+                account_id="test_acc",
+                mode="VST",
+                side=side,
+                price=3001,
+                amount=1,
+                fee=0,
+                fee_currency="USDT",
+                ts_ms=ts,
+            )
+        assert reconstruct_trades_pnl_from_fills(w, "ETH/USDT:USDT", account_id="test_acc") == 0
+
+
+def test_conditional_client_id_cannot_replace_entry(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as w:
+        ensure_execution_schema(w)
+        _seed_entry(w)
+        oms = OrderManagementSystem(writer=w, gateway=_StubGateway())
+        oms.handle_ws_orders(
+            [
+                {
+                    "symbol": "ETH/USDT:USDT",
+                    "id": "other",
+                    "clientOrderId": "entry",
+                    "side": "sell",
+                    "info": {"type": "STOP_MARKET", "positionSide": "BOTH"},
+                }
+            ]
+        )
+        assert w.fetchall("SELECT exchange_order_id FROM orders WHERE owner='BOT'")[0][0] == "oid"
+
+
+def test_fill_windows_cover_each_millisecond_once() -> None:
+    import pytest
+
+    from pt_platform.execution.bingx_gateway import split_fill_window
+
+    for size in (2, 3, 101, 1000):
+        left, right = split_fill_window(100, 100 + size - 1)
+        assert (left[0], right[1]) == (100, 100 + size - 1)
+        assert left[1] + 1 == right[0]
+        assert left[0] <= left[1] and right[0] <= right[1]
+    with pytest.raises(RuntimeError, match="saturated"):
+        split_fill_window(100, 100)

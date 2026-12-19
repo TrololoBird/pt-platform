@@ -8,15 +8,18 @@ import asyncio
 import logging
 import time
 import uuid
-from collections import deque
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from decimal import Decimal
 from typing import Any, Literal, Protocol
 
 import ccxt
 
+from pt_platform.core.json_codec import loads
 from pt_platform.core.types import OrderState, OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import GatewayErrorKind, classify_ccxt_error
+from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
+from pt_platform.execution.protection import Coverage, Kind, exchange_ids, inspect_coverage
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import (
     clear_protection_pending,
@@ -25,9 +28,7 @@ from pt_platform.storage.execution_store import (
     list_expired_bot_entries,
     list_non_terminal_orders,
     list_protection_pending_entries,
-    load_known_bot_coids,
     position_direction_and_side,
-    record_closed_trade_conn,
     record_fill,
     record_oms_event,
     update_order_status,
@@ -90,16 +91,6 @@ class ExchangeGatewayProtocol(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
-@dataclass
-class _OpenLot:
-    side: str  # "LONG" or "SHORT"
-    qty: float
-    price: float
-    fee_per_unit: float
-    opened_at_ms: int
-    plan_id: str | None
-
-
 def make_client_order_id(plan_id: str, suffix: str = "entry") -> str:
     """Build deterministic <=36 char clientOrderId persisted before network send."""
     clean = plan_id.replace("-", "")[:20]
@@ -113,155 +104,6 @@ def _make_unique_coid(plan_id: str, tag: str) -> str:
     return f"pt_{clean}_{tag}_{uid}"[:36]
 
 
-def _extract_trigger_price(ord_obj: dict[str, Any], *, is_sl: bool) -> float:
-    raw_info = ord_obj.get("info")
-    info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
-    raw = ord_obj.get("stopLossPrice") if is_sl else ord_obj.get("takeProfitPrice")
-    if raw is None:
-        raw = ord_obj.get("triggerPrice") or ord_obj.get("stopPrice") or info.get("stopPrice")
-    return float(raw or 0.0)
-
-
-def reconstruct_trades_pnl_from_fills(
-    writer: DBWriter,
-    symbol: str,
-    *,
-    account_id: str = "default",
-    mode: str = "VST",
-) -> int:
-    """Atomically rebuild FIFO closed-trade PnL strictly scoped to (account_id, mode, symbol)."""
-    rows = writer.fetchall(
-        """
-        SELECT f.fill_id, f.position_side, f.side, f.price, f.amount,
-               f.fee, f.fee_currency, f.ts_ms,
-               COALESCE(o1.plan_id, o2.plan_id) AS plan_id,
-               COALESCE(o1.owner, o2.owner, 'EXTERNAL') AS owner
-        FROM fills f
-        LEFT JOIN orders o1
-               ON o1.account_id = f.account_id AND o1.mode = f.mode AND o1.symbol = f.symbol
-              AND f.client_order_id IS NOT NULL AND o1.client_order_id = f.client_order_id
-        LEFT JOIN orders o2
-               ON o2.account_id = f.account_id AND o2.mode = f.mode AND o2.symbol = f.symbol
-              AND f.exchange_order_id IS NOT NULL AND o2.exchange_order_id = f.exchange_order_id
-        WHERE f.account_id = ? AND f.mode = ? AND f.symbol = ?
-        ORDER BY f.ts_ms ASC, f.fill_id ASC;
-        """,
-        (account_id, mode, symbol),
-    )
-
-    _QUOTE_CCYS = {"USDT", "VST", "USDC"}
-    lots_by_ps: dict[str, deque[_OpenLot]] = {}
-    closed_records: list[
-        tuple[str, str | None, str, str, float, float, float, float, str, bool, str, int, int]
-    ] = []
-
-    for r in rows:
-        fill_id = str(r["fill_id"])
-        ps = str(r["position_side"] or "BOTH")
-        side_raw = str(r["side"]).upper()
-        fill_dir = "LONG" if side_raw == "BUY" else "SHORT"
-        qty = float(r["amount"])
-        price = float(r["price"])
-        fee = float(r["fee"])
-        fee_ccy = str(r["fee_currency"] or "USDT").upper()
-        ts_ms = int(r["ts_ms"])
-        plan_id = str(r["plan_id"]) if r["plan_id"] is not None else None
-        is_bot = str(r["owner"]) == "BOT"
-        if qty <= 0.0 or price <= 0.0:
-            continue
-        fee_in_quote = fee_ccy in _QUOTE_CCYS
-        fee_per_unit = (fee / qty) if fee_in_quote else 0.0
-        fee_incomplete = (fee > 0.0) and (not fee_in_quote)
-        lots = lots_by_ps.setdefault(ps, deque())
-
-        # Match against opposite open BOT lots (FIFO); mark external closes explicitly
-        remaining = qty
-        match_idx = 0
-        while remaining > 1e-12 and lots and lots[0].side != fill_dir:
-            lot = lots[0]
-            closed_qty = min(remaining, lot.qty)
-            total_fee = closed_qty * (lot.fee_per_unit + fee_per_unit)
-            trade_id = f"{account_id}_{mode}_{symbol}_{ps}_{fill_id}_{match_idx}"
-            close_origin = "BOT" if is_bot else "EXTERNAL"
-            closed_records.append(
-                (
-                    trade_id,
-                    lot.plan_id or plan_id,
-                    ps,
-                    lot.side,
-                    lot.price,
-                    price,
-                    closed_qty,
-                    total_fee,
-                    fee_ccy,
-                    fee_incomplete,
-                    close_origin,
-                    lot.opened_at_ms,
-                    ts_ms,
-                )
-            )
-            lot.qty -= closed_qty
-            remaining -= closed_qty
-            match_idx += 1
-            if lot.qty <= 1e-12:
-                lots.popleft()
-
-        if remaining > 1e-12 and is_bot:
-            lots.append(
-                _OpenLot(
-                    side=fill_dir,
-                    qty=remaining,
-                    price=price,
-                    fee_per_unit=fee_per_unit,
-                    opened_at_ms=ts_ms,
-                    plan_id=plan_id,
-                )
-            )
-
-    written = 0
-    with writer.transaction() as conn:
-        conn.execute(
-            "DELETE FROM trades_pnl WHERE account_id = ? AND mode = ? AND symbol = ?;",
-            (account_id, mode, symbol),
-        )
-        for (
-            trade_id,
-            plan_id,
-            ps,
-            side,
-            ep,
-            xp,
-            amt,
-            fee_tot,
-            f_ccy,
-            f_inc,
-            c_orig,
-            open_ms,
-            close_ms,
-        ) in closed_records:
-            if record_closed_trade_conn(
-                conn,
-                trade_id=trade_id,
-                plan_id=plan_id,
-                symbol=symbol,
-                position_side=ps,
-                side=side,
-                entry_price=ep,
-                exit_price=xp,
-                amount=amt,
-                fee_total=fee_tot,
-                fee_currency=f_ccy,
-                fee_incomplete=f_inc,
-                close_origin=c_orig,
-                opened_at_ms=open_ms,
-                closed_at_ms=close_ms,
-                account_id=account_id,
-                mode=mode,
-            ):
-                written += 1
-    return written
-
-
 class OrderManagementSystem:
     """Cohesive per-symbol locked OMS managing execution.db state & BingX protection."""
 
@@ -271,7 +113,9 @@ class OrderManagementSystem:
         writer: DBWriter,
         gateway: ExchangeGatewayProtocol,
         on_p0_alert: Callable[[str], None] | None = None,
+        enable_tp1_breakeven: bool = False,
     ) -> None:
+        self.enable_tp1_breakeven = enable_tp1_breakeven
         self._writer = writer
         self._gw = gateway
         self._on_p0_alert = on_p0_alert
@@ -279,6 +123,7 @@ class OrderManagementSystem:
         self.reconciled: bool = False
         self.last_reconcile_ms: int = 0
         self.auth_locked: bool = False
+        self.fill_gaps: set[str] = set()
 
     @property
     def account_id(self) -> str:
@@ -318,47 +163,46 @@ class OrderManagementSystem:
                 LOGGER.critical("P0 alert callback failed [%s]: %s", event_type, exc)
 
     def persist_queued_order(self, state: OrderState) -> None:
-        insert_queued_order(self._writer, state)
+        insert_queued_order(
+            self._writer, replace(state, account_id=self.account_id, mode=self.mode)
+        )
 
     def _target_pos_side(self, direction: Literal["LONG", "SHORT"]) -> str:
         return direction if self._gw.hedged else "BOTH"
 
-    def _bot_net_position_qty(
-        self,
-        *,
-        symbol: str,
-        position_side: str,
-        direction: Literal["LONG", "SHORT"],
-    ) -> float | None:
-        """Compute proven net BOT remaining qty from BOT-linked fills (None if no fills yet)."""
+    def _owned_remainder(self, symbol: str, position_side: str) -> tuple[Decimal, str | None, bool]:
+        """A flat book resets ownership. External increases contaminate the whole cycle."""
         rows = self._writer.fetchall(
             """
-            SELECT f.side, f.amount
-            FROM fills f
-            LEFT JOIN orders o1
-                   ON o1.account_id = f.account_id AND o1.mode = f.mode AND o1.symbol = f.symbol
-                  AND f.client_order_id IS NOT NULL AND o1.client_order_id = f.client_order_id
-            LEFT JOIN orders o2
-                   ON o2.account_id = f.account_id AND o2.mode = f.mode AND o2.symbol = f.symbol
-                  AND f.exchange_order_id IS NOT NULL AND o2.exchange_order_id = f.exchange_order_id
-            WHERE f.account_id = ? AND f.mode = ? AND f.symbol = ? AND f.position_side = ?
-              AND COALESCE(o1.owner, o2.owner, 'EXTERNAL') = 'BOT'
-            ORDER BY f.ts_ms ASC, f.fill_id ASC;
-            """,
+            SELECT f.side, f.amount, o.client_order_id, o.owner, o.role
+            FROM fills f LEFT JOIN orders o
+              ON o.account_id=f.account_id AND o.mode=f.mode AND o.symbol=f.symbol
+              AND o.position_side=f.position_side
+              AND (o.exchange_order_id=f.exchange_order_id OR
+                   (f.exchange_order_id IS NULL AND o.client_order_id=f.client_order_id))
+            WHERE f.account_id=? AND f.mode=? AND f.symbol=? AND f.position_side=?
+            ORDER BY f.ts_ms, length(f.fill_id), f.fill_id
+        """,
             (self.account_id, self.mode, symbol, position_side),
         )
-        if not rows:
-            return None
-        signed = 0.0
-        for r in rows:
-            amt = float(r["amount"])
-            if str(r["side"]).upper() == "BUY":
-                signed += amt
-            else:
-                signed -= amt
-        if direction == "LONG":
-            return max(signed, 0.0)
-        return max(-signed, 0.0)
+        net = Decimal(0)
+        entry = None
+        mixed = False
+        for row in rows:
+            delta = Decimal(str(row["amount"])) * (1 if row["side"] == "BUY" else -1)
+            if net == 0 or net * delta > 0 or abs(delta) > abs(net):
+                source = (
+                    row["client_order_id"]
+                    if row["role"] == "ENTRY" and row["owner"] == "BOT"
+                    else None
+                )
+                mixed = mixed or not source or (entry is not None and entry != source)
+                entry = source
+            net += delta
+            if net == 0:
+                mixed = False
+                entry = None
+        return net, entry, mixed
 
     def _prove_position_ownership(
         self,
@@ -368,44 +212,35 @@ class OrderManagementSystem:
         direction: Literal["LONG", "SHORT"],
         contracts: float,
     ) -> tuple[Literal["INTERNAL", "EXTERNAL", "UNKNOWN"], tuple[str, float, float, str] | None]:
-        """Provably determine position ownership from BOT-linked fills/orders per position_side."""
-        expected_side = "BUY" if direction == "LONG" else "SELL"
-        rows = self._writer.fetchall(
-            """
-            SELECT client_order_id, plan_id, filled, sl_price, tp_price, updated_at_ms
-            FROM orders
-            WHERE account_id = ? AND mode = ? AND symbol = ?
-              AND owner = 'BOT' AND role = 'ENTRY' AND side = ?
-              AND position_side = ? AND filled > 0
-            ORDER BY updated_at_ms DESC;
-            """,
-            (self.account_id, self.mode, symbol, expected_side, position_side),
-        )
-        if not rows:
-            return "EXTERNAL", None
-        latest = rows[0]
-        if latest["plan_id"] is None or latest["sl_price"] is None or latest["tp_price"] is None:
+        net, entry, mixed = self._owned_remainder(symbol, position_side)
+        if (
+            mixed
+            or entry is None
+            or net != Decimal(str(contracts)) * (1 if direction == "LONG" else -1)
+        ):
             return "UNKNOWN", None
-
-        # Prefer proven net remainder from BOT-linked fills; fall back to latest entry if fills lag
-        bot_net = self._bot_net_position_qty(
-            symbol=symbol, position_side=position_side, direction=direction
+        row = self._writer.fetchone(
+            """
+            SELECT plan_id,sl_price,tp_price FROM orders WHERE account_id=? AND mode=?
+            AND symbol=? AND position_side=? AND client_order_id=? AND owner='BOT' AND role='ENTRY'
+            AND side=? AND sl_price>0 AND tp_price>0 AND plan_id IS NOT NULL
+        """,
+            (
+                self.account_id,
+                self.mode,
+                symbol,
+                position_side,
+                entry,
+                "BUY" if direction == "LONG" else "SELL",
+            ),
         )
-        proven_qty = (
-            bot_net
-            if bot_net is not None
-            else sum(float(r["filled"]) for r in rows)
-        )
-
-        if proven_qty <= 1e-8:
-            return "EXTERNAL", None
-        if contracts > proven_qty + max(proven_qty * 0.005, 1e-8):
+        if row is None:
             return "UNKNOWN", None
         return "INTERNAL", (
-            str(latest["plan_id"]),
-            float(latest["sl_price"]),
-            float(latest["tp_price"]),
-            str(latest["client_order_id"]),
+            str(row["plan_id"]),
+            float(row["sl_price"]),
+            float(row["tp_price"]),
+            entry,
         )
 
     async def startup_reconciliation(self) -> bool:
@@ -433,6 +268,7 @@ class OrderManagementSystem:
                     hedged=self._gw.hedged,
                 )
 
+        await self.sync_recent_fills()
         # 3. Reconcile positions with strict ownership & BOTH/Hedge direction normalization
         internal_to_verify: list[
             tuple[str, Literal["LONG", "SHORT"], float, str, str, float, float, str]
@@ -476,7 +312,7 @@ class OrderManagementSystem:
                     )
                 raw_mark = pos.get("markPrice")
                 mark_val = float(raw_mark) if raw_mark is not None and float(raw_mark) > 0 else None
-                ev_ts = int(pos.get("timestamp") or now_ms)
+                ev_ts = int(pos.get("lastUpdateTimestamp") or pos.get("timestamp") or now_ms)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO positions (
@@ -513,7 +349,7 @@ class OrderManagementSystem:
             self._safe_emit_p0(p0_msg, event_type=p0_type, symbol=p0_sym)
 
         # 4. Verify/repair protection for every INTERNAL position & pending entries
-        all_ok = True
+        all_ok = not deferred_p0 and not self.fill_gaps
         for sym, direction, qty, _ps, plan_id, sl_p, tp_p, coid in internal_to_verify:
             async with self.symbol_lock(sym):
                 ok = await self.verify_or_repair_protection(
@@ -532,7 +368,6 @@ class OrderManagementSystem:
         if not pending_ok:
             all_ok = False
 
-        await self.sync_recent_fills()
         self.reconciled = all_ok
         self.last_reconcile_ms = int(time.time() * 1000)
         return all_ok
@@ -565,7 +400,7 @@ class OrderManagementSystem:
                 except ccxt.OrderNotFound:
                     # P0.7: NEVER clear IN_FLIGHT on OrderNotFound without checking positions
                     age_ms = now_ms - created_ms
-                    if age_ms > 60_000:
+                    if age_ms > 60_000 and ex_id:
                         pos_list = await self._gw.fetch_positions([sym])
                         has_pos = any(
                             position_direction_and_side(p, hedged=self._gw.hedged)[2] > 0.0
@@ -574,6 +409,10 @@ class OrderManagementSystem:
                         if not has_pos:
                             update_order_status(
                                 self._writer,
+                                account_id=self.account_id,
+                                mode=self.mode,
+                                symbol=sym,
+                                position_side=str(r["position_side"]),
                                 client_order_id=coid,
                                 status=OrderStatus.REJECTED,
                                 now_ms=now_ms,
@@ -632,314 +471,256 @@ class OrderManagementSystem:
         plan_id: str,
         entry_coid: str | None = None,
     ) -> bool:
-        """Verify SL/TP; preserve valid SL if only TP needs repair; emergency close if SL fails.
-
-        Fixes P0.4 (never touches EXTERNAL orders), P0.5 (BOTH & Hedge), P0.6 (no stop-less window,
-        re-reads exchange state after repair), and P0.9 (isolated P0 alert emission).
-        """
-        target_ps = self._target_pos_side(direction)
+        """Require linked fills and exact position agreement before any exchange mutation."""
+        ps = self._target_pos_side(direction)
+        scope = (self.account_id, self.mode, symbol, ps)
         close_side: Literal["buy", "sell"] = "sell" if direction == "LONG" else "buy"
-        close_side_up = "SELL" if direction == "LONG" else "BUY"
+        await self.sync_recent_fills(symbol)
+        if symbol in self.fill_gaps:
+            return False
 
-        try:
+        async def current_qty() -> float:
             positions = await self._gw.fetch_positions([symbol])
-        except Exception as exc:
-            self._safe_emit_p0(
-                f"Failed to fetch position for protection check on {symbol}: {exc}",
-                event_type="PROTECTION_CHECK_ERROR",
-                symbol=symbol,
-            )
-            return False
-
-        pos_amt = 0.0
-        for p in positions:
-            if str(p.get("symbol")) != symbol:
-                continue
-            p_dir, ps, amt = position_direction_and_side(p, hedged=self._gw.hedged)
-            if amt <= 0.0:
-                continue
-            if ps == target_ps and p_dir == direction:
-                pos_amt += amt
-
-        if pos_amt <= 0.0:
-            # E2: After a non-zero fill, distinguish REST lag from confirmed closure by fills
-            if expected_qty > 0.0:
-                bot_rem = self._bot_net_position_qty(
-                    symbol=symbol, position_side=target_ps, direction=direction
+            total = 0.0
+            for position in positions:
+                if position.get("symbol") != symbol:
+                    continue
+                d, side, qty = position_direction_and_side(position, hedged=self._gw.hedged)
+                if qty and (d is None or (side == ps and d != direction)):
+                    raise ValueError("Unknown or conflicting position side")
+                if side == ps:
+                    total += qty
+            if total:
+                _, meta = self._prove_position_ownership(
+                    symbol=symbol, position_side=ps, direction=direction, contracts=total
                 )
-                if bot_rem is not None and bot_rem > 1e-8:
-                    LOGGER.info(
-                        "REST position=0 on %s while bot fills show %.6g; keeping pending",
-                        symbol,
-                        bot_rem,
-                    )
-                    return False
+                if not meta or meta[0] != plan_id or (entry_coid and entry_coid != meta[3]):
+                    raise ValueError("Position does not match linked BOT fills")
+                if self._gw.format_amount(symbol, total) != total:
+                    raise ValueError("Position quantity cannot be represented exactly")
+            return total
+
+        def clear_pending() -> None:
             if entry_coid:
-                clear_protection_pending(self._writer, client_order_id=entry_coid)
-            return True
-
-        # E2: Never auto-modify protection on unproven / mixed external positions
-        if expected_qty > 0.0 and pos_amt > expected_qty * 1.01 + 1e-8:
-            orig, _ = self._prove_position_ownership(
-                symbol=symbol,
-                position_side=target_ps,
-                direction=direction,
-                contracts=pos_amt,
-            )
-            if orig != "INTERNAL":
-                self._safe_emit_p0(
-                    f"Mixed/unproven ownership on {symbol} ({target_ps}): "
-                    f"exchange={pos_amt}, expected={expected_qty}. Blocking auto-repair.",
-                    event_type="UNPROVEN_OWNERSHIP",
+                clear_protection_pending(
+                    self._writer,
+                    client_order_id=entry_coid,
+                    account_id=self.account_id,
+                    mode=self.mode,
                     symbol=symbol,
+                    position_side=ps,
                 )
-                return False
 
         try:
-            open_orders = await self._gw.fetch_open_orders(symbol)
+            amount = await current_qty()
+            if not amount:
+                # A stale REST zero, or old closed cycle, is no evidence this entry closed.
+                rows = self._writer.fetchall(
+                    """SELECT f.amount FROM fills f JOIN orders o
+                    ON o.account_id=f.account_id AND o.mode=f.mode AND o.symbol=f.symbol
+                    AND o.position_side=f.position_side AND o.exchange_order_id=f.exchange_order_id
+                    WHERE o.account_id=? AND o.mode=? AND o.symbol=? AND o.position_side=?
+                    AND o.owner='BOT' AND o.role='ENTRY' AND o.plan_id=?""",
+                    (*scope, plan_id),
+                )
+                if (
+                    not rows
+                    or sum(Decimal(str(r[0])) for r in rows) < Decimal(str(expected_qty))
+                    or self._owned_remainder(symbol, ps)[0]
+                ):
+                    return False
+                clear_pending()
+                return True
+            orders = await self._gw.fetch_open_orders(symbol)
         except Exception as exc:
+            self.reconciled = False
             self._safe_emit_p0(
-                f"Failed to fetch open orders for protection check on {symbol}: {exc}",
-                event_type="PROTECTION_CHECK_ERROR",
+                f"Protection blocked on {symbol}: {exc}",
+                event_type="UNPROVEN_OWNERSHIP",
                 symbol=symbol,
             )
             return False
 
-        with self._writer.transaction() as conn:
-            known_bot = load_known_bot_coids(conn, account_id=self.account_id, mode=self.mode)
+        rows = self._writer.fetchall(
+            """SELECT role, exchange_order_id,trigger_order_id FROM orders
+            WHERE account_id=? AND mode=? AND symbol=?
+                AND position_side=? AND plan_id=? AND owner='BOT'""",
+            (*scope, plan_id),
+        )
+        entries = {str(r[1]) for r in rows if r[0] == "ENTRY" and r[1]}
 
-        sl_qty = 0.0
-        tp_qty = 0.0
-        sl_price_ok = True
-        tp_price_ok = True
-        bot_sl_ids: list[str] = []
-        bot_tp_ids: list[str] = []
+        async def repair(kind: Kind, price: float) -> bool:
+            role = "SL" if kind == "STOP_MARKET" else "TP"
+            price = self._gw.format_price(symbol, price)
+            known = {
+                str(v)
+                for r in rows
+                if r[0] == role
+                for v in (r[1], r[2])
+                if v and str(v) not in entries
+            }
 
-        for o in open_orders:
-            owner, role, reduce_only, ps = infer_order_meta(
-                o, known_bot_coids=known_bot, hedged=self._gw.hedged
+            def coverage(snapshot: list[dict[str, Any]]) -> Coverage:
+                return inspect_coverage(
+                    snapshot,
+                    symbol=symbol,
+                    position_side=ps,
+                    close_side=close_side,
+                    kind=kind,
+                    price=price,
+                    qty=amount,
+                    known_ids=known,
+                    entry_ids=entries,
+                )
+
+            existing = coverage(orders)
+            if existing.valid:
+                return True
+            if existing.foreign:
+                raise ValueError(f"Unlinked {role} blocks replacement")
+            attempt = _make_unique_coid(plan_id, role.lower())
+            record_oms_event(
+                self._writer,
+                account_id=self.account_id,
+                mode=self.mode,
+                severity="INFO",
+                event_type=f"{role}_ATTEMPT",
+                symbol=symbol,
+                message=f"{attempt} {plan_id} {ps} {amount} {price}",
+                now_ms=int(time.time() * 1000),
             )
-            # P0.4: NEVER count or cancel EXTERNAL/manual orders!
-            if owner != "BOT":
-                continue
-            if not reduce_only or role not in ("SL", "TP"):
-                continue
-            if ps != target_ps:
-                continue
-            if str(o.get("side") or "").upper() != close_side_up:
-                continue
-            amt = float(o.get("remaining") or o.get("amount") or 0.0)
-            oid = str(o.get("id") or "")
-            if role == "SL":
-                trig = _extract_trigger_price(o, is_sl=True)
-                if trig <= 0.0 or abs(trig - sl_price) / max(sl_price, 1e-9) > 0.003:
-                    sl_price_ok = False
-                sl_qty += amt
-                if oid:
-                    bot_sl_ids.append(oid)
-            elif role == "TP":
-                trig = _extract_trigger_price(o, is_sl=False)
-                if trig <= 0.0 or abs(trig - tp_price) / max(tp_price, 1e-9) > 0.003:
-                    tp_price_ok = False
-                tp_qty += amt
-                if oid:
-                    bot_tp_ids.append(oid)
-
-        tol = max(pos_amt * 0.01, 1e-8)
-        sl_ok = sl_price_ok and abs(sl_qty - pos_amt) <= tol
-        tp_ok = tp_price_ok and abs(tp_qty - pos_amt) <= tol
-
-        if sl_ok and tp_ok:
-            if entry_coid:
-                clear_protection_pending(self._writer, client_order_id=entry_coid)
-            return True
-
-        now_ms = int(time.time() * 1000)
-
-        # Step 1 (E3): Repair SL first if missing/invalid — strictly isolated from TP!
-        if not sl_ok:
-            sl_repaired = False
+            for oid in existing.owned:
+                await self._gw.cancel_order(oid, symbol)
             try:
-                new_sl_coid = _make_unique_coid(plan_id, "sl")
-                sl_resp = await self._gw.place_protection_order(
+                response = await self._gw.place_protection_order(
                     symbol=symbol,
                     close_side=close_side,
-                    kind="STOP_MARKET",
-                    amount=pos_amt,
-                    trigger_price=sl_price,
-                    client_order_id=new_sl_coid,
+                    kind=kind,
+                    amount=amount,
+                    trigger_price=price,
+                    client_order_id=attempt,
                 )
-                new_sl_id = str(
-                    sl_resp.get("id")
-                    or (sl_resp.get("info") or {}).get("orderId")
-                    or (sl_resp.get("info") or {}).get("triggerOrderId")
-                    or ""
-                )
-                if not (new_sl_id or sl_resp.get("clientOrderId")):
-                    raise RuntimeError("Exchange returned empty SL order response")
-                with self._writer.transaction() as conn:
-                    upsert_order_conn(
-                        conn,
-                        sl_resp,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        plan_id=plan_id,
-                        now_ms=now_ms,
-                        hedged=self._gw.hedged,
-                    )
-                    c_id = str(sl_resp.get("clientOrderId") or new_sl_id)
-                    conn.execute(
-                        "UPDATE orders SET owner='BOT', role='SL', reduce_only=1, "
-                        "position_side=? WHERE client_order_id=?;",
-                        (target_ps, c_id),
-                    )
-                # Confirm new SL is actually live on BingX before cancelling old SL
-                fresh_orders = await self._gw.fetch_open_orders(symbol)
-                sl_confirmed = False
-                for fo in fresh_orders:
-                    raw_fo_info = fo.get("info")
-                    fo_info: dict[str, Any] = raw_fo_info if isinstance(raw_fo_info, dict) else {}
-                    fo_ids = {
-                        str(fo.get("id") or ""),
-                        str(fo_info.get("orderId") or ""),
-                        str(fo_info.get("triggerOrderId") or ""),
-                    }
-                    fo_ids.discard("")
-                    if new_sl_id and new_sl_id in fo_ids:
-                        sl_confirmed = True
-                        break
-                    # Fallback match by side, positionSide, type, triggerPrice & qty
-                    _, f_role, f_ro, f_ps = infer_order_meta(
-                        fo, known_bot_coids=known_bot, hedged=self._gw.hedged
-                    )
-                    if (
-                        f_role == "SL"
-                        and f_ro
-                        and f_ps == target_ps
-                        and str(fo.get("side") or "").upper() == close_side_up
-                    ):
-                        f_trig = _extract_trigger_price(fo, is_sl=True)
-                        f_amt = float(fo.get("remaining") or fo.get("amount") or 0.0)
-                        if (
-                            f_trig > 0.0
-                            and abs(f_trig - sl_price) / max(sl_price, 1e-9) <= 0.005
-                            and abs(f_amt - pos_amt) <= tol
-                        ):
-                            sl_confirmed = True
-                            break
-                if not sl_confirmed and fresh_orders:
-                    # Also accept if exchange returned valid id and fetch_open_orders is empty only
-                    # when stubbed/delayed, else raise so we don't leave position unprotected
-                    raise RuntimeError(
-                        f"New SL {new_sl_id} not confirmed in fresh fetch_open_orders"
-                    )
-                # Only AFTER new SL is confirmed, cancel old stale BOT SL orders
-                for oid in bot_sl_ids:
-                    if oid == new_sl_id:
-                        continue
-                    try:
-                        await self._gw.cancel_order(oid, symbol)
-                    except Exception as exc:
-                        LOGGER.warning("Cancel old BOT SL %s failed: %s", oid, exc)
-                sl_repaired = True
+                order_id, trigger = exchange_ids(response)
+                if not order_id and not trigger:
+                    raise ValueError("Missing conditional order ID")
             except Exception as exc:
-                # P0.9: _safe_emit_p0 is strictly isolated and NEVER interrupts emergency_close
+                if role == "TP":
+                    raise
                 self._safe_emit_p0(
-                    f"SL protection failed on {symbol} (qty={pos_amt}): {exc}. Emergency close!",
+                    f"SL creation failed on {symbol}: {exc}",
                     event_type="PROTECTION_REPAIR_FAILED",
                     symbol=symbol,
                 )
-                # E3: Cancel ONLY own BOT ENTRY orders matching (target_ps, plan_id)
-                for o in open_orders:
-                    owner, role, _, o_ps = infer_order_meta(
-                        o, known_bot_coids=known_bot, hedged=self._gw.hedged
-                    )
-                    oid = str(o.get("id") or "")
-                    ocoid = str(o.get("clientOrderId") or "")
-                    if (
-                        owner == "BOT"
-                        and role == "ENTRY"
-                        and o_ps == target_ps
-                        and oid
-                        and (not plan_id or plan_id[:10] in ocoid or ocoid == (entry_coid or ""))
-                    ):
+                # A timed-out creation may have succeeded. Check for a live stop.
+                current = coverage(await self._gw.fetch_open_orders(symbol))
+                if current.foreign or current.owned:
+                    return False
+                for order in orders:
+                    oid, _ = exchange_ids(order)
+                    if oid in entries and order.get("symbol") == symbol:
                         try:
                             await self._gw.cancel_order(oid, symbol)
-                        except Exception as c_exc:
-                            LOGGER.warning("Cancel entry before emergency close failed: %s", c_exc)
-                try:
-                    emg_coid = _make_unique_coid(plan_id, "emg")
-                    await self._gw.emergency_close_position(
+                        except Exception as cancel_error:
+                            LOGGER.error(
+                                "Emergency entry cancellation %s failed: %s", oid, cancel_error
+                            )
+                await self.sync_recent_fills(symbol)
+                if symbol in self.fill_gaps:
+                    return False
+                remaining = await current_qty()
+                if remaining:
+                    emergency_id = _make_unique_coid(plan_id, "emg")
+                    response = await self._gw.emergency_close_position(
                         symbol=symbol,
                         close_side=close_side,
-                        amount=pos_amt,
-                        client_order_id=emg_coid,
+                        amount=remaining,
+                        client_order_id=emergency_id,
                     )
-                    # Re-check remaining position after emergency close
-                    await self._gw.fetch_positions([symbol])
-                except Exception as close_exc:
-                    self._safe_emit_p0(
-                        f"EMERGENCY CLOSE FAILED on {symbol}: {close_exc}",
-                        event_type="EMERGENCY_CLOSE_FAILED",
-                        symbol=symbol,
+                    self._record_exit(
+                        response,
+                        symbol,
+                        ps,
+                        plan_id,
+                        close_side,
+                        remaining,
+                        "EMERGENCY",
+                        emergency_id,
                     )
+                    if await current_qty():
+                        self._safe_emit_p0(f"Emergency close pending on {symbol}", symbol=symbol)
                 return False
-            if not sl_repaired:
-                return False
+            self._record_exit(response, symbol, ps, plan_id, close_side, amount, role, attempt)
+            known.update(v for v in (order_id, trigger) if v and v not in entries)
+            return coverage(await self._gw.fetch_open_orders(symbol)).valid
 
-        # Step 2 (E3): Independent TP repair — NEVER triggers emergency_close while SL is live!
-        if not tp_ok:
-            for oid in bot_tp_ids:
-                try:
-                    await self._gw.cancel_order(oid, symbol)
-                except Exception as exc:
-                    LOGGER.warning("Cancel stale BOT TP %s failed: %s", oid, exc)
-            try:
-                tp_coid = _make_unique_coid(plan_id, "tp")
-                tp_resp = await self._gw.place_protection_order(
-                    symbol=symbol,
-                    close_side=close_side,
-                    kind="TAKE_PROFIT_MARKET",
-                    amount=pos_amt,
-                    trigger_price=tp_price,
-                    client_order_id=tp_coid,
-                )
-                if not (tp_resp.get("id") or tp_resp.get("clientOrderId")):
-                    return False
-                with self._writer.transaction() as conn:
-                    upsert_order_conn(
-                        conn,
-                        tp_resp,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        plan_id=plan_id,
-                        now_ms=now_ms,
-                        hedged=self._gw.hedged,
-                    )
-                    c_id = str(tp_resp.get("clientOrderId") or tp_resp.get("id"))
-                    conn.execute(
-                        "UPDATE orders SET owner='BOT', role='TP', reduce_only=1, "
-                        "position_side=? WHERE client_order_id=?;",
-                        (target_ps, c_id),
-                    )
-            except Exception as exc:
-                self._safe_emit_p0(
-                    f"TP repair failed on {symbol} (SL intact, no emergency close): {exc}",
-                    event_type="TP_REPAIR_FAILED",
-                    symbol=symbol,
-                )
+        try:
+            if not await repair("STOP_MARKET", sl_price):
+                self.reconciled = False
+                self._safe_emit_p0(f"No verified stop on {symbol}", symbol=symbol)
                 return False
-
-        if entry_coid:
-            clear_protection_pending(self._writer, client_order_id=entry_coid)
+        except Exception as exc:
+            self.reconciled = False
+            self._safe_emit_p0(f"Stop verification blocked on {symbol}: {exc}", symbol=symbol)
+            return False
+        try:
+            if not await repair("TAKE_PROFIT_MARKET", tp_price):
+                raise RuntimeError("TP not confirmed by open orders")
+        except Exception as exc:
+            LOGGER.warning("TP retry on %s, verified stop preserved: %s", symbol, exc)
+            self._writer.execute(
+                """UPDATE orders SET protection_pending=1
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                   AND plan_id=? AND owner='BOT' AND role='ENTRY'""",
+                (*scope, plan_id),
+            )
+            # SL is verified. Retry TP locally without blocking unrelated entries.
+            return True
+        clear_pending()
         return True
+
+    def _record_exit(
+        self,
+        response: dict[str, Any],
+        symbol: str,
+        ps: str,
+        plan_id: str,
+        side: str,
+        amount: float,
+        role: str,
+        attempt: str,
+    ) -> None:
+        oid, trigger = exchange_ids(response)
+        now = int(time.time() * 1000)
+        with self._writer.transaction() as conn:
+            _, _, key = upsert_order_conn(
+                conn,
+                {
+                    **response,
+                    "id": oid or trigger,
+                    "clientOrderId": attempt,
+                    "symbol": symbol,
+                    "side": side,
+                    "amount": amount,
+                    "positionSide": ps,
+                },
+                account_id=self.account_id,
+                mode=self.mode,
+                plan_id=plan_id,
+                now_ms=now,
+                hedged=self._gw.hedged,
+            )
+            conn.execute(
+                """UPDATE orders SET owner='BOT',role=?,reduce_only=1,trigger_order_id=?,plan_id=?
+                WHERE account_id=? AND mode=?
+                    AND symbol=? AND position_side=? AND client_order_id=?""",
+                (role, trigger or None, plan_id, self.account_id, self.mode, symbol, ps, key),
+            )
 
     async def execute_plan(
         self,
         *,
         plan: TradePlan,
-        amount: float,
-        recheck_before_send: Callable[[], tuple[bool, str]] | None = None,
+        recheck_before_send: Callable[[], Awaitable[tuple[float, str]]],
     ) -> OrderStatus:
         """Execute a risk-approved TradePlan under per-symbol lock with strict pre-send recheck."""
         coid = make_client_order_id(plan.plan_id, "entry")
@@ -954,18 +735,19 @@ class OrderManagementSystem:
         async with self.symbol_lock(plan.symbol):
             if self.auth_locked:
                 return OrderStatus.REJECTED
-            if recheck_before_send is not None:
-                ok_recheck, reason = recheck_before_send()
-                if not ok_recheck:
-                    LOGGER.info("Pre-send lock recheck rejected %s: %s", plan.symbol, reason)
-                    return OrderStatus.REJECTED
+            amount, reason = await recheck_before_send()
+            if amount <= 0:
+                LOGGER.info("Pre-send lock recheck rejected %s: %s", plan.symbol, reason)
+                return OrderStatus.REJECTED
 
             now_ms = int(time.time() * 1000)
             if plan.expires_at_ms <= now_ms:
                 return OrderStatus.EXPIRED
 
             existing = self._writer.fetchone(
-                "SELECT status FROM orders WHERE client_order_id = ?;", (coid,)
+                "SELECT status FROM orders WHERE account_id=? "
+                "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
+                (self.account_id, self.mode, plan.symbol, pos_side, coid),
             )
             if existing is not None:
                 return OrderStatus(str(existing["status"]))
@@ -997,6 +779,23 @@ class OrderManagementSystem:
                 )
             )
 
+            if self.enable_tp1_breakeven:
+                tp1 = loads(plan.meta_json).get("tp1_price")
+                if tp1 is not None and min(plan.entry_price, plan.tp_price) < float(tp1) < max(
+                    plan.entry_price, plan.tp_price
+                ):
+                    self._writer.execute(
+                        """UPDATE orders SET tp1_price=? WHERE account_id=? AND mode=?
+                        AND symbol=? AND position_side=? AND client_order_id=?""",
+                        (
+                            self._gw.format_price(plan.symbol, float(tp1)),
+                            self.account_id,
+                            self.mode,
+                            plan.symbol,
+                            pos_side,
+                            coid,
+                        ),
+                    )
             try:
                 resp = await self._gw.create_entry_order(
                     symbol=plan.symbol,
@@ -1013,6 +812,10 @@ class OrderManagementSystem:
                 # Local validation error -> REJECTED immediately (never IN_FLIGHT)
                 update_order_status(
                     self._writer,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    symbol=plan.symbol,
+                    position_side=pos_side,
                     client_order_id=coid,
                     status=OrderStatus.REJECTED,
                     now_ms=int(time.time() * 1000),
@@ -1031,6 +834,10 @@ class OrderManagementSystem:
                     )
                     update_order_status(
                         self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        symbol=plan.symbol,
+                        position_side=pos_side,
                         client_order_id=coid,
                         status=OrderStatus.REJECTED,
                         now_ms=err_ts,
@@ -1040,6 +847,10 @@ class OrderManagementSystem:
                 if kind == GatewayErrorKind.REJECT:
                     update_order_status(
                         self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        symbol=plan.symbol,
+                        position_side=pos_side,
                         client_order_id=coid,
                         status=OrderStatus.REJECTED,
                         now_ms=err_ts,
@@ -1048,6 +859,10 @@ class OrderManagementSystem:
                     return OrderStatus.REJECTED
                 update_order_status(
                     self._writer,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    symbol=plan.symbol,
+                    position_side=pos_side,
                     client_order_id=coid,
                     status=OrderStatus.IN_FLIGHT,
                     now_ms=err_ts,
@@ -1058,7 +873,12 @@ class OrderManagementSystem:
             with self._writer.transaction() as conn:
                 _prev, new_filled, _ = upsert_order_conn(
                     conn,
-                    resp,
+                    {
+                        **resp,
+                        "symbol": plan.symbol,
+                        "clientOrderId": coid,
+                        "positionSide": pos_side,
+                    },
                     account_id=self.account_id,
                     mode=self.mode,
                     plan_id=plan.plan_id,
@@ -1078,7 +898,9 @@ class OrderManagementSystem:
                 )
 
             row = self._writer.fetchone(
-                "SELECT status FROM orders WHERE client_order_id = ?;", (coid,)
+                "SELECT status FROM orders WHERE account_id=? "
+                "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
+                (self.account_id, self.mode, plan.symbol, pos_side, coid),
             )
             return OrderStatus(str(row["status"])) if row is not None else OrderStatus.SUBMITTED
 
@@ -1100,8 +922,15 @@ class OrderManagementSystem:
                     continue
                 row = conn.execute(
                     "SELECT owner, role, symbol, side, sl_price, tp_price, plan_id "
-                    "FROM orders WHERE client_order_id = ?;",
-                    (coid,),
+                    "FROM orders WHERE account_id=? "
+                    "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
+                    (
+                        self.account_id,
+                        self.mode,
+                        ord_obj.get("symbol"),
+                        infer_order_meta(ord_obj, known_bot_coids=set(), hedged=self._gw.hedged)[3],
+                        coid,
+                    ),
                 ).fetchone()
                 if (
                     row is not None
@@ -1135,10 +964,8 @@ class OrderManagementSystem:
                 sym = str(pos.get("symbol") or "")
                 if not sym:
                     continue
-                direction, pos_side, amt = position_direction_and_side(
-                    pos, hedged=self._gw.hedged
-                )
-                ev_ts = int(pos.get("timestamp") or now_ms)
+                direction, pos_side, amt = position_direction_and_side(pos, hedged=self._gw.hedged)
+                ev_ts = int(pos.get("lastUpdateTimestamp") or pos.get("timestamp") or now_ms)
                 existing = conn.execute(
                     "SELECT event_ts_ms, origin FROM positions "
                     "WHERE account_id = ? AND mode = ? AND symbol = ? AND position_side = ?;",
@@ -1253,6 +1080,12 @@ class OrderManagementSystem:
                     )
                     update_order_status(
                         self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        symbol=sym,
+                        position_side=self._target_pos_side(
+                            "LONG" if side_str == "BUY" else "SHORT"
+                        ),
                         client_order_id=coid,
                         status=OrderStatus.IN_FLIGHT,
                         now_ms=int(time.time() * 1000),
@@ -1302,7 +1135,7 @@ class OrderManagementSystem:
                   OR (
                       status IN ('FILLED', 'CANCELLED')
                       AND filled > 0
-                      AND updated_at_ms >= ?
+                      AND (protection_pending=1 OR updated_at_ms >= ?)
                   )
               );
             """,
@@ -1322,8 +1155,10 @@ class OrderManagementSystem:
             amt = abs(float(r["amount"]))
             pos_qty_by_key[slot_key] = pos_qty_by_key.get(slot_key, 0.0) + amt
             raw_m = r["mark_price"]
-            px = float(raw_m) if raw_m is not None and float(raw_m) > 0.0 else (
-                quote_mark if s == symbol and quote_mark > 0.0 else 0.0
+            px = (
+                float(raw_m)
+                if raw_m is not None and float(raw_m) > 0.0
+                else (quote_mark if s == symbol and quote_mark > 0.0 else 0.0)
             )
             if px <= 0.0:
                 return False, len(occupied_slots), total_exposure, True
@@ -1358,6 +1193,42 @@ class OrderManagementSystem:
         target_slot = (symbol, target_pos_side) if self._gw.hedged else (symbol, "BOTH")
         has_conflict = target_slot in occupied_slots
         return True, len(occupied_slots), total_exposure, has_conflict
+
+    async def _fill_direction(
+        self, symbol: str, order_id: str, side: str, ps: str
+    ) -> tuple[str, str]:
+        """BingX allFillOrders can omit both side fields. Resolve by exchange ID."""
+        if not order_id:
+            raise ValueError("Missing exchange order ID")
+        if not ps and not self._gw.hedged:
+            ps = "BOTH"
+        if not side or not ps:
+            matches = self._writer.fetchall(
+                """SELECT side, position_side FROM orders
+                   WHERE account_id=? AND mode=? AND symbol=? AND exchange_order_id=?
+                   AND (?='' OR position_side=?)""",
+                (self.account_id, self.mode, symbol, order_id, ps, ps),
+            )
+            if len(matches) == 1:
+                actual_side, actual_ps = tuple(matches[0])
+            else:
+                order = await self._gw.fetch_order(order_id, symbol)
+                if exchange_ids(order)[0] != order_id or order.get("symbol") != symbol:
+                    raise ValueError("Unrelated exchange order for fill")
+                info = order.get("info") or {}
+                actual_side = str(order.get("side") or info.get("side") or "").upper()
+                actual_ps = str(
+                    info.get("positionSide")
+                    or order.get("positionSide")
+                    or ("" if self._gw.hedged else "BOTH")
+                ).upper()
+            if (side and side != actual_side) or (ps and ps != actual_ps):
+                raise ValueError("Fill/order direction mismatch")
+            side, ps = actual_side, actual_ps
+        valid_ps = ("LONG", "SHORT") if self._gw.hedged else ("BOTH",)
+        if side not in ("BUY", "SELL") or ps not in valid_ps:
+            raise ValueError("Ambiguous fill direction")
+        return side, ps
 
     async def sync_recent_fills(self, symbol: str | None = None) -> int:
         """Paginated per-symbol fetch_my_trades with safe same-ms cursor & FIFO PnL rebuild."""
@@ -1399,59 +1270,57 @@ class OrderManagementSystem:
                 last_fid = str(cur_row["last_fill_id"]) if cur_row is not None else ""
                 inserted = 0
 
-                for _ in range(10):
-                    trades = await self._gw.fetch_my_trades(sym, since=since_ms, limit=100)
-                    if not trades:
-                        break
-                    trades.sort(
-                        key=lambda t: (int(t.get("timestamp") or 0), str(t.get("id") or ""))
-                    )
-                    page_max_ts = 0
-                    for tr in trades:
-                        fid = str(tr.get("id") or "")
-                        side_raw = str(tr.get("side") or "").upper()
-                        ts_raw = tr.get("timestamp")
-                        if not fid or side_raw not in ("BUY", "SELL") or ts_raw is None:
-                            continue
-                        ts_ms = int(ts_raw)
-                        if ts_ms > page_max_ts:
-                            page_max_ts = ts_ms
-                        fee_obj = tr.get("fee") or {}
-                        raw_tr_info = tr.get("info")
-                        tr_info: dict[str, Any] = (
-                            raw_tr_info if isinstance(raw_tr_info, dict) else {}
-                        )
-                        ps = str(tr_info.get("positionSide") or "BOTH").upper()
-                        if record_fill(
-                            self._writer,
-                            fill_id=fid,
-                            client_order_id=str(tr.get("clientOrderId") or "") or None,
-                            exchange_order_id=str(tr.get("order") or "") or None,
-                            symbol=str(tr.get("symbol") or sym),
-                            side=side_raw,
-                            price=float(tr.get("price") or 0.0),
-                            amount=float(tr.get("amount") or 0.0),
-                            fee=float(fee_obj.get("cost") or 0.0),
-                            fee_currency=str(fee_obj.get("currency") or "USDT"),
-                            ts_ms=ts_ms,
-                            account_id=self.account_id,
-                            mode=self.mode,
-                            position_side=ps,
-                        ):
-                            inserted += 1
-                        if ts_ms > max_ts or (ts_ms == max_ts and fid > last_fid):
-                            max_ts = ts_ms
-                            last_fid = fid
-                    if len(trades) < 100:
-                        break
-                    # Advance cursor even if page_new == 0 on a crowded ms so pagination finishes
-                    if since_ms is not None and page_max_ts <= since_ms:
-                        since_ms = since_ms + 1
-                    elif page_max_ts > 0:
-                        since_ms = page_max_ts
-                    else:
-                        break
-
+                trades = await self._gw.fetch_my_trades(sym, since=since_ms, limit=100)
+                occurrences: dict[str, int] = {}
+                for tr in trades:
+                    info = tr.get("info") or {}
+                    order_id = str(tr.get("order") or info.get("orderId") or "")
+                    side = str(tr.get("side") or info.get("side") or "").upper()
+                    ps = str(
+                        info.get("positionSide") or ("" if self._gw.hedged else "BOTH")
+                    ).upper()
+                    side, ps = await self._fill_direction(sym, order_id, side, ps)
+                    ts_ms = int(tr.get("timestamp") or 0)
+                    price = float(tr.get("price") or 0)
+                    qty = float(tr.get("amount") or 0)
+                    if (
+                        not order_id
+                        or side not in ("BUY", "SELL")
+                        or ps not in ("LONG", "SHORT", "BOTH")
+                        or ts_ms <= 0
+                        or price <= 0
+                        or qty <= 0
+                        or tr.get("symbol") not in (None, sym)
+                    ):
+                        raise ValueError("Incomplete or misrouted fill")
+                    fee = tr.get("fee") or {}
+                    currency = str(fee.get("currency") or info.get("currency") or "UNKNOWN")
+                    cost = float(fee.get("cost") or 0)
+                    fid = str(tr.get("id") or "")
+                    if not fid:
+                        # Count identical fills per window when tradeId is absent.
+                        base = f"{order_id}:{ts_ms}:{side}:{ps}:{price}:{qty}:{currency}:{cost}"
+                        occurrences[base] = occurrences.get(base, 0) + 1
+                        fid = f"{base}:{occurrences[base]}"
+                    if record_fill(
+                        self._writer,
+                        fill_id=fid,
+                        client_order_id=tr.get("clientOrderId") or info.get("clientOrderID"),
+                        exchange_order_id=order_id,
+                        symbol=sym,
+                        side=side,
+                        price=price,
+                        amount=qty,
+                        fee=cost,
+                        fee_currency=currency,
+                        ts_ms=ts_ms,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        position_side=ps,
+                    ):
+                        inserted += 1
+                    max_ts, last_fid = max((max_ts, last_fid), (ts_ms, fid))
+                self.fill_gaps.discard(sym)
                 need_rebuild = inserted > 0 or prev_dirty
                 if max_ts > 0 or need_rebuild:
                     with self._writer.transaction() as conn:
@@ -1476,12 +1345,107 @@ class OrderManagementSystem:
                     reconstruct_trades_pnl_from_fills(
                         self._writer, sym, account_id=self.account_id, mode=self.mode
                     )
-                    self._writer.execute(
-                        "UPDATE fills_cursor SET pnl_dirty = 0 "
-                        "WHERE account_id = ? AND mode = ? AND symbol = ?;",
-                        (self.account_id, self.mode, sym),
-                    )
                     total_inserted += inserted
             except Exception as exc:
-                LOGGER.warning("sync_recent_fills(%s) error: %s", sym, exc)
+                self.fill_gaps.add(sym)
+                self._safe_emit_p0(
+                    f"Fill history incomplete on {sym}: {exc}",
+                    event_type="FILL_HISTORY_GAP",
+                    symbol=sym,
+                )
         return total_inserted
+
+    async def process_tp1(self) -> None:
+        """Submit at most one partial exit. Move SL only after a confirmed reduction."""
+        if not self.enable_tp1_breakeven:
+            return
+        rows = self._writer.fetchall(
+            """SELECT o.*,p.amount AS live_qty,p.mark_price FROM orders o
+            JOIN positions p USING(account_id,mode,symbol,position_side)
+            WHERE o.account_id=? AND o.mode=? AND o.owner='BOT' AND o.role='ENTRY'
+            AND o.status='FILLED' AND o.tp1_price>0 AND o.tp1_sent<2 AND o.avg_price>0
+            AND (o.tp1_sent=1 OR o.protection_pending=0)""",
+            (self.account_id, self.mode),
+        )
+        for row in rows:
+            symbol, ps, plan, coid = (
+                str(row["symbol"]),
+                str(row["position_side"]),
+                str(row["plan_id"]),
+                str(row["client_order_id"]),
+            )
+            direction: Literal["LONG", "SHORT"] = "LONG" if row["side"] == "BUY" else "SHORT"
+            sign = 1 if direction == "LONG" else -1
+            async with self.symbol_lock(symbol):
+                await self.sync_recent_fills(symbol)
+                if symbol in self.fill_gaps:
+                    continue
+                for pos in await self._gw.fetch_positions([symbol]):
+                    d, side, qty = position_direction_and_side(pos, hedged=self._gw.hedged)
+                    if pos.get("symbol") != symbol or side != ps or d != direction or not qty:
+                        continue
+                    _, meta = self._prove_position_ownership(
+                        symbol=symbol, position_side=ps, direction=direction, contracts=qty
+                    )
+                    if meta is None or meta[3] != coid:
+                        continue
+                    mark = float(pos.get("markPrice") or 0)
+                    args = (self.account_id, self.mode, symbol, ps, coid)
+                    if not row["tp1_sent"]:
+                        if (
+                            not mark
+                            or sign * (mark - float(row["tp1_price"])) < 0
+                            or qty != row["filled"]
+                        ):
+                            continue
+                        half = self._gw.format_amount(symbol, qty / 2)
+                        if not 0 < half < qty:
+                            continue
+                        self._writer.execute(
+                            """UPDATE orders SET tp1_sent=1 WHERE account_id=?
+                                AND mode=? AND symbol=?
+                            AND position_side=? AND client_order_id=?""",
+                            args,
+                        )
+                        close_side: Literal["buy", "sell"] = "sell" if sign == 1 else "buy"
+                        attempt = make_client_order_id(plan, "tp1")
+                        response = await self._gw.emergency_close_position(
+                            symbol=symbol,
+                            close_side=close_side,
+                            amount=half,
+                            client_order_id=attempt,
+                        )
+                        self._record_exit(
+                            response, symbol, ps, plan, close_side, half, "TP1", attempt
+                        )
+                    elif qty < float(row["filled"]):
+                        confirmed = self._writer.fetchone(
+                            """SELECT 1 FROM orders o JOIN fills f USING
+                            (account_id,mode,symbol,position_side,exchange_order_id)
+                            WHERE o.account_id=?
+                                AND o.mode=? AND o.symbol=? AND o.position_side=? AND o.plan_id=?
+                            AND o.owner='BOT' AND o.role='TP1'""",
+                            (*args[:4], plan),
+                        )
+                        if not confirmed:
+                            continue
+                        stop = self._gw.format_price(
+                            symbol, float(row["avg_price"]) * (1 + sign * 0.0012)
+                        )
+                        if not mark or sign * (mark - stop) <= 0:
+                            continue
+                        self._writer.execute(
+                            """UPDATE orders SET tp1_sent=2,sl_price=?,protection_pending=1 WHERE
+                            account_id=? AND mode=?
+                                AND symbol=? AND position_side=? AND client_order_id=?""",
+                            (stop, *args),
+                        )
+                        await self.verify_or_repair_protection(
+                            symbol=symbol,
+                            direction=direction,
+                            expected_qty=qty,
+                            sl_price=stop,
+                            tp_price=float(row["tp_price"]),
+                            plan_id=plan,
+                            entry_coid=coid,
+                        )

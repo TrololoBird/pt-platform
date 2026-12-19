@@ -150,8 +150,10 @@ def infer_order_meta(
 
     # In Hedge mode, CCXT strips reduceOnly; closing side pair (LONG+SELL or SHORT+BUY) is closing
     o_side = str(ord_obj.get("side") or info.get("side") or info.get("S") or "").upper()
-    if hedged and pos_side in ("LONG", "SHORT") and (
-        (pos_side == "LONG" and o_side == "SELL") or (pos_side == "SHORT" and o_side == "BUY")
+    if (
+        hedged
+        and pos_side in ("LONG", "SHORT")
+        and ((pos_side == "LONG" and o_side == "SELL") or (pos_side == "SHORT" and o_side == "BUY"))
     ):
         reduce_only = True
 
@@ -208,9 +210,7 @@ def insert_queued_order(writer: DBWriter, state: OrderState) -> None:
         )
 
 
-def load_known_bot_coids(
-    conn: sqlite3.Connection, *, account_id: str, mode: str
-) -> set[str]:
+def load_known_bot_coids(conn: sqlite3.Connection, *, account_id: str, mode: str) -> set[str]:
     rows = conn.execute(
         "SELECT client_order_id FROM orders WHERE account_id = ? AND mode = ? AND owner = 'BOT';",
         (account_id, mode),
@@ -233,17 +233,32 @@ def upsert_order_conn(
     info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
     coid = str(ord_obj.get("clientOrderId") or info.get("clientOrderId") or info.get("c") or "")
     ex_id = str(ord_obj.get("id") or info.get("orderId") or info.get("i") or "") or None
-    if not coid and ex_id:
+    symbol = str(ord_obj.get("symbol") or "")
+    _, role_hint, _, ps = infer_order_meta(ord_obj, known_bot_coids=set(), hedged=hedged)
+    if role_hint in ("SL", "TP"):
+        # Conditional client IDs can be absent or inherited from the entry.
+        if not ex_id:
+            return 0.0, 0.0, ""
+        coid = f"conditional:{ex_id}"
+    if ex_id:
         # Try matching an existing BOT order by exchange_order_id
         match = conn.execute(
             "SELECT client_order_id FROM orders WHERE account_id = ? AND mode = ? "
-            "AND exchange_order_id = ? LIMIT 1;",
-            (account_id, mode, ex_id),
+            "AND symbol=? AND position_side=? AND exchange_order_id = ? LIMIT 1;",
+            (account_id, mode, symbol, ps, ex_id),
         ).fetchone()
-        coid = str(match["client_order_id"]) if match is not None else ex_id
+        coid = str(match["client_order_id"]) if match is not None else coid or ex_id
     if not coid:
         return 0.0, 0.0, ""
 
+    if ex_id:
+        prior = conn.execute(
+            """SELECT exchange_order_id FROM orders WHERE account_id=? AND mode=?
+               AND symbol=? AND position_side=? AND client_order_id=?""",
+            (account_id, mode, symbol, ps, coid),
+        ).fetchone()
+        if prior and prior[0] and prior[0] != ex_id:
+            coid = f"external:{ex_id}"
     amount = float(ord_obj.get("amount") or 0.0)
     filled_in = float(ord_obj.get("filled") or 0.0)
     new_status = map_ccxt_status(ord_obj.get("status"), filled_in, amount).value
@@ -253,9 +268,10 @@ def upsert_order_conn(
         """
         SELECT status, filled, avg_price, owner, role, reduce_only, position_side,
                plan_id, sl_price, tp_price, expires_at_ms, protection_pending, event_ts_ms
-        FROM orders WHERE client_order_id = ?;
+        FROM orders WHERE account_id=? AND mode=?
+            AND symbol=? AND position_side=? AND client_order_id = ?;
         """,
-        (coid,),
+        (account_id, mode, symbol, ps, coid),
     ).fetchone()
 
     prev_filled = float(existing["filled"]) if existing is not None else 0.0
@@ -281,7 +297,7 @@ def upsert_order_conn(
         avg_price = avg_in
         final_ev_ts = event_ts
 
-    known_bot = load_known_bot_coids(conn, account_id=account_id, mode=mode)
+    known_bot: set[str] = set()
     inf_owner, inf_role, inf_ro, inf_ps = infer_order_meta(
         ord_obj, known_bot_coids=known_bot, hedged=hedged
     )
@@ -324,7 +340,7 @@ def upsert_order_conn(
             expires_at_ms, protection_pending, event_ts_ms,
             created_at_ms, updated_at_ms, raw_error
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
-        ON CONFLICT(client_order_id) DO UPDATE SET
+        ON CONFLICT(account_id,mode,symbol,position_side,client_order_id) DO UPDATE SET
             exchange_order_id = COALESCE(excluded.exchange_order_id, orders.exchange_order_id),
             plan_id = COALESCE(orders.plan_id, excluded.plan_id),
             status = excluded.status,
@@ -364,11 +380,20 @@ def upsert_order_conn(
     return prev_filled, final_filled, coid
 
 
-def clear_protection_pending(writer: DBWriter, *, client_order_id: str) -> None:
+def clear_protection_pending(
+    writer: DBWriter,
+    *,
+    client_order_id: str,
+    account_id: str,
+    mode: str,
+    symbol: str,
+    position_side: str,
+) -> None:
     with writer.transaction() as conn:
         conn.execute(
-            "UPDATE orders SET protection_pending = 0 WHERE client_order_id = ?;",
-            (client_order_id,),
+            "UPDATE orders SET protection_pending = 0 WHERE account_id=? "
+            "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
+            (account_id, mode, symbol, position_side, client_order_id),
         )
 
 
@@ -386,9 +411,7 @@ def list_protection_pending_entries(
     )
 
 
-def list_non_terminal_orders(
-    writer: DBWriter, *, account_id: str, mode: str
-) -> list[sqlite3.Row]:
+def list_non_terminal_orders(writer: DBWriter, *, account_id: str, mode: str) -> list[sqlite3.Row]:
     """Return ALL non-terminal BOT orders (QUEUED/SUBMITTED/IN_FLIGHT/WORKING/PARTIALLY_FILLED)."""
     return writer.fetchall(
         """
@@ -446,15 +469,28 @@ def update_order_status(
     status: OrderStatus,
     now_ms: int,
     raw_error: str = "",
+    account_id: str,
+    mode: str,
+    symbol: str,
+    position_side: str,
 ) -> None:
     with writer.transaction() as conn:
         conn.execute(
             """
             UPDATE orders
             SET status = ?, raw_error = ?, updated_at_ms = ?
-            WHERE client_order_id = ?;
+            WHERE account_id=? AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;
             """,
-            (status.value, raw_error, now_ms, client_order_id),
+            (
+                status.value,
+                raw_error,
+                now_ms,
+                account_id,
+                mode,
+                symbol,
+                position_side,
+                client_order_id,
+            ),
         )
 
 
@@ -473,7 +509,7 @@ def update_consumed_plan(
             """
             INSERT INTO consumed_plans (plan_id, account_id, mode, status, reason, ts_ms)
             VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(plan_id) DO UPDATE SET
+            ON CONFLICT(account_id,mode,plan_id) DO UPDATE SET
                 status = excluded.status,
                 reason = excluded.reason,
                 ts_ms = excluded.ts_ms;
@@ -523,7 +559,15 @@ def record_fill(
                 ts_ms,
             ),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        conn.execute(
+            """INSERT INTO fills_cursor(account_id,mode,symbol,last_ts_ms,pnl_dirty,updated_at_ms)
+            VALUES (?,?,?,0,1,?) ON CONFLICT(account_id,mode,symbol)
+            DO UPDATE SET pnl_dirty=1, updated_at_ms=excluded.updated_at_ms""",
+            (account_id, mode, symbol, ts_ms),
+        )
+        return True
 
 
 def record_closed_trade_conn(
@@ -610,8 +654,8 @@ def write_executor_heartbeat(
                 id, account_id, updated_at_ms, mode, entry_allowed, block_reason,
                 reconciled, last_reconcile_ms, ws_orders_ok, ws_positions_ok,
                 position_mode_synced, auth_locked, free_balance_usdt,
-                balance_updated_ms, last_error
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                balance_updated_ms, last_error, schema_version, balance_age_ms
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 account_id,
@@ -628,6 +672,8 @@ def write_executor_heartbeat(
                 free_balance_usdt,
                 balance_updated_ms,
                 last_error[:500],
+                conn.execute("PRAGMA user_version").fetchone()[0],
+                max(0, updated_at_ms - balance_updated_ms) if balance_updated_ms else None,
             ),
         )
 

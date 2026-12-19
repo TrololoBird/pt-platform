@@ -14,10 +14,10 @@ from pt_platform.execution.bingx_gateway import (
     GatewayErrorKind,
     classify_ccxt_error,
 )
+from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
 from pt_platform.execution.oms import (
     OrderManagementSystem,
     make_client_order_id,
-    reconstruct_trades_pnl_from_fills,
 )
 from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
 from pt_platform.indicators.common import OHLCVArrays
@@ -395,7 +395,9 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
                 expires_at_ms=1_700_000_500_000,
             )
         )
-        expired = list_expired_bot_entries(writer, now_ms=1_700_000_600_000)
+        expired = list_expired_bot_entries(
+            writer, now_ms=1_700_000_600_000, account_id=gw.account_id, mode=gw.mode_label
+        )
         assert [e[0] for e in expired] == ["pt_exp_entry"]
 
         # P0-4: WS position with markPrice=None preserves NULL (not 0.0)
@@ -439,6 +441,8 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
         record_fill(
             writer,
             fill_id="f1",
+            account_id=gw.account_id,
+            mode=gw.mode_label,
             client_order_id=coid,
             exchange_order_id="998877",
             symbol="BTC/USDT:USDT",
@@ -452,6 +456,8 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
         record_fill(
             writer,
             fill_id="f2",
+            account_id=gw.account_id,
+            mode=gw.mode_label,
             client_order_id=None,
             exchange_order_id="998899",
             symbol="BTC/USDT:USDT",
@@ -462,7 +468,9 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
             fee_currency="USDT",
             ts_ms=1_700_000_050_000,
         )
-        written_pnl = reconstruct_trades_pnl_from_fills(writer, "BTC/USDT:USDT")
+        written_pnl = reconstruct_trades_pnl_from_fills(
+            writer, "BTC/USDT:USDT", account_id=gw.account_id, mode=gw.mode_label
+        )
         assert written_pnl == 1
         pnl_row = writer.fetchone(
             "SELECT plan_id, gross_pnl, fee_total, net_pnl, opened_at_ms "

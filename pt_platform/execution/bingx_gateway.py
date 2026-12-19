@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from enum import StrEnum
+from hashlib import sha256
 from typing import Any, Literal
 
 import ccxt
@@ -59,6 +60,14 @@ def _verify_vst_host(label: str, raw_url: str, hostname_override: str = "bingx.c
         raise RuntimeError(f"Unsafe non-VST host for {label}: {raw_url!r} (host={host!r})")
 
 
+def split_fill_window(lo: int, hi: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Split inclusive time buckets. Never skip a saturated millisecond."""
+    if lo >= hi:
+        raise RuntimeError(f"Fill history saturated at {lo} ms, cursor advancement blocked")
+    mid = (lo + hi) // 2
+    return (lo, mid), (mid + 1, hi)
+
+
 class BingXGateway:
     """Single-per-process ccxt.pro.bingx swap gateway with unconditional VST host guard."""
 
@@ -67,7 +76,9 @@ class BingXGateway:
         self.hedged: bool = cfg.hedged
         self.position_mode_synced: bool = False
         self.mode_label: Literal["VST", "LIVE"] = "VST" if cfg.vst_sandbox else "LIVE"
-        self.account_id: str = f"bingx_{self.mode_label.lower()}"
+        self.account_id: str = (
+            f"bingx_{self.mode_label.lower()}_{sha256(cfg.api_key.encode()).hexdigest()[:20]}"
+        )
         ex_cfg: dict[str, Any] = {
             "apiKey": cfg.api_key,
             "secret": cfg.api_secret,
@@ -163,23 +174,11 @@ class BingXGateway:
         t = await self._ex.fetch_ticker(symbol)
         bid = float(t.get("bid") or 0.0)
         ask = float(t.get("ask") or 0.0)
-        info = t.get("info") or {}
-        mark = float(info.get("markPrice") or t.get("markPrice") or 0.0)
-        raw_t_ts = t.get("timestamp")
-        ts_ticker = int(raw_t_ts) if raw_t_ts is not None else 0
-        ts_mark = ts_ticker if (math.isfinite(mark) and mark > 0.0) else 0
-
-        if not (math.isfinite(mark) and mark > 0.0):
-            mp = await self._ex.fetch_mark_price(symbol)
-            mp_info = mp.get("info") or {} if isinstance(mp, dict) else {}
-            raw_mp = (
-                mp.get("markPrice")
-                if isinstance(mp, dict) and mp.get("markPrice") is not None
-                else mp_info.get("markPrice")
-            )
-            mark = float(raw_mp or 0.0)
-            raw_m_ts = mp.get("timestamp") if isinstance(mp, dict) else None
-            ts_mark = int(raw_m_ts) if raw_m_ts is not None else 0
+        ts_ticker = int(t.get("timestamp") or 0)
+        mp = await self._ex.fetch_mark_price(symbol)
+        info = mp.get("info") or {}
+        mark = float(mp.get("markPrice") or info.get("markPrice") or 0.0)
+        ts_mark = int(mp.get("timestamp") or info.get("time") or 0)
 
         if not (
             math.isfinite(bid)
@@ -254,6 +253,11 @@ class BingXGateway:
 
         return await self._ex.create_order(symbol, order_type, side, fmt_amt, fmt_price, params)
 
+    def _close_params(self, side: Literal["buy", "sell"]) -> dict[str, Any]:
+        if self.hedged:
+            return {"hedged": True, "positionSide": "LONG" if side == "sell" else "SHORT"}
+        return {"hedged": False, "positionSide": "BOTH", "reduceOnly": True}
+
     async def place_protection_order(
         self,
         *,
@@ -267,10 +271,9 @@ class BingXGateway:
         fmt_amt = self.format_amount(symbol, amount)
         fmt_trig = self.format_price(symbol, trigger_price)
         key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
+        # Conditional orders are linked by exchange IDs only. Never send a client ID.
         params: dict[str, Any] = {
-            "clientOrderId": client_order_id,
-            "hedged": self.hedged,
-            "reduceOnly": True,
+            **self._close_params(close_side),
             "workingType": "MARK_PRICE",
             key: fmt_trig,
         }
@@ -285,11 +288,7 @@ class BingXGateway:
         client_order_id: str,
     ) -> dict[str, Any]:
         fmt_amt = self.format_amount(symbol, amount)
-        params: dict[str, Any] = {
-            "clientOrderId": client_order_id,
-            "hedged": self.hedged,
-            "reduceOnly": True,
-        }
+        params = {**self._close_params(close_side), "clientOrderId": client_order_id}
         return await self._ex.create_order(symbol, "market", close_side, fmt_amt, None, params)
 
     async def fetch_order(self, order_id: str, symbol: str) -> dict[str, Any]:
@@ -316,7 +315,30 @@ class BingXGateway:
     ) -> list[dict[str, Any]]:
         if not symbol:
             raise ValueError("BingX fetch_my_trades requires a non-empty symbol")
-        return await self._ex.fetch_my_trades(symbol, since=since, limit=limit)
+        # Linear allFillOrders accepts startTs/endTs, but has no offset or ID cursor.
+        # Split saturated windows before handing any fills to the durable cursor.
+        now = int(self._ex.milliseconds())
+        start = since if since is not None else now - 30 * 86_400_000
+        result: list[dict[str, Any]] = []
+        windows = [(start, now)]
+        while windows:
+            lo, hi = windows.pop()
+            if hi - lo > 7 * 86_400_000 - 2:
+                windows.extend(reversed(split_fill_window(lo, hi)))
+                continue
+            # Pad boundaries by one millisecond to tolerate exclusive endpoints.
+            # Do not pass CCXT's client-side limit, which can silently drop same-ms fills.
+            rows = await self._ex.fetch_my_trades(
+                symbol, since=max(lo - 1, 0), params={"until": hi + 1}
+            )
+            if any(not row.get("timestamp") for row in rows):
+                raise ValueError(f"Missing fill timestamp on {symbol}")
+            bucket = [row for row in rows if lo <= int(row["timestamp"]) <= hi]
+            if len(rows) >= limit:
+                windows.extend(reversed(split_fill_window(lo, hi)))
+                continue
+            result.extend(bucket)
+        return result
 
     async def watch_orders(self) -> list[dict[str, Any]]:
         return await self._ex.watch_orders()
