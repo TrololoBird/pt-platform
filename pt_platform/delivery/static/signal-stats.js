@@ -81,7 +81,7 @@ window.PTSignalStats = (() => {
         const liquidity = { major: "BTC / ETH / SOL / BNB", "100M+": "≥ $100 млн",
           "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Мало данных" };
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
-          groups(data.by_entry_mode, "По типу входа", format.trEnum, true) +
+          groups(data.by_entry_mode.filter(r => r.key !== "MARKET_REACTION" || r.filled > 0), "По типу входа", format.trEnum, true) +
           groups(data.by_tf, "ТФ", format.trEnum) + groups(data.by_direction, "Сторона", format.trEnum) +
           groups(data.by_stop, "Стоп", k => k) +
           groups(data.by_liquidity, "Объём · 14д", k => liquidity[k]) +

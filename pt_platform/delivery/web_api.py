@@ -553,9 +553,10 @@ def create_app(
             now_ms = int(time.time() * 1000)
             rows = rt.market_pool.fetchall(
                 """
-                SELECT p.*, o.status AS outcome_status, o.result_r AS outcome_r,
+                SELECT p.*, i.price_precision, o.status AS outcome_status, o.result_r AS outcome_r,
                        o.tp1_hit AS outcome_tp1_hit
                 FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
+                LEFT JOIN instruments i ON i.symbol=p.symbol
                 ORDER BY p.created_at_ms DESC
                 LIMIT ?;
                 """,

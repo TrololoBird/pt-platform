@@ -59,34 +59,6 @@ def test_week_requires_seven_contiguous_closed_utc_days() -> None:
     assert not successive_lows(np.array([5.0, 9.0, 8.0, 7.0]))
 
 
-def test_wld_like_short_blocked_by_each_independent_factor() -> None:
-    from dataclasses import replace
-
-    from pt_platform.indicators.divergences import DivergenceSignal
-    from pt_platform.strategies.higher_timeframes import Context, Frame, frame
-    from pt_platform.strategies.profile_strategy import _trend_block
-
-    bars = _make_rich_ohlcv(50)
-    bars.close[-3:] = [115, 122, 135]
-    bars.high[-3:] = [117, 124, 137]
-    impulse = frame("WLD/USDT:USDT", "1h", bars)
-    assert impulse.trend == 1
-    div = replace(compute_divergences(bars), signals=())
-    assert _trend_block("SHORT", "15m", Context(), div, bars) is None
-    block = _trend_block("SHORT", "15m", Context((impulse,)), div, bars)
-    assert block and block[0] == "HTF_COUNTER_IMPULSE"
-    signal = DivergenceSignal("HIDDEN_BULL", "CVD", 10, 45, 48, 10, 45, 48, 90, 99, 120, 80, 65)
-    block = _trend_block(
-        "SHORT", "15m", Context(), replace(div, signals=(signal,)), bars
-    )
-    assert block and block[0] == "HIDDEN_DIVERGENCE"
-    macro = Context((replace(impulse, tf="1d"), replace(impulse, tf="1w")))
-    assert _trend_block("SHORT", "15m", macro, div, bars) is None
-    daily = Context((Frame("1d", 1, 0, new_lows=True),))
-    block = _trend_block("LONG", "4h", daily, div, bars)
-    assert block and block[0] == "ATL_FALLING_KNIFE"
-
-
 def test_outer_stops_and_range_middle() -> None:
     from dataclasses import replace
 
@@ -153,3 +125,20 @@ def test_context_rejects_future_or_missing_higher_bars(tmp_path: Path) -> None:
         assert all(f.close_ms <= end and f.trend == 0 for f in result.frames)
         assert cache.load("X", "15m", end + TF_MS["1h"]).frames[-1].trend == 1
         assert cache.load("X", "15m", end) == result
+
+
+def test_trace_facts_use_instrument_precision_and_correct_russian() -> None:
+    from pt_platform.delivery.decision_trace import _parse_facts
+    from pt_platform.strategies.common import zone_count
+
+    assert [zone_count(i) for i in (1, 2, 5, 11, 21)] == [
+        "1 нерасторгованная", "2 нерасторгованные", "5 нерасторгованных",
+        "11 нерасторгованных", "21 нерасторгованная",
+    ]
+    archived = _parse_facts('[{"module":"Liquidity","detail":"1 нерасторгованных"}]', 4)
+    assert archived[0].detail == "1 нерасторгованная"
+    facts = _parse_facts(
+        '[{"module":"BB(20,2)","detail":"0.3182237 – 0.4332663"},'
+        '{"module":"MA / EMA 200","detail":"0.368891 / 0.3923987"}]', 4
+    )
+    assert [f.detail for f in facts] == ["0.3182 – 0.4333", "0.3689 / 0.3924"]

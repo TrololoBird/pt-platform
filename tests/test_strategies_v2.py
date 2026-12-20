@@ -185,7 +185,7 @@ def test_full_impulsive_traversal_flips_volume_base() -> None:
     assert zone.state == "TRAP" and zone.direction == "BEAR"
 
 
-def test_crash_breakout_is_watch_only() -> None:
+def test_missing_context_cannot_publish() -> None:
     from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 
     bars = _make_base_breakout_and_retest().slice_prefix(31)
@@ -205,4 +205,4 @@ def test_crash_breakout_is_watch_only() -> None:
     )
     assert result.plan is None
     assert result.setup_class == "WATCH_REACTION"
-    assert result.reason_code == "ATL_FALLING_KNIFE"
+    assert result.reason_code == "MISSING_HTF"

@@ -28,6 +28,7 @@ class Frame:
     new_lows: bool = False
     rsi: RSITrendline | None = None
     displacement_atr: float = 0.0
+    reactions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,7 @@ class Context:
                     trend=f.trend,
                     new_lows=f.new_lows,
                     levels=len(f.zones),
+                    reactions=f.reactions,
                     rsi=asdict(f.rsi) if f.rsi else None,
                     displacement_atr=f.displacement_atr,
                 )
@@ -89,6 +91,12 @@ def frame(
     line = (
         rsi_trendline_last(rsi_wilder(close, 14), close, tf) if tf in ("1h", "4h", "1d") else None
     )
+    # Reactions consume levels, so inspect the full lifecycle before filtering active zones.
+    reactions = tuple(sorted({
+        z.direction for z in result.zones
+        if z.state == "MITIGATED" and z.swept_idx is not None and z.swept_idx >= len(close)-2
+        and z.kind != "WICK_REJECTION" and z.construct != "PP_EARLY"
+    }))
     return Frame(
         tf,
         int(bars.close_ts[-1]),
@@ -97,6 +105,7 @@ def frame(
         tf == "1d" and successive_lows(bars.low),
         line,
         displacement,
+        reactions,
     )
 
 

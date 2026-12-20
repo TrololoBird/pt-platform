@@ -311,6 +311,7 @@ class LiveSignalDto(BaseModel):
     sl_price: float
     tp_price: float
     stop_pct: float
+    price_precision: int | None = None
     created_at_ms: int
     expires_at_ms: int = 0
     is_active: bool = True

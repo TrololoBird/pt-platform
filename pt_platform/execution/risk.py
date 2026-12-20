@@ -101,7 +101,7 @@ def evaluate_pre_trade_risk(
     if plan.direction == "SHORT" and eff_entry <= quote.bid:
         return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_BID")
 
-    if eff_entry <= 0.0:
+    if plan.entry_price <= 0.0 or eff_entry <= 0.0:
         return RiskEvaluation(False, "INVALID_ENTRY_PRICE")
 
     # Validate final rounded SL/entry/TP ordering
@@ -115,8 +115,9 @@ def evaluate_pre_trade_risk(
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
     policy = profile_policy(plan.tf, stop_cap=cfg.max_stop_pct)
-    if stop_pct + 1e-12 < policy.min_stop_pct:
-        return RiskEvaluation(False, "STOP_BELOW_FLOOR")
+    raw_stop = abs(plan.entry_price - plan.sl_price) / plan.entry_price
+    if min(raw_stop, stop_pct) + 1e-12 < policy.min_stop_pct:
+        return RiskEvaluation(False, "STOP_TOO_TIGHT")
     if stop_pct > policy.max_stop_pct + 1e-12:
         return RiskEvaluation(False, f"STOP_EXCEEDS_CEILING({stop_pct:.4f})")
     if (

@@ -39,6 +39,7 @@ from pt_platform.strategies.common import (
     StrategyPolicy,
     build_indicator_facts_and_metrics,
     is_direction_allowed,
+    zone_count,
 )
 from pt_platform.strategies.higher_timeframes import HigherTimeframes
 
@@ -48,7 +49,8 @@ if TYPE_CHECKING:
 TRADING_TFS: frozenset[str] = frozenset({"15m", "1h", "4h", "1d"})
 
 _REASON_LABELS: dict[str, str] = {
-    "SHORT_LOW_VOLUME": "SHORT заблокирован: объём 24ч ниже порога или устарел",
+    "SHORT_LOW_VOLUME": "SHORT отклонён: объём 24ч ниже порога",
+    "STALE_MARKET_DATA": "Нет свежего объёма за 24ч",
     "NO_CONFLUENCE": "Зона TRAP без подтверждения (нет дивергенции / Neon / Disbalance)",
     "INVALIDATED_WICK": "Свеча уже пробила стоп-уровень зоны",
     "STOP_TOO_FEW_TICKS": "До стопа меньше пяти тиков",
@@ -243,6 +245,7 @@ def plan_row_to_dto(
         sl_price=sl,
         tp_price=float(row["tp_price"]),
         stop_pct=stop_pct,
+        price_precision=row["price_precision"] if "price_precision" in keys else None,
         created_at_ms=int(row["created_at_ms"]),
         expires_at_ms=expires_at_ms,
         is_active=(plan_status == "ACTIVE"),
@@ -289,11 +292,26 @@ def _facts_from_bundle(
     return facts, metrics
 
 
-def _parse_facts(raw_json: str) -> list[DecisionFactDto]:
+def _parse_facts(raw_json: str, precision: int) -> list[DecisionFactDto]:
     try:
         items = loads(raw_json)
         if not isinstance(items, list):
             return []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("module") == "Liquidity":
+                item["detail"] = re.sub(
+                    r"^(\d+) нерасторгованных",
+                    lambda m: zone_count(int(m[1])),
+                    str(item.get("detail", "")),
+                )
+            if item.get("module") in ("BB(20,2)", "MA / EMA 200"):
+                item["detail"] = re.sub(
+                    r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+                    lambda m: f"{float(m[0]):.{precision}f}",
+                    str(item.get("detail", "")),
+                )
         return [
             DecisionFactDto(
                 module=str(it.get("module", "")),
@@ -529,7 +547,7 @@ def build_decision_trace(
             expires_at_ms = active_plan.expires_at_ms
 
         if trace_row is not None:
-            facts = _parse_facts(str(trace_row["observations_json"]))
+            facts = _parse_facts(str(trace_row["observations_json"]), mctx.price_precision)
             reasons = _parse_reasons(str(trace_row["reasons_json"]), mctx.price_precision)
             metrics = _parse_metrics(str(trace_row["metrics_json"]))
             verdict = str(trace_row["verdict"])
@@ -656,7 +674,9 @@ def build_decision_trace(
                 verdict = "NO_DATA"
                 tr_plan_id = None
                 expires_at_ms = 0
-        facts = _parse_facts(str(trace_row["observations_json"])) or bundle_facts
+        facts = _parse_facts(
+            str(trace_row["observations_json"]), mctx.price_precision
+        ) or bundle_facts
         reasons = _parse_reasons(str(trace_row["reasons_json"]), mctx.price_precision)
         metrics = _parse_metrics(str(trace_row["metrics_json"]))
         if "bb_percentile" not in metrics:

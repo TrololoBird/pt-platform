@@ -36,15 +36,8 @@ def test_first_touch_market_reaction(breakdown: bool) -> None:
         now_ms=1,
         context=replace(ctx, frames=(replace(frame, zones=(target,)),)),
     )
-    if breakdown:
-        assert result.plan is None
-        return
-    plan = result.plan
-    assert plan and plan.entry_price == 101.8 and plan.entry_mode == "MARKET"
-    meta = loads(plan.meta_json)
-    assert meta["entry_mode"] == result.setup_class == "MARKET_REACTION"
-    risk = plan.entry_price - plan.sl_price + 101.8 * 0.0012
-    assert meta["net_rr"] == round((8.7 - 101.8 * 0.0007 - 110.5 * 0.0005) / risk, 3)
+    assert result.plan is None
+    assert result.setup_class != "MARKET_REACTION"
 
 
 def test_limit_too_far_and_parent_precision() -> None:
@@ -75,66 +68,88 @@ def test_untested_poc_survives_shallow_contact_until_reaction() -> None:
         assert structural_target("LONG", 100, "1h", (used,), replace(ctx, frames=())) is None
 
 
-def test_short_volume_and_market_symmetry() -> None:
-    bars = _make_base_breakout_and_retest().slice_prefix(34)
+def test_short_volume_age_distance_and_long_independence() -> None:
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    bars.low[9] = 99.15
+    liq = compute_liquidity_detector(bars)
+    long = liq.zones[0]
+    short = replace(long, direction="BEAR", zone_id="short", bottom=102, top=104, poc=103.45)
+    for age, expected in [
+        (600000, "SHORT_LOW_VOLUME"),
+        (600001, "STALE_MARKET_DATA"),
+        (None, "STALE_MARKET_DATA"),
+    ]:
+        for zones in [(short,), (replace(short, bottom=110, top=112, poc=111),), (short, long)]:
+            result = evaluate_profile_strategy_detailed(
+                symbol="X",
+                tf="15m",
+                ohlcv=bars,
+                volume_24h_usdt=4.2e6,
+                now_ms=1,
+                context=_context(),
+                ticker_age_ms=age,
+                precomputed_liq=replace(liq, zones=zones),
+            )
+            if len(zones) == 2:
+                assert result.plan and result.direction == "LONG"
+            elif zones[0].bottom == 110:
+                assert result.reason_code == "ZONE_TOO_FAR"
+            else:
+                assert result.reason_code == expected
+                assert result.observed["ticker_age_ms"] == age
+                assert result.observed["volume_24h_usdt"] == 4.2e6
+
+
+def test_htf_reaction_survives_mitigation_for_two_closes() -> None:
+    from pt_platform.strategies.higher_timeframes import Context, frame
+
+    native = _make_base_breakout_and_retest().slice_prefix(31)
+    native.low[9] = 99.15
+    bars = _make_base_breakout_and_retest()
     mirrored = replace(
-        bars, open=200 - bars.open, close=200 - bars.close, low=200 - bars.high, high=200 - bars.low
+        bars, open=200 - bars.open, close=200 - bars.close, high=200 - bars.low, low=200 - bars.high
     )
-    ctx = _context()
-    frame = ctx.frames[0]
-    target = replace(frame.zones[0], direction="BULL", bottom=89, top=90, poc=89.5)
-    for volume in (0, 1e8):
+    for end in (33, 34, 35):
+        higher = frame("X", "4h", mirrored.slice_prefix(end))
+        result = evaluate_profile_strategy_detailed(
+            symbol="X",
+            tf="15m",
+            ohlcv=native,
+            volume_24h_usdt=1e8,
+            now_ms=1,
+            context=Context((higher,)),
+        )
+        assert (result.reason_code == "HTF_LEVEL_REACTION") == (end >= 34)
+
+
+def test_nearest_poc_cannot_be_skipped_for_higher_rr() -> None:
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    bars.close[-1] = 101.5
+    liq = compute_liquidity_detector(bars)
+    entry = replace(liq.zones[0], poc=100, top=100.5, bottom=98.5)
+    price = 100.025
+    risk = price - 98.2
+    frame = _context().frames[0]
+    near = replace(frame.zones[0], zone_id="near", bottom=102, top=104, poc=price + 1.6 * risk)
+    far = replace(near, zone_id="far", bottom=107, top=109, poc=price + 4.2 * risk)
+    for levels in [(far, near), (far,)]:
         result = evaluate_profile_strategy_detailed(
             symbol="X",
             tf="1h",
-            ohlcv=mirrored,
-            volume_24h_usdt=volume,
+            ohlcv=bars,
+            volume_24h_usdt=1e8,
             now_ms=1,
-            context=replace(ctx, frames=(replace(frame, trend=0, zones=(target,)),)),
+            context=replace(_context(), frames=(replace(frame, zones=levels),)),
+            precomputed_liq=replace(liq, zones=(entry,)),
         )
-        if not volume:
-            assert result.reason_code == "SHORT_LOW_VOLUME"
+        if len(levels) == 2:
+            assert result.plan is None and result.reason_code == "NEAR_OBSTACLE"
+            assert result.nearest_obstacle_price == near.poc
+            assert result.observed["net_rr"] < 1.6
         else:
-            assert result.plan and result.plan.entry_mode == "MARKET"
-            assert result.plan.entry_price == 98.2 and result.direction == "SHORT"
-
-
-def test_market_rejects_daily_counter_impulse_on_four_hours() -> None:
-    bars = _make_base_breakout_and_retest().slice_prefix(34)
-    ctx = _context()
-    frame = ctx.frames[0]
-    target = replace(frame.zones[0], bottom=110, top=111, poc=110.5)
-    result = evaluate_profile_strategy_detailed(
-        symbol="X",
-        tf="4h",
-        ohlcv=bars,
-        volume_24h_usdt=1e8,
-        now_ms=1,
-        context=replace(ctx, frames=(replace(frame, tf="1d", trend=-1, zones=(target,)),)),
-    )
-    assert result.reason_code == "HTF_COUNTER_IMPULSE"
-
-
-def test_nearest_viable_poc_beats_far_pp_and_rejects_too_small_rr() -> None:
-    bars = _make_base_breakout_and_retest().slice_prefix(31)
-    bars.low[9] = 99.15
-    ctx = _context()
-    frame = ctx.frames[0]
-    base = frame.zones[0]
-    small = replace(base, zone_id="small", bottom=102, top=102.4, poc=102.2)
-    near = replace(base, zone_id="near", bottom=102.5, top=105, poc=104)
-    far = replace(
-        base, zone_id="far", kind="PP", construct="PP_TRUE", bottom=106, top=107, poc=106.5
-    )
-    result = evaluate_profile_strategy_detailed(
-        symbol="X",
-        tf="1h",
-        ohlcv=bars,
-        volume_24h_usdt=1e8,
-        now_ms=1,
-        context=replace(ctx, frames=(replace(frame, zones=(far, small, near)),)),
-    )
-    assert result.plan and result.plan.tp_price == 104
+            assert result.plan and result.plan.tp_price == far.poc
+            assert result.plan.entry_mode == "POST_ONLY"
+            assert loads(result.plan.meta_json)["entry_mode"] == "AUTO_LIMIT"
 
 
 def test_cooldown_skips_only_the_blocked_zone() -> None:
@@ -167,3 +182,46 @@ def test_cooldown_skips_only_the_blocked_zone() -> None:
         precomputed_liq=replace(liq, zones=(z, other)),
     )
     assert result.plan and result.best_candidate_zone_id == "other"
+
+
+@pytest.mark.parametrize("higher_tf", ["4h", "1d"])
+def test_reaction_expires_and_only_blocks_opposing_local_limits(higher_tf: str) -> None:
+    from pt_platform.strategies.higher_timeframes import frame
+
+    bars = _make_base_breakout_and_retest()
+    touched = bars.slice_prefix(33)
+    touched.low[-1] = 100.4
+    higher = frame("X", higher_tf, touched)
+    assert higher.reactions == ("BULL",)
+    assert frame("X", higher_tf, bars.slice_prefix(34)).reactions == ("BULL",)
+    assert not frame("X", higher_tf, bars).reactions
+    native = bars.slice_prefix(31)
+    native.low[9] = 99.15
+    ctx = _context()
+    for tf in ("15m", "1h", "4h"):
+        result = evaluate_profile_strategy_detailed(
+            symbol="X",
+            tf=tf,
+            ohlcv=native,
+            volume_24h_usdt=1e8,
+            now_ms=1,
+            context=replace(ctx, frames=(*ctx.frames, higher)),
+        )
+        assert result.plan and result.direction == "LONG"
+
+
+def test_short_uses_nearest_true_pp_edge_beyond_close() -> None:
+    ctx = _context()
+    level = replace(
+        ctx.frames[0].zones[0],
+        kind="PP",
+        direction="BULL",
+        construct="PP_TRUE",
+        bottom=92,
+        top=94,
+        poc=93,
+    )
+    behind = replace(level, zone_id="past", bottom=96, top=98, poc=97)
+    early = replace(level, zone_id="early", top=95, construct="PP_EARLY")
+    target = structural_target("SHORT", 100, "1h", (behind, early, level), ctx, close=96)
+    assert target and target.price == 94 and target.source == "PP"

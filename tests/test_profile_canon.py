@@ -11,7 +11,7 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
 def test_tight_stop_rejected_before_target_selection() -> None:
     bars = _make_base_breakout_and_retest().slice_prefix(31)
     result = evaluate_profile_strategy_detailed(
-        symbol="X", tf="1h", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1, context=_context()
+        symbol="X", tf="15m", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1, context=_context()
     )
     assert result.reason_code == "STOP_TOO_TIGHT" and result.plan is None
     assert 0 < result.observed["stop_pct"] < 1
@@ -21,8 +21,8 @@ def test_no_synthetic_tp1_or_stop_floor() -> None:
     bars = _make_base_breakout_and_retest().slice_prefix(31)
     liq = compute_liquidity_detector(bars)
     zone = next(z for z in liq.zones if z.kind == "BASE")
-    zone = replace(zone, structure_low=99.4)
-    target = replace(_context().frames[0].zones[0], kind="PP", poc=105.5)
+    zone = replace(zone, structure_low=99.1)
+    target = replace(_context().frames[0].zones[0], kind="PP", construct="PP_TRUE", poc=105.5)
     ctx = replace(_context(), frames=(replace(_context().frames[0], zones=(target,)),))
     result = evaluate_profile_strategy_detailed(
         symbol="X",
@@ -35,29 +35,7 @@ def test_no_synthetic_tp1_or_stop_floor() -> None:
     )
     assert result.plan
     assert loads(result.plan.meta_json)["tp1_price"] is None
-    assert abs(result.plan.sl_price - (99.4 - 1.1 * 0.15)) < 1e-9
-
-
-def test_local_counter_impulse_watch_only() -> None:
-    bars = _make_base_breakout_and_retest()
-    for i in range(4):
-        bars.open[i - 4] = 105 - i
-        bars.close[i - 4] = 104 - i
-        bars.high[i - 4] = 105.1 - i
-        bars.low[i - 4] = 103.9 - i
-    liq = compute_liquidity_detector(bars.slice_prefix(31))
-    result = evaluate_profile_strategy_detailed(
-        symbol="X",
-        tf="15m",
-        ohlcv=bars,
-        volume_24h_usdt=1e8,
-        now_ms=1,
-        context=_context(),
-        precomputed_liq=liq,
-        disbalance=-66.3,
-    )
-    assert result.reason_code == "LOCAL_COUNTER_IMPULSE"
-    assert result.setup_class == "WATCH_REACTION" and result.plan is None
+    assert abs(result.plan.sl_price - (99.1 - 1.4 * 0.15)) < 1e-9
 
 
 def test_tp1_needs_a_level_beyond_price_and_one_r() -> None:
@@ -76,7 +54,7 @@ def test_tp1_needs_a_level_beyond_price_and_one_r() -> None:
     assert intermediate_target(short, 100, 99, 2, -1, (level,)) == (96, level.zone_id)
 
 
-def test_rsi_warning_is_directional_and_only_on_qualified_entries() -> None:
+def test_rsi_is_context_only() -> None:
     from pt_platform.indicators.divergences import RSITrendline
 
     bars = _make_base_breakout_and_retest().slice_prefix(31)
@@ -93,11 +71,7 @@ def test_rsi_warning_is_directional_and_only_on_qualified_entries() -> None:
             now_ms=1,
             context=replace(ctx, frames=(frame,)),
         )
-        if event.endswith("DOWN"):
-            assert result.reason_code == "RSI_TRENDLINE_BREAK"
-            assert result.setup_class == "WATCH_REACTION" and result.plan is None
-        else:
-            assert result.plan is not None
+        assert result.plan is not None
 
 
 def test_tf_specific_stop_ceiling_never_moves_the_structure() -> None:

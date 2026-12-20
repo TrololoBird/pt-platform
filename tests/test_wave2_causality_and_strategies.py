@@ -151,7 +151,7 @@ def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:
     assert ids_full
     assert ids_full.intersection(ids_shift)
 
-    # Cooldown: 15m BREAKOUT_LIMIT must NOT block FIRST_TOUCH, another zone, or another TF
+    # Cooldown: 15m BREAKOUT_LIMIT must not block another zone, or another TF
     cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
     t0 = 1_700_000_000_000
     cd.record(
@@ -191,7 +191,7 @@ def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:
     )
     assert ok_after_ttl is True
 
-    # FIRST_TOUCH on same zone within TTL -> ALLOWED!
+    # No first-touch bypass during TTL
     ok_ft, _, _ = cd.check_cooldown(
         symbol="ZEC/USDT:USDT",
         strategy="profile_strategy",
@@ -201,7 +201,7 @@ def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:
         zone_id="PP_BEAR_100_200",
         trigger_type="FIRST_TOUCH",
     )
-    assert ok_ft is True
+    assert ok_ft is False
 
     # Different zone or different TF -> ALLOWED!
     assert cd.is_allowed(
@@ -278,9 +278,7 @@ def test_q5_structured_strategy_evaluations_never_empty() -> None:
     assert prof_30m.status == "NO_STRATEGY_TF"
     assert prof_30m.reason_code == "TF_NOT_ALLOWED"
 
-    # Policy default has reject_near_obstacle=True
-    pol = StrategyPolicy()
-    assert pol.reject_near_obstacle is True
+    assert StrategyPolicy().min_net_rr == 2.5
 
 
 def test_q6_reversal_zones_reclaim_requires_prev_and_curr_floor() -> None:

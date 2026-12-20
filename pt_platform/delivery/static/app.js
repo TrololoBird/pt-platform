@@ -110,14 +110,14 @@
     RANGE_BOX: "База",
     WICK_REJECTION: "Отбой фитилём", SWING_BREAK: "Слом свинга",
     CHOPPED: "Распил", INVALIDATED: "Аннулирована",
-    SHORT_LOW_VOLUME: "Недостаточный или устаревший объём за 24ч",
+    SHORT_LOW_VOLUME: "Объём за 24ч ниже порога",
     WATCH_REACTION: "Ждём отбоя", AUTO_LIMIT: "Лимит", MARKET_REACTION: "Рынок",
     RSI_TRENDLINE_BREAK_UP: "Пробой вверх", RSI_TRENDLINE_BREAK_DOWN: "Пробой вниз",
     SIDEWAYS: "Боковое остывание", NONE: "Нет пробоя",
     ACTIVE: "Активна",
     MITIGATED: "Снята",
     TRAP: "Ловушка",
-    DOUBLE_TRAP: "2x ловушка",
+    DOUBLE_TRAP: "Ловушка ×2",
     FIRST_TOUCH: "Первое касание зоны",
     BREAKOUT_LIMIT: "Лимит у зоны",
     FRVP_POC: "POC базы", RANGE_EDGE: "Граница флэта", EARLY_PP: "Ранний ПП",
@@ -340,10 +340,12 @@
 
   function configureSubPaneScale(paneIdx) {
     // A small volume pane needs the full height for at least two readable ticks.
-    const margins = [{}, { top: 0.1, bottom: 0.16 }, { top: 0.27, bottom: 0.27 }, { top: 0.2, bottom: 0.2 }];
+    const margins = [{}, { top: 0.18, bottom: 0.18 }, { top: 0.13, bottom: 0.13 }, { top: 0.2, bottom: 0.2 }];
     chart.priceScale("right", paneIdx).applyOptions({
       borderColor: THEMES[state.theme].borderColor,
-      entireTextOnly: paneIdx !== 1,
+      entireTextOnly: true,
+      tickMarkDensity: paneIdx === 1 ? 1.5 : 2.5,
+      ensureEdgeTickMarksVisible: paneIdx === 1,
       scaleMargins: margins[paneIdx],
     });
   }
@@ -368,7 +370,8 @@
       disbSeries = chart.addSeries(
         LightweightCharts.HistogramSeries,
         {
-          priceFormat: { type: "price", precision: 1, minMove: 0.1 },
+          priceFormat: { type: "custom", minMove: 0.1, formatter: v => v.toFixed(1),
+            tickmarksFormatter: ticks => ticks.map(() => "") },
           priceLineVisible: false,
           lastValueVisible: true,
           autoscaleInfoProvider: () => ({ priceRange: { minValue: -100, maxValue: 100 } }),
@@ -377,7 +380,7 @@
       );
       disbSeries.createPriceLine({ price: 55, color: "rgba(209,59,76,0.5)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
       disbSeries.createPriceLine({ price: -55, color: "rgba(13,131,116,0.5)", lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
-      disbSeries.createPriceLine({ price: 0, color: "rgba(148,163,184,0.3)", lineWidth: 1, lineStyle: 0, axisLabelVisible: false });
+      disbSeries.createPriceLine({ price: 0, color: "#475569", lineWidth: 1, lineStyle: 0, axisLabelVisible: true });
       configureSubPaneScale(nextPane);
       nextPane += 1;
       capAreaSeries = chart.addSeries(
@@ -406,7 +409,7 @@
     panesSig = sig;
     chart.panes().forEach((pane, i) => {
       if (i) pane.setVisible(!state.oscHidden && visible[i]);
-      pane.setStretchFactor(i === 0 ? 4.8 : i === 1 ? 1.08 : 1.18);
+      pane.setStretchFactor(i === 0 ? 4.8 : i === 1 ? 1.35 : 1.45);
     });
   }
 
@@ -428,6 +431,18 @@
   // Formatters
   function signalPrice(symbol, value) {
     return fmtNum(value, state.instBySymbol.get(symbol)?.price_precision);
+  }
+
+  function planPrices(plan) {
+    // Stored analytical prices may lie between ticks. Keep enough digits to reproduce risk.
+    let digits = plan.price_precision ?? state.instBySymbol.get(plan.symbol)?.price_precision ?? 4;
+    const target = plan.stop_pct.toFixed(2);
+    for (; digits < 15; digits++) {
+      const entry = fmtNum(plan.entry_price, digits), sl = fmtNum(plan.sl_price, digits);
+      if (entry > 0 && (100 * Math.abs(entry - sl) / entry).toFixed(2) === target)
+        return {entry, sl};
+    }
+    return {entry: String(plan.entry_price), sl: String(plan.sl_price)};
   }
 
   function fmtNum(v, prec = null) {
@@ -573,7 +588,8 @@
 
   function updateReservedLabelPrices() {
     const prices = [];
-    if (state.lastPrice && state.lastPrice > 0) prices.push(state.lastPrice);
+    const last = state.marketMode === "spot" ? state.formingBar?.close : state.lastPrice || state.formingBar?.close;
+    if (last) prices.push(last);
     const trace = state.lastDecisionTrace;
     if (trace && trace.active_plan && state.planLines.planId) {
       if (Number.isFinite(trace.active_plan.meta?.tp1_price)) prices.push(trace.active_plan.meta.tp1_price);
@@ -986,22 +1002,47 @@
     for (const frame of metrics.higher_timeframes?.frames || []) {
       const r = frame.rsi;
       if (!r) continue;
-      chip(frame.tf.toUpperCase() + " RSI", [
-        fmtNum(r.rsi_value, 2), "линия " + fmtNum(r.line_value, 2), "касаний " + r.touches,
+      const summary = frame.tf.toUpperCase() + " RSI " + fmtNum(r.rsi_value, 2);
+      if (!r.touches || r.line_value == null) {
+        chip(summary, "без трендовой");
+        continue;
+      }
+      chip(summary, [
+        "линия " + fmtNum(r.line_value, 2), "касаний " + r.touches,
         r.is_flat_cooling ? "Боковое остывание" : r.break_side === "UP" ? "Пробой вверх"
           : r.break_side === "DOWN" ? "Пробой вниз" : "Нет пробоя",
-      ].filter(Boolean).join(" · "));
+      ].join(" · "));
     }
-    if (metrics.ma200 != null || metrics.ema200 != null)
-      chip("MA / EMA 200", signalPrice(state.symbol, metrics.ma200) + " / " + signalPrice(state.symbol, metrics.ema200) +
-        " · совпадения " + (metrics.ma_confluence?.join(", ") || "—"));
-    if (metrics.bb_squeeze != null)
-      chip("BB", (metrics.bb_squeeze ? "Сжатие" : "Без сжатия") +
-        " · ширина " + fmtNum(metrics.bb_width) + " · перцентиль " + fmtNum(metrics.bb_percentile, 2));
-    if (metrics.macd_div) chip("MACD (12, 26, 9)", [
-      fmtNum(metrics.macd), fmtNum(metrics.macd_signal),
-      metrics.macd_div.map(trEnum).join(", ") || "Нет дивергенций",
-    ].join(" · "));
+    if (metrics.macd != null && metrics.macd_signal != null) {
+      const hist = metrics.macd - metrics.macd_signal;
+      const divergences = new Set((metrics.macd_div || []).map(k =>
+        (k.startsWith("HIDDEN") ? "скрытая " : "") +
+        (k.endsWith("BULL") ? "конвергенция" : "дивергенция")));
+      chip("MACD (12,26,9)", [
+        hist > 0 ? "выше сигнальной" : hist < 0 ? "ниже сигнальной" : "на сигнальной",
+        "гистограмма " + (hist > 0 ? "> 0" : hist < 0 ? "< 0" : "= 0"),
+        [...divergences].join(", ") || "нет дивергенции / конвергенции",
+      ].join(" · "));
+    }
+  }
+
+  function candidateRows(s, precision) {
+    const o = s.observed || {};
+    const price = v => fmtNum(v, precision);
+    const rows = [];
+    if (o.structure && o.bottom != null && o.top != null) {
+      const origin = o.structure === "PP_TRUE" ? "середина тени" : "POC";
+      rows.push(`Кандидат · ${s.direction} · ${trEnum(o.structure)} · ${price(o.bottom)} – ${price(o.top)} · ${origin} ${price(o.poc)}`);
+      const distance = s.status === "PLAN_FORMED" ? "До входа" : "До Entry " + price(o.entry);
+      rows.push(`${distance} · ${fmtNum(o.distance_pct,2)}% · ${fmtNum(o.distance_atr,2)} ATR`);
+    }
+    if (s.status !== "PLAN_FORMED" && o.sl != null && !s.reason_code?.startsWith("STOP_TOO_"))
+      rows.push(`SL ${price(o.sl)} · ${fmtNum(o.stop_pct, 2)}%`);
+    if (s.cooldown_remaining_ms > 0)
+      rows.push("Осталось до истечения заявки · " + Math.ceil(s.cooldown_remaining_ms / 60000) + " мин");
+    if (o.range_top != null)
+      rows.push(`Границы ${price(o.range_bottom)} – ${price(o.range_top)} · цена на ${fmtNum(100*o.position, 1)}% диапазона`);
+    return rows;
   }
 
   function renderDecisionTrace(trace) {
@@ -1041,6 +1082,13 @@
       factsEl.innerHTML = '<span class="fact-chip">Значимых событий на закрытой свече не обнаружено</span>';
     } else {
       factsEl.innerHTML = trace.facts.map((f) => {
+        const m = trace.metrics || {};
+        if (f.module === "BB(20,2)" && m.bb_percentile != null)
+          return `<span class="fact-chip"><strong>BB(20,2)</strong> ${f.label} (${fmtNum(m.bb_percentile,0)}%) · ${f.detail}</span>`;
+        if (f.module === "MA / EMA 200") {
+          const matches = m.ma_locations || m.ma_confluence || [];
+          return `<span class="fact-chip"><strong>MA / EMA 200</strong> ${f.detail}${matches.length ? " · " + matches.join(", ") : ""}</span>`;
+        }
         const tCls = f.tone === "bull" ? "tone-bull" : f.tone === "bear" ? "tone-bear" : f.tone === "warn" ? "tone-warn" : "";
         return `<span class="fact-chip ${tCls}"><strong>${f.module}:</strong> ${translateFact(f.label)} · ${f.module === "PT Зоны разворота" ? f.detail : translateFact(f.detail)}</span>`;
       }).join("");
@@ -1051,21 +1099,24 @@
     if (trace.verdict === "PLAN_FORMED" && trace.active_plan) {
       const p = trace.active_plan;
       const dirCls = p.direction === "LONG" ? "tag-bull" : "tag-bear";
-      const stBadge = planBadge(p);
+      const prices = planPrices(p);
+      const m = p.meta || {};
+      const ttl = Math.round((p.expires_at_ms - trace.bar_close_time * 1000) / 3600000);
       rowsHtml.push(
-        `<div class="reason-row tnum" title="${p.reason} · Plan ${p.plan_id}">` +
-        `<span class="reason-strat">${p.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump"}:</span>` +
-        `<span class="${dirCls}">${p.direction}</span> ${trEnum(p.meta?.entry_mode || "AUTO_LIMIT")} ${signalPrice(p.symbol, p.entry_price)} / SL ${signalPrice(p.symbol, p.sl_price)} / TP ${signalPrice(p.symbol, p.tp_price)} · ` +
-        `${formatPlanDescription(p)} ${stBadge}</div>`
+        `<div class="reason-row tnum"><span class="${dirCls}">${p.direction}</span> ${trEnum(p.entry_mode)} · ${trEnum(signalSetup(p))} · цель: ${trEnum(m.tp_source)} ${m.target_tf || ""} · ${fmtNum(m.net_rr,2)}R ${planBadge(p)}</div>`,
+        `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${fmtNum(p.stop_pct,2)}%)</div>`,
+        `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · TTL ${ttl} ч</div>`
       );
       syncPlanPriceLines(p, trace.plan_status);
     } else {
       clearPlanLines();
     }
     for (const s of (trace.strategies || [])) {
+      for (const line of candidateRows(s, trace.market_context?.price_precision ?? 8))
+        rowsHtml.push(`<div class="reason-row tnum">${line}</div>`);
       if (s.status === "PLAN_FORMED") continue;
       const stCls = (s.status === "REJECTED" || s.status === "COOLDOWN") ? "tag-bear" : "";
-      rowsHtml.push(`<div class="reason-row"><span class="reason-strat">${s.label}:</span><span class="${stCls}">${s.reason_text}</span></div>`);
+      rowsHtml.unshift(`<div class="reason-row"><span class="reason-strat">${s.label}:</span><span class="${stCls}">${s.reason_text}</span></div>`);
     }
     reasonsEl.innerHTML = rowsHtml.join("") || '<div class="reason-row">Нет активных условий</div>';
 
@@ -1216,9 +1267,10 @@
     const htfVisible = state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h") && Boolean(state.layers.htf_1d);
     liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible);
     hmPrim.setData(state.marketMode === "spot" ? [] : (ind.heatmap_bands || []), state.layers.heatmap && state.marketMode !== "spot");
-    divPrim.setData(ind.divergences || [], state.layers.divergences);
+    divPrim.setData(ind.divergences || [], state.layers.divergences, state.layers.neon);
     neonPrim.setData(ind.neon_channel ? ind.neon_channel.points : [], state.layers.neon);
-    pdPrim.setData(ind.peak_dump || null, state.layers.peak_dump);
+    const neon = state.layers.neon ? ind.neon_channel?.points.at(-1) : null;
+    pdPrim.setData(state.layers.peak_dump ? ind.peak_dump : null, state.layers.peak_dump, neon);
     revPrim.setData(state.marketMode === "spot" && ind.reversal ? ind.reversal.points : [], state.layers.reversal && state.marketMode === "spot");
 
     if (state.layers.disbalance && ind.disbalance && disbSeries) {
@@ -1357,6 +1409,10 @@
       ? { forming_bar: currentBar } : candlesData);
     state.lastIndicators = indData;
     state.loadedLayers = reqSet;
+    // A preset can change while the initial candles are still in flight.
+    for (const key of enabledLayersList()) {
+      if (!reqSet.has(key)) fetchMissingLayer(key).catch(console.error);
+    }
     // Persist selection ONLY after successful commit!
     persistState();
     applyOverlays();
@@ -1411,6 +1467,7 @@
   }
 
   async function fetchMissingLayer(layerKey) {
+    if (!state.lastIndicators) return;
     const sym = state.symbol;
     const tf = state.tf;
     const mkt = state.marketMode;
@@ -1501,6 +1558,7 @@
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
       const stratLbl = s.strategy === "profile_strategy" ? trEnum(s.meta?.entry_mode || "AUTO_LIMIT") : "Peak & Dump";
       const niceReason = trEnum(signalSetup(s));
+      const prices = planPrices(s);
       const openSignal = () => openPublishedSignal(s);
 
       const tr = document.createElement("tr");
@@ -1510,8 +1568,8 @@
         <td>${s.tf}</td>
         <td>${stratLbl}</td>
         <td class="${cls}">${s.direction}</td>
-        <td>${signalPrice(s.symbol, s.entry_price)}</td>
-        <td>${signalPrice(s.symbol, s.sl_price)} (${s.stop_pct.toFixed(2)}%)</td>
+        <td>${prices.entry}</td>
+        <td>${prices.sl} (${s.stop_pct.toFixed(2)}%)</td>
         <td>${signalPrice(s.symbol, s.tp_price)}</td>
         <td>${outcome}</td>
         <td class="signal-rr">${rr}</td>
@@ -1533,8 +1591,8 @@
             <div>${outcome}</div>
           </div>
           <div class="m-card-grid">
-            <div class="m-card-kv"><span>Entry</span>${signalPrice(s.symbol, s.entry_price)}</div>
-            <div class="m-card-kv"><span>SL (${s.stop_pct.toFixed(1)}%)</span>${signalPrice(s.symbol, s.sl_price)}</div>
+            <div class="m-card-kv"><span>Entry</span>${prices.entry}</div>
+            <div class="m-card-kv"><span>SL (${s.stop_pct.toFixed(2)}%)</span>${prices.sl}</div>
             <div class="m-card-kv"><span>TP</span>${signalPrice(s.symbol, s.tp_price)}</div>
           </div>
           <div class="m-card-foot"><span class="m-reason"></span><span>${fmtTs(evTimeSec)}</span></div>
@@ -2225,6 +2283,7 @@
       }
       return;
     }
+    updateReservedLabelPrices();
     const title = spot ? timer : timer ? `Last · ${timer}` : "Last";
     if (state.livePriceLine) {
       state.livePriceLine.applyOptions({ price: lastPrice, title });
@@ -2581,7 +2640,7 @@
   function syncDecisionCompact() {
     decBarEl.classList.toggle("compact", !state.decisionExpanded);
     if (decExpandBtn) {
-      decExpandBtn.textContent = state.decisionExpanded ? "Свернуть ▴" : "Подробнее ▾";
+      decExpandBtn.textContent = state.decisionExpanded ? "Свернуть ▲" : "Подробнее ▼";
     }
   }
   syncDecisionCompact();

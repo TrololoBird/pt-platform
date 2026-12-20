@@ -29,18 +29,18 @@ function estimateBarStepSec(series) {
  * Bidirectional anti-collision vertical layout.
  * Takes items with `rawY`, returns sorted items with non-overlapping `y` clamped to [minY, maxY].
  */
-function spreadLabels(items, minGap, minY, maxY) {
+function spreadLabels(items, minGap, minY, maxY, reserved = []) {
   if (!items || items.length === 0) return [];
   const placed = [];
+  const occupied = reserved.slice();
   for (const item of items) {
     const start = Math.max(minY, Math.min(maxY, item.rawY));
-    for (let step = 0; step <= placed.length; step++) {
-      const y = [start + step * minGap, start - step * minGap].find(v =>
-        v >= minY && v <= maxY && placed.every(p => Math.abs(p.y - v) >= minGap - 0.01));
-      if (y !== undefined) {
-        placed.push({ ...item, y });
-        break;
-      }
+    const slots = [start, minY, maxY, ...occupied.flatMap(y => [y - minGap, y + minGap])];
+    const y = slots.sort((a,b) => Math.abs(a-start) - Math.abs(b-start)).find(v =>
+      v >= minY && v <= maxY && occupied.every(other => Math.abs(other-v) >= minGap - 0.01));
+    if (y !== undefined) {
+      occupied.push(y);
+      placed.push({...item, y});
     }
   }
   return placed;
@@ -365,7 +365,8 @@ class DivergenceRayPrimitive {
   }
   attached(param) { this._chart = param.chart; this._series = param.series; this._requestUpdate = param.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
-  setData(signals, visible) {
+  setData(signals, visible, channelVisible = false) {
+    this._channelVisible = channelVisible;
     this._signals = Array.isArray(signals) ? signals : [];
     this._visible = Boolean(visible);
     if (this._requestUpdate) this._requestUpdate();
@@ -387,8 +388,8 @@ class DivergenceRayPrimitive {
       const labelItems = [];
 
       for (const s of recentSigs) {
-        const x1 = toX(this._chart, this._series, s.pivot1_time, widthCss);
-        const x2 = toX(this._chart, this._series, s.pivot2_time, widthCss);
+        const x1 = this._chart.timeScale().timeToCoordinate(s.pivot1_time);
+        const x2 = this._chart.timeScale().timeToCoordinate(s.pivot2_time);
         const y1 = this._series.priceToCoordinate(s.price1);
         const y2 = this._series.priceToCoordinate(s.price2);
         if (x1 === null || x2 === null || y1 === null || y2 === null) continue;
@@ -412,6 +413,7 @@ class DivergenceRayPrimitive {
         ctx.fill();
 
         if (x2 < 0 || x2 > widthCss || y2 < 0 || y2 * vpr > hPx) continue;
+        if (x2 - Math.max(0, x1) < 8 || (this._channelVisible && (x1 < 0 || y1 < 0 || y1 * vpr > hPx))) continue;
         labelItems.push({
           anchorX: x2 * hpr, anchorY: y2 * vpr,
           rawY: (isBull ? y2 + 12 : y2 - 12) * vpr,
@@ -541,12 +543,13 @@ class PeakDumpPrimitive {
   }
   attached(p) { this._chart = p.chart; this._series = p.series; this._requestUpdate = p.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
-  setData(data, visible) {
-    this._data = data || null;
+  setData(data, visible, neon = null) {
+    this._neon = neon;
+    this._data = visible ? data : null;
     this._sortedEvents = (data && Array.isArray(data.events))
       ? data.events.slice().sort((a, b) => a.time - b.time)
       : [];
-    this._visible = Boolean(visible);
+    this._visible = Boolean(visible || neon);
     if (this._requestUpdate) this._requestUpdate();
   }
   setReservedPrices(prices) {
@@ -557,7 +560,7 @@ class PeakDumpPrimitive {
   paneViews() { return this._visible ? [this._paneView] : []; }
 
   _draw(target) {
-    if (!this._visible || !this._chart || !this._series || !this._data) return;
+    if (!this._visible || !this._chart || !this._series) return;
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
       const hpr = scope.horizontalPixelRatio;
@@ -619,12 +622,12 @@ class PeakDumpPrimitive {
         }
       }
 
-      // 3. Anti-collision right-edge labels: Порог ★ / Золотой / Зона перегрева / Зона интереса
+      // Neon bands and Peak & Dump thresholds have different centres and widths.
       const rawLabels = [
-        { p: this._data.threshold_star_high, txt: "Порог ★", bg: "#17233b", border: "#f59e0b", fg: "#fbbf24" },
-        { p: this._data.overheat_zone, txt: "Зона перегрева", bg: "#4c1421", border: "#d13b4c", fg: "#fecdd3" },
-        { p: this._data.interest_zone, txt: "Зона интереса", bg: "#0d3835", border: "#14b8a6", fg: "#99f6e4" },
-        { p: this._data.threshold_star_low, txt: "Золотой", bg: "#3b2f0b", border: "#eab308", fg: "#fef08a" },
+        { p: this._neon?.upper_inner, txt: "Верх канала (перегрев)", bg: "#4c1421", border: "#d13b4c", fg: "#fecdd3" },
+        { p: this._neon?.lower_inner, txt: "Низ канала (поддержка)", bg: "#0d3835", border: "#14b8a6", fg: "#99f6e4" },
+        { p: this._data?.threshold_star_high, txt: "Пик · 3,2 ATR", bg: "#17233b", border: "#f59e0b", fg: "#fbbf24" },
+        { p: this._data?.threshold_star_low, txt: "Дамп · 3,2 ATR", bg: "#3b2f0b", border: "#eab308", fg: "#fef08a" },
       ];
       const candidates = [];
       const reservedYs = [];
@@ -637,12 +640,12 @@ class PeakDumpPrimitive {
         const y = this._series.priceToCoordinate(item.p);
         if (y === null) continue;
         const rawY = y * vpr;
-        if (reservedYs.some((ry) => Math.abs(ry - rawY) < 18 * vpr)) continue;
+        if (rawY < 0 || rawY > hPx) continue;
         candidates.push({ ...item, rawY });
       }
 
       const badgeH = 16 * vpr;
-      const placed = spreadLabels(candidates, 20 * vpr, 16 * vpr, hPx - 16 * vpr);
+      const placed = spreadLabels(candidates, 18 * vpr, 10 * vpr, hPx - 10 * vpr, reservedYs);
       ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
 
       for (const item of placed) {
@@ -650,16 +653,6 @@ class PeakDumpPrimitive {
         const bx = wPx - tw - 8 * hpr;
         const by = item.y - badgeH * 0.5;
 
-        // Subtle dashed level tick on right margin (never crosses candles)
-        ctx.setLineDash([2 * hpr, 3 * hpr]);
-        ctx.strokeStyle = item.border;
-        ctx.lineWidth = 0.9 * hpr;
-        ctx.beginPath();
-        ctx.moveTo(bx - 16 * hpr, item.rawY);
-        ctx.lineTo(bx, item.y);
-        ctx.stroke();
-
-        ctx.setLineDash([]);
         drawRoundedPill(ctx, bx, by, tw, badgeH, 4 * vpr);
         ctx.fillStyle = item.bg;
         ctx.fill();

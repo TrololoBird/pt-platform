@@ -107,3 +107,49 @@ test("historical signal uses the same close boundary and setup as its outcome", 
   assert.equal(api.fmtTimeRangeUtc(1797776100,1797776999), "2026-12-20 14:15–14:30 UTC");
   assert.equal(api.signalSetup({meta: {structure: "PURE_BASE", structure_type: "TRAP"}}), "TRAP");
 });
+
+test("expanded trace explains candidate and MACD without empty trendline", () => {
+  const labels = [];
+  const api = terminalFunctions(["renderTraceFactors", "candidateRows", "fmtNum"], {
+    document: {createElement: () => ({})}, trEnum: s => s,
+  });
+  api.renderTraceFactors({appendChild: el => labels.push(el.textContent)}, {
+    higher_timeframes: {frames: [{tf: "1d", rsi: {rsi_value: 59.53, touches: 0}}]},
+    macd: .001, macd_signal: .002, macd_div: ["REGULAR_BEAR"],
+  });
+  assert.ok(labels.includes("1D RSI 59.53 · без трендовой"));
+  assert.match(labels.join(" "), /MACD.*гистограмма.*дивергенция/);
+  const rows = api.candidateRows({direction:"SHORT", observed:{
+    bottom:.3182237, top:.4332663, poc:.368891, entry:.368, structure:"TRAP",
+    distance_pct:1.1, distance_atr:1.4,
+  }}, 4);
+  assert.match(rows.join(" "), /SHORT.*TRAP.*0.3182.*0.4333.*POC 0.3689.*1.10%.*1.40 ATR/);
+});
+
+test("published stop percentages can be reproduced from displayed prices", () => {
+  const api = terminalFunctions(["planPrices","fmtNum"], {state:{instBySymbol:new Map()}});
+  for (const [entry,sl,precision] of [[.0011337890625,.00112125,6],[.00939326171875,.0093265,5],
+    [.01409601171875,.0138545,5],[.054873125,.053766,5]]) {
+    const stop_pct = +(100*Math.abs(entry-sl)/entry).toFixed(2);
+    const p = api.planPrices({entry_price:entry,sl_price:sl,price_precision:precision,stop_pct});
+    assert.equal((100*Math.abs(p.entry-p.sl)/p.entry).toFixed(2), stop_pct.toFixed(2));
+  }
+});
+
+test("Neon and Peak labels clear Last even on a compressed scale", () => {
+  const p = new window.PTPrimitives.PeakDumpPrimitive();
+  const labels = [];
+  const context = new Proxy({measureText: () => ({width: 100}),
+    fillText: (text,x,y) => labels.push({text,y:y-3.2})},
+    {get:(obj,key)=>obj[key] || (()=>{})});
+  p.attached({series:{priceToCoordinate:v=>v}, chart:{}});
+  p.setReservedPrices([55]);
+  p.setData({threshold_star_high:24,threshold_star_low:105},true,{upper_inner:28,lower_inner:80});
+  p.paneViews()[0].renderer().draw({useBitmapCoordinateSpace:fn=>fn({
+    context,horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400},
+    bitmapSize:{height:240,width:400},
+  })});
+  assert.equal(labels.length,4);
+  assert.ok(labels.every(l=>Math.abs(l.y-55)>=18 && !l.text.includes("Зона интереса")));
+  assert.ok(labels.some(l=>l.text==="Низ канала (поддержка)"));
+});

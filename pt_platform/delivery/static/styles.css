@@ -553,10 +553,9 @@ html, body {
 
 .reason-row {
   font-size: 11.5px;
+  line-height: 1.45;
   color: var(--text-soft);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
 }
 .reason-strat {
   font-weight: 700;
@@ -1368,4 +1367,13 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .stats-items td:nth-child(6)::before { content: "MFE / MAE · "; color: var(--muted); }
   .stats-items td:nth-child(7) { margin-left: auto; color: var(--muted); }
   .stats-items td:nth-child(7)::after { content: " UTC"; }
+}
+
+.decision-bar:not(.compact) .reason-row + .reason-row {
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+.decision-bar:not(.compact) .fact-chip { font-size: 10.5px; }
+@media (max-width: 760px) {
+  .decision-bar:not(.compact).mobile-open { max-height: none; }
 }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Prizrak Trade Platform — Terminal v3</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
 </head>
 <body>
   <div class="app-shell">
@@ -134,7 +134,7 @@
                 <span class="decision-col-title">РЕШЕНИЕ ПО СВЕЧЕ</span>
                 <div class="decision-head-right">
                   <span id="decision-verdict" class="verdict-badge verdict-watch">Загрузка…</span>
-                  <button id="decision-expand-btn" class="expand-btn" type="button" title="Раскрыть подробности">Подробнее ▾</button>
+                  <button id="decision-expand-btn" class="expand-btn" type="button" title="Раскрыть подробности">Подробнее ▼</button>
                 </div>
               </div>
               <div id="decision-reasons" class="reasons-list">
@@ -375,7 +375,7 @@
               <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
               <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
               <label class="layer-item"><input id="layer-heatmap" type="checkbox" checked /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
-              <label class="layer-item"><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
+              <label class="layer-item" title="Односторонняя средняя Надаряи–Уотсона по 60 закрытиям, гауссово ядро h=14. σ = 0,5 MAE(60) + 0,5 ATR Уайлдера(14). Полосы ±2σ и ±3σ. Визуальный контекст, ТВХ не создаёт."><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
               <label class="layer-item"><input id="layer-disbalance" type="checkbox" checked /><span class="swatch sw-amber"></span><span>PT Disbalance Zones</span></label>
               <label class="layer-item"><input id="layer-peak_dump" type="checkbox" /><span class="swatch sw-gold"></span><span>PT Peak &amp; Dump</span></label>
               <label class="layer-item"><input id="layer-reversal" type="checkbox" /><span class="swatch sw-cyan"></span><span>PT Зоны разворота</span></label>
@@ -422,8 +422,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=15"></script>
-  <script src="/static/signal-stats.js?v=3"></script>
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/primitives.js?v=16"></script>
+  <script src="/static/signal-stats.js?v=4"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

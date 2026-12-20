@@ -792,7 +792,9 @@ class CollectorService:
             self._batch.projections.append((snap, result.div, result.peak))
             return 0, 0
         ohlcv = OHLCVArrays.from_snapshot(snap)
-        vol_24h = self._fresh_volume_24h(c.symbol, now_ms, max_ticker_age_ms)
+        ticker = self._latest_tickers.get(c.symbol)
+        ticker_age = now_ms - ticker.ts_ticker_ms if ticker and ticker.ts_ticker_ms > 0 else None
+        vol_24h = ticker.volume_24h_usdt if ticker else 0.0
         liq = self._higher.native_liquidity(c.symbol, c.tf, ohlcv)
         context = self._higher.load(c.symbol, c.tf, c.close_ts)
         result = job.result()
@@ -822,8 +824,8 @@ class CollectorService:
             funnel=bar_funnel,
             context=context,
             precomputed_liq=liq,
-            precomputed_div=div,
-            disbalance=float(disb.score[-1]),
+            ticker_age_ms=ticker_age,
+            max_ticker_age_ms=max_ticker_age_ms,
             lower_zones=lambda: self._higher.intermediate(c.symbol, c.tf, c.close_ts),
         )
         for k, cnt in bar_funnel.counts.items():
@@ -857,8 +859,7 @@ class CollectorService:
 
         metrics["higher_timeframes"] = context.summary()
         chosen = prof_eval.plan
-        ticker = self._latest_tickers.get(c.symbol)
-        metrics["ticker_age_ms"] = now_ms - ticker.ts_ticker_ms if ticker else None
+        metrics["ticker_age_ms"] = ticker_age
         if chosen:
             meta = loads(chosen.meta_json)
             metrics["ma_confluence"] = meta["ma_confluence"]

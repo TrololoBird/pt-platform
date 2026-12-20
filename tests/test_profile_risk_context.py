@@ -19,11 +19,13 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
 @pytest.mark.parametrize(
     ("tf", "stop", "reason"),
     [
-        ("15m", 99.251, "OK"),
-        ("15m", 99.351, "STOP_BELOW_FLOOR"),
-        ("15m", 99.304, "OK"),
+        ("15m", 99.004, "STOP_TOO_TIGHT"),
+        ("15m", 99.0, "OK"),
+        ("15m", 99.251, "STOP_TOO_TIGHT"),
+        ("15m", 99.351, "STOP_TOO_TIGHT"),
+        ("15m", 99.304, "STOP_TOO_TIGHT"),
         ("15m", 94.99, "STOP_EXCEEDS_CEILING"),
-        ("1h", 99.051, "STOP_BELOW_FLOOR"),
+        ("1h", 99.051, "STOP_TOO_TIGHT"),
         ("1h", 92.99, "STOP_EXCEEDS_CEILING"),
         ("4h", 92.501, "OK"),
         ("4h", 91.99, "STOP_EXCEEDS_CEILING"),
@@ -49,27 +51,18 @@ def test_rounded_profile_stop(tf: Timeframe, stop: float, reason: str) -> None:
     assert result.approved == (reason == "OK")
 
 
-@pytest.mark.parametrize(
-    ("edge", "reason"), [(102.7, "NEAR_OBSTACLE"), (105.0, "TARGET_OUT_OF_RANGE")]
-)
-def test_near_edge_net_rr_precedes_distant_poc(edge: float, reason: str) -> None:
+def test_wide_base_uses_real_poc_without_artificial_rr_ceiling() -> None:
     bars = _make_base_breakout_and_retest().slice_prefix(31)
     bars.low[9] = 99.15
     ctx = _context()
     higher = ctx.frames[0]
-    zone = replace(higher.zones[0], bottom=edge, top=121, poc=120)
+    zone = replace(higher.zones[0], bottom=102.7, top=121, poc=120)
     result = evaluate_profile_strategy_detailed(
-        symbol="X",
-        tf="1h",
-        ohlcv=bars,
-        volume_24h_usdt=1e8,
-        now_ms=1,
+        symbol="X", tf="1h", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1,
         context=replace(ctx, frames=(replace(higher, zones=(zone,)),)),
     )
-    assert result.reason_code == reason
-    if reason == "NEAR_OBSTACLE":
-        assert result.nearest_obstacle_r is not None and result.nearest_obstacle_r > 2.5
-        assert result.observed["edge_net_rr"] < 2.5
+    assert result.plan and result.plan.tp_price == 120
+    assert result.nearest_obstacle_price == 120
 
 
 def test_native_liquidity_shared_with_htf_until_next_closed_bar(tmp_path: Path) -> None:

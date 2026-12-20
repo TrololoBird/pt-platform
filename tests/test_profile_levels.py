@@ -66,7 +66,11 @@ def test_outer_stop_and_wide_daily_target(nested: bool) -> None:
     guard = replace(zone, zone_id="guard", bottom=98.9, top=100.7 if nested else 99.4, poc=99.3)
     target = replace(_context().frames[0].zones[0], top=150)
     ctx = Context((Frame("1d", 1, 0, (target,)), Frame("1h", 1, 0, (guard,) if nested else ())))
-    zones = (zone,) if nested else (guard, replace(zone, construct="BASE_PLUS_BASE"))
+    zones = (
+        (zone,)
+        if nested
+        else (guard, replace(zone, construct="BASE_PLUS_BASE", structure_low=guard.bottom))
+    )
     result = evaluate_profile_strategy_detailed(
         symbol="X",
         tf="15m",
