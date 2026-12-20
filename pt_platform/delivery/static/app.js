@@ -498,6 +498,11 @@
     return formatExecutionBadge(plan.execution_status, plan.expires_at_ms, plan.filled_amount);
   }
 
+  function signalSetup(plan) {
+    const m = plan.meta;
+    return m?.structure_type || m?.setup_type || m?.structure || m?.kind || m?.entry_origin || m?.trigger_type || plan.reason;
+  }
+
   function formatPlanDescription(plan) {
     if (!plan) return "—";
     const meta = plan.meta && typeof plan.meta === "object" ? plan.meta : {};
@@ -505,8 +510,8 @@
       const parts = [];
       if (meta.setup_class && !meta.entry_mode) parts.push(trEnum(meta.setup_class));
       if (meta.entry_origin || meta.trigger_type) parts.push(trEnum(meta.entry_origin || meta.trigger_type));
-      if (meta.kind && meta.kind !== meta.entry_origin) parts.push(trEnum(meta.structure || meta.kind));
-      if (meta.state && meta.state !== "ACTIVE") parts.push(trEnum(meta.state));
+      if (meta.kind && meta.kind !== meta.entry_origin) parts.push(trEnum(signalSetup(plan)));
+      if (meta.state && meta.state !== "ACTIVE" && meta.state !== signalSetup(plan)) parts.push(trEnum(meta.state));
       if (meta.grade) parts.push(`Peak&Dump ${trEnum(meta.grade)}`);
       if (meta.tp_source) parts.push(`цель: ${trEnum(meta.tp_source)} ${meta.target_tf || ""}`);
       if (Number.isFinite(Number(meta.net_rr))) {
@@ -585,7 +590,7 @@
     const datePart = oIso.slice(0, 10);
     const oHm = oIso.slice(11, 16);
     if (!closeSec || closeSec <= openSec) return `${datePart} ${oHm} UTC`;
-    const cHm = new Date(closeSec * 1000).toISOString().slice(11, 16);
+    const cHm = new Date((closeSec + 1) * 1000).toISOString().slice(11, 16);
     return `${datePart} ${oHm}–${cHm} UTC`;
   }
 
@@ -958,7 +963,7 @@
 
   function renderBarTime(trace) {
     const archived = Date.now() > trace.archive_after_ms;
-    const range = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time + 1);
+    const range = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time);
     const el = document.getElementById("decision-bar-ts");
     if (trace.tf === "1d" && trace.bar_time) {
       el.title = range.slice(0, 10) + " UTC";
@@ -1495,7 +1500,7 @@
       const rr = Number.isFinite(s.meta?.net_rr) ? s.meta.net_rr.toFixed(2) : "—";
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
       const stratLbl = s.strategy === "profile_strategy" ? trEnum(s.meta?.entry_mode || "AUTO_LIMIT") : "Peak & Dump";
-      const niceReason = trEnum(s.meta?.structure || s.meta?.kind || s.meta?.entry_origin || s.meta?.trigger_type || s.reason);
+      const niceReason = trEnum(signalSetup(s));
       const openSignal = () => openPublishedSignal(s);
 
       const tr = document.createElement("tr");

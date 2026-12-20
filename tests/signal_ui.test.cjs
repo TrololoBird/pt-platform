@@ -83,17 +83,27 @@ test("clustered divergences stay within two label heights of their pivots", () =
   assert.ok(labels.every(({x, y}) => x >= 6 && Math.abs(y - 90) <= 28));
 });
 
-test("FOGO prices use six catalog decimals in the chart and the signals table", () => {
+function terminalFunctions(names, context = {}) {
   const src = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
-  const functions = ["signalPrice", "fmtNum", "renderCrosshairHud"].map(name =>
+  const functions = names.map(name =>
     src.match(new RegExp("  function " + name + "\\([\\s\\S]*?\\n  }"))[0]);
+  return require("node:vm").runInNewContext(functions.join("\n") + "\n({" + names.join(",") + "})", context);
+}
+
+test("FOGO prices use six catalog decimals in the chart and the signals table", () => {
   const symbol = "FOGO/USDT:USDT";
   const hud = {};
-  const api = require("node:vm").runInNewContext(functions.join("\n") + "\n({signalPrice,renderCrosshairHud})", {
+  const api = terminalFunctions(["signalPrice", "fmtNum", "renderCrosshairHud"], {
     state: {symbol, instBySymbol: new Map([[symbol,{price_precision: 6}]])}, crosshairHud: hud,
   });
   assert.equal(api.signalPrice(symbol, 0.001134), "0.001134");
   assert.equal(api.signalPrice(symbol, 0.001121), "0.001121");
   api.renderCrosshairHud({open: .001134, high: .001202, low: .001121, close: .001189, volume: 100});
   assert.match(hud.textContent, /O 0.001134.*H 0.001202.*L 0.001121.*C 0.001189/);
+});
+
+test("historical signal uses the same close boundary and setup as its outcome", () => {
+  const api = terminalFunctions(["fmtTimeRangeUtc", "signalSetup"]);
+  assert.equal(api.fmtTimeRangeUtc(1797776100,1797776999), "2026-12-20 14:15–14:30 UTC");
+  assert.equal(api.signalSetup({meta: {structure: "PURE_BASE", structure_type: "TRAP"}}), "TRAP");
 });
