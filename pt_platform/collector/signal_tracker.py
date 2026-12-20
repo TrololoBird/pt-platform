@@ -16,21 +16,21 @@ _UPDATE = """
         same_bar_conflict=:same_bar_conflict, filled_at_ms=:filled_at_ms,
         filled_bar_ts=:filled_bar_ts, resolved_at_ms=:resolved_at_ms,
         resolved_price=:resolved_price, result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
-        last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
+        resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
 """
 # Updating status also rewrites two indexes. Keep unchanged rows off that path.
 _PROGRESS = """
     UPDATE signal_outcomes SET tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
         result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
-        last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
+        resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
 """
 _OPEN = """
     SELECT plan_id, symbol, tf, direction, status, created_at_ms, expires_at_ms,
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
-        resolved_at_ms, resolved_price
+        resolved_at_ms, resolved_price, resolution_tf
     FROM signal_outcomes WHERE status IN ('PENDING','ACTIVE') AND created_at_ms <= ?
 """
 _BARS = """SELECT open_ts,close_ts,low,high,close FROM candles
@@ -70,6 +70,10 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     entry, sl, tp = state["entry_price"], state["sl_price"], state["tp_price"]
     filling = state["status"] == "PENDING"
     state["last_checked_ts"] = end
+    # Record the coarsest bar from entry onwards. Pruning cannot upgrade precision.
+    source = "5m" if end - ts + 1 == _STEP else state["tf"]
+    if filling or state["resolution_tf"] in (None, "5m"):
+        state["resolution_tf"] = source
     if filling:
         if ts > state["expires_at_ms"]:
             state.update(status="EXPIRED_NO_FILL", resolved_at_ms=state["expires_at_ms"])

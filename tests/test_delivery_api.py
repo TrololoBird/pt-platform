@@ -251,9 +251,11 @@ def test_delivery_api_read_only_and_endpoints(
                     assert r.status == 200
                     stats = await r.json()
                     assert stats["summary"]["total_signals"] == 0
+                    assert stats["cohort"] == "profile_2026"
+                    assert stats["by_stop"] == stats["by_liquidity"] == []
                     assert stats["summary"]["winrate_pct"] is None
                     assert stats["items"] == []
-                for query in ("period=30d", "tf=5m", "limit=0"):
+                for query in ("period=30d", "tf=5m", "limit=0", "cohort=other"):
                     async with session.get(f"{base_url}/api/signal-stats?{query}") as r:
                         assert r.status == 422
 

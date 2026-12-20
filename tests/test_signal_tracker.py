@@ -132,3 +132,46 @@ def test_legacy_plan_retains_published_rr_and_structure(db: DBWriter) -> None:
                   meta_json='{}'""")
     row = check(db, M, catch_up=True)
     assert row["structure_type"] == "BASE_PLUS_BASE" and row["planned_net_rr"] == 4.21
+
+
+def test_profile_progress_survives_prune_and_restart(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET strategy='profile_strategy',
+                  meta_json='{"policy_version":"profile-2026"}'""")
+    row = check(db, 2 * M, bar(1, 99, 102, 101), catch_up=True)
+    assert row["engine_cohort"] == "profile_2026" and row["resolution_tf"] == "5m"
+    db.execute("DELETE FROM candles")
+    row = check(db, 3 * M, bar(2, 101, 107, 106), catch_up=True)
+    assert row["status"] == "HIT_TP" and row["resolution_tf"] == "5m"
+
+
+def test_migration_reconstructs_native_fill(db: DBWriter) -> None:
+    row = check(db, 7 * M, bar(3, 99, 102, 101, "15m"), bar(6, 101, 104, 102), catch_up=True)
+    assert row["resolution_tf"] == "15m"
+    for field in ("resolution_tf", "engine_cohort", "liquidity_class"):
+        db.execute(f"ALTER TABLE signal_outcomes DROP COLUMN {field}")
+    db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    assert dict(check(db, 7 * M)) == dict(row)
+    assert row["engine_cohort"] == "legacy"
+
+
+def test_backfill_uses_version_and_only_prior_closed_days(db: DBWriter) -> None:
+    db.execute(
+        """UPDATE trade_plans SET strategy='profile_strategy',
+        created_at_ms=?, expires_at_ms=?, meta_json='{"policy_version":"profile-2026"}',
+        symbol='ALT/USDT:USDT'""",
+        (7 * DAY, 9 * DAY),
+    )
+    for i in range(8):
+        db.execute(
+            """INSERT INTO candles VALUES
+            ('ALT/USDT:USDT','1d',?,?,100,101,99,100,1,?,1,1)""",
+            (i * DAY, (i + 1) * DAY - 1, 20_000_000 if i < 4 else 200_000_000),
+        )
+    row = check(db, 7 * DAY, catch_up=True)
+    assert row["liquidity_class"] == "<25M"
+    for field in ("resolution_tf", "engine_cohort", "liquidity_class"):
+        db.execute(f"ALTER TABLE signal_outcomes DROP COLUMN {field}")
+    db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    assert dict(check(db, 7 * DAY)) == dict(row)
+    assert row["engine_cohort"] == "profile_2026"

@@ -52,6 +52,15 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Pa
         assert len(page.items) == 1 and page.items[0].result_r == 10
         subset = load_signal_stats(pool, since_ms=2, tf="1h", vst_only=True, limit=10)
         assert subset.summary.total_signals == 1 and subset.items[0].status == "HIT_SL"
+        legacy = load_signal_stats(
+            pool, since_ms=0, tf="all", vst_only=False, limit=1, cohort="legacy"
+        )
+        assert legacy.by_stop[0].filled == legacy.by_liquidity[0].filled == 4
+        assert legacy.top_winners[0].total_net_r == 1.5 and not legacy.top_losers
+        new = load_signal_stats(
+            pool, since_ms=0, tf="all", vst_only=False, limit=1, cohort="profile_2026"
+        )
+        assert new.summary.total_signals == 0 and not new.items
 
 
 def test_cached_catalog_and_closed_range(tmp_path: Path) -> None:

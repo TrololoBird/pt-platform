@@ -31,6 +31,8 @@ window.PTSignalStats = (() => {
       `<div><span>${title}</span><strong>${value}</strong></div>`).join("") + '</div>' +
       `<div class="stats-detail">Ожидают ${s.pending_count} · Не забраны ${s.expired_no_fill_count} · ` +
       `Закрыты ${s.closed_count} (TP ${s.tp_count} / SL ${s.sl_count} / по сроку ${s.expired_open_count}) · ` +
+      `Проверка закрытых · 5m ${s.five_minute_count} / родной ТФ ${s.native_count} · ` +
+      (s.closed_count < 30 ? '<span class="tag-warn">Малая выборка · менее 30 закрытых</span> · ' : "") +
       `Спорные свечи ${s.same_bar_conflict_count} · PF ${s.profit_factor_r?.toFixed(2) ?? "—"}</div>`;
   }
 
@@ -68,6 +70,7 @@ window.PTSignalStats = (() => {
       const ac = request = new AbortController();
       if (!refresh) root.textContent = "Загрузка статистики…";
       const params = new URLSearchParams({
+        cohort: controls.elements.cohort.value,
         period: controls.elements.period.value, tf: controls.elements.tf.value,
         vst_only: controls.elements.vst_only.checked, limit: 100,
       });
@@ -75,8 +78,14 @@ window.PTSignalStats = (() => {
         const data = await apiJson("/api/signal-stats?" + params, { signal: ac.signal });
         if (ac.signal.aborted) return;
         items = data.items;
+        const liquidity = { major: "BTC / ETH / SOL / BNB", "100M+": "≥ $100 млн",
+          "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Мало данных" };
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
           groups(data.by_tf, "ТФ", format.trEnum) + groups(data.by_direction, "Сторона", format.trEnum) +
+          groups(data.by_stop, "Стоп", k => k) +
+          groups(data.by_liquidity, "Объём · 14д", k => liquidity[k]) +
+          groups(data.top_losers, "Топ убытков", format.shortTicker) +
+          groups(data.top_winners, "Топ прибыли", format.shortTicker) +
           groups(data.by_structure, "Структура", format.trEnum) + "</div>" + recent(items, format);
       } catch (err) {
         if (ac.signal.aborted) return;

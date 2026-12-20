@@ -483,6 +483,9 @@ class DecisionTraceResponse(BaseModel):
 
 
 class SignalOutcomeDto(BaseModel):
+    engine_cohort: str
+    resolution_tf: str | None
+    liquidity_class: str
     plan_id: str
     symbol: str
     tf: str
@@ -513,6 +516,8 @@ class SignalGroupDto(BaseModel):
 
 
 class SignalSummaryDto(BaseModel):
+    five_minute_count: int
+    native_count: int
     total_signals: int
     pending_count: int
     expired_no_fill_count: int
@@ -535,6 +540,11 @@ class SignalSummaryDto(BaseModel):
 
 
 class SignalStatsResponse(BaseModel):
+    cohort: str
+    by_liquidity: list[SignalGroupDto]
+    by_stop: list[SignalGroupDto]
+    top_winners: list[SignalGroupDto]
+    top_losers: list[SignalGroupDto]
     summary: SignalSummaryDto
     by_tf: list[SignalGroupDto]
     by_direction: list[SignalGroupDto]

@@ -21,6 +21,8 @@ def _ratio(value: float, count: float) -> float | None:
 
 @dataclass(slots=True)
 class _Totals:
+    five: int = 0
+    native: int = 0
     total: int = 0
     pending: int = 0
     missed: int = 0
@@ -56,6 +58,8 @@ class _Totals:
             case other:
                 raise ValueError(f"Unknown outcome status {other}")
         if row["status"] != "ACTIVE":
+            self.five += row["five"]
+            self.native += row["native"]
             self.gains += row["gains"]
             self.losses += row["losses"]
         self.tp1 += row["tp1"]
@@ -78,6 +82,8 @@ class _Totals:
     def summary(self) -> SignalSummaryDto:
         g = self.group("all")
         return SignalSummaryDto(
+            five_minute_count=self.five,
+            native_count=self.native,
             total_signals=self.total,
             pending_count=self.pending,
             expired_no_fill_count=self.missed,
@@ -107,9 +113,13 @@ def load_signal_stats(
     tf: str,
     vst_only: bool,
     limit: int,
+    cohort: str = "all",
 ) -> SignalStatsResponse:
     where = "o.created_at_ms >= ?"
     params: list[int | str] = [since_ms]
+    if cohort != "all":
+        where += " AND o.engine_cohort = ?"
+        params.append(cohort)
     if tf != "all":
         where += " AND o.tf = ?"
         params.append(tf)
@@ -121,12 +131,18 @@ def load_signal_stats(
         try:
             rows = conn.execute(
                 f"""
-                SELECT tf, direction, structure_type, status, COUNT(*) AS n,
+                SELECT tf, direction, structure_type, status, symbol, liquidity_class,
+                       CASE WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<1 THEN '<1%'
+                            WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<2 THEN '1–2%'
+                            WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<=4 THEN '2–4%'
+                            ELSE '>4%' END AS stop_band,
+                       COUNT(*) AS n, COUNT(*) FILTER(WHERE resolution_tf='5m') AS five,
+                       COUNT(*) FILTER(WHERE resolution_tf!='5m') AS native,
                        SUM(tp1_hit) AS tp1, SUM(same_bar_conflict) AS conflicts,
                        SUM(MAX(result_r, 0)) AS gains, SUM(MAX(-result_r, 0)) AS losses,
                        SUM(mfe_r) AS mfe, SUM(mae_r) AS mae
                 FROM signal_outcomes o WHERE {where}
-                GROUP BY tf, direction, structure_type, status
+                GROUP BY tf, direction, structure_type, status, symbol, liquidity_class, stop_band
             """,
                 params,
             ).fetchall()
@@ -143,7 +159,8 @@ def load_signal_stats(
             conn.rollback()
     total = _Totals()
     groups: dict[str, dict[str, _Totals]] = {
-        field: defaultdict(_Totals) for field in ("tf", "direction", "structure_type")
+        field: defaultdict(_Totals)
+        for field in ("tf", "direction", "structure_type", "liquidity_class", "stop_band", "symbol")
     }
     for row in rows:
         total.add(row)
@@ -153,7 +170,13 @@ def load_signal_stats(
     def breakdown(field: str) -> list[SignalGroupDto]:
         return [v.group(k) for k, v in sorted(groups[field].items())]
 
+    ranked = sorted(breakdown("symbol"), key=lambda group: group.total_net_r)
     return SignalStatsResponse(
+        cohort=cohort,
+        by_liquidity=breakdown("liquidity_class"),
+        by_stop=breakdown("stop_band"),
+        top_losers=[g for g in ranked if g.total_net_r < 0][:5],
+        top_winners=[g for g in reversed(ranked) if g.total_net_r > 0][:5],
         summary=total.summary(),
         by_tf=breakdown("tf"),
         by_direction=breakdown("direction"),

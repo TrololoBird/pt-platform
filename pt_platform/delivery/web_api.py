@@ -531,8 +531,9 @@ def create_app(
 
     @app.get("/api/signal-stats", response_model=SignalStatsResponse)
     async def signal_stats(
+        cohort: Literal["profile_2026", "legacy", "all"] = "profile_2026",
         period: Literal["24h", "7d", "all"] = "24h",
-        tf: Literal["all", "15m", "1h", "4h", "1d"] = "all",
+        tf: Literal["all", "15m", "30m", "1h", "4h", "1d"] = "all",
         vst_only: bool = False,
         limit: int = Query(default=100, ge=1, le=300),
     ) -> SignalStatsResponse:
@@ -540,6 +541,7 @@ def create_app(
         since = int(time.time() * 1000) - days * 86_400_000 if days else 0
         return await _run_offloaded(lambda: load_signal_stats(
             _rt().market_pool, since_ms=since, tf=tf, vst_only=vst_only, limit=limit,
+            cohort=cohort,
         ))
 
     @app.get("/api/signals", response_model=LiveSignalsResponse)

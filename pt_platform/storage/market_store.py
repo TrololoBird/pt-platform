@@ -26,6 +26,7 @@ from pt_platform.core.types import (
     TradePlan,
 )
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.outcome_context import engine_cohort, liquidity_class
 
 DEFAULT_OI_MAX_AGE_MS = 1_800_000
 CANONICAL_CALC_WINDOW = 500
@@ -589,13 +590,15 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
             meta.get("tp_source") or meta.get("target_source"), p["vst"],
             p["entry_price"], p["sl_price"], meta.get("tp1_price"), p["tp_price"],
             rr, p["created_at_ms"], p["expires_at_ms"], now_ms,
+            engine_cohort(p["strategy"], meta.get("policy_version")),
+            liquidity_class(conn, p["symbol"], p["created_at_ms"]),
         ))
     conn.executemany(
         """INSERT INTO signal_outcomes (
             plan_id,symbol,tf,direction,strategy,structure_type,entry_source,tp_source,
             tradable_on_bingx_vst,entry_price,sl_price,tp1_price,tp_price,planned_net_rr,
-            created_at_ms,expires_at_ms,updated_at_ms
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows,
+            created_at_ms,expires_at_ms,updated_at_ms,engine_cohort,liquidity_class
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows,
     )
     return len(rows)
 
