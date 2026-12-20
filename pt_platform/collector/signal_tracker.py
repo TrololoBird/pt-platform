@@ -12,7 +12,8 @@ from pt_platform.strategies.common import StrategyPolicy
 _STEP = TF_MS["5m"]
 _HOLD_DAYS = {"15m": 3, "30m": 3, "1h": 7, "4h": 14, "1d": 14}
 _UPDATE = """
-    UPDATE signal_outcomes SET status=:status, tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
+    UPDATE signal_outcomes SET status=:status, entry_price=:entry_price,
+        tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
         same_bar_conflict=:same_bar_conflict, filled_at_ms=:filled_at_ms,
         filled_bar_ts=:filled_bar_ts, resolved_at_ms=:resolved_at_ms,
         resolved_price=:resolved_price, result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
@@ -30,10 +31,13 @@ _OPEN = """
     SELECT plan_id, symbol, tf, direction, status, created_at_ms, expires_at_ms,
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
-        resolved_at_ms, resolved_price, resolution_tf
+        resolved_at_ms, resolved_price, resolution_tf, entry_mode,
+        CASE WHEN entry_mode='MARKET_REACTION' THEN
+            (SELECT strategy_bar_ts FROM trade_plans p WHERE p.plan_id=signal_outcomes.plan_id)
+        END AS signal_ts
     FROM signal_outcomes WHERE status IN ('PENDING','ACTIVE') AND created_at_ms <= ?
 """
-_BARS = """SELECT open_ts,close_ts,low,high,close FROM candles
+_BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
            WHERE symbol=? AND tf=? AND open_ts>=? AND open_ts<? AND close_ts<=?
            ORDER BY open_ts"""
 
@@ -49,6 +53,17 @@ def _closed_bars(
     start = (
         plan["created_at_ms"] if plan["last_checked_ts"] is None else plan["last_checked_ts"] + 1
     )
+    market_pending = plan["signal_ts"] is not None and plan["status"] == "PENDING"
+    if market_pending:
+        # The next open precedes the collector's publication by its processing latency.
+        start = plan["signal_ts"] + TF_MS[plan["tf"]]
+        first_bar = conn.execute(_BARS, (symbol, "5m", start, start + 1, now_ms)).fetchone()
+        if first_bar is None:
+            native = conn.execute(_BARS, (symbol, plan["tf"], start, start + 1, now_ms)).fetchone()
+            if native is None:
+                return
+            yield native
+            start = native["close_ts"] + 1
     if catch_up and plan["tf"] != "5m":
         first = conn.execute(
             "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'",
@@ -66,7 +81,8 @@ def _closed_bars(
 
 def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
     """Apply one close, returning True for a terminal outcome."""
-    ts, end, low, high, close = bar
+    ts, end, low, high, close, opening = bar
+    market = state["entry_mode"] == "MARKET_REACTION"
     entry, sl, tp = state["entry_price"], state["sl_price"], state["tp_price"]
     filling = state["status"] == "PENDING"
     state["last_checked_ts"] = end
@@ -78,28 +94,34 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
         if ts > state["expires_at_ms"]:
             state.update(status="EXPIRED_NO_FILL", resolved_at_ms=state["expires_at_ms"])
             return True
-        if not low <= entry <= high:
+        if market:
+            state["entry_price"] = entry = opening
+        elif not low <= entry <= high:
             return False
-        state.update(status="ACTIVE", filled_at_ms=end, filled_bar_ts=ts)
+        state.update(status="ACTIVE", filled_at_ms=ts if market else end, filled_bar_ts=ts)
 
     sign = 1 if state["direction"] == "LONG" else -1
     favorable, adverse = (high, low) if sign == 1 else (low, high)
-    cost = entry * (policy.maker_fee_rate + policy.spread_cost_rate)
-    risk = abs(entry - sl) + cost + sl * policy.taker_fee_rate
+    fee = policy.taker_fee_rate if market else policy.maker_fee_rate
+    cost = entry * (fee + policy.spread_cost_rate)
+    fee_floor = entry if market else 0.0
+    risk = abs(entry - sl) + cost + max(sl, fee_floor) * policy.taker_fee_rate
     state["mfe_r"] = max(state["mfe_r"] or 0, sign * (favorable - entry) / risk)
     state["mae_r"] = max(state["mae_r"] or 0, sign * (entry - adverse) / risk)
 
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
-    confirmed = close if filling else favorable
+    confirmed = close if filling and not market else favorable
     tp1 = state["tp1_price"]
     if not stop and tp1 is not None and not state["tp1_hit"] and sign * (confirmed - tp1) >= 0:
         state.update(tp1_hit=1, tp1_hit_at_ms=end)
     price = close
     if stop:
-        price = sl
+        # A gap past SL cannot exit at a better price than the opening print.
+        price = opening if market and sign * (opening - sl) < 0 else sl
         state.update(
-            status="HIT_SL", same_bar_conflict=int(filling or sign * (favorable - tp) >= 0)
+            status="HIT_SL",
+            same_bar_conflict=int((filling and not market) or sign * (favorable - tp) >= 0),
         )
     elif sign * (confirmed - tp) >= 0:
         price = tp
@@ -107,7 +129,8 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     elif end - state["filled_at_ms"] > _HOLD_DAYS.get(state["tf"], 3) * TF_MS["1d"]:
         state["status"] = "EXPIRED_OPEN"
 
-    state["result_r"] = (sign * (price - entry) - cost - price * policy.taker_fee_rate) / risk
+    exit_fee = max(price, fee_floor) * policy.taker_fee_rate
+    state["result_r"] = (sign * (price - entry) - cost - exit_fee) / risk
     if state["status"] == "ACTIVE":
         return False
     state.update(resolved_at_ms=end, resolved_price=price)

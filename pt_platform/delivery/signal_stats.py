@@ -72,6 +72,7 @@ class _Totals:
         filled = closed + self.active
         return SignalGroupDto(
             key=key,
+            profit_factor_r=_ratio(self.gains, self.losses),
             filled=filled,
             closed=closed,
             winrate_pct=_ratio(100 * self.tp, self.tp + self.sl),
@@ -131,7 +132,7 @@ def load_signal_stats(
         try:
             rows = conn.execute(
                 f"""
-                SELECT tf, direction, structure_type, status, symbol, liquidity_class,
+                SELECT tf, direction, structure_type, status, symbol, liquidity_class, entry_mode,
                        CASE WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<1 THEN '<1%'
                             WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<2 THEN '1–2%'
                             WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<=4 THEN '2–4%'
@@ -142,7 +143,8 @@ def load_signal_stats(
                        SUM(MAX(result_r, 0)) AS gains, SUM(MAX(-result_r, 0)) AS losses,
                        SUM(mfe_r) AS mfe, SUM(mae_r) AS mae
                 FROM signal_outcomes o WHERE {where}
-                GROUP BY tf, direction, structure_type, status, symbol, liquidity_class, stop_band
+                GROUP BY tf, direction, structure_type, status, symbol, liquidity_class,
+                         entry_mode, stop_band
             """,
                 params,
             ).fetchall()
@@ -160,7 +162,15 @@ def load_signal_stats(
     total = _Totals()
     groups: dict[str, dict[str, _Totals]] = {
         field: defaultdict(_Totals)
-        for field in ("tf", "direction", "structure_type", "liquidity_class", "stop_band", "symbol")
+        for field in (
+            "entry_mode",
+            "tf",
+            "direction",
+            "structure_type",
+            "liquidity_class",
+            "stop_band",
+            "symbol",
+        )
     }
     for row in rows:
         total.add(row)
@@ -178,6 +188,7 @@ def load_signal_stats(
         top_losers=[g for g in ranked if g.total_net_r < 0][:5],
         top_winners=[g for g in reversed(ranked) if g.total_net_r > 0][:5],
         summary=total.summary(),
+        by_entry_mode=breakdown("entry_mode"),
         by_tf=breakdown("tf"),
         by_direction=breakdown("direction"),
         by_structure=breakdown("structure_type"),

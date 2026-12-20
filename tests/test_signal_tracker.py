@@ -175,3 +175,49 @@ def test_backfill_uses_version_and_only_prior_closed_days(db: DBWriter) -> None:
     db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
     assert dict(check(db, 7 * DAY)) == dict(row)
     assert row["engine_cohort"] == "profile_2026"
+
+
+def test_market_next_open_includes_publication_latency(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET entry_mode='MARKET',
+                  meta_json='{"entry_mode":"MARKET_REACTION"}'""")
+    row = check(db, M, bar(0, 100.5, 102, 101), catch_up=True)
+    assert row["entry_mode"] == "MARKET_REACTION"
+    assert row["entry_price"] == 101 and row["filled_at_ms"] == 0
+    assert row["status"] == "ACTIVE"
+    row = check(db, 2 * M, bar(1, 100, 106, 102))
+    assert row["result_r"] == pytest.approx((5 - 101 * 0.0007 - 106 * 0.0005) / (3 + 101 * 0.0012))
+
+
+def test_market_waits_for_exact_open_and_uses_closed_native_bar(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET entry_mode='MARKET',
+                  meta_json='{"entry_mode":"MARKET_REACTION"}'""")
+    row = check(db, 2 * M, bar(1, 101, 105, 102), catch_up=True)
+    assert row["status"] == "PENDING"
+    row = check(db, 3 * M, bar(0, 100, 107, 101, "15m"))
+    assert row["resolution_tf"] == "15m" and row["filled_at_ms"] == 0
+    assert row["entry_price"] == 101 and row["status"] == "HIT_TP"
+
+
+def test_active_daily_plan_survives_publication_retention(db: DBWriter) -> None:
+    db.execute("UPDATE trade_plans SET tf='1d', expires_at_ms=?", (4 * DAY,))
+    row = check(db, 2 * DAY, bar(288, 99, 102, 101), catch_up=True)
+    assert row["status"] == "ACTIVE"
+    prune_auxiliary_tables(db, 14 * DAY + 1000)
+    assert db.fetchone("SELECT 1 FROM signal_outcomes")
+
+
+def test_v6_migration_preserves_existing_limit(db: DBWriter) -> None:
+    original = check(db, 2 * M, bar(1, 99, 102, 101), catch_up=True)
+    db.execute("ALTER TABLE signal_outcomes DROP COLUMN entry_mode")
+    db.execute("PRAGMA user_version=6")
+    db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    assert dict(check(db, 2 * M)) == dict(original)
+
+
+def test_market_gap_through_stop_never_books_positive_stop(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET entry_mode='MARKET',
+                  meta_json='{"entry_mode":"MARKET_REACTION"}'""")
+    row = check(db, M, bar(0, 95, 97, 96), catch_up=True)
+    assert row["status"] == "HIT_SL" and row["result_r"] < 0
+    assert row["resolved_price"] == row["entry_price"] == 96

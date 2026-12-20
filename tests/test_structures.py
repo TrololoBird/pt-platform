@@ -129,6 +129,8 @@ def test_uni_four_hour_profile_contains_all_pre_exit_bars() -> None:
     ("bottom", "top", "construct", "state"),
     [
         (101.25, 102.5, "BASE_PLUS_BASE", "ACTIVE"),
+        (101.0, 102.5, "BASE_PLUS_BASE", "MITIGATED"),
+        (100.65, 102.0, "BASE_ON_BASE", "MITIGATED"),
         (100.0, 102.0, "BASE_ON_BASE", "MITIGATED"),
         (99.5, 100.5, "BASE_IN_BASE", "CHOPPED"),
     ],

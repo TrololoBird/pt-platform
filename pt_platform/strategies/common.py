@@ -90,7 +90,7 @@ class StrategyEvaluation:
     @property
     def setup_class(self) -> str | None:
         if self.plan is not None:
-            return "AUTO_LIMIT"
+            return "MARKET_REACTION" if self.plan.entry_mode == "MARKET" else "AUTO_LIMIT"
         if self.status == "WATCH":
             return "WATCH_REACTION"
         return None
@@ -165,7 +165,7 @@ class StrategyCooldownTracker:
         if prev is None:
             return True, None, 0
         # FIRST_TOUCH on a zone is never blocked by a prior BREAKOUT_LIMIT resting intent
-        if trigger_type == "FIRST_TOUCH" and prev.trigger_type == "BREAKOUT_LIMIT":
+        if trigger_type == "FIRST_TOUCH" and prev.trigger_type in ("BREAKOUT_LIMIT", "RANGE_EDGE"):
             return True, None, 0
         until_ms = prev.expires_at_ms if prev.expires_at_ms > prev.ts_ms else (prev.ts_ms + cd)
         if prev.trigger_type != "BREAKOUT_LIMIT":
@@ -314,8 +314,12 @@ def check_stop_and_net_rr(
         return False, stop_pct, 0.0
 
     entry_fee = entry_price * (policy.maker_fee_rate if is_maker else policy.taker_fee_rate)
-    tp_exit_fee = tp_price * (policy.maker_fee_rate if tp_is_maker else policy.taker_fee_rate)
-    sl_exit_fee = sl_price * policy.taker_fee_rate
+    # For market reactions budget both taker legs on at least the entry notional.
+    fee_floor = 0.0 if is_maker else entry_price
+    tp_exit_fee = max(tp_price, fee_floor) * (
+        policy.maker_fee_rate if tp_is_maker else policy.taker_fee_rate
+    )
+    sl_exit_fee = max(sl_price, fee_floor) * policy.taker_fee_rate
     spread_cost = entry_price * policy.spread_cost_rate
 
     net_reward = reward - (entry_fee + tp_exit_fee + spread_cost)
@@ -332,11 +336,11 @@ def tf_ttl_ms(tf: Timeframe) -> int:
     mapping: dict[Timeframe, int] = {
         "1m": 180_000,
         "5m": 600_000,
-        "15m": 1_200_000,
+        "15m": 4 * TF_MS["1h"],
         "30m": 1_800_000,
-        "1h": 3_600_000,
-        "4h": 7_200_000,
-        "1d": 14_400_000,
+        "1h": 12 * TF_MS["1h"],
+        "4h": 12 * TF_MS["4h"],
+        "1d": 4 * TF_MS["1d"],
     }
     return mapping[tf]
 
@@ -416,11 +420,13 @@ def build_indicator_facts_and_metrics(
     rev: ReversalZonesResult | None = None,
     market: str = "futures",
     tf: str,
+    price_precision: int = 8,
     candidate_id: str | None = None,
     target_price: float | None = None,
     volume_24h_usdt: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Single canonical projection of indicator facts & metrics shared by collector and delivery."""
+    prec = price_precision
     last_idx = len(ohlcv) - 1
     active_zones = [z for z in liq.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")]
     ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
@@ -511,7 +517,7 @@ def build_indicator_facts_and_metrics(
                 module="BB(20,2)",
                 label="Сжатие" if factors.squeeze[-1] else "Без сжатия",
                 tone="neutral",
-                detail=f"{factors.lower[-1]:.7g} – {factors.upper[-1]:.7g}",
+                detail=f"{factors.lower[-1]:.{prec}f} – {factors.upper[-1]:.{prec}f}",
             )
         )
     if len(ohlcv) >= 200:
@@ -520,7 +526,7 @@ def build_indicator_facts_and_metrics(
                 module="MA / EMA 200",
                 label="Скользящие средние",
                 tone="neutral",
-                detail=f"{factors.ma200[-1]:.7g} / {factors.ema200[-1]:.7g}",
+                detail=f"{factors.ma200[-1]:.{prec}f} / {factors.ema200[-1]:.{prec}f}",
             )
         )
     line = rsi_trendline_last(div.rsi, ohlcv.close, tf) if tf in ("1h", "4h", "1d") else None
@@ -575,7 +581,7 @@ def build_indicator_facts_and_metrics(
         facts.append(
             {
                 "module": "PT Зоны разворота",
-                "label": f"Macro Floor {rev.macro_floor[last_idx]:.8g}",
+                "label": f"Macro Floor {rev.macro_floor[last_idx]:.{prec}f}",
                 "detail": (
                     f"Просадка от хая {rev.drawdown_pct[last_idx]:.2f}% · Капитуляция {cap:.2f} · "
                     f"{rev.regime} ({dist:+.2f} ATR) · {rev.status}{extra}"

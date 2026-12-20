@@ -115,16 +115,19 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
         construct: ZoneConstruct
         if inner and zone.top - zone.bottom < 0.8 * (old.top - old.bottom):
             construct = "BASE_IN_BASE"
-        elif old.state == "CHOPPED":
+        elif old.state == "CHOPPED" or not (far > old.top if bull else far < old.bottom):
             continue
-        elif abs(near - old.poc) <= 0.2 * atr and (far > old.top if bull else far < old.bottom):
-            construct = "BASE_ON_BASE"
-        elif (
-            old.state in ("ACTIVE", "DOUBLE_TRAP")
-            and old.first_touch_idx is None
-            and 0 <= (near - old.top if bull else old.bottom - near) <= 0.6 * atr
-        ):
+        elif old.first_touch_idx is not None and old.first_touch_idx < zone.start_idx:
+            # A test during construction can consume the parent as an entry,
+            # but it remains a structural boundary of the new accumulation.
+            continue
+        elif 0 <= (near - old.top if bull else old.bottom - near) <= 0.6 * atr:
             construct = "BASE_PLUS_BASE"
+        elif old.bottom <= near <= old.top and (
+            near >= (old.val if old.val is not None else old.poc) - 0.2 * atr
+            if bull else near <= (old.vah if old.vah is not None else old.poc) + 0.2 * atr
+        ):
+            construct = "BASE_ON_BASE"
         else:
             continue
         return replace(

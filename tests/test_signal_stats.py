@@ -48,6 +48,7 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Pa
         assert (s.winrate_pct, s.tp1_rate_pct, s.same_bar_conflict_count) == (50, 25, 1)
         assert (s.avg_mfe_r, s.avg_mae_r) == (2, 1)
         assert [g.filled for g in page.by_tf] == [3, 1]
+        assert [(g.key, g.profit_factor_r) for g in page.by_entry_mode] == [("AUTO_LIMIT", 2)]
         assert page.by_direction[0].closed == page.by_structure[0].closed == 3
         assert len(page.items) == 1 and page.items[0].result_r == 10
         subset = load_signal_stats(pool, since_ms=2, tf="1h", vst_only=True, limit=10)
@@ -104,3 +105,10 @@ def test_spot_trace_prioritizes_reversal_from_closed_bars(tmp_path: Path) -> Non
         assert "FLOOR" in fact.detail or "RECLAIM" in fact.detail
     finally:
         rt.close()
+
+
+def test_historical_parent_poc_uses_catalog_precision() -> None:
+    from pt_platform.delivery.decision_trace import _parse_reasons
+
+    raw = '[{"detail":"внешняя структура 1h POC 0.07186304688"}]'
+    assert _parse_reasons(raw, 5)[0]["detail"] == "внешняя структура 1h POC 0.07186"

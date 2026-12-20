@@ -36,26 +36,26 @@ window.PTSignalStats = (() => {
       `Спорные свечи ${s.same_bar_conflict_count} · PF ${s.profit_factor_r?.toFixed(2) ?? "—"}</div>`;
   }
 
-  function groups(rows, title, trEnum) {
+  function groups(rows, title, trEnum, pf = false) {
     const body = rows.map(r => `<tr><td>${escape(trEnum(r.key))}</td>
       <td>${r.filled}</td><td>${r.closed}</td><td>${pct(r.winrate_pct)}</td>
-      <td>${signed(r.total_net_r)}</td><td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
+      <td>${signed(r.total_net_r)}</td>${pf ? `<td>${r.profit_factor_r?.toFixed(2) ?? "—"}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
     return `<table><thead><tr><th>${title}</th><th>Взято</th><th>Закр.</th><th>WR</th>
-      <th>Итог</th><th>MFE</th></tr></thead><tbody>${body ||
+      <th>Итог R</th>${pf ? "<th>PF</th>" : ""}<th>MFE</th></tr></thead><tbody>${body ||
       '<tr><td colspan="6" class="empty-muted">Нет входов</td></tr>'}</tbody></table>`;
   }
 
-  function recent(items, { shortTicker, fmtTs, trEnum, fmtNum }) {
+  function recent(items, { shortTicker, fmtTs, trEnum, signalPrice }) {
     const body = items.map((s, i) => `<tr class="clickable" tabindex="0" data-item="${i}">
       <td><strong>${escape(shortTicker(s.symbol))}</strong> · ${escape(s.tf)}</td>
       <td class="${s.direction === "LONG" ? "tag-bull" : "tag-bear"}">${escape(s.direction)}</td>
-      <td>${escape(trEnum(s.structure_type))}</td>
+      <td>${escape(trEnum(s.entry_mode))} · ${escape(trEnum(s.structure_type))}</td>
       <td>${badge(s.status, s.result_r, s.tp1_hit, s.same_bar_conflict)}</td>
-      <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => fmtNum(v)).join(" / ")}</td>
+      <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => signalPrice(s.symbol, v)).join(" / ")}</td>
       <td>${signed(s.mfe_r)} / ${signed(s.mae_r)}</td>
       <td>${fmtTs(s.created_at_ms / 1000)}</td></tr>`).join("");
     return `<table class="stats-items"><caption>Последние сигналы · в работе и закрытые</caption>
-      <thead><tr><th>Монета · ТФ</th><th>Сторона</th><th>Структура</th><th>Отработка</th>
+      <thead><tr><th>Монета · ТФ</th><th>Сторона</th><th>Вход · Структура</th><th>Отработка</th>
       <th>Вход / SL / TP</th><th>MFE / MAE</th><th>Публикация (UTC)</th></tr></thead>
       <tbody>${body || '<tr><td colspan="7" class="empty-muted">Нет сигналов с входом</td></tr>'}</tbody></table>`;
   }
@@ -81,6 +81,7 @@ window.PTSignalStats = (() => {
         const liquidity = { major: "BTC / ETH / SOL / BNB", "100M+": "≥ $100 млн",
           "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Мало данных" };
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
+          groups(data.by_entry_mode, "По типу входа", format.trEnum, true) +
           groups(data.by_tf, "ТФ", format.trEnum) + groups(data.by_direction, "Сторона", format.trEnum) +
           groups(data.by_stop, "Стоп", k => k) +
           groups(data.by_liquidity, "Объём · 14д", k => liquidity[k]) +

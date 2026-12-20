@@ -61,3 +61,39 @@ test("Spot zone distance follows the forming close, ignoring the open and Future
   chart.marketMode = "futures";
   assert.equal(zoneDistancePct(chart, 105), 0);
 });
+
+test("clustered divergences stay within two label heights of their pivots", () => {
+  const primitive = new window.PTPrimitives.DivergenceRayPrimitive();
+  const labels = [];
+  const context = new Proxy({
+    measureText: () => ({width: 35}),
+    fillText: (text, x, y) => labels.push({x, y}),
+  }, {get: (obj, key) => obj[key] || (() => {})});
+  primitive.attached({series: {priceToCoordinate: v => v},
+    chart: {timeScale: () => ({timeToCoordinate: v => v})}});
+  primitive.setData(Array.from({length: 6}, (_, i) => ({
+    kind: "HIDDEN_BULL", metric: "RSI", pivot1_time: 2, pivot2_time: 10 + 70*i,
+    price1: 80, price2: 90,
+  })), true);
+  primitive.paneViews()[0].renderer().draw({useBitmapCoordinateSpace: fn => fn({
+    context, horizontalPixelRatio: 1, verticalPixelRatio: 1,
+    mediaSize: {width: 440}, bitmapSize: {width: 440, height: 200},
+  })});
+  assert.equal(labels.length, 6);
+  assert.ok(labels.every(({x, y}) => x >= 6 && Math.abs(y - 90) <= 28));
+});
+
+test("FOGO prices use six catalog decimals in the chart and the signals table", () => {
+  const src = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const functions = ["signalPrice", "fmtNum", "renderCrosshairHud"].map(name =>
+    src.match(new RegExp("  function " + name + "\\([\\s\\S]*?\\n  }"))[0]);
+  const symbol = "FOGO/USDT:USDT";
+  const hud = {};
+  const api = require("node:vm").runInNewContext(functions.join("\n") + "\n({signalPrice,renderCrosshairHud})", {
+    state: {symbol, instBySymbol: new Map([[symbol,{price_precision: 6}]])}, crosshairHud: hud,
+  });
+  assert.equal(api.signalPrice(symbol, 0.001134), "0.001134");
+  assert.equal(api.signalPrice(symbol, 0.001121), "0.001121");
+  api.renderCrosshairHud({open: .001134, high: .001202, low: .001121, close: .001189, volume: 100});
+  assert.match(hud.textContent, /O 0.001134.*H 0.001202.*L 0.001121.*C 0.001189/);
+});

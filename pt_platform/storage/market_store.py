@@ -592,13 +592,14 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
             rr, p["created_at_ms"], p["expires_at_ms"], now_ms,
             engine_cohort(p["strategy"], meta.get("policy_version")),
             liquidity_class(conn, p["symbol"], p["created_at_ms"]),
+            meta.get("entry_mode", "AUTO_LIMIT"),
         ))
     conn.executemany(
         """INSERT INTO signal_outcomes (
             plan_id,symbol,tf,direction,strategy,structure_type,entry_source,tp_source,
             tradable_on_bingx_vst,entry_price,sl_price,tp1_price,tp_price,planned_net_rr,
-            created_at_ms,expires_at_ms,updated_at_ms,engine_cohort,liquidity_class
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows,
+            created_at_ms,expires_at_ms,updated_at_ms,engine_cohort,liquidity_class,entry_mode
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows,
     )
     return len(rows)
 
@@ -858,7 +859,10 @@ def prune_auxiliary_tables(
             ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
             ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", alerts_cutoff),
             ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
-            ("DELETE FROM trade_plans WHERE created_at_ms < ?;", alerts_cutoff),
+            # A 4h/1d fill can still be under observation after 14 days.
+            ("""DELETE FROM trade_plans WHERE created_at_ms < ?
+                AND NOT EXISTS (SELECT 1 FROM signal_outcomes o
+                    WHERE o.plan_id=trade_plans.plan_id AND o.status='ACTIVE')""", alerts_cutoff),
         ):
             cur = conn.execute(sql, (param,))
             if cur.rowcount > 0:

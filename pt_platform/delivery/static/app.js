@@ -110,7 +110,8 @@
     RANGE_BOX: "База",
     WICK_REJECTION: "Отбой фитилём", SWING_BREAK: "Слом свинга",
     CHOPPED: "Распил", INVALIDATED: "Аннулирована",
-    WATCH_REACTION: "Ждём отбоя", AUTO_LIMIT: "Лимитный вход",
+    SHORT_LOW_VOLUME: "Недостаточный или устаревший объём за 24ч",
+    WATCH_REACTION: "Ждём отбоя", AUTO_LIMIT: "Лимит", MARKET_REACTION: "Рынок",
     RSI_TRENDLINE_BREAK_UP: "Пробой вверх", RSI_TRENDLINE_BREAK_DOWN: "Пробой вниз",
     SIDEWAYS: "Боковое остывание", NONE: "Нет пробоя",
     ACTIVE: "Активна",
@@ -425,10 +426,14 @@
   const crosshairHud = document.getElementById("crosshair-hud");
 
   // Formatters
+  function signalPrice(symbol, value) {
+    return fmtNum(value, state.instBySymbol.get(symbol)?.price_precision);
+  }
+
   function fmtNum(v, prec = null) {
     if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
     const n = Number(v);
-    if (prec !== null) return n.toFixed(Math.min(Math.max(prec, 2), 8));
+    if (prec !== null) return n.toFixed(Math.min(Math.max(prec, 0), 100));
     const a = Math.abs(n);
     if (a === 0) return "0.00";
     if (a < 0.00001) return n.toFixed(8);
@@ -498,7 +503,7 @@
     const meta = plan.meta && typeof plan.meta === "object" ? plan.meta : {};
     if (meta.trigger_type || meta.kind || meta.grade) {
       const parts = [];
-      if (meta.setup_class) parts.push(trEnum(meta.setup_class));
+      if (meta.setup_class && !meta.entry_mode) parts.push(trEnum(meta.setup_class));
       if (meta.entry_origin || meta.trigger_type) parts.push(trEnum(meta.entry_origin || meta.trigger_type));
       if (meta.kind && meta.kind !== meta.entry_origin) parts.push(trEnum(meta.structure || meta.kind));
       if (meta.state && meta.state !== "ACTIVE") parts.push(trEnum(meta.state));
@@ -872,10 +877,10 @@
   function renderCrosshairHud(bar) {
     if (!bar) return;
     const parts = [
-      `O ${fmtNum(bar.open)}`,
-      `H ${fmtNum(bar.high)}`,
-      `L ${fmtNum(bar.low)}`,
-      `C ${fmtNum(bar.close)}`,
+      `O ${signalPrice(state.symbol, bar.open)}`,
+      `H ${signalPrice(state.symbol, bar.high)}`,
+      `L ${signalPrice(state.symbol, bar.low)}`,
+      `C ${signalPrice(state.symbol, bar.close)}`,
       `V ${fmtNum(bar.volume, 2)}`,
     ];
     if (bar === state.formingBar) parts.unshift(bar.provisional ? "Ожидание тика" : "Формируется");
@@ -887,11 +892,11 @@
       }
       if (state.layers.neon && ind.neon_channel) {
         const pt = ind.neon_channel.points.find((p) => p.time === bar.time);
-        if (pt) parts.push(`Neon ${fmtNum(pt.lower_inner)}–${fmtNum(pt.upper_inner)}`);
+        if (pt) parts.push(`Neon ${signalPrice(state.symbol, pt.lower_inner)}–${signalPrice(state.symbol, pt.upper_inner)}`);
       }
       if (state.layers.reversal && ind.reversal) {
         const pt = ind.reversal.points.find((p) => p.time === bar.time);
-        if (pt) parts.push(`Floor ${fmtNum(pt.macro_floor)} · Cap ${pt.capitulation.toFixed(1)}`);
+        if (pt) parts.push(`Floor ${signalPrice(state.symbol, pt.macro_floor)} · Cap ${pt.capitulation.toFixed(1)}`);
       }
     }
     crosshairHud.textContent = parts.join("  ·  ");
@@ -983,7 +988,7 @@
       ].filter(Boolean).join(" · "));
     }
     if (metrics.ma200 != null || metrics.ema200 != null)
-      chip("MA / EMA 200", fmtNum(metrics.ma200) + " / " + fmtNum(metrics.ema200) +
+      chip("MA / EMA 200", signalPrice(state.symbol, metrics.ma200) + " / " + signalPrice(state.symbol, metrics.ema200) +
         " · совпадения " + (metrics.ma_confluence?.join(", ") || "—"));
     if (metrics.bb_squeeze != null)
       chip("BB", (metrics.bb_squeeze ? "Сжатие" : "Без сжатия") +
@@ -1045,7 +1050,7 @@
       rowsHtml.push(
         `<div class="reason-row tnum" title="${p.reason} · Plan ${p.plan_id}">` +
         `<span class="reason-strat">${p.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump"}:</span>` +
-        `<span class="${dirCls}">${p.direction}</span> Вход ${fmtNum(p.entry_price)} / SL ${fmtNum(p.sl_price)} / TP ${fmtNum(p.tp_price)} · ` +
+        `<span class="${dirCls}">${p.direction}</span> ${trEnum(p.meta?.entry_mode || "AUTO_LIMIT")} ${signalPrice(p.symbol, p.entry_price)} / SL ${signalPrice(p.symbol, p.sl_price)} / TP ${signalPrice(p.symbol, p.tp_price)} · ` +
         `${formatPlanDescription(p)} ${stBadge}</div>`
       );
       syncPlanPriceLines(p, trace.plan_status);
@@ -1142,7 +1147,7 @@
       const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · 2x Ловушка" : "";
       items.push({
         kind: `${z.tf === "1d" ? "1D · " : ""}${trEnum(z.kind)}${structLbl}${stateLbl}`,
-        range: `${fmtNum(z.bottom)} – ${fmtNum(z.top)}` + (z.kind === "PP" ? "" : " · POC " + candleSeries.priceFormatter().format(z.poc)),
+        range: `${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}` + (z.kind === "PP" ? "" : " · POC " + candleSeries.priceFormatter().format(z.poc)),
         structural: true,
         price: mid,
         distPct,
@@ -1156,7 +1161,7 @@
       if (distPct === null) continue;
       items.push({
         kind: `Пул ${b.tier} (${b.leverage}x)`,
-        range: `${fmtNum(b.price_low)} – ${fmtNum(b.price_high)}`,
+        range: `${signalPrice(state.symbol, b.price_low)} – ${signalPrice(state.symbol, b.price_high)}`,
         price: b.price,
         distPct,
         time: b.start_time,
@@ -1455,7 +1460,7 @@
   }
 
   const loadStats = window.PTSignalStats.mount({
-    apiJson, openSignal: openPublishedSignal, trEnum, shortTicker, fmtTs, fmtNum,
+    apiJson, openSignal: openPublishedSignal, trEnum, shortTicker, fmtTs, signalPrice,
   });
 
   function renderSignalsTab() {
@@ -1489,7 +1494,7 @@
         : planBadge(s);
       const rr = Number.isFinite(s.meta?.net_rr) ? s.meta.net_rr.toFixed(2) : "—";
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
-      const stratLbl = s.strategy === "profile_strategy" ? "Профиль" : "Peak & Dump";
+      const stratLbl = s.strategy === "profile_strategy" ? trEnum(s.meta?.entry_mode || "AUTO_LIMIT") : "Peak & Dump";
       const niceReason = trEnum(s.meta?.structure || s.meta?.kind || s.meta?.entry_origin || s.meta?.trigger_type || s.reason);
       const openSignal = () => openPublishedSignal(s);
 
@@ -1500,9 +1505,9 @@
         <td>${s.tf}</td>
         <td>${stratLbl}</td>
         <td class="${cls}">${s.direction}</td>
-        <td>${fmtNum(s.entry_price)}</td>
-        <td>${fmtNum(s.sl_price)} (${s.stop_pct.toFixed(2)}%)</td>
-        <td>${fmtNum(s.tp_price)}</td>
+        <td>${signalPrice(s.symbol, s.entry_price)}</td>
+        <td>${signalPrice(s.symbol, s.sl_price)} (${s.stop_pct.toFixed(2)}%)</td>
+        <td>${signalPrice(s.symbol, s.tp_price)}</td>
         <td>${outcome}</td>
         <td class="signal-rr">${rr}</td>
         <td class="signal-reason"></td>
@@ -1523,9 +1528,9 @@
             <div>${outcome}</div>
           </div>
           <div class="m-card-grid">
-            <div class="m-card-kv"><span>Entry</span>${fmtNum(s.entry_price)}</div>
-            <div class="m-card-kv"><span>SL (${s.stop_pct.toFixed(1)}%)</span>${fmtNum(s.sl_price)}</div>
-            <div class="m-card-kv"><span>TP</span>${fmtNum(s.tp_price)}</div>
+            <div class="m-card-kv"><span>Entry</span>${signalPrice(s.symbol, s.entry_price)}</div>
+            <div class="m-card-kv"><span>SL (${s.stop_pct.toFixed(1)}%)</span>${signalPrice(s.symbol, s.sl_price)}</div>
+            <div class="m-card-kv"><span>TP</span>${signalPrice(s.symbol, s.tp_price)}</div>
           </div>
           <div class="m-card-foot"><span class="m-reason"></span><span>${fmtTs(evTimeSec)}</span></div>
         `;
@@ -1598,7 +1603,7 @@
         <td>${d.tf}</td>
         <td class="${cls}">${trEnum(d.kind)}</td>
         <td>${d.metric}</td>
-        <td>${fmtNum(d.price1)} → ${fmtNum(d.price2)}</td>
+        <td>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</td>
         <td>${d.strength.toFixed(1)}</td>
         <td>${fmtTs(d.confirmed_time)}</td>
       `;
@@ -1613,7 +1618,7 @@
             <div class="m-card-title">${tickerHtml(d.symbol)} <span>${d.tf}</span> <span class="${cls}">${trEnum(d.kind)}</span></div>
             <span>${d.metric} · ${d.strength.toFixed(1)}</span>
           </div>
-          <div class="m-card-foot"><span>${fmtNum(d.price1)} → ${fmtNum(d.price2)}</span><span>${fmtTs(d.confirmed_time)}</span></div>
+          <div class="m-card-foot"><span>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</span><span>${fmtTs(d.confirmed_time)}</span></div>
         `;
         card.addEventListener("click", () => selectView({ symbol: d.symbol, tf: d.tf, market: "futures", focusTimeSec: d.confirmed_time }));
         cards.appendChild(card);
@@ -1677,7 +1682,7 @@
             <div class="m-card-kv"><span>RSI(7)</span>${item.rsi7.toFixed(1)}</div>
             <div class="m-card-kv"><span>V-spike</span>${item.v_spike.toFixed(2)}x</div>
           </div>
-          <div class="m-card-foot"><span>${fmtNum(item.price)}</span><span>${fmtTs(item.time)}</span></div>
+          <div class="m-card-foot"><span>${signalPrice(item.symbol, item.price)}</span><span>${fmtTs(item.time)}</span></div>
         `;
         card.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf, market: "futures", focusTimeSec: item.time }));
         cards.appendChild(card);
@@ -1776,7 +1781,7 @@
         <td>${trEnum(z.structure)}</td>
         <td class="${cls}">${z.direction}</td>
         <td>${trEnum(z.state)}</td>
-        <td>${fmtNum(z.bottom)} – ${fmtNum(z.top)}</td>
+        <td>${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}</td>
         <td>${candleSeries.priceFormatter().format(z.poc)}</td>
         <td>${z.touches}</td>
         <td>${fmtTs(z.confirmed_time)}</td>
@@ -1793,7 +1798,7 @@
             <span>${z.state}</span>
           </div>
           <div class="m-card-grid">
-            <div class="m-card-kv"><span>Границы</span>${fmtNum(z.bottom)}–${fmtNum(z.top)}</div>
+            <div class="m-card-kv"><span>Границы</span>${signalPrice(state.symbol, z.bottom)}–${signalPrice(state.symbol, z.top)}</div>
             <div class="m-card-kv"><span>POC</span>${candleSeries.priceFormatter().format(z.poc)}</div>
             <div class="m-card-kv"><span>Касаний</span>${z.touches}</div>
           </div>

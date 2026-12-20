@@ -10,6 +10,7 @@ Hard invariant:
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
 TRADING_TFS: frozenset[str] = frozenset({"15m", "1h", "4h", "1d"})
 
 _REASON_LABELS: dict[str, str] = {
-    "SHORT_LOW_VOL": "SHORT заблокирован: объём 24ч ниже порога или устарел",
+    "SHORT_LOW_VOLUME": "SHORT заблокирован: объём 24ч ниже порога или устарел",
     "NO_CONFLUENCE": "Зона TRAP без подтверждения (нет дивергенции / Neon / Disbalance)",
     "INVALIDATED_WICK": "Свеча уже пробила стоп-уровень зоны",
     "STOP_TOO_FEW_TICKS": "До стопа меньше пяти тиков",
@@ -96,7 +97,7 @@ def load_market_context(
     inst = market_pool.fetchone(
         """
         SELECT tradable_on_bingx, tradable_on_bingx_live,
-               tradable_on_bingx_vst, updated_at_ms
+               tradable_on_bingx_vst, price_precision, updated_at_ms
         FROM instruments WHERE symbol = ?;
         """,
         (lookup_sym,),
@@ -192,6 +193,7 @@ def load_market_context(
         oi_delta_pct=oi_delta_pct,
         funding_rate=funding_rate,
         next_funding_ts_ms=next_funding_ts,
+        price_precision=int(inst["price_precision"]) if inst else 8,
         short_allowed=short_allowed,
         short_block_reason=short_block_reason,
         short_min_volume_usdt=pol.min_short_volume_24h_usdt,
@@ -236,7 +238,7 @@ def plan_row_to_dto(
         strategy=str(row["strategy"]),
         strategy_bar_ts=int(row["strategy_bar_ts"]),
         direction=str(row["direction"]),
-        entry_mode=str(row["entry_mode"]),
+        entry_mode=meta_dict.get("entry_mode", str(row["entry_mode"])),
         entry_price=entry,
         sl_price=sl,
         tp_price=float(row["tp_price"]),
@@ -255,7 +257,9 @@ def plan_row_to_dto(
     return dto, plan_status
 
 
-def _facts_from_bundle(bundle: IndicatorBundle) -> tuple[list[DecisionFactDto], dict[str, Any]]:
+def _facts_from_bundle(
+    bundle: IndicatorBundle, precision: int
+) -> tuple[list[DecisionFactDto], dict[str, Any]]:
     """Build exact indicator observations & metrics via the single canonical projection."""
     raw_facts, metrics = build_indicator_facts_and_metrics(
         ohlcv=bundle.ohlcv,
@@ -269,6 +273,7 @@ def _facts_from_bundle(bundle: IndicatorBundle) -> tuple[list[DecisionFactDto], 
         rev=bundle.rev,
         market=bundle.market,
         tf=bundle.tf,
+        price_precision=precision,
     )
     facts = [
         DecisionFactDto(
@@ -303,12 +308,22 @@ def _parse_facts(raw_json: str) -> list[DecisionFactDto]:
         return []
 
 
-def _parse_reasons(raw_json: str) -> list[dict[str, Any]]:
+def _parse_reasons(raw_json: str, precision: int | None = None) -> list[dict[str, Any]]:
     try:
         items = loads(raw_json)
-        return [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
-    except Exception:
+    except (TypeError, ValueError):
         return []
+    reasons = [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
+    for reason in reasons:
+        detail = reason.get("detail")
+        if precision is not None and isinstance(detail, str) and " POC " in detail:
+            # Historical traces predate instrument-specific formatting.
+            reason["detail"] = re.sub(
+                r"(?<= POC )\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+                lambda match: f"{float(match[0]):.{precision}f}",
+                detail,
+            )
+    return reasons
 
 
 def _parse_metrics(raw_json: str) -> dict[str, Any]:
@@ -515,7 +530,7 @@ def build_decision_trace(
 
         if trace_row is not None:
             facts = _parse_facts(str(trace_row["observations_json"]))
-            reasons = _parse_reasons(str(trace_row["reasons_json"]))
+            reasons = _parse_reasons(str(trace_row["reasons_json"]), mctx.price_precision)
             metrics = _parse_metrics(str(trace_row["metrics_json"]))
             verdict = str(trace_row["verdict"])
             evaluated_at_ms = int(trace_row["evaluated_at_ms"])
@@ -528,7 +543,7 @@ def build_decision_trace(
                 bundle = rt.get_or_compute_indicators(
                     eff_sym, eff_tf, market=eff_market, as_of_open_ts=bar_open_ms
                 )
-                facts, metrics = _facts_from_bundle(bundle)
+                facts, metrics = _facts_from_bundle(bundle, mctx.price_precision)
             except HTTPException:
                 pass
             reasons = []
@@ -581,7 +596,7 @@ def build_decision_trace(
     bar_close_ms = bundle.bar_close_ts
     if market == "futures":
         mctx.btc = btc_context(rt.market_pool, bar_close_ms)
-    bundle_facts, bundle_metrics = _facts_from_bundle(bundle)
+    bundle_facts, bundle_metrics = _facts_from_bundle(bundle, mctx.price_precision)
 
     if market == "futures" and eff_tf in TF_MS and eff_tf not in TRADING_TFS:
         bundle_metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
@@ -642,7 +657,7 @@ def build_decision_trace(
                 tr_plan_id = None
                 expires_at_ms = 0
         facts = _parse_facts(str(trace_row["observations_json"])) or bundle_facts
-        reasons = _parse_reasons(str(trace_row["reasons_json"]))
+        reasons = _parse_reasons(str(trace_row["reasons_json"]), mctx.price_precision)
         metrics = _parse_metrics(str(trace_row["metrics_json"]))
         if "bb_percentile" not in metrics:
             # Preserve the recorded verdict. Enrich legacy bars from closed data as of that bar.

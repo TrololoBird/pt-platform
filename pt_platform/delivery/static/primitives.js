@@ -231,7 +231,7 @@ class LiquidityDetectorPrimitive {
           if (tag && bandStartPx < rightPx && botPx >= 0 && topPx <= hPx) {
             pendingTags.push({
               rawY: !isPP && yPoc !== null ? yPoc * vpr : topPx + boxH * 0.5,
-              x: Math.max(3 * hpr, Math.min(bandStartPx + 5 * hpr, rightPx - 145 * hpr)),
+              x: Math.max(6 * hpr, Math.min(bandStartPx + 5 * hpr, rightPx - 145 * hpr)),
               tag,
               stroke,
             });
@@ -421,19 +421,27 @@ class DivergenceRayPrimitive {
         });
       }
 
-      const placed = spreadLabels(labelItems, 16 * vpr, 14 * vpr, hPx - 14 * vpr);
+      // Only nearby slots belong to this pivot. Hide a crowded label instead of
+      // moving it to another candle or spreading it across the price scale.
+      const placed = [];
       ctx.font = `700 ${Math.round(9.5 * vpr)}px sans-serif`;
-      for (const it of placed) {
+      for (const it of labelItems) {
         const tw = ctx.measureText(it.label).width + 8 * hpr;
         const bh = 14 * vpr;
         const gap = 8 * hpr;
-        const maxX = widthCss * hpr - tw - 3 * hpr;
-        const candidates = labelItems.flatMap(p => [p.anchorX + gap, p.anchorX - tw - gap]);
-        const free = candidates.filter(x => x >= 3 * hpr && x <= maxX &&
-          labelItems.every(p => Math.abs(p.anchorY - it.y) > bh / 2 + 5 * vpr ||
+        const xs = [it.anchorX + gap, it.anchorX - tw - gap];
+        const dy = it.rawY - it.anchorY;
+        const ys = [dy, -dy, 2 * dy, -2 * dy].map(d => it.anchorY + d);
+        const slots = ys.flatMap(y => xs.map(x => ({x, y})));
+        const slot = slots.find(({x, y}) =>
+          x >= 6 * hpr && x + tw <= widthCss * hpr - 3 * hpr &&
+          y >= bh / 2 && y <= hPx - bh / 2 &&
+          placed.every(p => Math.abs(p.y - y) >= bh || x >= p.right || x + tw <= p.x) &&
+          labelItems.every(p => Math.abs(p.anchorY - y) >= bh / 2 + 4 * vpr ||
             p.anchorX <= x - gap || p.anchorX >= x + tw + gap));
-        if (!free.length) continue;
-        it.x = free.sort((a, b) => Math.abs(a - it.x) - Math.abs(b - it.x))[0];
+        if (!slot) continue;
+        Object.assign(it, slot);
+        placed.push({...slot, right: it.x + tw});
         drawRoundedPill(ctx, it.x, it.y - bh * 0.5, tw, bh, 3 * vpr);
         ctx.fillStyle = "rgba(11, 18, 32, 0.88)";
         ctx.fill();

@@ -14,7 +14,7 @@ from pt_platform.storage.outcome_context import backfill_outcomes
 from pt_platform.storage.trade_journal import JOURNAL_SCHEMA_SQL
 
 MARKET_SCHEMA_SQL = """
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -224,6 +224,7 @@ CREATE INDEX IF NOT EXISTS idx_trade_plans_created
     ON trade_plans (created_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS signal_outcomes (
+    entry_mode TEXT NOT NULL DEFAULT 'AUTO_LIMIT',
     engine_cohort TEXT NOT NULL DEFAULT 'legacy' CHECK(engine_cohort IN ('profile_2026','legacy')),
     resolution_tf TEXT,
     liquidity_class TEXT NOT NULL DEFAULT 'unknown',
@@ -541,6 +542,9 @@ def _add_column_if_missing(
 
 def migrate_market_schema(conn: sqlite3.Connection) -> None:
     """Upgrade market tables in the collector transaction."""
+    _add_column_if_missing(
+        conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
+    )
     if "engine_cohort" not in _table_columns(conn, "signal_outcomes"):
         for name, definition in (
             ("engine_cohort", "TEXT NOT NULL DEFAULT 'legacy' "
@@ -739,7 +743,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
           AND module = 'signals';
         """
     )
-    conn.execute("PRAGMA user_version = 6;")
+    conn.execute("PRAGMA user_version = 7;")
 
 
 def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:

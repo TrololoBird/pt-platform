@@ -817,6 +817,7 @@ class CollectorService:
             now_ms=now_ms,
             policy=self._policy,
             tick_size=inst.tick_size if (inst := self._inst_map.get(c.symbol)) else 0.0,
+            price_precision=inst.price_precision if inst else 8,
             cooldown=self._cooldown,
             funnel=bar_funnel,
             context=context,
@@ -839,6 +840,7 @@ class CollectorService:
             pd_res=pd_res,
             oi_valid_last=bool(snap.oi_available),
             tf=c.tf,
+            price_precision=inst.price_precision if inst else 8,
             candidate_id=prof_eval.best_candidate_zone_id,
             target_price=(
                 prof_eval.plan.tp_price if prof_eval.plan else prof_eval.nearest_obstacle_price

@@ -421,6 +421,7 @@ class StrategyDecisionDto(BaseModel):
 
 
 class MarketContextDto(BaseModel):
+    price_precision: int = 8
     btc: dict[str, dict[str, Any]] = {}
     symbol: str
     last_price: float | None = None
@@ -483,6 +484,7 @@ class DecisionTraceResponse(BaseModel):
 
 
 class SignalOutcomeDto(BaseModel):
+    entry_mode: str
     engine_cohort: str
     resolution_tf: str | None
     liquidity_class: str
@@ -507,6 +509,7 @@ class SignalOutcomeDto(BaseModel):
 
 
 class SignalGroupDto(BaseModel):
+    profit_factor_r: float | None
     key: str
     filled: int
     closed: int
@@ -546,6 +549,7 @@ class SignalStatsResponse(BaseModel):
     top_winners: list[SignalGroupDto]
     top_losers: list[SignalGroupDto]
     summary: SignalSummaryDto
+    by_entry_mode: list[SignalGroupDto]
     by_tf: list[SignalGroupDto]
     by_direction: list[SignalGroupDto]
     by_structure: list[SignalGroupDto]
