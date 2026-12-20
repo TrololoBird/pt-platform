@@ -346,4 +346,5 @@ class CollectorHealthDict(TypedDict):
     spot_1d_ready: bool
     spot_symbols_total: int
     tf_last_close_ms: dict[str, int]
+    close_metrics: NotRequired[dict[str, int]]
     tf_batch_state: NotRequired[dict[str, dict[str, int]]]

@@ -178,7 +178,8 @@ CREATE TABLE IF NOT EXISTS collector_health (
     spot_1d_ready INTEGER NOT NULL DEFAULT 0,
     spot_symbols_total INTEGER NOT NULL DEFAULT 0,
     tf_last_close_json TEXT NOT NULL DEFAULT '{}',
-    tf_batch_state_json TEXT NOT NULL DEFAULT '{}'
+    tf_batch_state_json TEXT NOT NULL DEFAULT '{}',
+    close_metrics_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -273,7 +274,9 @@ CREATE TABLE IF NOT EXISTS spot_candles_1d (
 ) WITHOUT ROWID;
 """
 
-EXECUTION_SCHEMA_SQL = JOURNAL_SCHEMA_SQL + """
+EXECUTION_SCHEMA_SQL = (
+    JOURNAL_SCHEMA_SQL
+    + """
 
 
 CREATE TABLE IF NOT EXISTS consumed_plans (
@@ -439,6 +442,7 @@ CREATE TABLE IF NOT EXISTS oms_events (
 CREATE INDEX IF NOT EXISTS idx_oms_events_id
     ON oms_events (id ASC);
 """
+)
 
 DELIVERY_SCHEMA_SQL = """
 PRAGMA user_version = 2;
@@ -528,6 +532,9 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     )
     _add_column_if_missing(
         conn, "collector_health", "tf_batch_state_json", "TEXT NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "close_metrics_json", "TEXT NOT NULL DEFAULT '{}'"
     )
     _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
 

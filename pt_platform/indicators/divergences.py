@@ -180,6 +180,7 @@ def compute_divergences(
     pivot_right: int = 3,
     min_dist: int = 8,
     max_dist: int = 60,
+    confirmations_from: int = 0,
 ) -> DivergenceResult:
     """Detect causal RSI(14), MACD(12,26,9), CVD, and OI divergences at confirmation bar t."""
     n = len(ohlcv)
@@ -236,11 +237,15 @@ def compute_divergences(
     confirm_high_l: list[int] = confirm_high.tolist()
     confirm_low_l: list[int] = confirm_low.tolist()
 
-    recent_high_pivots: list[int] = []
-    recent_low_pivots: list[int] = []
+    # Scanner consumers need only recent confirmations. Retain all eligible first
+    # pivots and the full oscillator history, including OI validity along each ray.
+    start = max(0, min(confirmations_from, n))
+    lookback = slice(max(0, start-max_dist), start)
+    recent_high_pivots = [p for p in confirm_high_l[lookback] if p >= 0]
+    recent_low_pivots = [p for p in confirm_low_l[lookback] if p >= 0]
     signals: list[DivergenceSignal] = []
 
-    for t in range(n):
+    for t in range(start, n):
         p_hi = confirm_high_l[t]
         if p_hi >= 0:
             p_val2 = highs_l[p_hi]

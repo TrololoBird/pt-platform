@@ -172,7 +172,9 @@ def test_d1_batch_dedup_keeps_distinct_open_ts_and_tracks_failed_eval(tmp_path: 
         svc._evaluate_single_bar_sync = _fake_eval  # type: ignore[method-assign]
         svc._live_candles.extend([c2, c1, c1_dup])
 
-        asyncio.run(svc._flush_pending_writes(run_signals=True))
+        asyncio.run(svc._flush_pending_writes())
+        asyncio.run(svc._recover_evaluations())
+        asyncio.run(svc._drain_evaluations())
 
         # Both distinct open_ts evaluated in ascending order; duplicate of t1 skipped
         assert seen_bars == [t1, t2]

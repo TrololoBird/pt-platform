@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 from pt_platform.core.json_codec import dumps_str
@@ -26,6 +26,7 @@ from pt_platform.strategies.common import (
     check_stop_and_net_rr,
     compute_expires_at_ms,
     is_direction_allowed,
+    profile_policy,
 )
 from pt_platform.strategies.higher_timeframes import Context
 
@@ -186,9 +187,8 @@ def evaluate_profile_strategy_detailed(
         return skip("TF_NOT_ALLOWED", f"ТФ {tf} только для наблюдения", "NO_STRATEGY_TF")
     if len(ohlcv) < 30:
         return skip("INSUFFICIENT_BARS", "Недостаточно истории", "NO_SETUP")
-    limits = {"15m": (0.007, 0.05), "1h": (0.01, 0.07), "4h": (0.01, 0.08), "1d": (0.01, 0.07)}
-    floor, ceiling = limits[tf]
-    pol = replace(policy or StrategyPolicy(), min_stop_pct=floor, max_stop_pct=ceiling)
+    pol = profile_policy(tf, policy)
+    floor, ceiling = pol.min_stop_pct, pol.max_stop_pct
     liq = precomputed_liq or compute_liquidity_detector(ohlcv, symbol=symbol, tf=tf)
     div = precomputed_div or compute_divergences(ohlcv)
     ctx = context or Context(missing=("СТФ",))

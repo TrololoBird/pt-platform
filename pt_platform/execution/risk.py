@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pt_platform.config import ExecutionConfig
 from pt_platform.core.types import TradePlan
 from pt_platform.execution.entry_policy import profile_rejection
-from pt_platform.strategies.common import StrategyPolicy, check_stop_and_net_rr
+from pt_platform.strategies.common import check_stop_and_net_rr, profile_policy
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,9 +112,7 @@ def evaluate_pre_trade_risk(
 
     stop_dist = abs(eff_entry - eff_sl)
     stop_pct = stop_dist / eff_entry
-    policy = StrategyPolicy(
-        min_stop_pct=0.01, max_stop_pct=min(cfg.max_stop_pct, 0.07), min_net_rr=2.5
-    )
+    policy = profile_policy(plan.tf, stop_cap=cfg.max_stop_pct)
     if stop_pct + 1e-12 < policy.min_stop_pct:
         return RiskEvaluation(False, "STOP_BELOW_FLOOR")
     if stop_pct > policy.max_stop_pct + 1e-12:

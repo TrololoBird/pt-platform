@@ -35,7 +35,20 @@ class CandleBar(BaseModel):
     taker_buy_quote_volume: float
 
 
+class FormingBarDto(BaseModel):
+    time: int
+    open_ts_ms: int
+    close_ts_ms: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
 class CandlesResponse(BaseModel):
+    server_now_ms: int = 0
+    forming_bar: FormingBarDto | None = None
     symbol: str
     market: str = "futures"
     tf: str
@@ -323,6 +336,15 @@ class CollectorTelemetryDto(BaseModel):
     spot_1d_ready: bool = False
     spot_symbols_total: int = 0
     tf_last_close_ms: dict[str, int] = {}
+    eval_queue_depth: int = 0
+    eval_queue_max: int = 0
+    last_close_arrival_ms: int = 0
+    last_close_write_ms: int = 0
+    last_close_eval_p50_ms: int = 0
+    last_close_eval_p95_ms: int = 0
+    last_close_eval_max_ms: int = 0
+    last_close_ts_ms: int = 0
+    last_close_eval_count: int = 0
     tf_batch_state: dict[str, dict[str, int]] = {}
     orderbook_status: dict[str, Any] = {}
 

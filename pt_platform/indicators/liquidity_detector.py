@@ -244,8 +244,45 @@ def _advance(
     return zone, event
 
 
+@dataclass(frozen=True, slots=True)
+class LiquidityPrefix:
+    identity: tuple[str, str, str]
+    inputs: tuple[bytes, ...]
+    result: LiquidityDetectorResult
+
+
+def _structural_inputs(data: OHLCVArrays, end: int) -> tuple[bytes, ...]:
+    return tuple(
+        a[:end].tobytes()
+        for a in (
+            data.open_ts,
+            data.open,
+            data.high,
+            data.low,
+            data.close,
+            data.volume,
+        )
+    )
+
+
+def prepare_liquidity_prefix(
+    bars: OHLCVArrays, *, symbol: str, tf: str, market: str = "futures"
+) -> LiquidityPrefix:
+    """Calculate only the already closed part of the next fixed-size window."""
+    return LiquidityPrefix(
+        (market, symbol, tf),
+        _structural_inputs(bars, len(bars)),
+        compute_liquidity_detector(bars, market=market, symbol=symbol, tf=tf),
+    )
+
+
 def compute_liquidity_detector(
-    ohlcv: OHLCVArrays, *, market: str = "futures", symbol: str = "", tf: str = ""
+    ohlcv: OHLCVArrays,
+    *,
+    market: str = "futures",
+    symbol: str = "",
+    tf: str = "",
+    prefix: LiquidityPrefix | None = None,
 ) -> LiquidityDetectorResult:
     """Confirm zones at close and advance only previously established levels."""
     n = len(ohlcv)
@@ -264,14 +301,36 @@ def compute_liquidity_detector(
     events: list[FirstTouchEvent] = []
     floor = 0
     breaks = confirmed_breaks(ohlcv)
-    pending = next(breaks, None)
+    start_at = 0
+    if (
+        prefix is not None
+        and n > 1
+        and prefix.identity == (market, symbol, tf)
+        and prefix.inputs == _structural_inputs(ohlcv, n - 1)
+    ):
+        # The exact window (including any corrected OHLCV) must match byte for byte.
+        prior = prefix.result
+        start_at = n - 1
+        zones.extend(prior.zones)
+        events.extend(prior.first_touch_events)
+        active = [i for i, z in enumerate(zones) if z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")]
+        floor = max((z.confirmed_idx + 1 for z in zones if z.kind != "PP"), default=0)
+        active_bull[:-1] = prior.active_bull_count
+        active_bear[:-1] = prior.active_bear_count
+        pp_sig[:-1] = prior.pp_signal
+        poke_sig[:-1] = prior.wick_poke_signal
+        trap_sig[:-1] = prior.trap_signal
+        double_trap_sig[:-1] = prior.double_trap_signal
+        mitigated_sig[:-1] = prior.mitigated_signal
+    # Replay swing confirmations to preserve the full protected-swing stack.
+    pending = next((item for item in breaks if item[0] >= start_at), None)
 
     def add(zone: LiquidityZone) -> None:
         key = f"{market}:{symbol}:{tf}:{zone.kind}:{zone.start_ts}:{zone.confirmed_ts}"
         active.append(len(zones))
         zones.append(replace(zone, zone_id=key))
 
-    for t in range(n):
+    for t in range(start_at, n):
         o, h, low, c = opens[t], highs[t], lows[t], closes[t]
         remaining: list[int] = []
         for idx in active:

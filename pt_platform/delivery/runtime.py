@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
 import sqlite3
 import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
+import aiohttp
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import loads
-from pt_platform.core.types import TF_MS, MarketKind, Timeframe
+from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
 from pt_platform.delivery.decision_trace import load_market_context
 from pt_platform.delivery.schemas import (
     CollectorTelemetryDto,
     ExecutorTelemetryDto,
+    FormingBarDto,
     InstrumentItem,
     TradeRowDto,
     TradesSummaryResponse,
@@ -40,6 +45,37 @@ from pt_platform.storage.market_store import (
     load_spot_market_snapshot,
 )
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
+
+LOGGER = logging.getLogger(__name__)
+
+
+def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto | None:
+    """Only the current, UTC-aligned Binance interval can be displayed as forming."""
+    opened, closed = int(row[0]), int(row[6])
+    if opened != now // interval * interval or closed != opened + interval - 1:
+        return None
+    o, h, low, c, vol = map(float, row[1:6])
+    if not all(math.isfinite(v) for v in (o, h, low, c, vol)):
+        return None
+    if not (0 < low <= min(o, c) <= max(o, c) <= h and vol >= 0):
+        return None
+    return FormingBarDto(
+        time=opened // 1000, open_ts_ms=opened, close_ts_ms=closed,
+        open=o, high=h, low=low, close=c, volume=vol,
+    )
+
+
+def update_forming_bar(
+    bar: FormingBarDto | None, price: float | None, tick_ms: int | None, now: int,
+) -> FormingBarDto | None:
+    if bar is None or not bar.open_ts_ms <= now <= bar.close_ts_ms:
+        return None
+    if (tick_ms is None or not bar.open_ts_ms <= tick_ms <= now or price is None
+            or not math.isfinite(price) or price <= 0):
+        return bar
+    return bar.model_copy(update={
+        "close": price, "high": max(bar.high, price), "low": min(bar.low, price),
+    })
 
 
 @dataclass(slots=True)
@@ -90,6 +126,11 @@ class DeliveryRuntime:
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
         self._ind_lock = threading.Lock()
         self._exec_lock = threading.Lock()
+        self._session: aiohttp.ClientSession | None = None
+        self._bar_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._forming: dict[
+            tuple[str, str, str], tuple[float, int, FormingBarDto | None]
+        ] = {}
 
     def ensure_execution_pool(self) -> None:
         """Lazily open execution.db RO pool if the file appeared after startup."""
@@ -254,6 +295,7 @@ class DeliveryRuntime:
                     ob_status = raw_ob
             except Exception:
                 ob_status = {}
+        metrics = loads(row["close_metrics_json"]) if "close_metrics_json" in keys else {}
         return CollectorTelemetryDto(
             updated_at_ms=int(row["updated_at_ms"]),
             ws_shards_connected=int(row["ws_shards_connected"]),
@@ -278,6 +320,16 @@ class DeliveryRuntime:
             ),
             tf_last_close_ms=tf_closes,
             tf_batch_state=tf_batch,
+            eval_queue_depth=int(metrics.get("eval_queue_depth", 0)),
+            eval_queue_max=int(metrics.get("eval_queue_max", 0)),
+            last_close_arrival_ms=int(metrics.get("last_close_arrival_ms", 0)),
+            last_close_write_ms=int(metrics.get("last_close_write_ms", 0)),
+            last_close_eval_p50_ms=int(metrics.get("last_close_eval_p50_ms", 0)),
+            last_close_eval_p95_ms=int(metrics.get("last_close_eval_p95_ms", 0)),
+            last_close_eval_max_ms=int(metrics.get("last_close_eval_max_ms", 0)),
+            last_close_ts_ms=int(metrics.get("last_close_ts_ms", 0)),
+            last_close_eval_count=int(metrics.get("last_close_eval_count", 0)),
+
             orderbook_status=ob_status,
         )
 
@@ -542,6 +594,93 @@ class DeliveryRuntime:
             if snap is None:
                 raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
         return OHLCVArrays.from_snapshot(snap, include_oi=False)
+
+    async def close_http(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    async def _request_kline(self, exchange_id: str, tf: str, market: MarketKind) -> list[Any]:
+        if self._session is None:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.5))
+        url = ("https://api.binance.com/api/v3/klines" if market == "spot"
+               else "https://fapi.binance.com/fapi/v1/klines")
+        params = {"symbol": exchange_id, "interval": tf, "limit": "1"}
+        async with self._session.get(url, params=params) as response:
+            response.raise_for_status()
+            data = loads(await response.read())
+            if not isinstance(data, list) or not data or not isinstance(data[0], list):
+                raise ValueError("Invalid kline response")
+            return data[0]
+
+    def _forming_source(self, symbol: str, tf: str, market: MarketKind) -> sqlite3.Row | None:
+        if market == "spot":
+            return self.market_pool.fetchone(
+                """SELECT i.exchange_id, c.close_ts, c.close
+                   FROM spot_instruments i JOIN spot_candles_1d c ON c.symbol=i.symbol
+                   WHERE i.is_active=1 AND (i.symbol=? OR i.futures_symbol=?)
+                   ORDER BY c.open_ts DESC LIMIT 1""", (symbol, symbol),
+            )
+        return self.market_pool.fetchone(
+            """SELECT i.exchange_id, c.close_ts, c.close, q.last_price, q.ts_ticker_ms
+               FROM instruments i JOIN candles c ON i.symbol=c.symbol
+               LEFT JOIN latest_quotes q ON q.symbol=c.symbol
+               WHERE c.symbol=? AND c.tf=? ORDER BY c.open_ts DESC LIMIT 1""", (symbol, tf),
+        )
+
+    async def fetch_forming_bar(
+        self, symbol: str, tf: str, market: MarketKind,
+    ) -> FormingBarDto | None:
+        """Display only. Coalesce REST calls across tabs, including failed requests."""
+        if tf not in COLLECTOR_TFS or (market == "spot" and tf != "1d"):
+            return None
+        source = await asyncio.to_thread(self._forming_source, symbol, tf, market)
+        if source is None:
+            return None
+        interval = TF_MS[cast(Timeframe, tf)]
+        key = (source["exchange_id"], tf, market)
+        async with self._bar_locks.setdefault(key, asyncio.Lock()):
+            now = int(time.time() * 1000)
+            opened = now // interval * interval
+            if opened <= source["close_ts"]:
+                return None
+            expires, cached_open, bar = self._forming.get(key, (0, 0, None))
+            if time.monotonic() < expires and opened == cached_open:
+                return bar
+            try:
+                row = await self._request_kline(key[0], tf, market)
+                bar = parse_forming_bar(row, interval, int(time.time() * 1000))
+            except (aiohttp.ClientError, TimeoutError, ValueError, TypeError,
+                    IndexError, OverflowError) as exc:
+                LOGGER.debug("Live kline unavailable for %s: %r", key, exc)
+                bar = None
+            now = int(time.time() * 1000)
+            opened = now // interval * interval
+            if bar is None and market == "futures":
+                price = source["last_price"]
+                if price and opened <= source["ts_ticker_ms"] <= now:
+                    o = source["close"]
+                    bar = parse_forming_bar(
+                        [opened, o, max(o, price), min(o, price), price, 0, opened + interval - 1],
+                        interval, now,
+                    )
+            self._forming[key] = (time.monotonic() + 2.5, opened, bar)
+            return bar
+
+    def latest_plan_cursor(self) -> str | None:
+        row = self.market_pool.fetchone(
+            "SELECT plan_id FROM trade_plans ORDER BY rowid DESC LIMIT 1"
+        )
+        return str(row["plan_id"]) if row else None
+
+    def plans_after(self, cursor: str | None) -> list[sqlite3.Row]:
+        # Seek by insertion order even for tied or out-of-order creation timestamps.
+        # Resolve the ID each poll because SQLite can reuse rowids after archive pruning.
+        return self.market_pool.fetchall(
+            """SELECT plan_id, symbol, tf, direction, created_at_ms FROM trade_plans
+               WHERE rowid > COALESCE((SELECT rowid FROM trade_plans WHERE plan_id=?), 0)
+               ORDER BY rowid LIMIT 100""", (cursor,),
+        )
 
     def load_latest_bar_and_price(
         self, symbol: str, tf: str, *, market: MarketKind = "futures"

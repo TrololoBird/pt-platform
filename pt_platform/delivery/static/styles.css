@@ -420,6 +420,12 @@ html, body {
   background: rgba(245, 158, 11, 0.16);
   color: #fbbf24;
 }
+#chart-countdown {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#chart-countdown:empty { display: none; }
 .chart-age {
   font-size: 11px;
   color: var(--muted);
@@ -1286,4 +1292,12 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .chart-wrap { width: 100%; contain: inline-size; }
   .chart-wrap, #chart-container { min-height: 410px; height: 410px; }
   .crosshair-hud { white-space: normal; overflow-wrap: anywhere; }
+}
+
+@media (max-width: 600px) {
+  .chart-title-row { gap: 4px 6px; justify-content: flex-start; }
+  .chart-symbol-group { display: contents; }
+  .chart-title { flex: 1 0 100%; }
+  .chart-price-group { margin-left: auto; }
+  .chart-age { white-space: nowrap; }
 }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pt_platform.core.json_codec import dumps_str, loads
@@ -42,6 +42,24 @@ class StrategyPolicy:
     reject_near_obstacle: bool = True
     max_far_target_r: float = 8.0
     max_countertrend_drop_pct: float = 15.0
+
+
+_PROFILE_STOP_LIMITS: dict[Timeframe, tuple[float, float]] = {
+    "15m": (0.007, 0.05),
+    "1h": (0.01, 0.07),
+    "4h": (0.01, 0.08),
+    "1d": (0.01, 0.07),
+}
+
+
+def profile_policy(
+    tf: Timeframe, policy: StrategyPolicy | None = None, *, stop_cap: float | None = None
+) -> StrategyPolicy:
+    """Use the same structural limits before and after exchange tick rounding."""
+    floor, ceiling = _PROFILE_STOP_LIMITS[tf]
+    if stop_cap is not None:
+        ceiling = min(stop_cap, ceiling)
+    return replace(policy or StrategyPolicy(), min_stop_pct=floor, max_stop_pct=ceiling)
 
 
 @dataclass(frozen=True, slots=True)

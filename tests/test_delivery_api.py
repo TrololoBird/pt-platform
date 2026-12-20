@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import aiohttp
+import pytest
 import uvicorn
 
 from pt_platform.config import DatabasePaths, PlatformConfig
@@ -110,7 +111,13 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
+def test_delivery_api_read_only_and_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def offline(*args: object) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(DeliveryRuntime, "_request_kline", offline)
     dbs = DatabasePaths(
         market_db=tmp_path / "market.db",
         execution_db=tmp_path / "execution.db",
@@ -172,6 +179,8 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert r.status == 200
                     c_resp = await r.json()
                     assert len(c_resp["bars"]) == 120
+                    assert c_resp["server_now_ms"] >= c_resp["forming_bar"]["open_ts_ms"]
+                    assert c_resp["forming_bar"]["open_ts_ms"] > c_resp["bar_close_ts"]
                     assert c_resp["market"] == "futures"
                     assert c_resp["bar_close_ts"] > c_resp["bar_open_ts"]
 
@@ -188,6 +197,9 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     assert r.status == 200
                     ind = await r.json()
                     assert ind["market"] == "futures"
+                    assert "forming_bar" not in ind
+                    assert ind["bar_close_ts"] == c_resp["bar_close_ts"]
+                    assert ind["bar_open_ts"] == c_resp["bars"][-1]["time"] * 1000
                     assert "liquidity_zones" in ind
                     assert "heatmap_bands" in ind
                     assert "divergences" in ind
@@ -204,6 +216,8 @@ def test_delivery_api_read_only_and_endpoints(tmp_path: Path) -> None:
                     dt = await r.json()
                     assert dt["symbol"] == "BTC/USDT:USDT"
                     assert dt["tf"] == "1h"
+                    assert "forming_bar" not in dt
+                    assert dt["bar_close_time"] == c_resp["bar_close_ts"] // 1000
                     assert dt["verdict"] == "NO_DATA"
                     assert dt["plan_id"] is None
                     assert dt["active_plan"] is None

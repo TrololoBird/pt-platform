@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -16,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pt_platform.config import PlatformConfig
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
 from pt_platform.delivery.decision_trace import build_decision_trace, plan_row_to_dto
-from pt_platform.delivery.runtime import DeliveryRuntime
+from pt_platform.delivery.runtime import DeliveryRuntime, update_forming_bar
 from pt_platform.delivery.schemas import (
     API_BUILD,
     CandleBar,
@@ -28,6 +30,7 @@ from pt_platform.delivery.schemas import (
     DivergencesScannerResponse,
     FocusRequest,
     FocusState,
+    FormingBarDto,
     HealthResponse,
     HeatmapBandDto,
     IndicatorsResponse,
@@ -49,6 +52,73 @@ from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _T = TypeVar("_T")
+
+
+@dataclass(slots=True)
+class _LiveBars:
+    """Per-subscription display state. REST latency must never delay plan notifications."""
+
+    symbol: str
+    tf: str
+    market: MarketKind
+    refresh: asyncio.Task[FormingBarDto | None] | None = None
+    forming: FormingBarDto | None = None
+    next_refresh: float = 0.0
+    started_ms: int = 0
+    last_tick: int = 0
+    last_sent: tuple[Any, ...] | None = None
+
+    async def close(self) -> None:
+        if self.refresh is not None:
+            self.refresh.cancel()
+            await asyncio.gather(self.refresh, return_exceptions=True)
+
+    async def poll(self, rt: DeliveryRuntime) -> dict[str, Any] | None:
+        if self.refresh is not None and self.refresh.done():
+            fresh = self.refresh.result()
+            self.refresh = None
+            if fresh is not None:
+                previous = self.forming
+                if previous and previous.open_ts_ms == fresh.open_ts_ms and fresh.volume == 0:
+                    # A timeout estimate must preserve observed extrema and traded volume.
+                    fresh = fresh.model_copy(update={
+                        "open": previous.open, "volume": previous.volume,
+                        "high": max(previous.high, fresh.close),
+                        "low": min(previous.low, fresh.close),
+                    })
+                self.forming = fresh
+                # Reapply a tick received while the REST request was still in flight.
+                self.last_tick = self.started_ms
+        if self.refresh is None and time.monotonic() >= self.next_refresh:
+            self.started_ms = int(time.time() * 1000)
+            self.refresh = asyncio.create_task(
+                rt.fetch_forming_bar(self.symbol, self.tf, self.market)
+            )
+            self.next_refresh = time.monotonic() + (6 if self.market == "spot" else 3)
+
+        snap = await asyncio.to_thread(
+            rt.load_latest_bar_and_price, self.symbol, self.tf, market=self.market,
+        )
+        if snap is None:
+            return None
+        now = int(time.time() * 1000)
+        cb = snap["closed_bar"]
+        tick = snap["price_ts_ms"] or 0
+        if self.forming and self.forming.open_ts_ms <= cb["close_ts_ms"]:
+            self.forming = None
+        self.forming = update_forming_bar(
+            self.forming, snap["last_price"], tick if tick > self.last_tick else None, now,
+        )
+        if tick <= now:
+            self.last_tick = max(self.last_tick, tick)
+        sig = (cb["time"], snap["last_price"], tick, self.forming)
+        if sig == self.last_sent:
+            return None
+        self.last_sent = sig
+        return {
+            "symbol": self.symbol, "tf": self.tf, **snap, "server_now_ms": now,
+            "forming_bar": self.forming.model_dump() if self.forming else None,
+        }
 
 
 def _validate_tf(tf: str) -> str:
@@ -258,6 +328,7 @@ def create_app(
         try:
             yield
         finally:
+            await rt.close_http()
             if owns_runtime:
                 rt.close()
             state.clear()
@@ -374,7 +445,10 @@ def create_app(
                 bars=bars,
             )
 
-        return await _run_offloaded(_load)
+        response = await _run_offloaded(_load)
+        response.forming_bar = await _rt().fetch_forming_bar(symbol, eff_tf, m_lit)
+        response.server_now_ms = int(time.time() * 1000)
+        return response
 
     @app.get("/api/indicators", response_model=IndicatorsResponse)
     async def get_indicators(
@@ -503,44 +577,26 @@ def create_app(
         tf: str = Query(default="1h"),
         market: str = Query(default="futures"),
     ) -> None:
+        rt = _rt()
+        cursor = await asyncio.to_thread(rt.latest_plan_cursor)
         await ws.accept()
         cur_sym = symbol
         cur_tf = tf if tf in COLLECTOR_TFS or tf == "1m" else "1h"
         cur_market: MarketKind = "spot" if market == "spot" else "futures"
         seq = 0
-        last_sent_sig: tuple[int, float | None, int | None] | None = None
         last_tf_closes: dict[str, int] = {}
+        bars = _LiveBars(cur_sym, "1d" if cur_market == "spot" else cur_tf, cur_market)
         try:
             while True:
-                try:
-                    msg = await asyncio.wait_for(ws.receive_json(), timeout=1.5)
-                    if isinstance(msg, dict):
-                        if isinstance(msg.get("symbol"), str) and msg["symbol"]:
-                            cur_sym = msg["symbol"]
-                            last_sent_sig = None
-                        if isinstance(msg.get("tf"), str) and (
-                            msg["tf"] in COLLECTOR_TFS or msg["tf"] == "1m"
-                        ):
-                            cur_tf = msg["tf"]
-                            last_sent_sig = None
-                        if msg.get("market") in ("futures", "spot"):
-                            cur_market = msg["market"]
-                            last_sent_sig = None
-                except TimeoutError:
-                    pass
-                def _load_ws_snap(
-                    s: str = cur_sym, t: str = cur_tf, m: MarketKind = cur_market
-                ) -> dict[str, Any] | None:
-                    return _rt().load_latest_bar_and_price(s, t, market=m)
+                for plan in await asyncio.to_thread(rt.plans_after, cursor):
+                    cursor = plan["plan_id"]
+                    seq += 1
+                    await ws.send_json({"seq": seq, "event": "plan_created", **dict(plan)})
 
-                snap = await asyncio.to_thread(_load_ws_snap)
+                snap = await bars.poll(rt)
                 if snap is not None:
-                    cb = snap["closed_bar"]
-                    sig = (int(cb["time"]), snap["last_price"], snap["price_ts_ms"])
-                    if sig != last_sent_sig:
-                        seq += 1
-                        last_sent_sig = sig
-                        await ws.send_json({"seq": seq, "symbol": cur_sym, "tf": cur_tf, **snap})
+                    seq += 1
+                    await ws.send_json({"seq": seq, **snap})
 
                 # Emit explicit bar_closed events when collector finishes a TF batch
                 tel = await asyncio.to_thread(lambda: _rt().load_collector_telemetry())
@@ -558,9 +614,31 @@ def create_app(
                                     "bar_close_ts": close_ts_v,
                                 }
                             )
+
+                try:
+                    msg = await asyncio.wait_for(ws.receive_json(), timeout=0.75)
+                except TimeoutError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                previous = (cur_sym, cur_tf, cur_market)
+                if isinstance(msg.get("symbol"), str) and msg["symbol"]:
+                    cur_sym = msg["symbol"]
+                if msg.get("tf") in (*COLLECTOR_TFS, "1m"):
+                    cur_tf = msg["tf"]
+                if msg.get("market") in ("futures", "spot"):
+                    cur_market = msg["market"]
+                if previous != (cur_sym, cur_tf, cur_market):
+                    await bars.close()
+                    bars = _LiveBars(
+                        cur_sym, "1d" if cur_market == "spot" else cur_tf, cur_market,
+                    )
         except WebSocketDisconnect:
             return
         except Exception:
-            return
+            logging.getLogger(__name__).exception("Live stream failed")
+            raise
+        finally:
+            await bars.close()
 
     return app

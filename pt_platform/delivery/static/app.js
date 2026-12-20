@@ -192,6 +192,11 @@
     kbIdx: -1,
     committed: false,
     lastBars: [],
+    formingBar: null,
+    hoverTime: null,
+    serverOffsetMs: 0,
+    decisionRetryTimer: null,
+    signalsRefreshTimer: null,
     barByTime: new Map(),
     layersByMarket: {
       futures: savedLayersFutures,
@@ -414,6 +419,7 @@
   const executorPill = document.getElementById("executor-pill");
   const chartTitleEl = document.getElementById("chart-title");
   const chartBingxEl = document.getElementById("chart-bingx-badge");
+  const chartCountdown = document.getElementById("chart-countdown");
   const chartLiveBadge = document.getElementById("chart-live-badge");
   const chartAgeEl = document.getElementById("chart-age");
   const chartLivePriceEl = document.getElementById("chart-live-price");
@@ -598,7 +604,11 @@
     const n = state.lastBars.length;
     if (n > 0) {
       const from = Math.max(0, n - visibleBars);
-      chart.timeScale().setVisibleLogicalRange({ from, to: n + 10 });
+      // Reserve enough canvas for the price-line clock even on a narrow pane.
+      const width = Math.max(240, chart.timeScale().width());
+      const labelWidth = state.tf === "4h" || state.tf === "1d" ? 110 : 90;
+      const margin = Math.max(10, Math.ceil((n - from) * labelWidth / (width - labelWidth)));
+      chart.timeScale().setVisibleLogicalRange({ from, to: n + margin });
     } else {
       chart.timeScale().fitContent();
     }
@@ -767,12 +777,16 @@
     state.lastDecisionTrace = null;
     document.getElementById("decision-hist-banner").style.display = "none";
     document.getElementById("decision-bar-ts").textContent = "—";
+    clearTimeout(state.decisionRetryTimer);
     state.decisionAbort?.abort();
     state.decisionSeq++;
     document.getElementById("market-state-body").textContent = "—";
     profile.setData([]);
     state.tabData.zones = [];
     renderZonesTab();
+    state.formingBar = null;
+    state.hoverTime = null;
+    chartCountdown.textContent = "";
     state.lastBars = [];
     state.barByTime = new Map();
     state.lastIndicators = null;
@@ -820,6 +834,14 @@
       chartLivePriceEl.title = closeP ? `Last (Close: ${fmtNum(closeP, prec)})` : "Last";
       const ageMs = state.lastPriceTsMs > 0 ? Math.max(0, Date.now() - state.lastPriceTsMs) : Infinity;
       applyLiveFreshness(ageMs);
+    } else if (state.formingBar) {
+      chartLivePriceEl.textContent = fmtNum(state.formingBar.close, prec);
+      chartLivePriceEl.title = "Цена формирующейся свечи";
+      chartLiveBadge.classList.remove("stale", "warn");
+      chartLiveBadge.innerHTML = state.marketMode === "spot"
+        ? '<span class="dot dot-muted"></span> SPOT 1D'
+        : '<span class="dot dot-muted"></span> KLINE';
+      chartAgeEl.textContent = "";
     } else if (closeP !== null) {
       chartLivePriceEl.textContent = `C ${fmtNum(closeP, prec)}`;
       chartLivePriceEl.title = "Цена закрытия последнего бара";
@@ -857,8 +879,9 @@
       `C ${fmtNum(bar.close)}`,
       `V ${fmtNum(bar.volume, 2)}`,
     ];
+    if (bar === state.formingBar) parts.unshift(bar.provisional ? "Ожидание тика" : "Формируется");
     const ind = state.lastIndicators;
-    if (ind) {
+    if (ind && bar !== state.formingBar) {
       if (state.layers.disbalance && ind.disbalance) {
         const pt = ind.disbalance.points.find((p) => p.time === bar.time);
         if (pt) parts.push(`Disb ${pt.score >= 0 ? "+" : ""}${pt.score.toFixed(1)}`);
@@ -875,17 +898,13 @@
     crosshairHud.textContent = parts.join("  ·  ");
   }
 
+  function refreshHud() {
+    renderCrosshairHud(state.barByTime.get(state.hoverTime) || state.formingBar || state.lastBars.at(-1));
+  }
+
   chart.subscribeCrosshairMove((param) => {
-    if (param && param.time) {
-      const bar = state.barByTime.get(param.time);
-      if (bar) {
-        renderCrosshairHud(bar);
-        return;
-      }
-    }
-    if (state.lastBars.length > 0) {
-      renderCrosshairHud(state.lastBars[state.lastBars.length - 1]);
-    }
+    state.hoverTime = param?.time ?? null;
+    refreshHud();
   });
 
   // DecisionTrace Explainability Panel + Market State Card
@@ -934,8 +953,11 @@
 
   function renderBarTime(trace) {
     const archived = Date.now() > trace.archive_after_ms;
-    const label = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time);
-    document.getElementById("decision-bar-ts").textContent = (archived ? "Архив · " : "") + "Свеча " + label;
+    const range = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time + 1);
+    const el = document.getElementById("decision-bar-ts");
+    el.title = range;
+    el.textContent = (archived ? "Архив · " + range.slice(0, 10) + " · " : "") +
+      "Закрытая свеча " + range.slice(11);
   }
 
   function renderTraceFactors(container, metrics) {
@@ -1168,13 +1190,9 @@
     ensureSubPanes();
 
     if (volSeries && state.lastBars.length > 0) {
-      volSeries.setData(
-        state.lastBars.map((b) => ({
-          time: b.time,
-          value: b.volume,
-          color: b.close >= b.open ? "rgba(13, 131, 116, 0.45)" : "rgba(209, 59, 76, 0.45)",
-        }))
-      );
+      const volume = state.lastBars.map(volumePoint);
+      if (state.formingBar) volume.push(volumePoint(state.formingBar));
+      volSeries.setData(volume);
     }
 
     if (!ind) return;
@@ -1215,19 +1233,14 @@
     state.tabData.zones = ind.liquidity_zones || [];
     renderNearestZones();
     renderZonesTab();
-    if (state.lastBars.length > 0) {
-      renderCrosshairHud(state.lastBars[state.lastBars.length - 1]);
-    }
+    refreshHud();
   }
 
   // Load Chart + Indicators + DecisionTrace
-  async function loadChart(seq, sym, tf, focusTimeSec = null, { preserveRange = false, market = state.marketMode } = {}) {
+  async function loadChart(seq, sym, tf, focusTimeSec = null, { preserveRange = false, resync = false, market = state.marketMode } = {}) {
     if (state.chartAbort) state.chartAbort.abort();
     const ac = new AbortController();
     state.chartAbort = ac;
-
-    // Preserve visible range by TIME (not shifting logical index!) on live close
-    const prevTimeRange = preserveRange ? chart.timeScale().getVisibleRange() : null;
 
     // Always include liquidity + heatmap (for Futures) so "БЛИЖАЙШИЕ ЗОНЫ" is populated
     const reqSet = new Set(enabledLayersList());
@@ -1238,6 +1251,19 @@
     }
     const reqLayers = Array.from(reqSet);
 
+    const indicatorsUrl = `/api/indicators?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500&layers=${reqLayers.join(",")}`;
+    if (preserveRange && !resync) {
+      // The socket has already finalized the price and volume points in place.
+      const ind = await apiJson(indicatorsUrl, { signal: ac.signal }).catch(err => {
+        if (err.name !== "AbortError") console.error(err);
+      });
+      if (!ind || seq !== state.chartSeq || ac.signal.aborted || ind.symbol !== sym ||
+          ind.market !== market || ind.tf !== tf || ind.bar_open_ts !== state.lastBars.at(-1)?.time * 1000) return;
+      state.lastIndicators = ind;
+      state.loadedLayers = reqSet;
+      applyOverlays();
+      return;
+    }
     if (!preserveRange) {
       hideChartEmptyState();
       crosshairHud.textContent = `${shortTicker(sym)} · ${tf} · загрузка...`;
@@ -1252,11 +1278,15 @@
       }
       [candlesData, indData] = await Promise.all([
         apiJson(`/api/candles?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500`, { signal: ac.signal }),
-        apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500&layers=${reqLayers.join(",")}`, { signal: ac.signal }),
+        apiJson(indicatorsUrl, { signal: ac.signal }),
       ]);
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (seq !== state.chartSeq || ac.signal.aborted) return;
+      if (preserveRange) {
+        console.error("Не удалось синхронизировать историю свечей", err);
+        return;
+      }
       clearChartScene();
       updateChartHeader();
       if (err && err.status === 404 && market === "spot") {
@@ -1289,10 +1319,13 @@
     if (seq !== state.chartSeq || ac.signal.aborted) return;
     if (![candlesData, indData].every(d => d.symbol === sym && d.tf === tf && d.market === market)
         || candlesData.bar_open_ts !== indData.bar_open_ts) {
+      if (preserveRange) return;
       clearChartScene();
       showChartEmptyState("Данные обновились", "Срезы не совпадают", { retryFn: () => selectView() });
       return;
     }
+    const prevRange = preserveRange ? chart.timeScale().getVisibleLogicalRange() : null;
+    const currentBar = preserveRange ? state.formingBar : null;
     state.committed = true;
     hideChartEmptyState();
     const inst = state.instBySymbol.get(sym);
@@ -1301,6 +1334,9 @@
     state.lastBars = candlesData.bars;
     state.barByTime = new Map(candlesData.bars.map((b) => [b.time, b]));
     candleSeries.setData(candlesData.bars);
+    state.formingBar = null;
+    updateFormingBar(currentBar && !currentBar.provisional && currentBar.time > state.lastBars.at(-1)?.time
+      ? { forming_bar: currentBar } : candlesData);
     state.lastIndicators = indData;
     state.loadedLayers = reqSet;
     // Persist selection ONLY after successful commit!
@@ -1308,35 +1344,33 @@
     applyOverlays();
     updateChartHeader();
 
-    if (preserveRange && prevTimeRange && prevTimeRange.from && prevTimeRange.to) {
-      try {
-        chart.timeScale().setVisibleRange(prevTimeRange);
-      } catch (_e) { /* ignore */ }
-    } else if (focusTimeSec) {
-      centerOnTime(focusTimeSec);
-    } else {
-      resetAutoScale(150);
+    if (preserveRange) {
+      if (prevRange) chart.timeScale().setVisibleLogicalRange(prevRange);
+      return;
     }
-    if (!preserveRange) {
-      syncLiveWs();
-      if (market === "futures") {
-        fetch("/api/focus", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ symbol: sym, tf }),
-        }).catch(() => {});
-      }
+    if (focusTimeSec) centerOnTime(focusTimeSec);
+    else resetAutoScale(150);
+    syncLiveWs();
+    if (market === "futures") {
+      fetch("/api/focus", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol: sym, tf }),
+      }).catch(() => {});
     }
   }
 
-  async function loadDecisionTrace(sym, tf, { market = state.marketMode, planId = null, barTs = null } = {}) {
+  const decisionRetryDelays = [2000, 5000, 10000];
+
+  async function loadDecisionTrace(sym, tf, { market = state.marketMode, planId = null, barTs = null, retry = 0 } = {}) {
+    clearTimeout(state.decisionRetryTimer);
     if (state.decisionAbort) state.decisionAbort.abort();
     if (market === "spot" && state.instBySymbol.get(sym)?.has_spot_1d === false) return;
     const ac = new AbortController();
     state.decisionAbort = ac;
     state.decisionSeq += 1;
     const seq = state.decisionSeq;
-    setDecisionLoading();
+    if (!retry) setDecisionLoading();
     const qs = planId
       ? `plan_id=${encodeURIComponent(planId)}`
       : `symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}` + (barTs ? `&bar_ts=${barTs}` : "");
@@ -1344,6 +1378,11 @@
       const trace = await apiJson(`/api/decision-trace?${qs}`, { signal: ac.signal });
       if (seq !== state.decisionSeq || ac.signal.aborted || trace.market !== market || trace.symbol !== sym || trace.tf !== tf) return;
       renderDecisionTrace(trace);
+      if (trace.verdict === "NO_DATA" && !planId && !barTs && retry < decisionRetryDelays.length) {
+        state.decisionRetryTimer = setTimeout(() => {
+          if (seq === state.decisionSeq) loadDecisionTrace(sym, tf, { market, retry: retry + 1 });
+        }, decisionRetryDelays[retry]);
+      }
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (seq !== state.decisionSeq) return;
@@ -1962,6 +2001,7 @@
       try { candleSeries.removePriceLine(state.livePriceLine); } catch (_e) { /* ignore */ }
       state.livePriceLine = null;
     }
+    candleSeries.applyOptions({ priceLineVisible: true, lastValueVisible: true });
     chartAgeEl.textContent = "—";
     updateReservedLabelPrices();
   }
@@ -2052,15 +2092,106 @@
     }
   }
 
-  // Live WebSocket (inviolable closed candles + separate live price line + bar_closed scanner sync)
-  function updateLivePriceLine(lastPrice, ageMs) {
-    if (!lastPrice || lastPrice <= 0) return;
-    const ageS = Math.max(0, Math.round((ageMs || 0) / 1000));
-    const title = ageS > 60 ? `Last (${ageS}s)` : "Last";
+  function volumePoint(bar) {
+    return {
+      time: bar.time,
+      value: bar.volume,
+      color: bar.close >= bar.open ? "rgba(13, 131, 116, 0.45)" : "rgba(209, 59, 76, 0.45)",
+    };
+  }
+
+  function finalizeClosedBar(bar) {
+    const last = state.lastBars.at(-1);
+    if (!last || bar.time <= last.time) return;
+    const durationMs = bar.close_ts_ms + 1 - bar.time * 1000;
+    const gap = (bar.time - last.time) * 1000 !== durationMs;
+    state.lastBars.push(bar);
+    state.barByTime.set(bar.time, bar);
+    if (state.formingBar && state.formingBar.time !== bar.time) {
+      // The collector can catch up after the next opening tick has already arrived.
+      if (state.formingBar.time < bar.time) state.formingBar = null;
+      const bars = state.formingBar ? [...state.lastBars, state.formingBar] : state.lastBars;
+      candleSeries.setData(bars);
+      volSeries?.setData(bars.map(volumePoint));
+    } else {
+      state.formingBar = null;
+      candleSeries.update(bar);
+      volSeries?.update(volumePoint(bar));
+    }
+    refreshHud();
+    loadChart(state.chartSeq, state.symbol, state.tf, null, {
+      preserveRange: true, resync: gap,
+    }).catch(console.error);
+    if (!state.historicalPlanId && !state.historicalBarTs) {
+      loadDecisionTrace(state.symbol, state.tf).catch(console.error);
+    }
+  }
+
+  function updateFormingBar(snapshot) {
+    if (Number.isFinite(snapshot.server_now_ms)) state.serverOffsetMs = snapshot.server_now_ms - Date.now();
+    let bar = snapshot.forming_bar;
+    const last = state.lastBars.at(-1);
+    // A close can reach SQLite before the next REST refresh. The placeholder is
+    // display-only and is replaced wholesale by the first exchange kline.
+    if (!bar && last && !state.formingBar && snapshot.closed_bar?.time === last.time) {
+      const start = snapshot.closed_bar.close_ts_ms + 1;
+      const duration = start - last.time * 1000;
+      const now = Date.now() + state.serverOffsetMs;
+      if (start <= now && now < start + duration) {
+        const price = state.marketMode === "futures" && snapshot.price_ts_ms >= start
+          ? snapshot.last_price || last.close : last.close;
+        bar = { time: start / 1000, open_ts_ms: start, close_ts_ms: start + duration - 1,
+          open: last.close, high: Math.max(price, last.close), low: Math.min(price, last.close),
+          close: price, volume: 0, provisional: true };
+      }
+    }
+    // Keep the expiring point until the collector confirms its OHLCV.
+    if (bar && bar.time > state.lastBars.at(-1)?.time &&
+        (!state.formingBar || bar.time === state.formingBar.time)) {
+      state.formingBar = bar;
+      candleSeries.update(bar);
+      volSeries?.update(volumePoint(bar));
+      if (!state.barByTime.has(state.hoverTime)) refreshHud();
+    }
+    updateLivePriceLine();
+  }
+
+  function countdownText() {
+    const last = state.lastBars.at(-1);
+    if (!last) return "";
+    const now = Date.now() + state.serverOffsetMs;
+    const step = ({ "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440 })[state.tf] * 60000;
+    const target = state.formingBar ? state.formingBar.close_ts_ms + 1 : (Math.floor(now / step) + 1) * step;
+    const remaining = target - now;
+    if (remaining <= 0) return "00:00 · закрытие…";
+    const seconds = Math.ceil(remaining / 1000);
+    const hours = state.tf === "4h" || state.tf === "1d";
+    const pad = value => String(value).padStart(2, "0");
+    const mm = Math.floor(seconds / 60);
+    return (hours ? pad(Math.floor(mm / 60)) + ":" : "") +
+      pad(hours ? mm % 60 : mm) + ":" + pad(seconds % 60);
+  }
+
+  function updateLivePriceLine() {
+    const timer = countdownText();
+    const label = timer ? "⏱ " + timer : "";
+    if (chartCountdown.textContent !== label) chartCountdown.textContent = label;
+    const spot = state.marketMode === "spot";
+    const lastPrice = spot ? state.formingBar?.close : state.lastPrice || state.formingBar?.close;
+    if (!lastPrice) {
+      if (state.livePriceLine) {
+        candleSeries.removePriceLine(state.livePriceLine);
+        state.livePriceLine = null;
+        candleSeries.applyOptions({ priceLineVisible: true, lastValueVisible: true });
+      }
+      return;
+    }
+    const title = spot ? timer : timer ? `Last · ${timer}` : "Last";
     if (state.livePriceLine) {
       state.livePriceLine.applyOptions({ price: lastPrice, title });
       return;
     }
+    candleSeries.applyOptions({ priceLineVisible: false, lastValueVisible: false });
     state.livePriceLine = candleSeries.createPriceLine({
       price: lastPrice,
       color: "#14b8a6",
@@ -2092,12 +2223,21 @@
       };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
+        if (msg.event === "plan_created") {
+          clearTimeout(state.signalsRefreshTimer);
+          state.signalsRefreshTimer = setTimeout(loadSignalsTab, 300);
+          return;
+        }
         // Handle explicit collector bar_closed broadcast (deduped by TF + close key!)
         if (msg.event === "bar_closed") {
           const closeKey = `${msg.tf}:${msg.bar_close_ts}`;
           if (state.lastRefreshedCloseKey[msg.tf] === closeKey) return;
           state.lastRefreshedCloseKey[msg.tf] = closeKey;
+          clearTimeout(state.signalsRefreshTimer);
           loadSignalsTab();
+          if (msg.tf === state.tf && !state.historicalPlanId && !state.historicalBarTs) {
+            loadDecisionTrace(state.symbol, state.tf).catch(console.error);
+          }
           if (msg.tf === state.tf && state.marketMode === "futures") {
             loadDivergencesTab(state.tf);
             loadPeakDumpTab(state.tf);
@@ -2120,41 +2260,17 @@
             renderMarketState(mc);
           }
           state.lastPriceTsMs = msg.price_ts_ms || 0;
-          updateLivePriceLine(msg.last_price, msg.price_age_ms);
           updateReservedLabelPrices();
           const inst = state.instBySymbol.get(msg.symbol);
           if (inst) {
             inst.last_price = msg.last_price;
             if (state.lastPricePct24h !== null) inst.price_change_pct_24h = state.lastPricePct24h;
           }
-          updateChartHeader();
           renderNearestZones();
         }
-        const cb = msg.closed_bar;
-        if (cb && state.lastBars.length > 0) {
-          const prevLast = state.lastBars[state.lastBars.length - 1];
-          if (cb.time > prevLast.time) {
-            candleSeries.update(cb);
-            if (volSeries) {
-              volSeries.update({
-                time: cb.time,
-                value: cb.volume,
-                color: cb.close >= cb.open ? "rgba(13, 131, 116, 0.45)" : "rgba(209, 59, 76, 0.45)",
-              });
-            }
-            state.lastBars.push(cb);
-            state.barByTime.set(cb.time, cb);
-
-            loadChart(state.chartSeq, state.symbol, state.tf, null, {
-              preserveRange: true,
-              market: state.marketMode,
-            }).catch(console.error);
-            if (!state.historicalPlanId && !state.historicalBarTs) {
-              loadDecisionTrace(state.symbol, state.tf, { market: state.marketMode }).catch(console.error);
-            }
-            // Scanner refresh waits for the completed collector generation.
-          }
-        }
+        if (msg.closed_bar) finalizeClosedBar(msg.closed_bar);
+        updateFormingBar(msg);
+        updateChartHeader();
       };
       ws.onclose = () => {
         state.ws = null;
@@ -2585,6 +2701,7 @@
 
   // 1-second live tick: TTL countdowns + snapshot age + collector age
   setInterval(() => {
+    updateLivePriceLine();
     document.querySelectorAll("[data-ttl-exp]").forEach((el) => {
       const exp = Number(el.dataset.ttlExp);
       const txt = fmtTtl(exp);

@@ -40,7 +40,7 @@ def test_shutdown_does_not_ack_unscanned_bars(tmp_path: Path) -> None:
     try:
         write_candles(svc._writer, bars[:-2])
         svc._live_candles.extend(bars[-2:])
-        asyncio.run(svc._flush_pending_writes(run_signals=False))
+        asyncio.run(svc._flush_pending_writes())
         assert not svc._tf_batch_state
     finally:
         svc._writer.close()
@@ -50,10 +50,14 @@ def test_shutdown_does_not_ack_unscanned_bars(tmp_path: Path) -> None:
         pending = load_pending_evaluations(svc._writer)
         assert pending == bars[-2:]
         svc._unhealed_series.add((bars[-1].symbol, "5m"))
-        asyncio.run(svc._flush_pending_writes(run_signals=True))
+        asyncio.run(svc._flush_pending_writes())
+        asyncio.run(svc._recover_evaluations())
+        asyncio.run(svc._drain_evaluations())
         assert not svc._tf_batch_state
         svc._unhealed_series.clear()
-        asyncio.run(svc._flush_pending_writes(run_signals=True))
+        asyncio.run(svc._flush_pending_writes())
+        asyncio.run(svc._recover_evaluations())
+        asyncio.run(svc._drain_evaluations())
         assert not load_pending_evaluations(svc._writer)
         assert svc._tf_last_close_ms["5m"] == bars[-1].close_ts
         for table in ("scanner_divergences", "scanner_peak_dump"):

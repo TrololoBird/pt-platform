@@ -1,0 +1,138 @@
+"""Priority, durable publication and last trading-close latency."""
+
+import asyncio
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from pt_platform.collector.close_batch import CloseTiming
+from pt_platform.core.types import Instrument, TickerSnapshot
+from pt_platform.storage.market_store import load_pending_evaluations
+from tests.test_collector_scanners import _bars, _service
+
+
+def test_prioritized_separate_writer_and_evaluation(tmp_path: Path) -> None:
+    svc = _service(tmp_path)
+    bar = replace(_bars()[-1], tf="15m", open_ts=59_400_000, close_ts=60_299_999)
+    now = int(time.time() * 1000)
+    try:
+        for name, volume, vst in (("A", 90, False), ("B", 12, True), ("C", 45, True)):
+            svc._inst_map[name] = Instrument(
+                name,
+                name,
+                name,
+                "USDT",
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                volume,
+                True,
+                True,
+                now,
+                tradable_on_bingx_vst=vst,
+            )
+            svc._latest_tickers[name] = TickerSnapshot(
+                name,
+                now,
+                1,
+                1,
+                1,
+                0,
+                0,
+                volume,
+                0,
+                ts_ticker_ms=now,
+            )
+            svc._live_candles.append(replace(bar, symbol=name))
+        svc._live_candles.extend(
+            [
+                replace(bar, tf="5m"),
+                replace(bar, tf="30m"),
+                replace(bar, tf="1h"),
+                replace(bar, tf="4h"),
+                replace(bar, is_closed=False),
+                replace(bar, symbol="C"),
+            ]
+        )
+        asyncio.run(svc._flush_pending_writes())
+        assert len(load_pending_evaluations(svc._writer)) == 7
+        assert not svc._tf_batch_state
+        items = [svc._eval_queue.get_nowait()[-1] for _ in range(7)]
+        assert [i[1] for i in items] == ["4h", "1h", "15m", "15m", "15m", "30m", "5m"]
+        assert [i[0] for i in items[2:5]] == ["C", "B", "A"]
+        assert svc._eval_queue.empty()
+    finally:
+        svc._writer.close()
+
+
+def test_close_metrics_exclude_visual_scanners_and_track_commits() -> None:
+    timing = CloseTiming()
+    bar = replace(_bars()[-1], tf="15m")
+    end = bar.close_ts + 1
+    timing.written([bar], end + 100, 1)
+    timing.written([replace(bar, tf="5m")], end + 300, 9)
+    timing.evaluated([bar] * 19, end + 500)
+    timing.evaluated([bar], end + 800)
+    timing.written([replace(bar, tf="5m", close_ts=end + 299999)], end + 300200, 1)
+    stats = timing.snapshot(0)
+    assert stats["last_close_write_ms"] == 300
+    assert stats["last_close_eval_p95_ms"] == 500
+    assert stats["last_close_eval_max_ms"] == 800
+    assert stats["eval_queue_max"] == 9
+    assert stats["eval_queue_depth"] == 0
+
+
+def test_live_flush_commits_force_orders_and_durable_keys_together(tmp_path: Path) -> None:
+    import sqlite3
+
+    import pytest
+
+    from pt_platform.core.types import ForceOrderEvent
+
+    svc = _service(tmp_path)
+    bar = _bars()[-1]
+    order = ForceOrderEvent(bar.symbol, bar.close_ts, "SELL", 10, 2, 20, "FILLED")
+    try:
+        svc._on_closed_candle(replace(bar, is_closed=False))
+        assert not svc._live_candles
+        svc._on_closed_candle(bar)
+        svc._on_force_order(order)
+        svc._writer.execute("""
+            CREATE TEMP TRIGGER pause_pending BEFORE INSERT ON pending_evaluations
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            asyncio.run(svc._flush_pending_writes())
+        assert not svc._writer.fetchall("SELECT * FROM candles")
+        assert not svc._writer.fetchall("SELECT * FROM force_orders")
+        assert svc._eval_queue.empty()
+        svc._writer.execute("DROP TRIGGER pause_pending")
+        asyncio.run(svc._flush_pending_writes())
+        assert load_pending_evaluations(svc._writer) == [bar]
+        assert len(svc._writer.fetchall("SELECT * FROM force_orders")) == 1
+        assert svc._eval_queue.qsize() == 1
+        assert not svc._force_orders and not svc._live_candles
+    finally:
+        svc._writer.close()
+
+
+def test_oi_poll_prioritizes_old_measurements_and_bounds_retry() -> None:
+    from pt_platform.collector.backfill import OiRotation
+
+    ring = OiRotation({"recent": 990_000, "older": 880_000, "missing": 0}, 240, 2.3)
+    assert ring.take(1000) == ("missing", 0)
+    ring.started(1000)
+    assert 0.43 < ring.take(1000)[1] < 0.44
+    ring.record("missing", None, 1000)
+    assert ring.take(1001) == ("older", 0)
+    ring.record("older", 880_000, 1001)
+    assert ring.take(1002) == ("recent", 0)
+    ring.record("recent", 1_002_000, 1002)
+    assert ring.take(1003) == ("missing", 77)
+    ring.record("missing", 1_080_000, 1080)
+    assert ring.take(1080) == ("older", 40)
+    ring.record("older", 1_120_000, 1120)
+    assert ring.take(1120) == ("recent", 122)

@@ -36,6 +36,13 @@ def _upsert(
 def publish_futures(
     writer: DBWriter, snap: MarketSnapshot, div: DivergenceResult, peak: PeakDumpResult
 ) -> None:
+    with writer.transaction() as conn:
+        project_futures(conn, snap, div, peak)
+
+
+def project_futures(
+    conn: sqlite3.Connection, snap: MarketSnapshot, div: DivergenceResult, peak: PeakDumpResult
+) -> None:
     divergences = [
         {
             "symbol": snap.symbol,
@@ -70,9 +77,8 @@ def publish_futures(
         for ev in peak.events[-1:]
         if ev.bar_idx >= snap.n_bars - 12
     ]
-    with writer.transaction() as conn:
-        _upsert(conn, "divergences", snap, divergences)
-        _upsert(conn, "peak_dump", snap, peaks)
+    _upsert(conn, "divergences", snap, divergences)
+    _upsert(conn, "peak_dump", snap, peaks)
 
 
 def publish_spot(
@@ -103,9 +109,7 @@ def publish_spot(
         _upsert(conn, "reversal_1d", snap, items)
 
 
-def refresh_futures(
-    writer: DBWriter, series: Sequence[tuple[str, Timeframe]]
-) -> list[Candle]:
+def refresh_futures(writer: DBWriter, series: Sequence[tuple[str, Timeframe]]) -> list[Candle]:
     """Refresh materialized views without sending historical alerts or trade plans."""
     completed: list[Candle] = []
     for symbol, tf in series:
@@ -114,7 +118,8 @@ def refresh_futures(
                AND NOT EXISTS (
                   SELECT 1 FROM pending_evaluations p WHERE p.symbol=c.symbol AND p.tf=c.tf
                )
-               ORDER BY c.open_ts DESC LIMIT 1""", (symbol, tf)
+               ORDER BY c.open_ts DESC LIMIT 1""",
+            (symbol, tf),
         )
         if row is None:
             continue

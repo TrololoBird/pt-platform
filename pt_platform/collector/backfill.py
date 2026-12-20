@@ -618,63 +618,78 @@ async def heal_reconnected_series(
     return written_total
 
 
+class OiRotation:
+    """Prioritize the oldest exchange measurements, with a global rate ceiling."""
+
+    def __init__(self, timestamps: Mapping[str, int], interval: float, rate: float) -> None:
+        self._due = {s: ts / 1000 for s, ts in timestamps.items()}
+        self._interval = interval
+        self._spacing = 1 / rate
+        self._next_start = 0.0
+
+    def take(self, now: float) -> tuple[str, float]:
+        symbol = min(self._due, key=self._due.__getitem__)
+        return symbol, max(0.0, max(self._next_start, self._due[symbol]) - now)
+
+    def started(self, now: float) -> None:
+        self._next_start = now + self._spacing
+
+    def record(self, symbol: str, observed_ms: int | None, now: float) -> None:
+        # A successful response can carry an old exchange timestamp. Prioritize
+        # it next time, but never let a stale market monopolize the rate budget.
+        observed = min(now, observed_ms / 1000) if observed_ms else 0.0
+        self._due[symbol] = max(now + self._interval / 3, observed + self._interval)
+
+
 async def run_oi_funding_cycle(
     *,
     rest: BinanceRestBackfill,
     writer: DBWriter,
     instruments: Sequence[Instrument],
     latest_tickers: Mapping[str, TickerSnapshot],
-    cursor: int,
-    batch_size: int,
+    rotation: OiRotation,
     stop_evt: asyncio.Event,
-) -> tuple[int, int, int]:
-    """Run one rotating OI + bulk funding cycle across ALL active symbols.
-
-    Returns `(oi_points_written, next_cursor, oi_errors)`.
-    """
+) -> tuple[int, int]:
+    """Pace request starts across a full active universe, without catch-up bursts."""
     active_symbols = {inst.symbol for inst in instruments if inst.is_active}
     funding_map = await rest.fetch_funding_rates_bulk(active_symbols=active_symbols)
     if funding_map:
         await asyncio.to_thread(write_oi_funding, writer, list(funding_map.values()))
 
-    n_inst = len(instruments)
-    if n_inst == 0:
-        return 0, 0, 0
-    count = min(max(batch_size, 1), n_inst)
-    start = cursor % n_inst
-    batch_insts = [instruments[(start + i) % n_inst] for i in range(count)]
-    next_cursor = (start + count) % n_inst
-
     oi_batch: list[OiFundingPoint] = []
     written = 0
     errors = 0
-    for inst in batch_insts:
+    for _ in range(len(active_symbols)):
+        symbol, delay = rotation.take(time.time())
+        await asyncio.sleep(delay)
         if stop_evt.is_set():
             break
-        fpt = funding_map.get(inst.symbol)
-        tick = latest_tickers.get(inst.symbol)
+        rotation.started(time.time())
+        fpt = funding_map.get(symbol)
+        tick = latest_tickers.get(symbol)
         mark = fpt.mark_price if fpt else (tick.mark_price if tick else 0.0)
         funding = fpt.funding_rate if fpt else (tick.funding_rate if tick else 0.0)
         index_p = fpt.index_price if fpt else (tick.index_price if tick else 0.0)
         next_ts = fpt.next_funding_ts if fpt else (tick.next_funding_ts if tick else 0)
         pt = await rest.fetch_open_interest_symbol(
-            inst.symbol,
+            symbol,
             mark_price=mark,
             funding_rate=funding,
             index_price=index_p,
             next_funding_ts=next_ts,
         )
+        rotation.record(symbol, pt.ts_ms if pt and pt.open_interest > 0 else None, time.time())
         if pt is None:
             errors += 1
         elif pt.open_interest > 0:
             oi_batch.append(pt)
-            if len(oi_batch) >= 25:
+            if len(oi_batch) >= 8:
                 written += await asyncio.to_thread(write_oi_funding, writer, oi_batch)
                 oi_batch.clear()
 
     if oi_batch:
         written += await asyncio.to_thread(write_oi_funding, writer, oi_batch)
-    return written, next_cursor, errors
+    return written, errors
 
 
 class BinanceSpotBackfill:

@@ -47,12 +47,11 @@ class CollectorConfig:
     ws_reconnect_max_s: float = 30.0
     timeframes: tuple[Timeframe, ...] = COLLECTOR_TFS
     backfill_concurrency: int = 8
-    oi_poll_interval_s: float = 300.0
-    oi_requests_per_sec: float = 4.0
-    oi_batch_max_symbols: int = 250
+    oi_poll_interval_s: float = 240.0
+    oi_requests_per_sec: float = 2.3
     context_flush_interval_s: float = 60.0
     latest_quotes_flush_interval_s: float = 3.0
-    candle_flush_interval_s: float = 1.0
+    candle_flush_interval_s: float = 0.3
     prune_interval_s: float = 300.0
     health_log_interval_s: float = 30.0
     sqlite_busy_timeout_ms: int = 5_000
@@ -78,7 +77,7 @@ class ExecutionConfig:
     risk_pct: float = 0.01
     max_open_positions: int = 5
     max_exposure_usdt: float = 1500.0
-    max_stop_pct: float = 0.07
+    max_stop_pct: float = 0.08
     min_short_volume_24h_usdt: float = 25_000_000.0
     strategy_cooldown_ms: int = 3_600_000
     plan_poll_interval_s: float = 2.0
@@ -192,21 +191,14 @@ def load_config(
             _get_setting(
                 "PT_OI_POLL_INTERVAL_S",
                 env_map,
-                str(col_cfg.get("oi_poll_interval_s", 300.0)),
+                str(col_cfg.get("oi_poll_interval_s", 240.0)),
             )
         ),
         oi_requests_per_sec=float(
             _get_setting(
                 "PT_OI_REQUESTS_PER_SEC",
                 env_map,
-                str(col_cfg.get("oi_requests_per_sec", 4.0)),
-            )
-        ),
-        oi_batch_max_symbols=int(
-            _get_setting(
-                "PT_OI_BATCH_MAX_SYMBOLS",
-                env_map,
-                str(col_cfg.get("oi_batch_max_symbols", 250)),
+                str(col_cfg.get("oi_requests_per_sec", 2.3)),
             )
         ),
         health_log_interval_s=float(
@@ -249,7 +241,7 @@ def load_config(
         risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
         max_open_positions=int(ex_cfg.get("max_open_positions", 5)),
         max_exposure_usdt=float(ex_cfg.get("max_exposure_usdt", 1500.0)),
-        max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.07)),
+        max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.08)),
         min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
         strategy_cooldown_ms=int(ex_cfg.get("strategy_cooldown_ms", 3_600_000)),
         enable_tp1_breakeven=ex_cfg.get("enable_tp1_breakeven") is True,

@@ -144,7 +144,8 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
 
 
 def write_candles(
-    writer: DBWriter, candles: Sequence[Candle], *, queue_evaluation: bool = False
+    writer: DBWriter, candles: Sequence[Candle], *, queue_evaluation: bool = False,
+    force_orders: Sequence[ForceOrderEvent] = (),
 ) -> int:
     rows = [
         (
@@ -164,9 +165,17 @@ def write_candles(
         for c in candles
         if c.is_closed
     ]
-    if not rows:
+    if not rows and not force_orders:
         return 0
     with writer.transaction() as conn:
+        if force_orders:
+            conn.executemany(
+                """INSERT INTO force_orders
+                   (symbol, ts_ms, side, price, qty, quote_qty, order_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [(e.symbol, e.ts_ms, e.side, e.price, e.qty, e.quote_qty, e.order_status)
+                 for e in force_orders],
+            )
         conn.executemany(
             """
             INSERT OR REPLACE INTO candles (
@@ -195,12 +204,11 @@ def load_pending_evaluations(writer: DBWriter) -> list[Candle]:
     return [Candle(**dict(row)) for row in rows]
 
 
-def finish_evaluations(writer: DBWriter, candles: Sequence[Candle]) -> None:
-    with writer.transaction() as conn:
-        conn.executemany(
-            "DELETE FROM pending_evaluations WHERE symbol=? AND tf=? AND open_ts=?",
-            [(c.symbol, c.tf, c.open_ts) for c in candles],
-        )
+def finish_evaluations(conn: sqlite3.Connection, candles: Sequence[Candle]) -> None:
+    conn.executemany(
+        "DELETE FROM pending_evaluations WHERE symbol=? AND tf=? AND open_ts=?",
+        [(c.symbol, c.tf, c.open_ts) for c in candles],
+    )
 
 
 def write_ticker_snapshots(writer: DBWriter, snaps: Sequence[TickerSnapshot]) -> int:
@@ -430,25 +438,6 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
     return sum(1 for p in points if p.open_interest > 0)
 
 
-def write_force_orders(writer: DBWriter, events: Sequence[ForceOrderEvent]) -> int:
-    rows = [
-        (e.symbol, e.ts_ms, e.side, e.price, e.qty, e.quote_qty, e.order_status)
-        for e in events
-    ]
-    if not rows:
-        return 0
-    with writer.transaction() as conn:
-        conn.executemany(
-            """
-            INSERT INTO force_orders (
-                symbol, ts_ms, side, price, qty, quote_qty, order_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?);
-            """,
-            rows,
-        )
-    return len(rows)
-
-
 def get_candle_series_state(writer: DBWriter) -> dict[tuple[str, str], tuple[int, int]]:
     """Return `(count, max_open_ts)` per `(symbol, tf)` for incremental backfill."""
     rows = writer.fetchall(
@@ -465,7 +454,7 @@ def get_candle_series_state(writer: DBWriter) -> dict[tuple[str, str], tuple[int
     }
 
 
-def _insert_decision_trace_conn(
+def insert_decision_trace_conn(
     conn: sqlite3.Connection,
     trace: DecisionTraceRecord,
 ) -> None:
@@ -511,7 +500,7 @@ def _insert_decision_trace_conn(
 def write_decision_trace(writer: DBWriter, trace: DecisionTraceRecord) -> None:
     """Persist an authoritative DecisionTrace record into market.db."""
     with writer.transaction() as conn:
-        _insert_decision_trace_conn(conn, trace)
+        insert_decision_trace_conn(conn, trace)
 
 
 def load_latest_decision_trace(
@@ -649,7 +638,7 @@ def write_trade_plan_and_alert(
                 ),
             )
             alert_inserted = a_cur.rowcount == 1
-            _insert_decision_trace_conn(conn, trace)
+            insert_decision_trace_conn(conn, trace)
         return plan_inserted, alert_inserted
 
 
@@ -742,10 +731,11 @@ def write_collector_health(
                 last_exchange_event_ms, backfill_complete, degraded, degraded_reasons_json,
                 wal_busy, wal_log, wal_checkpointed,
                 runtime_errors_json, channel_ages_json, orderbook_status_json,
-                spot_1d_ready, spot_symbols_total, tf_last_close_json, tf_batch_state_json
+                spot_1d_ready, spot_symbols_total, tf_last_close_json, tf_batch_state_json,
+                close_metrics_json
             ) VALUES (
                 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             );
             """,
             (
@@ -779,6 +769,7 @@ def write_collector_health(
                 int(health.get("spot_symbols_total", 0)),
                 dumps_str(health.get("tf_last_close_ms", {})),
                 dumps_str(health.get("tf_batch_state", {})),
+                dumps_str(health.get("close_metrics", {})),
             ),
         )
 
@@ -1064,16 +1055,13 @@ def load_market_snapshot(
     rows.reverse()
 
     n = len(rows)
-    open_ts = np.fromiter((int(r["open_ts"]) for r in rows), dtype=np.int64, count=n)
-    close_ts = np.fromiter((int(r["close_ts"]) for r in rows), dtype=np.int64, count=n)
-    open_ = np.fromiter((float(r["open"]) for r in rows), dtype=np.float64, count=n)
-    high = np.fromiter((float(r["high"]) for r in rows), dtype=np.float64, count=n)
-    low = np.fromiter((float(r["low"]) for r in rows), dtype=np.float64, count=n)
-    close = np.fromiter((float(r["close"]) for r in rows), dtype=np.float64, count=n)
-    volume = np.fromiter((float(r["volume"]) for r in rows), dtype=np.float64, count=n)
-    quote_volume = np.fromiter((float(r["quote_volume"]) for r in rows), dtype=np.float64, count=n)
-    taker_buy_quote_volume = np.fromiter(
-        (float(r["taker_buy_quote_volume"]) for r in rows), dtype=np.float64, count=n
+    # SQLite columns are projected in the same order in both SELECTs above.
+    # Transpose once instead of doing nine named lookups per candle.
+    columns = tuple(zip(*rows, strict=True))
+    open_ts = np.asarray(columns[0], dtype=np.int64)
+    close_ts = np.asarray(columns[1], dtype=np.int64)
+    open_, high, low, close, volume, quote_volume, taker_buy_quote_volume = (
+        np.asarray(col, dtype=np.float64) for col in columns[2:]
     )
 
     oi_value = np.full(n, np.nan, dtype=np.float64)
