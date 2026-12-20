@@ -17,7 +17,11 @@ from fastapi.staticfiles import StaticFiles
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
-from pt_platform.delivery.decision_trace import build_decision_trace, plan_row_to_dto
+from pt_platform.delivery.decision_trace import (
+    build_decision_trace,
+    indicator_range,
+    plan_row_to_dto,
+)
 from pt_platform.delivery.runtime import DeliveryRuntime, update_forming_bar
 from pt_platform.delivery.schemas import (
     API_BUILD,
@@ -46,8 +50,10 @@ from pt_platform.delivery.schemas import (
     ReversalDto,
     ReversalPointDto,
     ReversalScannerResponse,
+    SignalStatsResponse,
     TradesSummaryResponse,
 )
+from pt_platform.delivery.signal_stats import load_signal_stats
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -199,6 +205,8 @@ def _compute_indicators_sync(
     hm_dtos: list[HeatmapBandDto] = []
     if "heatmap" in enabled and market != "spot":
         for b in bundle.hm.bands:
+            if b.state == "SUPERSEDED":
+                continue
             hm_dtos.append(
                 HeatmapBandDto(
                     band_id=b.band_id, side=b.side, leverage=b.leverage, tier=b.tier,
@@ -308,6 +316,7 @@ def _compute_indicators_sync(
         disbalance=disb_dto,
         peak_dump=pd_dto,
         reversal=rev_dto,
+        **indicator_range(rt.market_pool, bundle),
     )
 
 
@@ -407,7 +416,7 @@ def create_app(
         symbol: str = Query(...),
         tf: str = Query(default="1h"),
         market: str = Query(default="futures"),
-        limit: int = Query(default=CANONICAL_CALC_WINDOW, ge=10, le=1000),
+        limit: int = Query(default=CANONICAL_CALC_WINDOW, ge=10, le=1400),
     ) -> CandlesResponse:
         m_lit = _validate_market(market)
         eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
@@ -520,6 +529,19 @@ def create_app(
             **_rt().scanner_page("reversal", "1d", limit)
         ))
 
+    @app.get("/api/signal-stats", response_model=SignalStatsResponse)
+    async def signal_stats(
+        period: Literal["24h", "7d", "all"] = "24h",
+        tf: Literal["all", "15m", "1h", "4h", "1d"] = "all",
+        vst_only: bool = False,
+        limit: int = Query(default=100, ge=1, le=300),
+    ) -> SignalStatsResponse:
+        days = {"24h": 1, "7d": 7, "all": 0}[period]
+        since = int(time.time() * 1000) - days * 86_400_000 if days else 0
+        return await _run_offloaded(lambda: load_signal_stats(
+            _rt().market_pool, since_ms=since, tf=tf, vst_only=vst_only, limit=limit,
+        ))
+
     @app.get("/api/signals", response_model=LiveSignalsResponse)
     async def get_live_signals(
         limit: int = Query(default=100, ge=1, le=300),
@@ -529,11 +551,10 @@ def create_app(
             now_ms = int(time.time() * 1000)
             rows = rt.market_pool.fetchall(
                 """
-                SELECT plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
-                       entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
-                       reason, meta_json
-                FROM trade_plans
-                ORDER BY created_at_ms DESC
+                SELECT p.*, o.status AS outcome_status, o.result_r AS outcome_r,
+                       o.tp1_hit AS outcome_tp1_hit
+                FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
+                ORDER BY p.created_at_ms DESC
                 LIMIT ?;
                 """,
                 (limit,),

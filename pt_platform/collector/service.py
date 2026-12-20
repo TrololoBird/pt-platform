@@ -8,6 +8,7 @@ import gc
 import hashlib
 import logging
 import multiprocessing
+import os
 import resource
 import time
 from collections import deque
@@ -19,6 +20,7 @@ from pt_platform.collector.backfill import (
     BinanceRestBackfill,
     BinanceSpotBackfill,
     OiRotation,
+    cached_bingx_catalog,
     heal_reconnected_series,
     parse_reconnected_kline_series,
     run_initial_backfill,
@@ -29,6 +31,7 @@ from pt_platform.collector.binance_ws import BinanceMarketWS
 from pt_platform.collector.close_batch import PRIORITY, CloseBatch, CloseTiming, QueueItem
 from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_spot, refresh_futures
+from pt_platform.collector.signal_tracker import track_signals
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import (
@@ -343,7 +346,11 @@ class CollectorService:
         self._telemetry.install_gc_hook()
         bg_tasks: list[asyncio.Task[None]] = []
         try:
-            self._instruments = await self._rest.discover_instruments()
+            catalog = (
+                cached_bingx_catalog(self._writer)
+                if os.environ.get("PT_BINGX_CATALOG_OFFLINE") == "1" else None
+            )
+            self._instruments = await self._rest.discover_instruments(catalog)
             self._inst_map = {inst.symbol: inst for inst in self._instruments}
             self._ex_id_to_inst = {inst.exchange_id.upper(): inst for inst in self._instruments}
             await asyncio.to_thread(write_instruments, self._writer, self._instruments)
@@ -441,6 +448,11 @@ class CollectorService:
                     await asyncio.gather(backfill_task, return_exceptions=True)
 
                 if not self._stop_evt.is_set():
+                    seeded = await asyncio.to_thread(
+                        track_signals, self._writer, self._policy,
+                        now_ms=int(time.time() * 1000), catch_up=True,
+                    )
+                    LOGGER.info("Signal outcome catch-up: %d published plans added", seeded)
                     # Transfer on the event loop without an await so no WS closes are stranded.
                     self._live_candles.extend(self._ws_candle_buffer)
                     self._ws_candle_buffer.clear()
@@ -529,6 +541,11 @@ class CollectorService:
             self._candles_written += healed
             if healed > 0:
                 self._scanner_refresh.update(series_list)
+                if self._backfill_complete:
+                    await asyncio.to_thread(
+                        track_signals, self._writer, self._policy, now_ms=int(time.time() * 1000),
+                        symbols={sym for sym, tf in series_list if tf == "5m"},
+                    )
             if not self._unhealed_series:
                 self._telemetry.clear_degraded("unhealed_series")
 
@@ -615,6 +632,11 @@ class CollectorService:
         self._telemetry.clear_degraded("candle_write")
         self._enqueue_evaluations(batch)
         self._close_timing.written(batch, committed, len(self._incomplete_eval_bars))
+        symbols = {c.symbol for c in batch if c.is_closed and c.tf == "5m"}
+        if symbols:
+            await asyncio.to_thread(
+                track_signals, self._writer, self._policy, now_ms=committed, symbols=symbols,
+            )
 
     def _enqueue_evaluations(self, candles: Sequence[Candle]) -> None:
         now = int(time.time() * 1000)
@@ -794,6 +816,7 @@ class CollectorService:
             volume_24h_usdt=vol_24h,
             now_ms=now_ms,
             policy=self._policy,
+            tick_size=inst.tick_size if (inst := self._inst_map.get(c.symbol)) else 0.0,
             cooldown=self._cooldown,
             funnel=bar_funnel,
             context=context,
@@ -1115,6 +1138,9 @@ class CollectorService:
         for tf, limit in self._cfg.bar_limits.items():
             if self._stop_evt.is_set():
                 return
+            # Retain the signal candle plus chart context for the 14-day archive.
+            # Grow locally without requesting extra history on every bootstrap.
+            limit = max(limit, {"15m": 1400, "30m": 700}.get(tf, 0))
             deleted += await asyncio.to_thread(prune_candles_for_tf, self._writer, tf, limit)
             await asyncio.sleep(0)
         aux_del, ckpt = await asyncio.to_thread(

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pt_platform.config import ExecutionConfig
 from pt_platform.core.types import TradePlan
 from pt_platform.execution.entry_policy import profile_rejection
-from pt_platform.strategies.common import check_stop_and_net_rr, profile_policy
+from pt_platform.strategies.common import check_stop_and_net_rr, profile_policy, stop_too_few_ticks
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +111,8 @@ def evaluate_pre_trade_risk(
         return RiskEvaluation(False, "INVALID_ROUNDED_GEOMETRY_SHORT")
 
     stop_dist = abs(eff_entry - eff_sl)
+    if stop_too_few_ticks(stop_dist, tick_size):
+        return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
     policy = profile_policy(plan.tf, stop_cap=cfg.max_stop_pct)
     if stop_pct + 1e-12 < policy.min_stop_pct:

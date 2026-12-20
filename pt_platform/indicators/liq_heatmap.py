@@ -54,7 +54,7 @@ class HeatmapBand:
     side: HeatmapSide
     leverage: int
     tier: HeatmapTier
-    state: Literal["ACTIVE", "SWEPT"]
+    state: Literal["ACTIVE", "SWEPT", "SUPERSEDED"]
     start_idx: int
     start_ts: int
     swept_idx: int | None
@@ -65,6 +65,7 @@ class HeatmapBand:
     intensity: float
     decayed_intensity: float
     cascade_validated: bool = False
+    superseded_idx: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,9 +273,14 @@ def compute_liq_heatmap(
                         merged_idx: int | None = None
                         for a_idx in active_band_indices:
                             ab = bands[a_idx]
-                            if ab.side == side and abs(ab.price - liq_price) <= merge_dist:
+                            if ab.side != side:
+                                continue
+                            overlap = min(ab.price_high, p_high) - max(ab.price_low, p_low)
+                            if overlap >= 0.8 * min(ab.price_high - ab.price_low, p_high - p_low):
                                 merged_idx = a_idx
                                 break
+                            if merged_idx is None and abs(ab.price - liq_price) <= merge_dist:
+                                merged_idx = a_idx
 
                         if merged_idx is not None:
                             existing_b = bands[merged_idx]
@@ -283,7 +289,12 @@ def compute_liq_heatmap(
                             )
                             new_int = decayed_old + raw_score
                             if existing_b.tier == "MEDIUM" and tier == "HIGH":
-                                # Start new HIGH segment at bar t (never repaint MEDIUM tier)
+                                # End the old segment without inventing a market sweep.
+                                bands[merged_idx] = replace(
+                                    existing_b, state="SUPERSEDED", superseded_idx=t,
+                                    decayed_intensity=decayed_old,
+                                )
+                                active_band_indices.remove(merged_idx)
                                 band_idx = len(bands)
                                 merged_casc = existing_b.cascade_validated or cascade_ok
                                 bands.append(

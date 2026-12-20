@@ -1301,3 +1301,71 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .chart-price-group { margin-left: auto; }
   .chart-age { white-space: nowrap; }
 }
+
+/* Forward tracking has its own filters, independent of the scanner and VST journal. */
+.stats-mobile-label { display: none; }
+.outcome { border-radius: 4px; background: var(--surface-alt); padding: 2px 4px; font-weight: 600; }
+.signal-rr { font-weight: 700; }
+.signal-reason { max-width: 155px; overflow: hidden; text-overflow: ellipsis; }
+#tab-stats { font-size: 11px; padding: 6px 0; }
+#stats-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#stats-controls p {
+  flex: 1 1 300px; margin: 0; line-height: 1.35; color: var(--text-soft);
+  border-left: 2px solid var(--border-strong); padding-left: 8px;
+}
+.stats-kpis {
+  display: grid; grid-template-columns: auto auto auto auto auto auto auto auto;
+  gap: 5px; margin: 7px 0; padding: 6px 8px; border-radius: 5px; background: var(--surface-alt);
+}
+.stats-kpis span, .stats-detail { color: var(--muted); }
+.stats-kpis strong { display: block; margin-top: 3px; font-size: 13px; }
+.stats-groups {
+  display: grid; gap: 12px; grid-template-columns: 1fr 1fr 1.25fr;
+  align-items: start; margin: 7px 0 10px;
+}
+#tab-stats table { border-collapse: collapse; width: 100%; font-size: 11px; }
+#tab-stats th, #tab-stats td {
+  text-align: right; padding: 4px; border-bottom: 1px solid var(--border);
+}
+#tab-stats :is(th, td):first-child, #tab-stats caption { text-align: left; }
+#tab-stats th { background: var(--surface-alt); color: var(--text-soft); }
+#tab-stats caption { font-weight: 700; padding: 3px 4px 6px; }
+#tab-stats .clickable:focus-visible { outline: 1px solid var(--accent); }
+@media (min-width: 961px) {
+  .bottom-panel.stats-expanded:not(.collapsed) { flex-basis: min(47vh, 490px) !important; }
+}
+@media (min-width: 641px) and (max-width: 1500px) {
+  .tab-btn { gap: 3px; padding-inline: 5px; font-size: 11px; }
+  #tab-signals :is(th, td) { font-size: 11px; padding-inline: 4px; }
+  #tab-signals .badge-bingx { display: none; }
+  .signal-reason { max-width: 86px; }
+  #tab-stats :is(th, td) { padding-inline: 3px; }
+  .stats-groups { gap: 6px; }
+}
+@media (max-width: 1150px) {
+  .stats-kpis { grid-template-columns: repeat(4, 1fr); }
+  .stats-groups { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  /* Reserve room before the asynchronous response, so the nav lands at the filters. */
+  .bottom-panel.journal-tabs:not(.collapsed) { min-height: calc(100svh - 44px); }
+  .journal-tabs .tab-btn:not([data-tab="stats"], [data-tab="trades"]) { display: none; }
+  .journal-tabs .tab-btn { flex: 1; justify-content: center; min-height: 32px; }
+  .journal-tabs .stats-mobile-label { display: inline; }
+  .stats-kpis { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .stats-groups { gap: 10px; }
+  #stats-controls { justify-content: space-between; }
+  #stats-controls p { flex-basis: 100%; }
+  #stats-controls .filter-select { height: 32px; }
+  .stats-items thead { display: none; }
+  .stats-items, .stats-items caption, .stats-items tbody { display: block; }
+  .stats-items tr {
+    display: flex; flex-wrap: wrap; gap: 6px 10px; border-top: 1px solid var(--border); padding: 10px 2px;
+  }
+  #tab-stats .stats-items td { border: 0; padding: 0; text-align: left; }
+  .stats-items td:nth-child(4), .stats-items td:nth-child(5) { width: 100%; }
+  .stats-items td:nth-child(5)::before { content: "Вход / SL / TP · "; color: var(--muted); }
+  .stats-items td:nth-child(6)::before { content: "MFE / MAE · "; color: var(--muted); }
+  .stats-items td:nth-child(7) { margin-left: auto; color: var(--muted); }
+  .stats-items td:nth-child(7)::after { content: " UTC"; }
+}

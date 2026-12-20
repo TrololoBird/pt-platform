@@ -241,7 +241,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
         # 3. PT Heatmap (clipped strictly to visible candle price scale)
         if hm_res is not None:
             for b in hm_res.bands:
-                if b.price < y_lo or b.price > y_hi:
+                if b.state == "SUPERSEDED" or b.price < y_lo or b.price > y_hi:
                     continue
                 b_start = max(b.start_idx - start_off, 0)
                 b_end = (

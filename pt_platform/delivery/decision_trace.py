@@ -25,6 +25,7 @@ from pt_platform.delivery.schemas import (
     MarketContextDto,
     StrategyDecisionDto,
 )
+from pt_platform.indicators.liquidity_detector import current_accumulation
 from pt_platform.storage.db import ReadOnlyPool
 from pt_platform.storage.market_store import (
     CANONICAL_CALC_WINDOW,
@@ -49,6 +50,7 @@ _REASON_LABELS: dict[str, str] = {
     "SHORT_LOW_VOL": "SHORT заблокирован: объём 24ч ниже порога или устарел",
     "NO_CONFLUENCE": "Зона TRAP без подтверждения (нет дивергенции / Neon / Disbalance)",
     "INVALIDATED_WICK": "Свеча уже пробила стоп-уровень зоны",
+    "STOP_TOO_FEW_TICKS": "До стопа меньше пяти тиков",
     "STOP_OR_RR": "Стоп-лосс вне [0.5%..7%] или чистый R:R ниже 1.5",
     "NEAR_OBSTACLE": "Близкое встречное препятствие не даёт требуемого R:R",
     "FALLING_KNIFE": "Защита от контртрендового LONG на свече обвала без удержания",
@@ -226,6 +228,7 @@ def plan_row_to_dto(
     else:
         plan_status = "EXPIRED"
 
+    keys = row.keys()
     dto = LiveSignalDto(
         plan_id=str(row["plan_id"]),
         symbol=str(row["symbol"]),
@@ -242,6 +245,9 @@ def plan_row_to_dto(
         expires_at_ms=expires_at_ms,
         is_active=(plan_status == "ACTIVE"),
         execution_status=exec_status,
+        outcome_status=row["outcome_status"] if "outcome_status" in keys else None,
+        outcome_r=row["outcome_r"] if "outcome_r" in keys else None,
+        outcome_tp1_hit="outcome_tp1_hit" in keys and bool(row["outcome_tp1_hit"]),
         filled_amount=filled,
         reason=str(row["reason"]),
         meta=meta_dict,
@@ -273,6 +279,8 @@ def _facts_from_bundle(bundle: IndicatorBundle) -> tuple[list[DecisionFactDto], 
         )
         for f in raw_facts
     ]
+    if bundle.market == "spot":
+        facts.sort(key=lambda fact: "Зоны разворота" not in fact.module)
     return facts, metrics
 
 
@@ -425,6 +433,37 @@ def _build_strategy_summaries(
     return out
 
 
+def indicator_range(pool: ReadOnlyPool, bundle: IndicatorBundle) -> dict[str, Any]:
+    """Project only the recorded decision for this exact candle into the chart."""
+    if bundle.market != "futures" or bundle.tf not in TRADING_TFS:
+        return {}
+    row = load_decision_trace_by_bar(
+        pool, bundle.symbol, bundle.market, bundle.tf, bundle.bar_open_ts
+    )
+    if row is None:
+        return {}
+    return _range_fields(_parse_reasons(row["reasons_json"]), bundle)
+
+
+def _range_fields(
+    reasons: list[dict[str, Any]], bundle: IndicatorBundle | None = None,
+) -> dict[str, Any]:
+    for record in reasons:
+        if record.get("code") != "RANGE_MIDDLE":
+            continue
+        observed = record.get("observed") or {}
+        keys = ("range_top", "range_bottom", "range_start_ts")
+        if all(observed.get(k) is not None for k in keys):
+            return {k: observed[k] for k in keys}
+        # Pre-migration traces recorded only the normalized position.
+        if bundle is not None and (box := current_accumulation(bundle.ohlcv)):
+            return {
+                "range_top": box.top, "range_bottom": box.bottom,
+                "range_start_ts": int(bundle.ohlcv.open_ts[box.start_idx]),
+            }
+    return {}
+
+
 def build_decision_trace(
     rt: DeliveryRuntime,
     *,
@@ -504,6 +543,7 @@ def build_decision_trace(
             tf=eff_tf,
             mode="historical",
             source=trace_source,
+            **_range_fields(reasons),
             bar_time=bar_open_ms // 1000,
             bar_close_time=bar_close_ms // 1000,
             evaluated_at_ms=evaluated_at_ms,
@@ -617,6 +657,7 @@ def build_decision_trace(
             tf=eff_tf,
             mode=mode,
             source="collector",
+            **_range_fields(reasons, bundle),
             bar_time=bar_open_ms // 1000,
             bar_close_time=bar_close_ms // 1000,
             evaluated_at_ms=int(trace_row["evaluated_at_ms"]),

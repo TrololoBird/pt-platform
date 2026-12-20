@@ -119,10 +119,6 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
             continue
         elif abs(near - old.poc) <= 0.2 * atr and (far > old.top if bull else far < old.bottom):
             construct = "BASE_ON_BASE"
-            if old.state != "MITIGATED":
-                zones[i] = replace(
-                    old, state="MITIGATED", swept_idx=zone.confirmed_idx, swept_ts=zone.confirmed_ts
-                )
         elif (
             old.state in ("ACTIVE", "DOUBLE_TRAP")
             and old.first_touch_idx is None
@@ -211,7 +207,7 @@ def _advance(
             return replace(zone, state="CHOPPED", swept_idx=t, swept_ts=ts), None
 
     contacted = low <= top and h >= bottom
-    # A rejection must close clear of the tested range. Wick colour is immaterial.
+    # A rejection must close clear of the tested range.
     poke = low < bottom <= min(o, c) if bull else h > top >= max(o, c)
     depth = zone.deepest_contact
     if contacted:
@@ -230,10 +226,16 @@ def _advance(
         )
         if poke or returned:
             zone = replace(zone, wick_poke_idx=t)
+    # On a counter-directional first touch, the wick alone cannot establish
+    # rejection. Count only the move clear of the edge until a later close.
+    origin = depth
+    if zone.first_touch_idx is None and (c <= o if bull else c >= o):
+        origin = top if bull else bottom
     reaction = (
         depth is not None
+        and origin is not None
         and (c > top if bull else c < bottom)
-        and (c - depth if bull else depth - c) >= min(atr, top - bottom)
+        and (c - origin if bull else origin - c) >= min(atr, top - bottom)
     )
     event = None
     if contacted and zone.first_touch_idx is None:
@@ -391,9 +393,6 @@ def compute_liquidity_detector(
                     original_direction=direction,
                 )
                 zone = _combine(zone, zones, atr[t])
-                if zone.construct == "BASE_ON_BASE":
-                    active = [idx for idx in active if zones[idx].state != "MITIGATED"]
-                    mitigated_sig[t] = True
                 add(zone)
                 floor = t + 1
         while pending is not None and pending[0] == t:

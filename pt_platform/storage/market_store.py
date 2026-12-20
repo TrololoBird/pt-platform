@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
 import numpy as np
 
-from pt_platform.core.json_codec import dumps_str
+from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import (
     TF_MS,
     Candle,
@@ -555,6 +556,50 @@ def load_decision_trace_by_bar(
     )
 
 
+def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | None = None) -> int:
+    """Snapshot plan metadata and catalog eligibility on publication or initial catch-up."""
+    where = (
+        "p.plan_id=?" if plan_id is not None else
+        "NOT EXISTS (SELECT 1 FROM signal_outcomes o WHERE o.plan_id=p.plan_id)"
+    )
+    plans = conn.execute(
+        f"""SELECT p.*, COALESCE(i.tradable_on_bingx_vst,0) AS vst FROM trade_plans p
+            LEFT JOIN instruments i ON i.symbol=p.symbol WHERE {where}""",
+        (plan_id,) if plan_id is not None else (),
+    )
+    rows = []
+    for p in plans:
+        meta = loads(p["meta_json"])
+        # Early profile plans stored KIND/CONSTRUCT/STATE only in their published reason.
+        label = p["reason"].partition(" ")[0]
+        parts = label.split("/")
+        legacy_setup = parts[-2] if len(parts) in (3, 4) else "UNKNOWN"
+        if label.startswith("PEAK_DUMP_"):
+            legacy_setup = label
+        rr = meta.get("planned_net_rr", meta.get("net_rr"))
+        if rr is None and (match := re.search(r"\bnet_rr=(\d+(?:\.\d+)?)\b", p["reason"])):
+            rr = float(match[1])
+        structure = (
+            meta.get("structure_type") or meta.get("setup_type") or meta.get("structure")
+            or legacy_setup
+        )
+        rows.append((
+            p["plan_id"], p["symbol"], p["tf"], p["direction"], p["strategy"], structure,
+            meta.get("entry_source") or meta.get("entry_origin"),
+            meta.get("tp_source") or meta.get("target_source"), p["vst"],
+            p["entry_price"], p["sl_price"], meta.get("tp1_price"), p["tp_price"],
+            rr, p["created_at_ms"], p["expires_at_ms"], now_ms,
+        ))
+    conn.executemany(
+        """INSERT INTO signal_outcomes (
+            plan_id,symbol,tf,direction,strategy,structure_type,entry_source,tp_source,
+            tradable_on_bingx_vst,entry_price,sl_price,tp1_price,tp_price,planned_net_rr,
+            created_at_ms,expires_at_ms,updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows,
+    )
+    return len(rows)
+
+
 def write_trade_plan_and_alert(
     writer: DBWriter,
     plan: TradePlan,
@@ -615,6 +660,7 @@ def write_trade_plan_and_alert(
         plan_inserted = p_cur.rowcount == 1
         alert_inserted = False
         if plan_inserted:
+            seed_signal_outcomes(conn, created_at_ms, plan.plan_id)
             a_cur = conn.execute(
                 """
                 INSERT INTO alerts (

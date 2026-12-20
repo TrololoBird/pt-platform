@@ -57,6 +57,7 @@ def test_init_all_three_databases_and_wal_mode(tmp_path: Path) -> None:
             "collector_health",
             "alerts",
             "trade_plans",
+            "signal_outcomes",
         },
         dbs.execution_db: {
             "consumed_plans",
@@ -274,6 +275,10 @@ def test_decision_trace_atomic_with_plan_and_spot_1d_isolation(tmp_path: Path) -
         )
         assert p_ok is True
         assert a_ok is True
+        outcome = writer.fetchone(
+            "SELECT status FROM signal_outcomes WHERE plan_id=?", (plan.plan_id,)
+        )
+        assert outcome is not None and outcome["status"] == "PENDING"
 
         # Write a futures 1d candle for ETH, but NO spot 1d candle -> spot loader must return None
         write_candles(
@@ -345,3 +350,17 @@ def test_decision_trace_atomic_with_plan_and_spot_1d_isolation(tmp_path: Path) -
         assert float(btc_spot.close[0]) == 50000.0
         # ETH has only futures 1d candle -> spot loader must NOT fall back to futures
         assert load_spot_market_snapshot(pool, "ETH/USDT:USDT") is None
+
+
+def test_defer_checkpoint_only_during_one_commit(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "market.db") as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=37")
+        with writer.transaction(defer_checkpoint=True) as conn:
+            assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+            conn.execute("CREATE TABLE example (n INTEGER)")
+        assert writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 37
+        with pytest.raises(ValueError), writer.transaction(defer_checkpoint=True) as conn:
+            conn.execute("INSERT INTO example VALUES(1)")
+            raise ValueError
+        assert writer.execute("SELECT COUNT(*) FROM example").fetchone()[0] == 0
+        assert writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 37

@@ -167,6 +167,9 @@ class ReversalDto(BaseModel):
 
 
 class IndicatorsResponse(BaseModel):
+    range_top: float | None = None
+    range_bottom: float | None = None
+    range_start_ts: int | None = None
     symbol: str
     market: str = "futures"
     tf: str
@@ -294,6 +297,9 @@ class TradesSummaryResponse(BaseModel):
 
 
 class LiveSignalDto(BaseModel):
+    outcome_status: str | None = None
+    outcome_r: float | None = None
+    outcome_tp1_hit: bool = False
     plan_id: str
     symbol: str
     tf: str
@@ -447,6 +453,9 @@ def archive_after_ms(bar_time: int, bar_close_time: int, grace_ms: int = 60_000)
 
 
 class DecisionTraceResponse(BaseModel):
+    range_top: float | None = None
+    range_bottom: float | None = None
+    range_start_ts: int | None = None
     symbol: str
     market: str = "futures"
     tf: str
@@ -471,3 +480,63 @@ class DecisionTraceResponse(BaseModel):
     @property
     def archive_after_ms(self) -> int:
         return archive_after_ms(self.bar_time, self.bar_close_time)
+
+
+class SignalOutcomeDto(BaseModel):
+    plan_id: str
+    symbol: str
+    tf: str
+    direction: str
+    structure_type: str | None
+    status: str
+    entry_price: float
+    sl_price: float
+    tp1_price: float | None
+    tp_price: float
+    result_r: float
+    mfe_r: float
+    mae_r: float
+    tp1_hit: bool
+    same_bar_conflict: bool
+    strategy_bar_ts: int
+    created_at_ms: int
+    resolved_at_ms: int | None
+
+
+class SignalGroupDto(BaseModel):
+    key: str
+    filled: int
+    closed: int
+    winrate_pct: float | None
+    total_net_r: float
+    avg_mfe_r: float | None
+
+
+class SignalSummaryDto(BaseModel):
+    total_signals: int
+    pending_count: int
+    expired_no_fill_count: int
+    filled_count: int
+    fill_rate_pct: float | None
+    active_count: int
+    closed_count: int
+    tp_count: int
+    sl_count: int
+    expired_open_count: int
+    same_bar_conflict_count: int
+    tp1_hit_count: int
+    tp1_rate_pct: float | None
+    winrate_pct: float | None
+    total_net_r: float
+    avg_net_r: float | None
+    profit_factor_r: float | None
+    avg_mfe_r: float | None
+    avg_mae_r: float | None
+
+
+class SignalStatsResponse(BaseModel):
+    summary: SignalSummaryDto
+    by_tf: list[SignalGroupDto]
+    by_direction: list[SignalGroupDto]
+    by_structure: list[SignalGroupDto]
+    items: list[SignalOutcomeDto]

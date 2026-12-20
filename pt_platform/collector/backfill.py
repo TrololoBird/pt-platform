@@ -203,6 +203,16 @@ def parse_reconnected_kline_series(
     return out
 
 
+def cached_bingx_catalog(writer: DBWriter) -> dict[str, tuple[bool, bool, int]]:
+    """Use stored eligibility without claiming a new exchange check."""
+    rows = writer.fetchall(
+        "SELECT symbol, tradable_on_bingx_live, tradable_on_bingx_vst, bingx_checked_ms "
+        "FROM instruments"
+    )
+    LOGGER.info("BingX catalog refresh disabled, using %d stored instrument records", len(rows))
+    return {r[0]: (bool(r[1]), bool(r[2]), int(r[3])) for r in rows}
+
+
 class BinanceRestBackfill:
     """Single ccxt.async_support.binanceusdm client for discovery, backfill, heal, OI/funding."""
 
@@ -224,9 +234,15 @@ class BinanceRestBackfill:
     async def close(self) -> None:
         await self._exchange.close()
 
-    async def discover_instruments(self) -> list[Instrument]:
+    async def discover_instruments(
+        self, cached_catalog: Mapping[str, tuple[bool, bool, int]] | None = None,
+    ) -> list[Instrument]:
         """Discover all active Binance USD-M USDT perpetuals and mark BingX Live/VST flags."""
-        live_syms, vst_syms, bingx_checked_ms = await fetch_bingx_catalogs()
+        live_syms: set[str] = set()
+        vst_syms: set[str] = set()
+        checked_ms = 0
+        if cached_catalog is None:
+            live_syms, vst_syms, checked_ms = await fetch_bingx_catalogs()
         markets = await self._exchange.load_markets()
 
         tickers: dict[str, Any] = {}
@@ -271,8 +287,11 @@ class BinanceRestBackfill:
             if isinstance(ticker, dict) and ticker.get("quoteVolume") is not None:
                 vol_24h = float(ticker["quoteVolume"])
 
-            on_live = symbol in live_syms
-            on_vst = symbol in vst_syms
+            if cached_catalog is None:
+                on_live, on_vst = symbol in live_syms, symbol in vst_syms
+                bingx_checked_ms = checked_ms
+            else:
+                on_live, on_vst, bingx_checked_ms = cached_catalog.get(symbol, (False, False, 0))
             instruments.append(
                 Instrument(
                     symbol=symbol,

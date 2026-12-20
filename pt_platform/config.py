@@ -77,7 +77,7 @@ class ExecutionConfig:
     risk_pct: float = 0.01
     max_open_positions: int = 5
     max_exposure_usdt: float = 1500.0
-    max_stop_pct: float = 0.08
+    max_stop_pct: float = 0.10
     min_short_volume_24h_usdt: float = 25_000_000.0
     strategy_cooldown_ms: int = 3_600_000
     plan_poll_interval_s: float = 2.0
@@ -241,7 +241,7 @@ def load_config(
         risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
         max_open_positions=int(ex_cfg.get("max_open_positions", 5)),
         max_exposure_usdt=float(ex_cfg.get("max_exposure_usdt", 1500.0)),
-        max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.08)),
+        max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.10)),
         min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
         strategy_cooldown_ms=int(ex_cfg.get("strategy_cooldown_ms", 3_600_000)),
         enable_tp1_breakeven=ex_cfg.get("enable_tp1_breakeven") is True,

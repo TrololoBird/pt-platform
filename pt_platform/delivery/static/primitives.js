@@ -70,6 +70,12 @@ class LiquidityDetectorPrimitive {
     this._visible = true;
     this._htfZones = [];
     this._htfVisible = false;
+    this._range = null;
+    this._tags = [];
+    this._labelView = {
+      zOrder: () => "top",
+      renderer: () => ({ draw: target => this._drawLabels(target) }),
+    };
     this._paneView = {
       zOrder: () => "bottom",
       renderer: () => ({ draw: (target) => this._draw(target) }),
@@ -88,12 +94,16 @@ class LiquidityDetectorPrimitive {
     this._htfVisible = Boolean(htfVisible);
     if (this._requestUpdate) this._requestUpdate();
   }
+  setRange(trace) {
+    this._range = trace?.range_top > trace?.range_bottom && Number.isFinite(trace.range_start_ts) ? trace : null;
+    this._requestUpdate?.();
+  }
   updateAllViews() {}
-  paneViews() { return (this._visible || this._htfVisible) ? [this._paneView] : []; }
+  paneViews() { return (this._visible || this._htfVisible) ? [this._paneView, this._labelView] : []; }
 
   _draw(target) {
     if ((!this._visible && !this._htfVisible) || !this._chart || !this._series) return;
-    if (this._zones.length === 0 && this._htfZones.length === 0) return;
+    this._tags = [];
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
       const hpr = scope.horizontalPixelRatio;
@@ -103,7 +113,21 @@ class LiquidityDetectorPrimitive {
       const hPx = scope.bitmapSize.height;
 
       ctx.save();
-      const pendingTags = [];
+      const pendingTags = this._tags;
+      if (this._visible && this._range) {
+        const { range_start_ts, range_top, range_bottom } = this._range;
+        const x = toX(this._chart, this._series, range_start_ts / 1000, widthCss);
+        const top = this._series.priceToCoordinate(range_top);
+        const bottom = this._series.priceToCoordinate(range_bottom);
+        if (x !== null && x < widthCss && top !== null && bottom !== null) {
+          const left = Math.max(0, x * hpr);
+          ctx.lineWidth = hpr;
+          ctx.setLineDash([4 * hpr, 3 * hpr]);
+          ctx.strokeStyle = "#d69c35";
+          ctx.strokeRect(left, top * vpr, rightPx - left, (bottom - top) * vpr);
+          pendingTags.push({ x: left + 6 * hpr, rawY: top * vpr, tag: "Флэт", stroke: ctx.strokeStyle });
+        }
+      }
 
       // Draw causal HTF (1D) zones when enabled (subtle dashed indigo/amber outline, never stretches scale)
       if (this._htfVisible && this._htfZones.length > 0) {
@@ -137,28 +161,7 @@ class LiquidityDetectorPrimitive {
         }
       }
 
-      if (!this._visible) {
-        const placedH = spreadLabels(pendingTags.slice(-10), 16 * vpr, 14 * vpr, hPx - 14 * vpr);
-        ctx.setLineDash([]);
-        ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
-        for (const t of placedH) {
-          const tw = ctx.measureText(t.tag).width + 8 * hpr;
-          t.x = Math.max(2 * hpr, Math.min(t.x, rightPx - Math.min(rightPx * .22, 156 * hpr) - tw - 5 * hpr));
-          const bh = 14 * vpr;
-          drawRoundedPill(ctx, t.x, t.y - bh * 0.5, tw, bh, 3 * vpr);
-          ctx.fillStyle = "rgba(11, 18, 32, 0.80)";
-          ctx.fill();
-          ctx.strokeStyle = t.stroke;
-          ctx.lineWidth = 0.8 * hpr;
-          ctx.stroke();
-          ctx.fillStyle = "#e6edf7";
-          ctx.fillText(t.tag, t.x + 4 * hpr, t.y + 3 * vpr);
-        }
-        ctx.restore();
-        return;
-      }
-
-      for (const z of this._zones) {
+      for (const z of this._visible ? this._zones : []) {
         const yTop = this._series.priceToCoordinate(z.top);
         const yBot = this._series.priceToCoordinate(z.bottom);
         if (yTop === null || yBot === null) continue;
@@ -178,22 +181,18 @@ class LiquidityDetectorPrimitive {
         const x2Px = x2Raw * hpr;
 
         const isMicro = z.kind === "MICRO_BASE";
-        const isRange = z.kind === "RANGE";
         const isPP = z.kind === "PP";
         const isBull = z.direction === "BULL";
 
         let stroke = isBull ? "rgba(13, 148, 136, 0.90)" : "rgba(209, 59, 76, 0.90)";
-        let fill = isBull ? "rgba(13, 148, 136, 0.18)" : "rgba(209, 59, 76, 0.18)";
+        let fill = isBull ? "rgba(13, 148, 136, 0.26)" : "rgba(209, 59, 76, 0.26)";
         if (isMicro) {
           stroke = "rgba(120, 136, 160, 0.85)";
           fill = "rgba(120, 136, 160, 0.15)";
-        } else if (isRange) {
-          stroke = "rgba(96, 116, 148, 0.80)";
-          fill = "rgba(96, 116, 148, 0.12)";
         }
 
         if (x2Px >= 0 && x1Px <= rightPx) {
-          ctx.lineWidth = Math.max(1, hpr);
+          ctx.lineWidth = Math.max(1, 1.4 * hpr);
           if (z.state === "TRAP") ctx.setLineDash([4 * hpr, 3 * hpr]);
           else if (isPP) ctx.setLineDash([2 * hpr, 2 * hpr]);
           else ctx.setLineDash([]);
@@ -222,7 +221,6 @@ class LiquidityDetectorPrimitive {
           let tag = "";
           if (isPP) tag = z.structure === "PP_EARLY" ? "Ранний ПП" : "ПП";
           else if (z.kind === "WICK_REJECTION") tag = "Фитиль";
-          else if (isRange) tag = "Рейндж";
           else if (z.state === "TRAP") tag = "Ловушка";
           else if (z.state === "DOUBLE_TRAP") tag = "2x Ловушка";
           else if (z.structure === "BASE_IN_BASE") tag = "БвБ";
@@ -241,16 +239,26 @@ class LiquidityDetectorPrimitive {
         }
       }
 
-      // Anti-collision pass for zone tags
-      const placed = spreadLabels(pendingTags.slice(-10), 16 * vpr, 14 * vpr, hPx - 14 * vpr);
+      ctx.restore();
+    });
+  }
+
+  _drawLabels(target) {
+    target.useBitmapCoordinateSpace((scope) => {
+      const ctx = scope.context;
+      const hpr = scope.horizontalPixelRatio;
+      const vpr = scope.verticalPixelRatio;
+      const { width: rightPx, height: hPx } = scope.bitmapSize;
+      ctx.save();
+      const placed = spreadLabels(this._tags.slice(-10), 16 * vpr, 14 * vpr, hPx - 14 * vpr);
       ctx.setLineDash([]);
       ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
       for (const t of placed) {
         const tw = ctx.measureText(t.tag).width + 8 * hpr;
-          t.x = Math.max(2 * hpr, Math.min(t.x, rightPx - Math.min(rightPx * .22, 156 * hpr) - tw - 5 * hpr));
+        t.x = Math.max(6 * hpr, Math.min(t.x, rightPx - Math.min(rightPx * .22, 156 * hpr) - tw - 5 * hpr));
         const bh = 14 * vpr;
         drawRoundedPill(ctx, t.x, t.y - bh * 0.5, tw, bh, 3 * vpr);
-        ctx.fillStyle = "rgba(11, 18, 32, 0.80)";
+        ctx.fillStyle = "rgb(11, 18, 32)";
         ctx.fill();
         ctx.strokeStyle = t.stroke;
         ctx.lineWidth = 0.8 * hpr;
@@ -332,7 +340,7 @@ class HeatmapPrimitive {
         const distPct = refPrice > 0 ? Math.abs(b.price - refPrice) / refPrice : 0;
         const isFar = distPct > 0.05;
         const isSwept = b.state === "SWEPT";
-        const alpha = isSwept ? 0.22 : (isFar ? (b.tier === "HIGH" ? 0.30 : 0.20) : (b.tier === "HIGH" ? 0.66 : 0.44));
+        const alpha = isSwept ? 0.14 : (isFar ? (b.tier === "HIGH" ? 0.22 : 0.14) : (b.tier === "HIGH" ? 0.48 : 0.3));
         ctx.fillStyle = b.tier === "HIGH"
           ? `rgba(239, 68, 68, ${alpha})`
           : `rgba(168, 85, 247, ${alpha})`;
@@ -418,13 +426,14 @@ class DivergenceRayPrimitive {
       for (const it of placed) {
         const tw = ctx.measureText(it.label).width + 8 * hpr;
         const bh = 14 * vpr;
-        it.x = Math.max(0, Math.min(it.x, widthCss * hpr - tw - 3 * hpr));
-        ctx.strokeStyle = it.color;
-        ctx.lineWidth = hpr;
-        ctx.beginPath();
-        ctx.moveTo(it.anchorX, it.anchorY);
-        ctx.lineTo(it.x + 4 * hpr, it.y);
-        ctx.stroke();
+        const gap = 8 * hpr;
+        const maxX = widthCss * hpr - tw - 3 * hpr;
+        const candidates = labelItems.flatMap(p => [p.anchorX + gap, p.anchorX - tw - gap]);
+        const free = candidates.filter(x => x >= 3 * hpr && x <= maxX &&
+          labelItems.every(p => Math.abs(p.anchorY - it.y) > bh / 2 + 5 * vpr ||
+            p.anchorX <= x - gap || p.anchorX >= x + tw + gap));
+        if (!free.length) continue;
+        it.x = free.sort((a, b) => Math.abs(a - it.x) - Math.abs(b - it.x))[0];
         drawRoundedPill(ctx, it.x, it.y - bh * 0.5, tw, bh, 3 * vpr);
         ctx.fillStyle = "rgba(11, 18, 32, 0.88)";
         ctx.fill();
@@ -850,7 +859,13 @@ class VisibleVolumeProfile {
   }
 }
 
+function zoneDistancePct({ marketMode, formingBar, lastPrice, lastBars }, level) {
+  const ref = (marketMode === "spot" ? formingBar?.close : lastPrice) || lastBars.at(-1)?.close;
+  return ref > 0 ? ((level - ref) / ref) * 100 : null;
+}
+
 window.PTPrimitives = {
+  zoneDistancePct,
   VisibleVolumeProfile,
   LiquidityDetectorPrimitive,
   HeatmapPrimitive,

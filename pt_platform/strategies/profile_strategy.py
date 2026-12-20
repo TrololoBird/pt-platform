@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pt_platform.core.json_codec import dumps_str
@@ -27,6 +27,7 @@ from pt_platform.strategies.common import (
     compute_expires_at_ms,
     is_direction_allowed,
     profile_policy,
+    stop_too_few_ticks,
 )
 from pt_platform.strategies.higher_timeframes import Context
 
@@ -82,6 +83,68 @@ def structural_stop(z: LiquidityZone) -> float:
     top = max(z.top, z.structure_high if z.structure_high is not None else z.top)
     buffer = 0.15 * (top - bottom)
     return bottom - buffer if z.direction == "BULL" else top + buffer
+
+
+def _protected_zone(
+    zone: LiquidityZone,
+    entry: float,
+    ceiling: float,
+    zones: tuple[LiquidityZone, ...],
+    ctx: Context,
+) -> tuple[LiquidityZone, str | None]:
+    """Keep the native POC and size the stop from the enclosing or adjacent structure."""
+    bull = zone.direction == "BULL"
+    active = [
+        (src, other)
+        for src, levels in [("", zones), *((f.tf, f.zones) for f in ctx.frames)]
+        for other in levels
+        if other.zone_id != zone.zone_id
+        and other.direction == zone.direction
+        and other.kind in ("BASE", "RANGE", "PP")
+        and other.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
+    ]
+    parent = min(
+        (
+            (src, other)
+            for src, other in active
+            if src and other.kind != "PP" and other.bottom <= zone.bottom and zone.top <= other.top
+        ),
+        key=lambda pair: (pair[0] != "1h", pair[1].top - pair[1].bottom),
+        default=None,
+    )
+    outer = zone
+    label = None
+    if parent:
+        tf, level = parent
+        label = f"{tf} POC {level.poc:.10g}"
+        outer = replace(
+            zone,
+            structure_low=min(
+                zone.structure_low or zone.bottom, level.structure_low or level.bottom
+            ),
+            structure_high=max(zone.structure_high or zone.top, level.structure_high or level.top),
+        )
+    if zone.construct == "BASE_PLUS_BASE":
+        guards = [
+            other
+            for _, other in active
+            if other.first_touch_idx is None
+            and (other.top <= zone.bottom if bull else other.bottom >= zone.top)
+        ]
+        guards.sort(key=lambda other: -other.top if bull else other.bottom)
+        for guard in guards:
+            protected = replace(
+                outer,
+                structure_low=min(
+                    outer.structure_low or outer.bottom, guard.structure_low or guard.bottom
+                ),
+                structure_high=max(
+                    outer.structure_high or outer.top, guard.structure_high or guard.top
+                ),
+            )
+            if abs(entry - structural_stop(protected)) <= entry * (ceiling + 1e-12):
+                return protected, label
+    return outer, label
 
 
 def _trend_block(
@@ -168,6 +231,7 @@ def evaluate_profile_strategy_detailed(
     volume_24h_usdt: float,
     now_ms: int,
     policy: StrategyPolicy | None = None,
+    tick_size: float = 0.0,
     cooldown: StrategyCooldownTracker | None = None,
     funnel: RejectionFunnel | None = None,
     context: Context | None = None,
@@ -177,6 +241,8 @@ def evaluate_profile_strategy_detailed(
     lower_zones: Callable[[], tuple[LiquidityZone, ...]] | None = None,
 ) -> StrategyEvaluation:
     def skip(code: str, detail: str, status: str = "WATCH", **kwargs: Any) -> StrategyEvaluation:
+        if parent := kwargs.pop("parent", None):
+            detail += f" · внешняя структура {parent}"
         if funnel and status in ("REJECTED", "COOLDOWN"):
             funnel.reject(code)
         return StrategyEvaluation(
@@ -223,42 +289,62 @@ def evaluate_profile_strategy_detailed(
             return skip(
                 "RANGE_MIDDLE",
                 "Цена в середине незавершённого накопления",
-                observed={"position": pos},
+                observed={
+                    "position": pos,
+                    "range_top": box.top,
+                    "range_bottom": box.bottom,
+                    "range_start_ts": int(bars.open_ts[box.start_idx]),
+                },
                 threshold={"edge": 0.2},
             )
-        up = pos <= 0.2
-
-        if any(
-            z.state == "CHOPPED"
-            and (z.swept_idx or 0) >= box.start_idx
-            and z.bottom <= box.top
-            and z.top >= box.bottom
-            for z in liq.zones
-        ):
-            return skip("CHOPPED", "Ждём выхода из нового накопления на распиленном уровне")
-        # No tradable POC before the range exits. Only previously confirmed
-        # structures at this edge can originate a limit.
-        candidates = [
+        # A closed breakout remains a POC setup even while a new flat forms nearby.
+        confirmed = [
             z
             for z in candidates
-            if (z.direction == "BULL") == up
-            and abs(z.poc - (box.bottom if up else box.top)) <= 0.2 * height
+            if z.kind == "BASE"
+            and (price > z.top if z.direction == "BULL" else price < z.bottom)
         ]
-        if not candidates:
-            return skip(
-                "WAIT_REACTION",
-                "У границы нет подтверждённой свежей структуры",
-                observed={"position": pos},
-                threshold={"edge": 0.2},
+        if confirmed:
+            candidates = confirmed
+        else:
+            up = pos <= 0.2
+
+            if any(
+                z.state == "CHOPPED"
+                and (z.swept_idx or 0) >= box.start_idx
+                and z.bottom <= box.top
+                and z.top >= box.bottom
+                for z in liq.zones
+            ):
+                return skip("CHOPPED", "Ждём выхода из нового накопления на распиленном уровне")
+            # No tradable POC before the range exits. Only previously confirmed
+            # structures at this edge can originate a limit.
+            candidates = [
+                z
+                for z in candidates
+                if (z.direction == "BULL") == up
+                and abs(z.poc - (box.bottom if up else box.top)) <= 0.2 * height
+            ]
+            if not candidates:
+                return skip(
+                    "WAIT_REACTION",
+                    "У границы нет подтверждённой свежей структуры",
+                    observed={
+                        "position": pos,
+                        "range_top": box.top,
+                        "range_bottom": box.bottom,
+                        "range_start_ts": int(bars.open_ts[box.start_idx]),
+                    },
+                    threshold={"edge": 0.2},
+                )
+            opposite = box.top if up else box.bottom
+            range_target = Target(
+                opposite,
+                opposite,
+                "RANGE_EDGE",
+                tf,
+                f"futures:{symbol}:{tf}:RANGE:{bars.open_ts[box.start_idx]}:{ts}",
             )
-        opposite = box.top if up else box.bottom
-        range_target = Target(
-            opposite,
-            opposite,
-            "RANGE_EDGE",
-            tf,
-            f"futures:{symbol}:{tf}:RANGE:{bars.open_ts[box.start_idx]}:{ts}",
-        )
     if not candidates:
         if any(z.state == "CHOPPED" and z.bottom <= price <= z.top for z in liq.zones):
             return skip("CHOPPED", "Уровень распиливается, ждём выхода из нового накопления")
@@ -334,16 +420,9 @@ def evaluate_profile_strategy_detailed(
         if (sign > 0 and price <= z.top) or (sign < 0 and price >= z.bottom):
             best = best or skip("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
             continue
-        if any(
-            other.direction == z.direction
-            and other.kind in ("BASE", "RANGE")
-            and other.start_ts <= z.start_ts <= other.end_ts
-            and other.bottom <= entry <= other.top
-            for f in ctx.frames
-            for other in f.zones
-        ):
-            best = best or skip("HTF_STRUCTURE", "Эта структура относится к старшему ТФ", **fields)
-            continue
+        outer, parent = _protected_zone(z, entry, ceiling, liq.zones, ctx)
+        if parent:
+            fields["parent"] = parent
         if sign * (price - entry) <= 0 or abs(price - entry) > 2 * (z.top - z.bottom):
             best = best or skip(
                 "ZONE_TOO_FAR",
@@ -353,8 +432,18 @@ def evaluate_profile_strategy_detailed(
                 **fields,
             )
             continue
-        sl = structural_stop(z)
+        sl = structural_stop(outer)
         risk = abs(entry - sl)
+        if stop_too_few_ticks(risk, tick_size):
+            best = best or skip(
+                "STOP_TOO_FEW_TICKS",
+                "До стопа меньше 5 тиков",
+                "REJECTED",
+                observed={"ticks": risk / tick_size, "entry": entry, "sl": sl},
+                threshold={"min_ticks": 5},
+                **fields,
+            )
+            continue
         stop = risk / entry
         if stop + 1e-12 < floor or stop > ceiling + 1e-12:
             tight = stop < floor
@@ -487,8 +576,9 @@ def evaluate_profile_strategy_detailed(
             tp1_price=tp1,
             tp1_zone_id=tp1_id,
             decision_close=price,
-            outer_low=z.structure_low if z.structure_low is not None else z.bottom,
-            outer_high=z.structure_high if z.structure_high is not None else z.top,
+            parent_structure=fields.pop("parent", None),
+            outer_low=outer.structure_low if outer.structure_low is not None else outer.bottom,
+            outer_high=outer.structure_high if outer.structure_high is not None else outer.top,
             net_rr=round(rr, 3),
             stop_pct=round(stop * 100, 3),
             bb_squeeze=bool(ma.squeeze[t]),

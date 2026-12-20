@@ -13,7 +13,7 @@ import sqlite3
 from pt_platform.storage.trade_journal import JOURNAL_SCHEMA_SQL
 
 MARKET_SCHEMA_SQL = """
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -221,6 +221,45 @@ CREATE TABLE IF NOT EXISTS trade_plans (
 
 CREATE INDEX IF NOT EXISTS idx_trade_plans_created
     ON trade_plans (created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS signal_outcomes (
+    plan_id TEXT PRIMARY KEY REFERENCES trade_plans(plan_id) ON DELETE CASCADE,
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    structure_type TEXT NOT NULL,
+    entry_source TEXT,
+    tp_source TEXT,
+    tradable_on_bingx_vst INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    sl_price REAL NOT NULL,
+    tp1_price REAL,
+    tp_price REAL NOT NULL,
+    planned_net_rr REAL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN (
+        'PENDING','ACTIVE','HIT_TP','HIT_SL','EXPIRED_NO_FILL','EXPIRED_OPEN'
+    )),
+    tp1_hit INTEGER NOT NULL DEFAULT 0,
+    tp1_hit_at_ms INTEGER,
+    same_bar_conflict INTEGER NOT NULL DEFAULT 0,
+    filled_at_ms INTEGER,
+    filled_bar_ts INTEGER,
+    resolved_at_ms INTEGER,
+    resolved_price REAL,
+    result_r REAL,
+    mfe_r REAL,
+    mae_r REAL,
+    last_checked_ts INTEGER,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outcomes_status_created
+    ON signal_outcomes (status, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_outcomes_tf_status ON signal_outcomes (tf, status);
+CREATE INDEX IF NOT EXISTS idx_outcomes_created ON signal_outcomes (created_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS decision_traces (
     trace_id TEXT PRIMARY KEY,
@@ -687,7 +726,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
           AND module = 'signals';
         """
     )
-    conn.execute("PRAGMA user_version = 4;")
+    conn.execute("PRAGMA user_version = 5;")
 
 
 def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:

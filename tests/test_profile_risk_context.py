@@ -27,7 +27,8 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
         ("1h", 92.99, "STOP_EXCEEDS_CEILING"),
         ("4h", 92.501, "OK"),
         ("4h", 91.99, "STOP_EXCEEDS_CEILING"),
-        ("1d", 92.50, "STOP_EXCEEDS_CEILING"),
+        ("1d", 92.50, "OK"),
+        ("1d", 89.99, "STOP_EXCEEDS_CEILING"),
     ],
 )
 def test_rounded_profile_stop(tf: Timeframe, stop: float, reason: str) -> None:

@@ -48,8 +48,13 @@ _PROFILE_STOP_LIMITS: dict[Timeframe, tuple[float, float]] = {
     "15m": (0.007, 0.05),
     "1h": (0.01, 0.07),
     "4h": (0.01, 0.08),
-    "1d": (0.01, 0.07),
+    "1d": (0.01, 0.10),
 }
+
+
+def stop_too_few_ticks(distance: float, tick_size: float) -> bool:
+    """Allow equality despite floating-point subtraction of nearby prices."""
+    return tick_size > 0 and distance / tick_size < 5 - 1e-9
 
 
 def profile_policy(
@@ -569,10 +574,11 @@ def build_indicator_facts_and_metrics(
         extra = "" if len(ohlcv) >= 180 else f" (мало истории: {len(ohlcv)}/180 дн.)"
         facts.append(
             {
-                "module": "Зоны разворота",
-                "label": "Макро-дно (Spot 1D)",
+                "module": "PT Зоны разворота",
+                "label": f"Macro Floor {rev.macro_floor[last_idx]:.8g}",
                 "detail": (
-                    f"Капитуляция {cap:.1f} · {rev.regime} ({dist:+.2f} ATR) · {rev.status}{extra}"
+                    f"Просадка от хая {rev.drawdown_pct[last_idx]:.2f}% · Капитуляция {cap:.2f} · "
+                    f"{rev.regime} ({dist:+.2f} ATR) · {rev.status}{extra}"
                 ),
                 "tone": "bull" if bool(rev.accumulation_bar[last_idx]) else "neutral",
             }

@@ -17,7 +17,7 @@ def size_entry(
     oms: OrderManagementSystem,
 ) -> tuple[float, str]:
     symbol = plan.symbol
-    min_qty, step_size, _, min_notional = gateway.market_rules(symbol)
+    min_qty, step_size, tick_size, min_notional = gateway.market_rules(symbol)
     known, slots, exposure, conflict = oms.compute_reserved_risk(
         symbol=symbol,
         target_pos_side=plan.direction if gateway.hedged else "BOTH",
@@ -37,6 +37,7 @@ def size_entry(
         cfg=cfg,
         now_ms=now_ms,
         step_size=step_size,
+        tick_size=tick_size,
         tradable_on_bingx=gateway.has_market(symbol),
     )
     if not decision.approved:

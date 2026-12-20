@@ -113,7 +113,10 @@ def test_zero_repainting_liq_heatmap() -> None:
         for pb, fb in zip(pref_res.bands, full_bands_t, strict=True):
             assert pb.band_id == fb.band_id
             assert pb.tier == fb.tier
-            if fb.swept_idx is None or fb.swept_idx > t:
+            if fb.superseded_idx is not None and fb.superseded_idx <= t:
+                assert pb.state == "SUPERSEDED" and pb.superseded_idx == fb.superseded_idx
+                assert pb.swept_idx is None
+            elif fb.swept_idx is None or fb.swept_idx > t:
                 assert pb.state == "ACTIVE"
                 assert pb.swept_idx is None
             else:

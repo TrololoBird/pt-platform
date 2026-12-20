@@ -247,6 +247,16 @@ def test_delivery_api_read_only_and_endpoints(
                     assert rev_sc["market"] == "spot"
                     assert "items" in rev_sc
 
+                async with session.get(f"{base_url}/api/signal-stats?period=all") as r:
+                    assert r.status == 200
+                    stats = await r.json()
+                    assert stats["summary"]["total_signals"] == 0
+                    assert stats["summary"]["winrate_pct"] is None
+                    assert stats["items"] == []
+                for query in ("period=30d", "tf=5m", "limit=0"):
+                    async with session.get(f"{base_url}/api/signal-stats?{query}") as r:
+                        assert r.status == 422
+
                 async with session.get(f"{base_url}/api/trades") as r:
                     assert r.status == 200
                     assert (await r.json())["execution_available"] is False

@@ -210,4 +210,4 @@ def test_oms_blocks_legacy_before_quote(tmp_path: Path) -> None:
 
 
 def test_exact_one_percent_stop_survives_tick_rounding() -> None:
-    assert _risk(replace(_plan(), entry_price=20, sl_price=19.8, tp_price=21)).approved
+    assert _risk(replace(_plan(), entry_price=50, sl_price=49.5, tp_price=52)).approved

@@ -49,9 +49,22 @@ class DBWriter:
                 migrate_fn(conn)
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def _checkpoint_policy(self, defer: bool) -> Iterator[None]:
+        """Leave checkpoint work to regular commits and the collector's passive prune."""
+        if not defer:
+            yield
+            return
+        previous = int(self._conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0])
+        self._conn.execute("PRAGMA wal_autocheckpoint=0")
+        try:
+            yield
+        finally:
+            self._conn.execute(f"PRAGMA wal_autocheckpoint={previous}")
+
+    @contextmanager
+    def transaction(self, *, defer_checkpoint: bool = False) -> Iterator[sqlite3.Connection]:
         """Execute statements atomically inside a BEGIN IMMEDIATE transaction."""
-        with self._lock:
+        with self._lock, self._checkpoint_policy(defer_checkpoint):
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 yield self._conn

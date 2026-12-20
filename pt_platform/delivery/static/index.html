@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Prizrak Trade Platform — Terminal v3</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <div class="app-shell">
@@ -112,6 +112,7 @@
         <section id="decision-bar" class="decision-bar compact">
           <div id="decision-hist-banner" class="decision-hist-banner" style="display:none;">
             <span id="decision-hist-title">Анализ выбранного сигнала</span>
+            <span id="history-missing" hidden>Свечи сигнала нет в сохранённой истории. Показаны последние свечи.</span>
             <button id="decision-back-latest" class="ghost-btn-sm" type="button">Вернуться к текущей свече</button>
           </div>
           <button id="decision-mobile-toggle" class="decision-mobile-header" type="button">
@@ -162,6 +163,7 @@
               <button class="tab-btn" data-tab="peakdump">Peak &amp; Dump <span id="cnt-peakdump" class="tab-cnt">0</span></button>
               <button class="tab-btn" data-tab="reversal">Зоны разворота (1D) <span id="cnt-reversal" class="tab-cnt">0</span></button>
               <button class="tab-btn" data-tab="zones">Зоны ликвидности <span id="cnt-zones" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="stats">Статистика<span class="stats-mobile-label"> сигналов</span></button>
               <button class="tab-btn" data-tab="trades">Журнал VST <span id="cnt-trades" class="tab-cnt">0</span></button>
             </div>
             <button id="panel-toggle" class="icon-btn panel-toggle-btn" title="Свернуть/развернуть панель">▼</button>
@@ -207,7 +209,8 @@
                       <th data-sort="entry_price">Вход</th>
                       <th data-sort="stop_pct">SL (Стоп %)</th>
                       <th data-sort="tp_price">TP</th>
-                      <th data-sort="expires_at_ms">TTL</th>
+                      <th>Отработка</th>
+                      <th>R:R</th>
                       <th>Причина</th>
                       <th data-sort="created_at_ms">Время (UTC)</th>
                     </tr>
@@ -301,6 +304,20 @@
                 </table>
               </div>
               <div id="zones-cards" class="mobile-cards tnum"></div>
+            </div>
+
+            <div id="tab-stats" class="tab-pane tnum" style="display:none;">
+              <form id="stats-controls">
+                <select name="period" class="filter-select" aria-label="Период статистики">
+                  <option value="24h">24ч</option><option value="7d">7д</option><option value="all" selected>Всё</option>
+                </select>
+                <select name="tf" class="filter-select" aria-label="Таймфрейм статистики">
+                  <option value="all">ТФ · Все</option><option>15m</option><option>1h</option><option>4h</option><option>1d</option>
+                </select>
+                <label class="filter-check"><input type="checkbox" name="vst_only"/> Только VST</label>
+                <p>Ориентировочная оценка по закрытым свечам Binance Futures (без учёта стакана и проскальзывания; совпадение SL и TP в одной свече засчитывается консервативно в SL)</p>
+              </form>
+              <div id="stats-content"></div>
             </div>
 
             <!-- Tab: VST Trade Journal -->
@@ -401,7 +418,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=13"></script>
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/primitives.js?v=14"></script>
+  <script src="/static/signal-stats.js?v=1"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>
