@@ -28,7 +28,6 @@ from pt_platform.strategies.common import (
     StrategyCooldownTracker,
     StrategyPolicy,
     check_stop_and_net_rr,
-    is_direction_allowed,
 )
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 
@@ -70,13 +69,8 @@ def _make_plan(
     )
 
 
-def test_strategy_short_asymmetry_stop_ceiling_and_cooldown() -> None:
-    policy = StrategyPolicy(min_short_volume_24h_usdt=25_000_000.0, max_stop_pct=0.07)
-
-    # Low-liquidity coin: LONG allowed, SHORT blocked
-    assert is_direction_allowed(direction="LONG", volume_24h_usdt=5_000_000.0, policy=policy)
-    assert not is_direction_allowed(direction="SHORT", volume_24h_usdt=5_000_000.0, policy=policy)
-    assert is_direction_allowed(direction="SHORT", volume_24h_usdt=50_000_000.0, policy=policy)
+def test_strategy_stop_ceiling_and_cooldown() -> None:
+    policy = StrategyPolicy(max_stop_pct=0.07)
 
     # Hard stop ceiling (> 7%) rejected
     ok_wide, stop_pct, _ = check_stop_and_net_rr(
@@ -149,14 +143,20 @@ def test_profile_and_peak_dump_strategies_signal_rules() -> None:
     # No verified higher context: neither approach nor retest authorizes a limit.
     for tf in ("15m", "1d"):
         watch = evaluate_profile_strategy_detailed(
-            symbol="BTC/USDT:USDT", tf=tf, ohlcv=ohlcv,
-            volume_24h_usdt=100_000_000.0, now_ms=1_700_100_000_000,
+            symbol="BTC/USDT:USDT",
+            tf=tf,
+            ohlcv=ohlcv,
+            volume_24h_usdt=100_000_000.0,
+            now_ms=1_700_100_000_000,
         )
         assert watch.plan is None and watch.reason_code == "MISSING_HTF"
     lo[-1] = 100.6
     retest = evaluate_profile_strategy_detailed(
-        symbol="BTC/USDT:USDT", tf="15m", ohlcv=ohlcv,
-        volume_24h_usdt=100_000_000.0, now_ms=1_700_100_000_000,
+        symbol="BTC/USDT:USDT",
+        tf="15m",
+        ohlcv=ohlcv,
+        volume_24h_usdt=100_000_000.0,
+        now_ms=1_700_100_000_000,
     )
     assert retest.plan is None
 

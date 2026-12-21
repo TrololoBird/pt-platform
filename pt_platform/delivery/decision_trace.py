@@ -36,9 +36,7 @@ from pt_platform.storage.market_store import (
 )
 from pt_platform.strategies.btc_context import btc_context
 from pt_platform.strategies.common import (
-    StrategyPolicy,
     build_indicator_facts_and_metrics,
-    is_direction_allowed,
     zone_count,
 )
 from pt_platform.strategies.higher_timeframes import HigherTimeframes
@@ -49,14 +47,9 @@ if TYPE_CHECKING:
 TRADING_TFS: frozenset[str] = frozenset({"15m", "1h", "4h", "1d"})
 
 _REASON_LABELS: dict[str, str] = {
-    "SHORT_LOW_VOLUME": "SHORT отклонён: объём 24ч ниже порога",
-    "STALE_MARKET_DATA": "Нет свежего объёма за 24ч",
-    "NO_CONFLUENCE": "Зона TRAP без подтверждения (нет дивергенции / Neon / Disbalance)",
     "INVALIDATED_WICK": "Свеча уже пробила стоп-уровень зоны",
     "STOP_TOO_FEW_TICKS": "До стопа меньше пяти тиков",
-    "STOP_OR_RR": "Стоп-лосс вне [0.5%..7%] или чистый R:R ниже 1.5",
     "NEAR_OBSTACLE": "Близкое встречное препятствие не даёт требуемого R:R",
-    "FALLING_KNIFE": "Защита от контртрендового LONG на свече обвала без удержания",
     "COOLDOWN": "Активен кулдаун по зоне/направлению",
     "WIDE_CANDLE": "Аномально широкая свеча относительно предыдущего ATR",
     "CONFLICT_RESOLVED": "Конфликт стратегий разрешён в пользу более приоритетного плана",
@@ -88,10 +81,8 @@ _VOLUME_FRESHNESS_MAX_AGE_MS = 600_000
 def load_market_context(
     market_pool: ReadOnlyPool,
     symbol: str,
-    policy: StrategyPolicy | None = None,
 ) -> MarketContextDto:
     """Load live market context with separate ticker/mark/OI clocks and strict SHORT freshness."""
-    pol = policy or StrategyPolicy()
     now_ms = int(time.time() * 1000)
 
     # Resolve futures symbol if a spot symbol like BTC/USDT was passed
@@ -165,20 +156,8 @@ def load_market_context(
 
     vol_age_ms = max(now_ms - ts_ticker_ms, 0) if ts_ticker_ms > 0 else 0
     volume_fresh = (
-        0 < ts_ticker_ms <= now_ms
-        and vol_24h > 0.0
-        and vol_age_ms <= _VOLUME_FRESHNESS_MAX_AGE_MS
+        0 < ts_ticker_ms <= now_ms and vol_24h > 0.0 and vol_age_ms <= _VOLUME_FRESHNESS_MAX_AGE_MS
     )
-    if not volume_fresh:
-        short_allowed = False
-        short_block_reason = "STALE_VOLUME"
-    elif not is_direction_allowed(direction="SHORT", volume_24h_usdt=vol_24h, policy=pol):
-        short_allowed = False
-        short_block_reason = "LOW_VOLUME"
-    else:
-        short_allowed = True
-        short_block_reason = ""
-
     return MarketContextDto(
         symbol=symbol,
         last_price=last_price,
@@ -196,9 +175,6 @@ def load_market_context(
         funding_rate=funding_rate,
         next_funding_ts_ms=next_funding_ts,
         price_precision=int(inst["price_precision"]) if inst else 8,
-        short_allowed=short_allowed,
-        short_block_reason=short_block_reason,
-        short_min_volume_usdt=pol.min_short_volume_24h_usdt,
         tradable_on_bingx=bingx,
         tradable_on_bingx_live=bingx_live,
         tradable_on_bingx_vst=bingx_vst,
@@ -213,7 +189,7 @@ def plan_row_to_dto(
     entry = float(row["entry_price"])
     sl = float(row["sl_price"])
     expires_at_ms = int(row["expires_at_ms"])
-    stop_pct = round(abs(entry - sl) / max(entry, 1e-12) * 100.0, 2)
+    stop_pct = abs(entry - sl) / entry * 100
     meta_dict: dict[str, Any] = {}
     try:
         raw_meta = loads(str(row["meta_json"] or "{}"))
@@ -222,17 +198,19 @@ def plan_row_to_dto(
     except Exception:
         meta_dict = {}
 
+    keys = row.keys()
     exec_status, filled = execution if execution else (None, 0.0)
     if exec_status not in (None, "UNAVAILABLE"):
         plan_status = "CONSUMED"
     elif meta_dict.get("policy_version") != "profile-2026":
         plan_status = "ARCHIVED"
+    elif "outcome_status" in keys and row["outcome_status"] == "CANCELLED_BEFORE_FILL":
+        plan_status = "CANCELLED_BEFORE_FILL"
     elif expires_at_ms > now_ms:
         plan_status = "ACTIVE"
     else:
         plan_status = "EXPIRED"
 
-    keys = row.keys()
     dto = LiveSignalDto(
         plan_id=str(row["plan_id"]),
         symbol=str(row["symbol"]),
@@ -329,7 +307,7 @@ def _parse_facts(raw_json: str, precision: int) -> list[DecisionFactDto]:
 def _parse_reasons(raw_json: str, precision: int | None = None) -> list[dict[str, Any]]:
     try:
         items = loads(raw_json)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return []
     reasons = [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
     for reason in reasons:
@@ -479,7 +457,8 @@ def indicator_range(pool: ReadOnlyPool, bundle: IndicatorBundle) -> dict[str, An
 
 
 def _range_fields(
-    reasons: list[dict[str, Any]], bundle: IndicatorBundle | None = None,
+    reasons: list[dict[str, Any]],
+    bundle: IndicatorBundle | None = None,
 ) -> dict[str, Any]:
     for record in reasons:
         if record.get("code") != "RANGE_MIDDLE":
@@ -491,7 +470,8 @@ def _range_fields(
         # Pre-migration traces recorded only the normalized position.
         if bundle is not None and (box := current_accumulation(bundle.ohlcv)):
             return {
-                "range_top": box.top, "range_bottom": box.bottom,
+                "range_top": box.top,
+                "range_bottom": box.bottom,
                 "range_start_ts": int(bundle.ohlcv.open_ts[box.start_idx]),
             }
     return {}
@@ -512,7 +492,8 @@ def build_decision_trace(
     # Mode 1: Historical event lookup by plan_id
     if plan_id:
         plan_row = rt.market_pool.fetchone(
-            "SELECT * FROM trade_plans WHERE plan_id = ? LIMIT 1;",
+            "SELECT p.*, o.status AS outcome_status FROM trade_plans p "
+            "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
             (plan_id,),
         )
         trace_row = load_decision_trace_by_plan_id(rt.market_pool, plan_id)
@@ -617,9 +598,11 @@ def build_decision_trace(
     bundle_facts, bundle_metrics = _facts_from_bundle(bundle, mctx.price_precision)
 
     if market == "futures" and eff_tf in TF_MS and eff_tf not in TRADING_TFS:
-        bundle_metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
-            symbol, cast(Timeframe, eff_tf), bar_close_ms
-        ).summary()
+        bundle_metrics["higher_timeframes"] = (
+            HigherTimeframes(rt.market_pool)
+            .load(symbol, cast(Timeframe, eff_tf), bar_close_ms)
+            .summary()
+        )
 
     # Non-trading TFs (5m, 30m) or Spot market: never form plans
     if market == "spot" or eff_tf not in TRADING_TFS:
@@ -662,7 +645,8 @@ def build_decision_trace(
         expires_at_ms = int(trace_row["expires_at_ms"] or 0)
         if tr_plan_id:
             plan_row = rt.market_pool.fetchone(
-                "SELECT * FROM trade_plans WHERE plan_id = ? LIMIT 1;",
+                "SELECT p.*, o.status AS outcome_status FROM trade_plans p "
+                "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
                 (tr_plan_id,),
             )
             if plan_row is not None:
@@ -674,18 +658,20 @@ def build_decision_trace(
                 verdict = "NO_DATA"
                 tr_plan_id = None
                 expires_at_ms = 0
-        facts = _parse_facts(
-            str(trace_row["observations_json"]), mctx.price_precision
-        ) or bundle_facts
+        facts = (
+            _parse_facts(str(trace_row["observations_json"]), mctx.price_precision) or bundle_facts
+        )
         reasons = _parse_reasons(str(trace_row["reasons_json"]), mctx.price_precision)
         metrics = _parse_metrics(str(trace_row["metrics_json"]))
         if "bb_percentile" not in metrics:
             # Preserve the recorded verdict. Enrich legacy bars from closed data as of that bar.
             metrics = {**metrics, **bundle_metrics}
             facts = bundle_facts
-            metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
-                symbol, cast(Timeframe, eff_tf), bar_close_ms
-            ).summary()
+            metrics["higher_timeframes"] = (
+                HigherTimeframes(rt.market_pool)
+                .load(symbol, cast(Timeframe, eff_tf), bar_close_ms)
+                .summary()
+            )
         return DecisionTraceResponse(
             symbol=symbol,
             market="futures",
@@ -711,9 +697,11 @@ def build_decision_trace(
             market_context=mctx,
         )
 
-    bundle_metrics["higher_timeframes"] = HigherTimeframes(rt.market_pool).load(
-        symbol, cast(Timeframe, eff_tf), bar_close_ms
-    ).summary()
+    bundle_metrics["higher_timeframes"] = (
+        HigherTimeframes(rt.market_pool)
+        .load(symbol, cast(Timeframe, eff_tf), bar_close_ms)
+        .summary()
+    )
     # Check if a real persisted trade_plan exists for this exact bar (pre-upgrade plan)
     plan_row = rt.market_pool.fetchone(
         """

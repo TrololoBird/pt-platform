@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Literal
@@ -571,19 +570,8 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
     rows = []
     for p in plans:
         meta = loads(p["meta_json"])
-        # Early profile plans stored KIND/CONSTRUCT/STATE only in their published reason.
-        label = p["reason"].partition(" ")[0]
-        parts = label.split("/")
-        legacy_setup = parts[-2] if len(parts) in (3, 4) else "UNKNOWN"
-        if label.startswith("PEAK_DUMP_"):
-            legacy_setup = label
         rr = meta.get("planned_net_rr", meta.get("net_rr"))
-        if rr is None and (match := re.search(r"\bnet_rr=(\d+(?:\.\d+)?)\b", p["reason"])):
-            rr = float(match[1])
-        structure = (
-            meta.get("structure_type") or meta.get("setup_type") or meta.get("structure")
-            or legacy_setup
-        )
+        structure = meta.get("structure_type") or meta.get("setup_type") or "UNKNOWN"
         rows.append((
             p["plan_id"], p["symbol"], p["tf"], p["direction"], p["strategy"], structure,
             meta.get("entry_source") or meta.get("entry_origin"),
@@ -591,8 +579,8 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
             p["entry_price"], p["sl_price"], meta.get("tp1_price"), p["tp_price"],
             rr, p["created_at_ms"], p["expires_at_ms"], now_ms,
             engine_cohort(p["strategy"], meta.get("policy_version")),
-            liquidity_class(conn, p["symbol"], p["created_at_ms"]),
-            meta.get("entry_mode", "AUTO_LIMIT"),
+            liquidity_class(p["symbol"], meta.get("volume_24h_usdt",0)),
+            "AUTO_LIMIT",
         ))
     conn.executemany(
         """INSERT INTO signal_outcomes (

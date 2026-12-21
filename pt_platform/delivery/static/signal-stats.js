@@ -6,7 +6,7 @@ window.PTSignalStats = (() => {
 
   function badge(status, result, tp1, conflict) {
     const labels = {
-      PENDING: "Ожидает", EXPIRED_NO_FILL: "Не забран", ACTIVE: "В работе",
+      PENDING: "Ожидает", CANCELLED_BEFORE_FILL: "Отменён до входа", EXPIRED_NO_FILL: "Не забран", ACTIVE: "В работе",
       HIT_TP: "TP ✓", HIT_SL: "SL ✗", EXPIRED_OPEN: "По сроку",
     };
     const value = Number.isFinite(result) ? " " + signed(result, 1) : "";
@@ -29,7 +29,7 @@ window.PTSignalStats = (() => {
     ];
     return '<div class="stats-kpis">' + kpis.map(([title, value]) =>
       `<div><span>${title}</span><strong>${value}</strong></div>`).join("") + '</div>' +
-      `<div class="stats-detail">Ожидают ${s.pending_count} · Не забраны ${s.expired_no_fill_count} · ` +
+      `<div class="stats-detail">Ожидают ${s.pending_count} · Отменены до входа ${s.cancelled_before_fill_count} · Истёк срок ${s.expired_no_fill_count} · ` +
       `Закрыты ${s.closed_count} (TP ${s.tp_count} / SL ${s.sl_count} / по сроку ${s.expired_open_count}) · ` +
       `Проверка закрытых · 5m ${s.five_minute_count} / родной ТФ ${s.native_count} · ` +
       (s.closed_count < 30 ? '<span class="tag-warn">Малая выборка · менее 30 закрытых</span> · ' : "") +
@@ -70,7 +70,6 @@ window.PTSignalStats = (() => {
       const ac = request = new AbortController();
       if (!refresh) root.textContent = "Загрузка статистики…";
       const params = new URLSearchParams({
-        cohort: controls.elements.cohort.value,
         period: controls.elements.period.value, tf: controls.elements.tf.value,
         vst_only: controls.elements.vst_only.checked, limit: 100,
       });
@@ -79,12 +78,11 @@ window.PTSignalStats = (() => {
         if (ac.signal.aborted) return;
         items = data.items;
         const liquidity = { major: "BTC / ETH / SOL / BNB", "100M+": "≥ $100 млн",
-          "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Мало данных" };
+          "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Нет данных" };
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
-          groups(data.by_entry_mode.filter(r => r.key !== "MARKET_REACTION" || r.filled > 0), "По типу входа", format.trEnum, true) +
-          groups(data.by_tf, "ТФ", format.trEnum) + groups(data.by_direction, "Сторона", format.trEnum) +
+          groups(data.by_tf, "ТФ", k => k === "1d" ? "1D" : k) + groups(data.by_direction, "Сторона", format.trEnum) +
           groups(data.by_stop, "Стоп", k => k) +
-          groups(data.by_liquidity, "Объём · 14д", k => liquidity[k]) +
+          groups(data.by_liquidity, "Объём · 24ч", k => liquidity[k]) +
           groups(data.top_losers, "Топ убытков", format.shortTicker) +
           groups(data.top_winners, "Топ прибыли", format.shortTicker) +
           groups(data.by_structure, "Структура", format.trEnum) + "</div>" + recent(items, format);

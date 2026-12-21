@@ -157,6 +157,8 @@ def _compute_indicators_sync(
     liq_dtos: list[LiquidityZoneDto] = []
     if "liquidity" in enabled:
         for z in bundle.liq.zones:
+            if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+                continue
             liq_dtos.append(
                 LiquidityZoneDto(
                     zone_id=z.zone_id, kind=z.kind, structure=z.construct,
@@ -178,6 +180,8 @@ def _compute_indicators_sync(
             )
             tf_1d_ms = TF_MS["1d"]
             for z in htf_bundle.liq.zones:
+                if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+                    continue
                 # Strictly causal: 1D zone is visible only once its confirmation 1D bar closed
                 confirmed_close_ms = z.confirmed_ts + tf_1d_ms - 1
                 if confirmed_close_ms <= bundle.bar_close_ts:
@@ -531,7 +535,6 @@ def create_app(
 
     @app.get("/api/signal-stats", response_model=SignalStatsResponse)
     async def signal_stats(
-        cohort: Literal["profile_2026", "legacy", "all"] = "profile_2026",
         period: Literal["24h", "7d", "all"] = "24h",
         tf: Literal["all", "15m", "30m", "1h", "4h", "1d"] = "all",
         vst_only: bool = False,
@@ -541,7 +544,6 @@ def create_app(
         since = int(time.time() * 1000) - days * 86_400_000 if days else 0
         return await _run_offloaded(lambda: load_signal_stats(
             _rt().market_pool, since_ms=since, tf=tf, vst_only=vst_only, limit=limit,
-            cohort=cohort,
         ))
 
     @app.get("/api/signals", response_model=LiveSignalsResponse)

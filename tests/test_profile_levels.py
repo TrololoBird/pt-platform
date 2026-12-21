@@ -10,7 +10,7 @@ from pt_platform.indicators.liquidity_detector import (
     compute_liquidity_detector,
     current_accumulation,
 )
-from pt_platform.strategies.common import profile_policy
+from pt_platform.strategies.common import StrategyPolicy
 from pt_platform.strategies.higher_timeframes import Context, Frame
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 from tests.test_indicators_v2 import _make_rich_ohlcv
@@ -65,7 +65,7 @@ def test_outer_stop_and_wide_daily_target(nested: bool) -> None:
     zone = liq.zones[0]
     guard = replace(zone, zone_id="guard", bottom=98.9, top=100.7 if nested else 99.4, poc=99.3)
     target = replace(_context().frames[0].zones[0], top=150)
-    ctx = Context((Frame("1d", 1, 0, (target,)), Frame("1h", 1, 0, (guard,) if nested else ())))
+    ctx = Context((Frame("1h", 1, (target,)), Frame("1h", 1, (guard,) if nested else ())))
     zones = (
         (zone,)
         if nested
@@ -82,7 +82,7 @@ def test_outer_stop_and_wide_daily_target(nested: bool) -> None:
     )
     assert result.plan
     assert result.plan.sl_price == pytest.approx(98.9 - (max(zone.top, guard.top) - 98.9) * 0.15)
-    assert loads(result.plan.meta_json)["target_tf"] == "1d"
+    assert loads(result.plan.meta_json)["target_tf"] == "1h"
 
 
 def test_tick_floor_and_daily_policy_in_strategy_and_execution() -> None:
@@ -99,7 +99,7 @@ def test_tick_floor_and_daily_policy_in_strategy_and_execution() -> None:
     )
     assert result.reason_code == "STOP_TOO_FEW_TICKS"
     assert _risk(replace(_plan("15m"), sl_price=99.8)).reason == "STOP_TOO_FEW_TICKS"
-    assert profile_policy("1d").max_stop_pct == 0.1
+    assert StrategyPolicy().max_stop_pct == 0.1
     assert _risk(replace(_plan("1d"), sl_price=90, tp_price=130)).approved
 
 
@@ -153,7 +153,7 @@ def test_daily_stop_contract_reaches_execution(low: float, code: str) -> None:
         ohlcv=data,
         volume_24h_usdt=1e8,
         now_ms=1,
-        context=Context((Frame("1w", 1, 0, (target,)),)),
+        context=Context((Frame("1w", 1, (target,)),)),
         precomputed_liq=replace(liq, zones=(zone,)),
         tick_size=0.1,
     )
@@ -169,16 +169,24 @@ def test_daily_stop_contract_reaches_execution(low: float, code: str) -> None:
 def test_rejected_nested_poc_explains_the_parent_stop() -> None:
     data = _make_base_breakout_and_retest().slice_prefix(31)
     liq = compute_liquidity_detector(data)
-    parent = replace(liq.zones[0], zone_id="hourly", bottom=95, top=101, poc=97)
+    parent = replace(liq.zones[0], zone_id="hourly", bottom=89, top=101, poc=97)
     result = evaluate_profile_strategy_detailed(
         symbol="X",
         tf="15m",
         ohlcv=data,
         volume_24h_usdt=1e8,
         now_ms=1,
-        context=Context((Frame("1h", 1, 0, (parent,)),)),
+        context=Context((Frame("1h", 1, (parent,)),)),
         precomputed_liq=liq,
     )
     assert result.reason_code == "STOP_TOO_WIDE"
     assert result.observed["sl"] < 95
     assert "1h POC 97" in result.detail
+
+
+def test_stop_buffer_capped_at_five_percent_of_extreme() -> None:
+    from pt_platform.strategies.profile_strategy import structural_stop
+
+    z = replace(_context().frames[0].zones[0], bottom=50, top=100, poc=75)
+    assert structural_stop(z) == 105
+    assert structural_stop(replace(z, direction="BULL")) == 47.5

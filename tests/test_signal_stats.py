@@ -48,20 +48,12 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Pa
         assert (s.winrate_pct, s.tp1_rate_pct, s.same_bar_conflict_count) == (50, 25, 1)
         assert (s.avg_mfe_r, s.avg_mae_r) == (2, 1)
         assert [g.filled for g in page.by_tf] == [3, 1]
-        assert [(g.key, g.profit_factor_r) for g in page.by_entry_mode] == [("AUTO_LIMIT", 2)]
         assert page.by_direction[0].closed == page.by_structure[0].closed == 3
         assert len(page.items) == 1 and page.items[0].result_r == 10
         subset = load_signal_stats(pool, since_ms=2, tf="1h", vst_only=True, limit=10)
         assert subset.summary.total_signals == 1 and subset.items[0].status == "HIT_SL"
-        legacy = load_signal_stats(
-            pool, since_ms=0, tf="all", vst_only=False, limit=1, cohort="legacy"
-        )
-        assert legacy.by_stop[0].filled == legacy.by_liquidity[0].filled == 4
-        assert legacy.top_winners[0].total_net_r == 1.5 and not legacy.top_losers
-        new = load_signal_stats(
-            pool, since_ms=0, tf="all", vst_only=False, limit=1, cohort="profile_2026"
-        )
-        assert new.summary.total_signals == 0 and not new.items
+        assert page.by_stop[0].filled == page.by_liquidity[0].filled == 4
+        assert page.top_winners[0].total_net_r == 1.5 and not page.top_losers
 
 
 def test_cached_catalog_and_closed_range(tmp_path: Path) -> None:

@@ -1377,3 +1377,22 @@ tr.clickable:hover td { background: var(--accent-dim); }
 @media (max-width: 760px) {
   .decision-bar:not(.compact).mobile-open { max-height: none; }
 }
+
+.decision-bar.compact .facts-list > :not(.liquidity-brief),
+.decision-bar:not(.compact) .liquidity-brief { display: none; }
+.decision-bar.compact .reasons-list { overflow: visible; max-height: none; }
+.decision-col-verdict .reason-row { white-space: normal; overflow: visible; }
+@media (max-width: 640px) {
+  .toolbar { padding-top: calc(6px + env(safe-area-inset-top, 0px)); }
+  .decision-bar.compact .decision-col:first-child .decision-col-head,
+  .decision-bar.compact .reason-row:not(:first-child) { display: none; }
+  .decision-bar.compact .decision-grid { gap: 3px; }
+  .decision-bar.compact .decision-col-verdict { padding-top: 3px; }
+}
+@media (max-width: 640px) {
+  .decision-bar.compact .decision-grid { display: grid; margin-top: 3px; }
+  .decision-bar.compact .decision-col-verdict .reasons-list,
+  .decision-bar.compact .decision-col-verdict .decision-col-title { display: none; }
+  .decision-bar.compact .decision-col-verdict { border: none; }
+  .decision-bar.compact .decision-grid { grid-template-columns: minmax(0, 1fr) auto; }
+}

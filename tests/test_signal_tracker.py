@@ -61,7 +61,7 @@ def test_migration_causality_expiry_and_pruning(db: DBWriter) -> None:
     assert row["status"] == "PENDING"
     assert row["structure_type"] == "PP" and row["entry_source"] == "FRVP_POC"
     assert row["tp_source"] == "BASE" and row["planned_net_rr"] == 2.8
-    row = check(db, 4 * M, bar(3, 101, 107, 102))
+    row = check(db, 4 * M, bar(3, 101, 105, 102))
     assert row["status"] == "EXPIRED_NO_FILL" and row["result_r"] is None
     prune_auxiliary_tables(db, 15 * DAY)
     assert db.fetchone("SELECT 1 FROM signal_outcomes") is None
@@ -127,13 +127,6 @@ def test_fine_history_wins_on_partially_pruned_native_bar(db: DBWriter) -> None:
     assert row["filled_bar_ts"] == 4 * M
 
 
-def test_legacy_plan_retains_published_rr_and_structure(db: DBWriter) -> None:
-    db.execute("""UPDATE trade_plans SET reason='BASE/BASE_PLUS_BASE/ACTIVE net_rr=4.21',
-                  meta_json='{}'""")
-    row = check(db, M, catch_up=True)
-    assert row["structure_type"] == "BASE_PLUS_BASE" and row["planned_net_rr"] == 4.21
-
-
 def test_profile_progress_survives_prune_and_restart(db: DBWriter) -> None:
     db.execute("""UPDATE trade_plans SET strategy='profile_strategy',
                   meta_json='{"policy_version":"profile-2026"}'""")
@@ -155,19 +148,14 @@ def test_migration_reconstructs_native_fill(db: DBWriter) -> None:
     assert row["engine_cohort"] == "legacy"
 
 
-def test_backfill_uses_version_and_only_prior_closed_days(db: DBWriter) -> None:
+def test_backfill_uses_publication_volume(db: DBWriter) -> None:
     db.execute(
         """UPDATE trade_plans SET strategy='profile_strategy',
-        created_at_ms=?, expires_at_ms=?, meta_json='{"policy_version":"profile-2026"}',
+        created_at_ms=?, expires_at_ms=?,
+        meta_json='{"policy_version":"profile-2026","volume_24h_usdt":20000000}',
         symbol='ALT/USDT:USDT'""",
         (7 * DAY, 9 * DAY),
     )
-    for i in range(8):
-        db.execute(
-            """INSERT INTO candles VALUES
-            ('ALT/USDT:USDT','1d',?,?,100,101,99,100,1,?,1,1)""",
-            (i * DAY, (i + 1) * DAY - 1, 20_000_000 if i < 4 else 200_000_000),
-        )
     row = check(db, 7 * DAY, catch_up=True)
     assert row["liquidity_class"] == "<25M"
     for field in ("resolution_tf", "engine_cohort", "liquidity_class"):
@@ -175,27 +163,6 @@ def test_backfill_uses_version_and_only_prior_closed_days(db: DBWriter) -> None:
     db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
     assert dict(check(db, 7 * DAY)) == dict(row)
     assert row["engine_cohort"] == "profile_2026"
-
-
-def test_market_next_open_includes_publication_latency(db: DBWriter) -> None:
-    db.execute("""UPDATE trade_plans SET entry_mode='MARKET',
-                  meta_json='{"entry_mode":"MARKET_REACTION"}'""")
-    row = check(db, M, bar(0, 100.5, 102, 101), catch_up=True)
-    assert row["entry_mode"] == "MARKET_REACTION"
-    assert row["entry_price"] == 101 and row["filled_at_ms"] == 0
-    assert row["status"] == "ACTIVE"
-    row = check(db, 2 * M, bar(1, 100, 106, 102))
-    assert row["result_r"] == pytest.approx((5 - 101 * 0.0007 - 106 * 0.0005) / (3 + 101 * 0.0012))
-
-
-def test_market_waits_for_exact_open_and_uses_closed_native_bar(db: DBWriter) -> None:
-    db.execute("""UPDATE trade_plans SET entry_mode='MARKET',
-                  meta_json='{"entry_mode":"MARKET_REACTION"}'""")
-    row = check(db, 2 * M, bar(1, 101, 105, 102), catch_up=True)
-    assert row["status"] == "PENDING"
-    row = check(db, 3 * M, bar(0, 100, 107, 101, "15m"))
-    assert row["resolution_tf"] == "15m" and row["filled_at_ms"] == 0
-    assert row["entry_price"] == 101 and row["status"] == "HIT_TP"
 
 
 def test_active_daily_plan_survives_publication_retention(db: DBWriter) -> None:
@@ -215,9 +182,41 @@ def test_v6_migration_preserves_existing_limit(db: DBWriter) -> None:
     assert dict(check(db, 2 * M)) == dict(original)
 
 
-def test_market_gap_through_stop_never_books_positive_stop(db: DBWriter) -> None:
-    db.execute("""UPDATE trade_plans SET entry_mode='MARKET',
-                  meta_json='{"entry_mode":"MARKET_REACTION"}'""")
-    row = check(db, M, bar(0, 95, 97, 96), catch_up=True)
-    assert row["status"] == "HIT_SL" and row["result_r"] < 0
-    assert row["resolved_price"] == row["entry_price"] == 96
+def test_tp_before_fill_cancels_permanently(db: DBWriter) -> None:
+    row = check(db, 2 * M, bar(1, 101, 106, 102), catch_up=True)
+    assert row["status"] == "CANCELLED_BEFORE_FILL"
+    assert check(db, 3 * M, bar(2, 99, 101, 100))["filled_at_ms"] is None
+    plan = db.fetchone("SELECT expires_at_ms FROM trade_plans")
+    assert plan and plan[0] == 2 * M - 1 < row["expires_at_ms"]
+
+
+def test_zone_gone_before_fill(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET expires_at_ms=1800000,
+        meta_json='{"zone_id":"gone"}'""")
+    row = check(
+        db,
+        4 * M,
+        bar(0, 101, 104, 102, "15m"),
+        bar(2, 101, 104, 102),
+        bar(3, 99, 101, 100),
+        catch_up=True,
+    )
+    assert row["status"] == "CANCELLED_BEFORE_FILL"
+    assert row["resolved_at_ms"] == 3 * M - 1
+
+
+def test_migrate_status_constraint_without_losing_plan(db: DBWriter) -> None:
+    db.execute("DROP TABLE signal_outcomes")
+    db.init_schema(MARKET_SCHEMA_SQL.replace("'CANCELLED_BEFORE_FILL',", ""))
+    original = check(db, M, catch_up=True)
+    db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    assert dict(check(db, M)) == dict(original)
+    assert check(db, 2 * M, bar(1, 101, 107, 104))["status"] == "CANCELLED_BEFORE_FILL"
+
+
+def test_late_native_close_retires_pending_after_five_minute_progress(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET expires_at_ms=1800000,
+                  meta_json='{"zone_id":"gone"}'""")
+    assert check(db, 3 * M, bar(2, 101, 104, 102), catch_up=True)["status"] == "PENDING"
+    row = check(db, 3 * M, bar(0, 101, 104, 102, "15m"))
+    assert row["status"] == "CANCELLED_BEFORE_FILL" and row["filled_at_ms"] is None

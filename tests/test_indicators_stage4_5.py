@@ -19,6 +19,12 @@ def test_zero_repainting_neon_channel() -> None:
     full = _make_synthetic_ohlcv(220, seed=101)
     full_res = compute_neon_channel(full)
 
+    for upper, lower in (
+        (full_res.upper_inner, full_res.lower_inner),
+        (full_res.upper_outer, full_res.lower_outer),
+    ):
+        np.testing.assert_allclose(upper / full_res.mid, full_res.mid / lower, rtol=1e-14)
+
     for t in (30, 75, 130, 185, 219):
         pref_res = compute_neon_channel(full.slice_prefix(t + 1))
         sl = slice(None, t + 1)

@@ -207,6 +207,14 @@ class LiquidityDetectorPrimitive {
             ctx.fillRect(bandStartPx, topPx, rightPx - bandStartPx, boxH);
           }
 
+          if (Number.isFinite(z.val) && Number.isFinite(z.vah) && z.vah > z.val) {
+            const vaTop = this._series.priceToCoordinate(z.vah);
+            const vaBottom = this._series.priceToCoordinate(z.val);
+            if (vaTop !== null && vaBottom !== null) {
+              ctx.fillStyle = fill;
+              ctx.fillRect(Math.max(x1Px, 0), vaTop * vpr, rightPx - Math.max(x1Px, 0), (vaBottom - vaTop) * vpr);
+            }
+          }
           const yPoc = this._series.priceToCoordinate(z.poc);
           if (yPoc !== null && !isPP && bandStartPx < rightPx) {
             ctx.setLineDash([]);
@@ -323,13 +331,14 @@ class HeatmapPrimitive {
         if (x1 === null) continue;
 
         let x2Px = scope.bitmapSize.width;
-        if (b.state === "SWEPT" && b.end_time !== null && b.end_time !== undefined) {
+        if (b.state === "SWEPT") {
+          if (!Number.isFinite(b.end_time)) continue;
           const x2 = toX(this._chart, this._series, b.end_time, widthCss);
           if (x2 === null) continue;
           x2Px = x2 * hpr;
         }
         const x1Px = x1 * hpr;
-        if (x2Px <= x1Px) x2Px = x1Px + 3 * hpr;
+        if (x2Px <= x1Px) continue;
 
         const topPx = Math.min(yTop, yBot) * vpr;
         const rawH = Math.abs(yBot - yTop) * vpr;
@@ -385,7 +394,7 @@ class DivergenceRayPrimitive {
 
       ctx.save();
       const recentSigs = this._signals.slice(-6);
-      const labelItems = [];
+      const labelItems = [], markers = [];
 
       for (const s of recentSigs) {
         const x1 = this._chart.timeScale().timeToCoordinate(s.pivot1_time);
@@ -409,6 +418,7 @@ class DivergenceRayPrimitive {
         ctx.setLineDash([]);
         ctx.fillStyle = color;
         ctx.beginPath();
+        markers.push({anchorX:x2*hpr, anchorY:y2*vpr});
         ctx.arc(x2 * hpr, y2 * vpr, 3 * hpr, 0, Math.PI * 2);
         ctx.fill();
 
@@ -439,7 +449,7 @@ class DivergenceRayPrimitive {
           x >= 6 * hpr && x + tw <= widthCss * hpr - 3 * hpr &&
           y >= bh / 2 && y <= hPx - bh / 2 &&
           placed.every(p => Math.abs(p.y - y) >= bh || x >= p.right || x + tw <= p.x) &&
-          labelItems.every(p => Math.abs(p.anchorY - y) >= bh / 2 + 4 * vpr ||
+          markers.every(p => Math.abs(p.anchorY - y) >= bh / 2 + 6 * vpr ||
             p.anchorX <= x - gap || p.anchorX >= x + tw + gap));
         if (!slot) continue;
         Object.assign(it, slot);
@@ -543,13 +553,12 @@ class PeakDumpPrimitive {
   }
   attached(p) { this._chart = p.chart; this._series = p.series; this._requestUpdate = p.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
-  setData(data, visible, neon = null) {
-    this._neon = neon;
+  setData(data, visible) {
     this._data = visible ? data : null;
     this._sortedEvents = (data && Array.isArray(data.events))
       ? data.events.slice().sort((a, b) => a.time - b.time)
       : [];
-    this._visible = Boolean(visible || neon);
+    this._visible = Boolean(visible);
     if (this._requestUpdate) this._requestUpdate();
   }
   setReservedPrices(prices) {
@@ -622,12 +631,10 @@ class PeakDumpPrimitive {
         }
       }
 
-      // Neon bands and Peak & Dump thresholds have different centres and widths.
       const rawLabels = [
-        { p: this._neon?.upper_inner, txt: "Верх канала (перегрев)", bg: "#4c1421", border: "#d13b4c", fg: "#fecdd3" },
-        { p: this._neon?.lower_inner, txt: "Низ канала (поддержка)", bg: "#0d3835", border: "#14b8a6", fg: "#99f6e4" },
-        { p: this._data?.threshold_star_high, txt: "Пик · 3,2 ATR", bg: "#17233b", border: "#f59e0b", fg: "#fbbf24" },
-        { p: this._data?.threshold_star_low, txt: "Дамп · 3,2 ATR", bg: "#3b2f0b", border: "#eab308", fg: "#fef08a" },
+        { p: this._data?.threshold_star_high, txt: "Порог ★", bg: "#3b2f0b", border: "#f59e0b", fg: "#fbbf24" },
+        { p: this._data?.overheat_zone, txt: "Зона перегрева", bg: "#4c1421", border: "#d13b4c", fg: "#fecdd3" },
+        { p: this._data?.interest_zone, txt: "Зона интереса", bg: "#0d3835", border: "#14b8a6", fg: "#99f6e4" },
       ];
       const candidates = [];
       const reservedYs = [];
@@ -640,17 +647,18 @@ class PeakDumpPrimitive {
         const y = this._series.priceToCoordinate(item.p);
         if (y === null) continue;
         const rawY = y * vpr;
-        if (rawY < 0 || rawY > hPx) continue;
         candidates.push({ ...item, rawY });
       }
 
       const badgeH = 16 * vpr;
-      const placed = spreadLabels(candidates, 18 * vpr, 10 * vpr, hPx - 10 * vpr, reservedYs);
+      const placed = spreadLabels(candidates, 21 * vpr, 13 * vpr, hPx - 13 * vpr, reservedYs);
       ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
 
       for (const item of placed) {
         const tw = ctx.measureText(item.txt).width + 12 * hpr;
-        const bx = wPx - tw - 8 * hpr;
+        // The scale stacks nearby order labels independently from canvas prices.
+        const inset = reservedYs.length > 1 ? 108 : 8;
+        const bx = Math.max(3 * hpr, wPx - tw - inset * hpr);
         const by = item.y - badgeH * 0.5;
 
         drawRoundedPill(ctx, bx, by, tw, badgeH, 4 * vpr);

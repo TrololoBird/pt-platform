@@ -25,6 +25,7 @@ class _Totals:
     native: int = 0
     total: int = 0
     pending: int = 0
+    cancelled: int = 0
     missed: int = 0
     active: int = 0
     tp: int = 0
@@ -43,6 +44,9 @@ class _Totals:
         match row["status"]:
             case "PENDING":
                 self.pending += count
+                return
+            case "CANCELLED_BEFORE_FILL":
+                self.cancelled += count
                 return
             case "EXPIRED_NO_FILL":
                 self.missed += count
@@ -87,6 +91,7 @@ class _Totals:
             native_count=self.native,
             total_signals=self.total,
             pending_count=self.pending,
+            cancelled_before_fill_count=self.cancelled,
             expired_no_fill_count=self.missed,
             filled_count=g.filled,
             fill_rate_pct=_ratio(100 * g.filled, self.total),
@@ -114,13 +119,9 @@ def load_signal_stats(
     tf: str,
     vst_only: bool,
     limit: int,
-    cohort: str = "all",
 ) -> SignalStatsResponse:
     where = "o.created_at_ms >= ?"
     params: list[int | str] = [since_ms]
-    if cohort != "all":
-        where += " AND o.engine_cohort = ?"
-        params.append(cohort)
     if tf != "all":
         where += " AND o.tf = ?"
         params.append(tf)
@@ -132,7 +133,7 @@ def load_signal_stats(
         try:
             rows = conn.execute(
                 f"""
-                SELECT tf, direction, structure_type, status, symbol, liquidity_class, entry_mode,
+                SELECT tf, direction, structure_type, status, symbol, liquidity_class,
                        CASE WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<1 THEN '<1%'
                             WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<2 THEN '1–2%'
                             WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<=4 THEN '2–4%'
@@ -144,7 +145,7 @@ def load_signal_stats(
                        SUM(mfe_r) AS mfe, SUM(mae_r) AS mae
                 FROM signal_outcomes o WHERE {where}
                 GROUP BY tf, direction, structure_type, status, symbol, liquidity_class,
-                         entry_mode, stop_band
+                         stop_band
             """,
                 params,
             ).fetchall()
@@ -163,7 +164,6 @@ def load_signal_stats(
     groups: dict[str, dict[str, _Totals]] = {
         field: defaultdict(_Totals)
         for field in (
-            "entry_mode",
             "tf",
             "direction",
             "structure_type",
@@ -182,13 +182,11 @@ def load_signal_stats(
 
     ranked = sorted(breakdown("symbol"), key=lambda group: group.total_net_r)
     return SignalStatsResponse(
-        cohort=cohort,
         by_liquidity=breakdown("liquidity_class"),
         by_stop=breakdown("stop_band"),
         top_losers=[g for g in ranked if g.total_net_r < 0][:5],
         top_winners=[g for g in reversed(ranked) if g.total_net_r > 0][:5],
         summary=total.summary(),
-        by_entry_mode=breakdown("entry_mode"),
         by_tf=breakdown("tf"),
         by_direction=breakdown("direction"),
         by_structure=breakdown("structure_type"),

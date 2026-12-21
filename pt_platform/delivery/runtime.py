@@ -650,6 +650,8 @@ class DeliveryRuntime:
             try:
                 row = await self._request_kline(key[0], tf, market)
                 bar = parse_forming_bar(row, interval, int(time.time() * 1000))
+                if bar is not None:
+                    bar.observed_ms = int(time.time() * 1000)
             except (aiohttp.ClientError, TimeoutError, ValueError, TypeError,
                     IndexError, OverflowError) as exc:
                 LOGGER.debug("Live kline unavailable for %s: %r", key, exc)

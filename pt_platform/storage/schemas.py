@@ -245,7 +245,7 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     created_at_ms INTEGER NOT NULL,
     expires_at_ms INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN (
-        'PENDING','ACTIVE','HIT_TP','HIT_SL','EXPIRED_NO_FILL','EXPIRED_OPEN'
+        'PENDING','ACTIVE','HIT_TP','HIT_SL','CANCELLED_BEFORE_FILL','EXPIRED_NO_FILL','EXPIRED_OPEN'
     )),
     tp1_hit INTEGER NOT NULL DEFAULT 0,
     tp1_hit_at_ms INTEGER,
@@ -547,13 +547,27 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     )
     if "engine_cohort" not in _table_columns(conn, "signal_outcomes"):
         for name, definition in (
-            ("engine_cohort", "TEXT NOT NULL DEFAULT 'legacy' "
-                              "CHECK(engine_cohort IN ('profile_2026','legacy'))"),
+            (
+                "engine_cohort",
+                "TEXT NOT NULL DEFAULT 'legacy' CHECK(engine_cohort IN ('profile_2026','legacy'))",
+            ),
             ("resolution_tf", "TEXT"),
             ("liquidity_class", "TEXT NOT NULL DEFAULT 'unknown'"),
         ):
             _add_column_if_missing(conn, "signal_outcomes", name, definition)
         backfill_outcomes(conn)
+    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='signal_outcomes'").fetchone()[0]
+    if "CANCELLED_BEFORE_FILL" not in ddl:
+        conn.execute("ALTER TABLE signal_outcomes RENAME TO old_outcomes")
+        start = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS signal_outcomes")
+        end = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS decision_traces", start)
+        table, *indexes = MARKET_SCHEMA_SQL[start:end].strip().rstrip(";").split(";")
+        conn.execute(table)
+        columns = ",".join(sorted(_table_columns(conn, "signal_outcomes")))
+        conn.execute(f"INSERT INTO signal_outcomes ({columns}) SELECT {columns} FROM old_outcomes")
+        conn.execute("DROP TABLE old_outcomes")
+        for index in indexes:
+            conn.execute(index)
     _add_column_if_missing(
         conn, "instruments", "tradable_on_bingx_live", "INTEGER NOT NULL DEFAULT 0"
     )

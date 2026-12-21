@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from pt_platform.core.types import TF_MS, Timeframe
-from pt_platform.indicators.common import OHLCVArrays, atr_wilder, ema, rsi_wilder
+from pt_platform.indicators.common import OHLCVArrays, rsi_wilder
 from pt_platform.indicators.divergences import RSITrendline, rsi_trendline_last
 from pt_platform.indicators.liquidity_detector import (
     LiquidityDetectorResult,
@@ -14,7 +14,7 @@ from pt_platform.indicators.liquidity_detector import (
     compute_liquidity_detector,
     prepare_liquidity_prefix,
 )
-from pt_platform.indicators.profile_context import closed_weeks, successive_lows
+from pt_platform.indicators.profile_context import closed_weeks
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW, load_market_snapshot
 
@@ -23,11 +23,8 @@ from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW, load_market_
 class Frame:
     tf: str
     close_ms: int
-    trend: int
     zones: tuple[LiquidityZone, ...] = ()
-    new_lows: bool = False
     rsi: RSITrendline | None = None
-    displacement_atr: float = 0.0
     reactions: tuple[str, ...] = ()
 
 
@@ -44,12 +41,9 @@ class Context:
                 dict(
                     tf=f.tf,
                     close_ms=f.close_ms,
-                    trend=f.trend,
-                    new_lows=f.new_lows,
                     levels=len(f.zones),
                     reactions=f.reactions,
                     rsi=asdict(f.rsi) if f.rsi else None,
-                    displacement_atr=f.displacement_atr,
                 )
                 for f in self.display or self.frames
             ],
@@ -59,29 +53,8 @@ class Context:
 def frame(
     symbol: str, tf: str, bars: OHLCVArrays, liquidity: LiquidityDetectorResult | None = None
 ) -> Frame:
-    """Impulse = directional displacement >= 1.5 prior ATR in three bars above/below EMA20."""
     assert bars.close_ts is not None
     close = bars.close
-    trend = 0
-    displacement = 0.0
-    if len(close) >= 20:
-        atr = atr_wilder(bars.high, bars.low, close)
-        avg = ema(close, 20)
-        sign = int(np.sign(close[-1] - close[-4]))
-        displacement = float((close[-1] - close[-4]) / max(atr[-4], 1e-12))
-        series = np.all(sign * (close[-3:] - bars.open[-3:]) > 0)
-        breakout = (
-            close[-1] > np.max(bars.high[-11:-1])
-            if sign > 0
-            else close[-1] < np.min(bars.low[-11:-1])
-        )
-        if (
-            sign * displacement >= 1.5
-            and (series or breakout)
-            and sign * (close[-1] - avg[-1]) > 0
-            and sign * (avg[-1] - avg[-4]) > 0
-        ):
-            trend = sign
     result = liquidity or compute_liquidity_detector(bars, symbol=symbol, tf=tf)
     zones = tuple(
         z
@@ -92,19 +65,24 @@ def frame(
         rsi_trendline_last(rsi_wilder(close, 14), close, tf) if tf in ("1h", "4h", "1d") else None
     )
     # Reactions consume levels, so inspect the full lifecycle before filtering active zones.
-    reactions = tuple(sorted({
-        z.direction for z in result.zones
-        if z.state == "MITIGATED" and z.swept_idx is not None and z.swept_idx >= len(close)-2
-        and z.kind != "WICK_REJECTION" and z.construct != "PP_EARLY"
-    }))
+    reactions = tuple(
+        sorted(
+            {
+                z.direction
+                for z in result.zones
+                if z.state == "MITIGATED"
+                and z.swept_idx is not None
+                and z.swept_idx >= len(close) - 2
+                and z.kind != "WICK_REJECTION"
+                and z.construct != "PP_EARLY"
+            }
+        )
+    )
     return Frame(
         tf,
         int(bars.close_ts[-1]),
-        trend,
         zones,
-        tf == "1d" and successive_lows(bars.low),
         line,
-        displacement,
         reactions,
     )
 
@@ -141,10 +119,7 @@ class HTFContextCache:
             weeks = closed_weeks(bars)
             if len(weeks) >= 4:
                 assert weeks.close_ts is not None
-                if previous and previous.week and previous.week.close_ms == int(weeks.close_ts[-1]):
-                    week = previous.week
-                else:
-                    week = frame(symbol, "1w", weeks)
+                week = frame(symbol, "1w", weeks)
         result = _ClosedContext(start, liquidity, native, week)
         if previous is None or start > previous.open_ts:
             self._latest[symbol, tf] = result

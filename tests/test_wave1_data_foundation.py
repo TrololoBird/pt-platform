@@ -163,7 +163,7 @@ def test_d1_batch_dedup_keeps_distinct_open_ts_and_tracks_failed_eval(tmp_path: 
 
         seen_bars: list[int] = []
 
-        def _fake_eval(c: Candle, _now_ms: int, _max_age: int) -> tuple[int, int]:
+        def _fake_eval(c: Candle, _now_ms: int) -> tuple[int, int]:
             seen_bars.append(c.open_ts)
             if c.open_ts == t2:
                 raise RuntimeError("boom on second bar")
@@ -255,8 +255,6 @@ def test_d3_latest_quotes_separate_clocks_and_short_freshness_gate(tmp_path: Pat
         with ReadOnlyPool(db_path, pool_size=1) as pool:
             ctx_stale = load_market_context(pool, "UNI/USDT:USDT")
             assert ctx_stale.volume_fresh is False
-            assert ctx_stale.short_allowed is False
-            assert ctx_stale.short_block_reason == "STALE_VOLUME"
             assert ctx_stale.ts_ticker_ms == stale_ts
             assert ctx_stale.ts_oi_ms == now_ms
 
@@ -281,12 +279,9 @@ def test_d3_latest_quotes_separate_clocks_and_short_freshness_gate(tmp_path: Pat
             )
             ctx_fresh = load_market_context(pool, "UNI/USDT:USDT")
             assert ctx_fresh.volume_fresh is True
-            assert ctx_fresh.short_allowed is True
-            assert ctx_fresh.short_block_reason == ""
             assert ctx_fresh.last_price == 4.52
             assert ctx_fresh.price_change_pct_24h == -1.2
             writer.execute("UPDATE latest_quotes SET volume_24h_usdt = NULL")
-            assert not load_market_context(pool, "UNI/USDT:USDT").short_allowed
     finally:
         writer.close()
 

@@ -85,7 +85,7 @@ def test_risk_scale_applied_once_with_absolute_cap(tf: Timeframe, budget: int) -
         replace(_plan(), risk_scale=1),
         replace(_plan(), entry_mode="MARKET"),
         _plan("5m"),
-        replace(_plan(), sl_price=99.1),
+        replace(_plan(), sl_price=99.9),
         replace(_plan(), tp_price=105.34),
         replace(_plan(), meta_json=_plan().meta_json.replace("SAME_TF_POC", "FALLBACK")),
     ],

@@ -199,7 +199,7 @@ class CollectorService:
         self._ex_id_to_inst: dict[str, Instrument] = {}
 
         self._policy = StrategyPolicy(
-            min_short_volume_24h_usdt=config.execution.min_short_volume_24h_usdt,
+            max_stop_pct=config.execution.max_stop_pct,
             cooldown_ms=config.execution.strategy_cooldown_ms,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
@@ -348,7 +348,8 @@ class CollectorService:
         try:
             catalog = (
                 cached_bingx_catalog(self._writer)
-                if os.environ.get("PT_BINGX_CATALOG_OFFLINE") == "1" else None
+                if os.environ.get("PT_BINGX_CATALOG_OFFLINE") == "1"
+                else None
             )
             self._instruments = await self._rest.discover_instruments(catalog)
             self._inst_map = {inst.symbol: inst for inst in self._instruments}
@@ -449,8 +450,11 @@ class CollectorService:
 
                 if not self._stop_evt.is_set():
                     seeded = await asyncio.to_thread(
-                        track_signals, self._writer, self._policy,
-                        now_ms=int(time.time() * 1000), catch_up=True,
+                        track_signals,
+                        self._writer,
+                        self._policy,
+                        now_ms=int(time.time() * 1000),
+                        catch_up=True,
                     )
                     LOGGER.info("Signal outcome catch-up: %d published plans added", seeded)
                     # Transfer on the event loop without an await so no WS closes are stranded.
@@ -543,7 +547,10 @@ class CollectorService:
                 self._scanner_refresh.update(series_list)
                 if self._backfill_complete:
                     await asyncio.to_thread(
-                        track_signals, self._writer, self._policy, now_ms=int(time.time() * 1000),
+                        track_signals,
+                        self._writer,
+                        self._policy,
+                        now_ms=int(time.time() * 1000),
                         symbols={sym for sym, tf in series_list if tf == "5m"},
                     )
             if not self._unhealed_series:
@@ -632,10 +639,14 @@ class CollectorService:
         self._telemetry.clear_degraded("candle_write")
         self._enqueue_evaluations(batch)
         self._close_timing.written(batch, committed, len(self._incomplete_eval_bars))
-        symbols = {c.symbol for c in batch if c.is_closed and c.tf == "5m"}
+        symbols = {c.symbol for c in batch if c.is_closed}
         if symbols:
             await asyncio.to_thread(
-                track_signals, self._writer, self._policy, now_ms=committed, symbols=symbols,
+                track_signals,
+                self._writer,
+                self._policy,
+                now_ms=committed,
+                symbols=symbols,
             )
 
     def _enqueue_evaluations(self, candles: Sequence[Candle]) -> None:
@@ -704,7 +715,7 @@ class CollectorService:
             chunk = [self._incomplete_eval_bars[it[-1]] for it in items]
             try:
                 plans, alerts, completed, _ = await asyncio.to_thread(
-                    self._eval_chunk_sync, chunk, blocked, 600_000
+                    self._eval_chunk_sync, chunk, blocked
                 )
             except Exception:
                 self._telemetry.record_error("signal_engine")
@@ -741,7 +752,6 @@ class CollectorService:
         self,
         chunk: Sequence[Candle],
         blocked: set[tuple[str, str]],
-        max_ticker_age_ms: int,
     ) -> tuple[int, int, list[Candle], list[Candle]]:
         plans_written = 0
         alerts_written = 0
@@ -762,9 +772,7 @@ class CollectorService:
                 continue
             before = len(self._batch.traces)
             try:
-                p_w, a_w = self._evaluate_single_bar_sync(
-                    c, int(time.time() * 1000), max_ticker_age_ms
-                )
+                p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
                 plans_written += p_w
                 alerts_written += a_w
                 ok_bars.append(c)
@@ -782,7 +790,6 @@ class CollectorService:
         self,
         c: Candle,
         now_ms: int,
-        max_ticker_age_ms: int,
     ) -> tuple[int, int]:
         plans_written = 0
         alerts_written = 0
@@ -825,7 +832,6 @@ class CollectorService:
             context=context,
             precomputed_liq=liq,
             ticker_age_ms=ticker_age,
-            max_ticker_age_ms=max_ticker_age_ms,
             lower_zones=lambda: self._higher.intermediate(c.symbol, c.tf, c.close_ts),
         )
         for k, cnt in bar_funnel.counts.items():
@@ -886,7 +892,7 @@ class CollectorService:
                 metrics_json=dumps_str(metrics),
                 calc_window=CANONICAL_CALC_WINDOW,
             )
-            prefix = "Profile" if chosen.strategy == "profile_strategy" else "Peak&Dump"
+            prefix = "Profile"
             p_ok, a_ok = publish_trade_plan_and_alert(
                 self._writer,
                 chosen,

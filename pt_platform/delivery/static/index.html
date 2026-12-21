@@ -2,10 +2,10 @@
 <html lang="ru" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Prizrak Trade Platform — Terminal v3</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <div class="app-shell">
@@ -178,11 +178,6 @@
               <option value="LONG">LONG / BULL</option>
               <option value="SHORT">SHORT / BEAR</option>
             </select>
-            <select id="flt-strategy" class="filter-select" data-for="signals" aria-label="Стратегия">
-              <option value="ALL">Стратегия: Все</option>
-              <option value="profile_strategy">Profile</option>
-              <option value="peak_dump_strategy">Peak &amp; Dump · архив</option>
-            </select>
             <select id="flt-grade" class="filter-select" data-for="peakdump" aria-label="Грейд">
               <option value="ALL">Грейд: Все</option>
               <option value="SNIPER">SNIPER</option>
@@ -308,15 +303,11 @@
 
             <div id="tab-stats" class="tab-pane tnum" style="display:none;">
               <form id="stats-controls">
-                <select name="cohort" class="filter-select" aria-label="Когорта сигналов">
-                  <option value="profile_2026">Новое ядро (Profile 2026)</option>
-                  <option value="legacy">Legacy</option><option value="all">Все</option>
-                </select>
                 <select name="period" class="filter-select" aria-label="Период статистики">
                   <option value="24h">24ч</option><option value="7d">7д</option><option value="all" selected>Всё</option>
                 </select>
                 <select name="tf" class="filter-select" aria-label="Таймфрейм статистики">
-                  <option value="all">ТФ · Все</option><option>15m</option><option>30m</option><option>1h</option><option>4h</option><option>1d</option>
+                  <option value="all">ТФ · Все</option><option>15m</option><option>1h</option><option>4h</option><option value="1d">1D</option>
                 </select>
                 <label class="filter-check"><input type="checkbox" name="vst_only"/> Только VST</label>
                 <p>Ориентировочная оценка по закрытым свечам Binance Futures (без учёта стакана и проскальзывания; совпадение SL и TP в одной свече засчитывается консервативно в SL)</p>
@@ -367,19 +358,20 @@
           <div class="side-card-body">
             <div class="preset-row">
               <button class="preset-btn" data-preset="structure">Структура</button>
-              <button class="preset-btn" data-preset="exhaustion">Истощение</button>
+              <button class="preset-btn" data-preset="exhaustion">Peak &amp; Dump</button>
+              <button class="preset-btn" data-preset="neon">Neon</button>
               <button class="preset-btn" data-preset="bottom1d">Дно 1D</button>
             </div>
             <div class="layer-list">
               <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" /><span class="swatch sw-gold"></span><span>Видимый профиль (VRVP)</span></label>
               <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
               <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
-              <label class="layer-item"><input id="layer-heatmap" type="checkbox" checked /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
-              <label class="layer-item" title="Односторонняя средняя Надаряи–Уотсона по 60 закрытиям, гауссово ядро h=14. σ = 0,5 MAE(60) + 0,5 ATR Уайлдера(14). Полосы ±2σ и ±3σ. Визуальный контекст, ТВХ не создаёт."><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
-              <label class="layer-item"><input id="layer-disbalance" type="checkbox" checked /><span class="swatch sw-amber"></span><span>PT Disbalance Zones</span></label>
+              <label class="layer-item"><input id="layer-heatmap" type="checkbox" /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
+              <label class="layer-item" title="Односторонняя средняя Надаряи–Уотсона по 60 закрытиям, гауссово ядро h=14. σ = 0,5 MAE(60) + 0,5 ATR Уайлдера(14). Границы m × exp(±kσ/m), k = 2 и 3. m — средняя с весами exp(−0,5(i/14)²), i = 0…59. Визуальный контекст, ТВХ не создаёт."><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
+              <label class="layer-item"><input id="layer-disbalance" type="checkbox" /><span class="swatch sw-amber"></span><span>PT Disbalance Zones</span></label>
               <label class="layer-item"><input id="layer-peak_dump" type="checkbox" /><span class="swatch sw-gold"></span><span>PT Peak &amp; Dump</span></label>
               <label class="layer-item"><input id="layer-reversal" type="checkbox" /><span class="swatch sw-cyan"></span><span>PT Зоны разворота</span></label>
-              <label class="layer-item"><input id="layer-divergences" type="checkbox" checked /><span class="swatch sw-sky"></span><span>Дивергенции</span></label>
+              <label class="layer-item"><input id="layer-divergences" type="checkbox" /><span class="swatch sw-sky"></span><span>Дивергенции</span></label>
             </div>
           </div>
         </details>
@@ -422,8 +414,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=16"></script>
-  <script src="/static/signal-stats.js?v=4"></script>
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/primitives.js?v=17"></script>
+  <script src="/static/signal-stats.js?v=5"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>

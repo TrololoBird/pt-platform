@@ -3,7 +3,7 @@
 Methodology:
 - One-sided Gaussian kernel strictly over past lags k in [0, W - 1] (W=60, h=14).
 - Adaptive spread: sigma_t = 0.5 * MAE_t + 0.5 * ATR_14.
-- Inner band: m_hat +/- 2.0 * sigma_t; Outer band: m_hat +/- 3.0 * sigma_t.
+- Bands: mid * exp(±k * sigma / mid), k=2,3.
 - Flat / zero-range guard returns neutral status instead of false breakout.
 - Strictly zero-repainting across all prefix lengths n = 1..500.
 """
@@ -95,10 +95,11 @@ def compute_neon_channel(
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
     sigma = 0.5 * mae + 0.5 * atr
 
-    upper_inner = mid + inner_mult * sigma
-    upper_outer = mid + outer_mult * sigma
-    lower_inner = mid - inner_mult * sigma
-    lower_outer = mid - outer_mult * sigma
+    relative = np.divide(sigma, mid, out=np.zeros_like(mid), where=mid > 0)
+    inner = np.exp(inner_mult * relative)
+    outer = np.exp(outer_mult * relative)
+    upper_inner, lower_inner = mid * inner, mid / inner
+    upper_outer, lower_outer = mid * outer, mid / outer
 
     status = _channel_status(
         float(ohlcv.close[-1]),

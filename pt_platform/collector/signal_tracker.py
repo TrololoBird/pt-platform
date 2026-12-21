@@ -5,8 +5,10 @@ from collections.abc import Iterator, Set
 from typing import Any
 
 from pt_platform.core.types import TF_MS
+from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
 from pt_platform.storage.db import DBWriter
-from pt_platform.storage.market_store import seed_signal_outcomes
+from pt_platform.storage.market_store import load_market_snapshot, seed_signal_outcomes
 from pt_platform.strategies.common import StrategyPolicy
 
 _STEP = TF_MS["5m"]
@@ -31,10 +33,9 @@ _OPEN = """
     SELECT plan_id, symbol, tf, direction, status, created_at_ms, expires_at_ms,
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
-        resolved_at_ms, resolved_price, resolution_tf, entry_mode,
-        CASE WHEN entry_mode='MARKET_REACTION' THEN
-            (SELECT strategy_bar_ts FROM trade_plans p WHERE p.plan_id=signal_outcomes.plan_id)
-        END AS signal_ts
+        resolved_at_ms, resolved_price, resolution_tf,
+        (SELECT json_extract(meta_json,'$.zone_id') FROM trade_plans p
+          WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id
     FROM signal_outcomes WHERE status IN ('PENDING','ACTIVE') AND created_at_ms <= ?
 """
 _BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
@@ -53,17 +54,6 @@ def _closed_bars(
     start = (
         plan["created_at_ms"] if plan["last_checked_ts"] is None else plan["last_checked_ts"] + 1
     )
-    market_pending = plan["signal_ts"] is not None and plan["status"] == "PENDING"
-    if market_pending:
-        # The next open precedes the collector's publication by its processing latency.
-        start = plan["signal_ts"] + TF_MS[plan["tf"]]
-        first_bar = conn.execute(_BARS, (symbol, "5m", start, start + 1, now_ms)).fetchone()
-        if first_bar is None:
-            native = conn.execute(_BARS, (symbol, plan["tf"], start, start + 1, now_ms)).fetchone()
-            if native is None:
-                return
-            yield native
-            start = native["close_ts"] + 1
     if catch_up and plan["tf"] != "5m":
         first = conn.execute(
             "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'",
@@ -82,7 +72,6 @@ def _closed_bars(
 def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
     """Apply one close, returning True for a terminal outcome."""
     ts, end, low, high, close, opening = bar
-    market = state["entry_mode"] == "MARKET_REACTION"
     entry, sl, tp = state["entry_price"], state["sl_price"], state["tp_price"]
     filling = state["status"] == "PENDING"
     state["last_checked_ts"] = end
@@ -94,34 +83,35 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
         if ts > state["expires_at_ms"]:
             state.update(status="EXPIRED_NO_FILL", resolved_at_ms=state["expires_at_ms"])
             return True
-        if market:
-            state["entry_price"] = entry = opening
-        elif not low <= entry <= high:
+        long = state["direction"] == "LONG"
+        if (opening >= tp if long else opening <= tp) or (
+            not low <= entry <= high and (high >= tp if long else low <= tp)
+        ):
+            state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end)
+            return True
+        if not low <= entry <= high:
             return False
-        state.update(status="ACTIVE", filled_at_ms=ts if market else end, filled_bar_ts=ts)
+        state.update(status="ACTIVE", filled_at_ms=end, filled_bar_ts=ts)
 
     sign = 1 if state["direction"] == "LONG" else -1
     favorable, adverse = (high, low) if sign == 1 else (low, high)
-    fee = policy.taker_fee_rate if market else policy.maker_fee_rate
-    cost = entry * (fee + policy.spread_cost_rate)
-    fee_floor = entry if market else 0.0
-    risk = abs(entry - sl) + cost + max(sl, fee_floor) * policy.taker_fee_rate
+    cost = entry * (policy.maker_fee_rate + policy.spread_cost_rate)
+    risk = abs(entry - sl) + cost + sl * policy.taker_fee_rate
     state["mfe_r"] = max(state["mfe_r"] or 0, sign * (favorable - entry) / risk)
     state["mae_r"] = max(state["mae_r"] or 0, sign * (entry - adverse) / risk)
 
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
-    confirmed = close if filling and not market else favorable
+    confirmed = close if filling else favorable
     tp1 = state["tp1_price"]
     if not stop and tp1 is not None and not state["tp1_hit"] and sign * (confirmed - tp1) >= 0:
         state.update(tp1_hit=1, tp1_hit_at_ms=end)
     price = close
     if stop:
-        # A gap past SL cannot exit at a better price than the opening print.
-        price = opening if market and sign * (opening - sl) < 0 else sl
+        price = sl
         state.update(
             status="HIT_SL",
-            same_bar_conflict=int((filling and not market) or sign * (favorable - tp) >= 0),
+            same_bar_conflict=int(filling or sign * (favorable - tp) >= 0),
         )
     elif sign * (confirmed - tp) >= 0:
         price = tp
@@ -129,12 +119,91 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     elif end - state["filled_at_ms"] > _HOLD_DAYS.get(state["tf"], 3) * TF_MS["1d"]:
         state["status"] = "EXPIRED_OPEN"
 
-    exit_fee = max(price, fee_floor) * policy.taker_fee_rate
+    exit_fee = price * policy.taker_fee_rate
     state["result_r"] = (sign * (price - entry) - cost - exit_fee) / risk
     if state["status"] == "ACTIVE":
         return False
     state.update(resolved_at_ms=end, resolved_price=price)
     return True
+
+
+def _zone_retired(writer: DBWriter, state: dict[str, Any], end: int) -> bool:
+    """Recheck a native close if its 5m bar arrived first, including after restart."""
+    step = TF_MS[state["tf"]]
+    snap = load_market_snapshot(
+        writer,
+        state["symbol"],
+        state["tf"],
+        as_of_open_ts=end + 1 - step,
+        include_oi=False,
+        include_force_orders=False,
+    )
+    if snap is None or int(snap.close_ts[-1]) != end:
+        return False
+    result = compute_liquidity_detector(
+        OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=state["symbol"], tf=state["tf"]
+    )
+    if any(
+        z.zone_id == state["zone_id"]
+        and z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+        and (z.direction == "BULL") == (state["direction"] == "LONG")
+        for z in result.zones
+    ):
+        return False
+    state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end)
+    return True
+
+
+def _advance_closed(
+    writer: DBWriter,
+    conn: sqlite3.Connection,
+    plan: sqlite3.Row,
+    state: dict[str, Any],
+    policy: StrategyPolicy,
+    now_ms: int,
+    catch_up: bool,
+) -> None:
+    """Merge native invalidations with fills. A coincident 5m touch takes precedence."""
+    bars = _closed_bars(conn, plan, now_ms, catch_up)
+    if state["status"] != "PENDING" or not state["zone_id"]:
+        for bar in bars:
+            if _advance(state, bar, policy):
+                break
+        return
+    step = TF_MS[state["tf"]]
+    since = state["last_checked_ts"] or state["created_at_ms"]
+    # Include the last boundary again when the native shard arrived after 5m.
+    native = conn.execute(
+        _BARS,
+        (
+            state["symbol"],
+            state["tf"],
+            since + 1 - step,
+            now_ms,
+            min(now_ms, state["expires_at_ms"]),
+        ),
+    )
+    bar = next(bars, None)
+    for boundary in native:
+        end = boundary["close_ts"]
+        while bar is not None and bar["close_ts"] <= end:
+            if _advance(state, bar, policy):
+                return
+            bar = next(bars, None)
+        if state["status"] != "PENDING":
+            break
+        # Do not cancel across a possible fill while its 5m close is still in flight.
+        if (state["last_checked_ts"] or 0) < end:
+            if boundary["low"] <= state["entry_price"] <= boundary["high"]:
+                return
+            if boundary["open_ts"] >= state["created_at_ms"] and _advance(state, boundary, policy):
+                return
+        if _zone_retired(writer, state, end):
+            return
+    while bar is not None:
+        if _advance(state, bar, policy):
+            return
+        bar = next(bars, None)
 
 
 def track_signals(
@@ -158,9 +227,7 @@ def track_signals(
             if symbols is not None and plan["symbol"] not in symbols:
                 continue
             state = dict(zip(columns, plan, strict=True))
-            for bar in _closed_bars(conn, plan, now_ms, catch_up):
-                if _advance(state, bar, policy):
-                    break
+            _advance_closed(writer, conn, plan, state, policy, now_ms, catch_up)
             # Wall time can run ahead of a buffered WS close during restart. Only a
             # persisted candle that covers the TTL boundary can confirm expiry.
             if (
@@ -180,4 +247,10 @@ def track_signals(
                     updates.append(state)
         conn.executemany(_PROGRESS, progress)
         conn.executemany(_UPDATE, updates)
+        cancelled = [s for s in updates if s["status"] == "CANCELLED_BEFORE_FILL"]
+        for table in ("trade_plans", "alerts"):
+            conn.executemany(
+                f"UPDATE {table} SET expires_at_ms=:resolved_at_ms WHERE plan_id=:plan_id",
+                cancelled,
+            )
     return seeded

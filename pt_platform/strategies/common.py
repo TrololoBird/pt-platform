@@ -1,11 +1,12 @@
-"""Shared strategy rules: per-leg fees, short liquidity asymmetry, post-COMMIT cooldown, publish."""
+"""Shared strategy rules: per-leg fees, post-COMMIT cooldown, publish."""
 
 from __future__ import annotations
 
 import hashlib
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from pt_platform.core.json_codec import dumps_str, loads
@@ -31,9 +32,7 @@ if TYPE_CHECKING:
 class StrategyPolicy:
     """Shared strategy risk, per-leg fee, obstacle, and anti-spam parameters."""
 
-    min_short_volume_24h_usdt: float = 25_000_000.0
-    min_stop_pct: float = 0.01
-    max_stop_pct: float = 0.07
+    max_stop_pct: float = 0.10
     min_net_rr: float = 2.5
     maker_fee_rate: float = 0.0002
     taker_fee_rate: float = 0.0005
@@ -41,27 +40,16 @@ class StrategyPolicy:
     cooldown_ms: int = 3_600_000
 
 
-_PROFILE_STOP_LIMITS: dict[Timeframe, tuple[float, float]] = {
-    "15m": (0.01, 0.05),
-    "1h": (0.01, 0.07),
-    "4h": (0.01, 0.08),
-    "1d": (0.01, 0.10),
-}
+def round_tick(price: float, tick_size: float) -> float:
+    if tick_size <= 0:
+        return price
+    tick = Decimal(str(tick_size))
+    return float((Decimal(str(price)) / tick).to_integral_value() * tick)
 
 
 def stop_too_few_ticks(distance: float, tick_size: float) -> bool:
     """Allow equality despite floating-point subtraction of nearby prices."""
     return tick_size > 0 and distance / tick_size < 5 - 1e-9
-
-
-def profile_policy(
-    tf: Timeframe, policy: StrategyPolicy | None = None, *, stop_cap: float | None = None
-) -> StrategyPolicy:
-    """Use the same structural limits before and after exchange tick rounding."""
-    floor, ceiling = _PROFILE_STOP_LIMITS[tf]
-    if stop_cap is not None:
-        ceiling = min(stop_cap, ceiling)
-    return replace(policy or StrategyPolicy(), min_stop_pct=floor, max_stop_pct=ceiling)
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,16 +236,6 @@ class StrategyCooldownTracker:
         return restored
 
 
-def is_direction_allowed(
-    *,
-    direction: Direction,
-    volume_24h_usdt: float,
-    policy: StrategyPolicy,
-) -> bool:
-    """Enforce short liquidity asymmetry: low-liquidity or stale-vol coins are LONG-only."""
-    return not (direction == "SHORT" and volume_24h_usdt < policy.min_short_volume_24h_usdt)
-
-
 def check_stop_and_net_rr(
     *,
     direction: Direction,
@@ -291,7 +269,7 @@ def check_stop_and_net_rr(
         reward = entry_price - tp_price
 
     stop_pct = risk / entry_price
-    if stop_pct + 1e-12 < policy.min_stop_pct or stop_pct > policy.max_stop_pct + 1e-12:
+    if stop_pct > policy.max_stop_pct + 1e-12:
         return False, stop_pct, 0.0
 
     entry_fee = entry_price * (policy.maker_fee_rate if is_maker else policy.taker_fee_rate)
@@ -434,19 +412,31 @@ def build_indicator_facts_and_metrics(
                     "tone": "neutral",
                     "detail": (
                         "Уровень распиливается, ждём выхода из нового накопления"
-                        if zone.state == "CHOPPED" else "Исходная полярность отменена"
+                        if zone.state == "CHOPPED"
+                        else "Исходная полярность отменена"
                     ),
                     "zone_id": zone.zone_id,
                 }
             )
     if liq.wick_poke_signal[last_idx]:
-        facts.append(dict(module="Liquidity", label="WICK_POKE",
-                          detail="Прокол с возвратом без закрепления", tone="neutral"))
+        facts.append(
+            dict(
+                module="Liquidity",
+                label="WICK_POKE",
+                detail="Прокол с возвратом без закрепления",
+                tone="neutral",
+            )
+        )
     zone = next((z for z in active_zones if z.zone_id == candidate_id), None)
     if zone and "TRAP" in zone.state:
-        facts.append(dict(module="Liquidity", label="Ловушка",
-                          detail=f"{zone.direction} · {zone_count(len(active_zones))}",
-                          tone="bull" if zone.direction == "BULL" else "bear"))
+        facts.append(
+            dict(
+                module="Liquidity",
+                label="Ловушка",
+                detail=f"{zone.direction} · {zone_count(len(active_zones))}",
+                tone="bull" if zone.direction == "BULL" else "bear",
+            )
+        )
     elif ft_last:
         ft0 = ft_last[-1]
         facts.append(
@@ -454,8 +444,9 @@ def build_indicator_facts_and_metrics(
                 "module": "Liquidity",
                 "label": "Ловушка" if "TRAP" in ft0.zone.state else "Первое касание зоны",
                 "detail": (
-                    f"Первое касание · {ft0.zone.direction}" if "TRAP" in ft0.zone.state else
-                    f"{ft0.zone.kind} · {ft0.zone.direction}"
+                    f"Первое касание · {ft0.zone.direction}"
+                    if "TRAP" in ft0.zone.state
+                    else f"{ft0.zone.kind} · {ft0.zone.direction}"
                     if ft0.zone.kind == ft0.zone.construct
                     else f"{ft0.zone.kind} ({ft0.zone.construct}, {ft0.zone.direction})"
                 ),

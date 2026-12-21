@@ -112,7 +112,8 @@ def _free_port() -> int:
 
 
 def test_delivery_api_read_only_and_endpoints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def offline(*args: object) -> None:
         raise TimeoutError
@@ -167,9 +168,7 @@ def test_delivery_api_read_only_and_endpoints(
                         "delivery": "rw",
                     }
 
-                async with session.get(
-                    f"{base_url}/api/instruments?q=BTC&bingx_only=true"
-                ) as r:
+                async with session.get(f"{base_url}/api/instruments?q=BTC&bingx_only=true") as r:
                     assert r.status == 200
                     assert len(await r.json()) == 1
 
@@ -222,7 +221,6 @@ def test_delivery_api_read_only_and_endpoints(
                     assert dt["plan_id"] is None
                     assert dt["active_plan"] is None
                     assert [s["strategy"] for s in dt["strategies"]] == ["profile_strategy"]
-                    assert dt["market_context"]["short_allowed"] is True
                     assert dt["market_context"]["volume_24h_usdt"] == 2_500_000_000.0
 
                 async with session.get(f"{base_url}/api/divergences?tf=1h&limit=20") as r:
@@ -247,15 +245,19 @@ def test_delivery_api_read_only_and_endpoints(
                     assert rev_sc["market"] == "spot"
                     assert "items" in rev_sc
 
+                async with session.get(f"{base_url}/api/signals") as r:
+                    assert r.status == 200 and await r.json() == {"total":0,"items":[]}
+
                 async with session.get(f"{base_url}/api/signal-stats?period=all") as r:
                     assert r.status == 200
                     stats = await r.json()
                     assert stats["summary"]["total_signals"] == 0
-                    assert stats["cohort"] == "profile_2026"
+                    assert stats["summary"]["cancelled_before_fill_count"] == 0
+                    assert "cohort" not in stats and "by_entry_mode" not in stats
                     assert stats["by_stop"] == stats["by_liquidity"] == []
                     assert stats["summary"]["winrate_pct"] is None
                     assert stats["items"] == []
-                for query in ("period=30d", "tf=5m", "limit=0", "cohort=other"):
+                for query in ("period=30d", "tf=5m", "limit=0"):
                     async with session.get(f"{base_url}/api/signal-stats?{query}") as r:
                         assert r.status == 422
 

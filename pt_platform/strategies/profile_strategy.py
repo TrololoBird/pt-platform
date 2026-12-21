@@ -23,8 +23,7 @@ from pt_platform.strategies.common import (
     StrategyPolicy,
     check_stop_and_net_rr,
     compute_expires_at_ms,
-    is_direction_allowed,
-    profile_policy,
+    round_tick,
     stop_too_few_ticks,
 )
 from pt_platform.strategies.higher_timeframes import Context
@@ -54,7 +53,8 @@ def structural_target(
     """Select by executable structural price alone, before computing reward."""
     sign = 1 if direction == "LONG" else -1
     targets: list[Target] = []
-    for src, levels in [(tf, zones), *((f.tf, f.zones) for f in context.frames)]:
+    higher = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}[tf]
+    for src, levels in [(tf, zones), *((f.tf, f.zones) for f in context.frames if f.tf == higher)]:
         for z in levels:
             if (
                 z.kind == "WICK_REJECTION"
@@ -91,7 +91,7 @@ def structural_target(
 def structural_stop(z: LiquidityZone) -> float:
     bottom = min(z.bottom, z.structure_low if z.structure_low is not None else z.bottom)
     top = max(z.top, z.structure_high if z.structure_high is not None else z.top)
-    buffer = 0.15 * (top - bottom)
+    buffer = min(0.15 * (top - bottom), 0.05 * (bottom if z.direction == "BULL" else top))
     return bottom - buffer if z.direction == "BULL" else top + buffer
 
 
@@ -145,6 +145,7 @@ def intermediate_target(
     risk: float,
     sign: int,
     lower: tuple[LiquidityZone, ...],
+    tick_size: float = 0,
 ) -> tuple[float | None, str | None]:
     """Only structural prices strictly between the market and the final objective."""
     levels = [(target.edge, target.zone_id)]
@@ -159,8 +160,11 @@ def intermediate_target(
     )
     valid = [
         (p, key)
-        for p, key in levels
-        if sign * (p - entry) >= risk and sign * (p - price) > 0 and sign * (target.price - p) > 0
+        for raw, key in levels
+        for p in (round_tick(raw, tick_size),)
+        if sign * (p - entry) + tick_size * 1e-9 >= risk
+        and sign * (p - price) > 0
+        and sign * (target.price - p) > 0
     ]
     if not valid:
         return None, None
@@ -182,7 +186,6 @@ def evaluate_profile_strategy_detailed(
     context: Context | None = None,
     precomputed_liq: LiquidityDetectorResult | None = None,
     ticker_age_ms: int | None = None,
-    max_ticker_age_ms: int = 600_000,
     lower_zones: Callable[[], tuple[LiquidityZone, ...]] | None = None,
 ) -> StrategyEvaluation:
     candidate: dict[str, Any] = {}
@@ -201,8 +204,7 @@ def evaluate_profile_strategy_detailed(
         return skip("TF_NOT_ALLOWED", f"ТФ {tf} только для наблюдения", "NO_STRATEGY_TF")
     if len(ohlcv) < 30:
         return skip("INSUFFICIENT_BARS", "Недостаточно истории", "NO_SETUP")
-    pol = profile_policy(tf, policy)
-    floor, ceiling = pol.min_stop_pct, pol.max_stop_pct
+    pol = policy or StrategyPolicy()
     liq = precomputed_liq or compute_liquidity_detector(ohlcv, symbol=symbol, tf=tf)
     ctx = context or Context(missing=("СТФ",))
     bars = ohlcv
@@ -250,7 +252,7 @@ def evaluate_profile_strategy_detailed(
     for z in candidates:
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
         sign = 1 if direction == "LONG" else -1
-        entry = _entry(z)
+        entry = round_tick(_entry(z), tick_size)
         trigger = "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
         max_atr = 3 if tf in ("15m", "1h") else 4
@@ -285,55 +287,7 @@ def evaluate_profile_strategy_detailed(
                 "MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing), **fields
             )
             continue
-        reaction = next(
-            (
-                f
-                for f in ctx.frames
-                if tf in ("15m", "1h")
-                and f.tf in ("4h", "1d")
-                and ("BEAR" if sign > 0 else "BULL") in f.reactions
-            ),
-            None,
-        )
-        if reaction:
-            best = best or skip(
-                "HTF_LEVEL_REACTION",
-                f"Встречная реакция {reaction.tf} за последние 2 закрытые свечи",
-                "REJECTED",
-                observed={"reaction_tf": reaction.tf, "reaction_close_ms": reaction.close_ms},
-                **fields,
-            )
-            continue
-        if direction == "SHORT":
-            candidate.update(volume_24h_usdt=volume_24h_usdt, ticker_age_ms=ticker_age_ms)
-            if (
-                ticker_age_ms is None
-                or not 0 <= ticker_age_ms <= max_ticker_age_ms
-                or volume_24h_usdt <= 0
-            ):
-                age = f"{ticker_age_ms / 1000:.3f} с" if ticker_age_ms is not None else "неизвестен"
-                best = best or skip(
-                    "STALE_MARKET_DATA",
-                    f"SHORT отклонён: нет свежего объёма, возраст {age} "
-                    f"(лимит {max_ticker_age_ms / 1000:g} с)",
-                    "REJECTED",
-                    threshold={"age_s": max_ticker_age_ms / 1000},
-                    **fields,
-                )
-                continue
-        if not is_direction_allowed(
-            direction=direction, volume_24h_usdt=volume_24h_usdt, policy=pol
-        ):
-            best = best or skip(
-                "SHORT_LOW_VOLUME",
-                f"SHORT отклонён: объём 24ч ${volume_24h_usdt / 1e6:.1f}M "
-                f"< ${pol.min_short_volume_24h_usdt / 1e6:g}M",
-                "REJECTED",
-                threshold={"volume": pol.min_short_volume_24h_usdt},
-                **fields,
-            )
-            continue
-        sl = structural_stop(outer)
+        sl = round_tick(structural_stop(outer), tick_size)
         risk = abs(entry - sl)
         candidate.update(sl=sl, stop_pct=risk / entry * 100)
         if stop_too_few_ticks(risk, tick_size):
@@ -347,16 +301,13 @@ def evaluate_profile_strategy_detailed(
             )
             continue
         stop = risk / entry
-        if stop + 1e-12 < floor or stop > ceiling + 1e-12:
-            tight = stop < floor
-            limit = floor if tight else ceiling
+        if stop > pol.max_stop_pct + 1e-12:
             best = best or skip(
-                "STOP_TOO_TIGHT" if tight else "STOP_TOO_WIDE",
-                f"Структурный SL {sl:.{price_precision}f} · {stop:.3%} "
-                f"{'<' if tight else '>'} {limit:.2%}",
+                "STOP_TOO_WIDE",
+                f"Структурный SL {sl:.{price_precision}f} · {stop:.3%} > {pol.max_stop_pct:.2%}",
                 "REJECTED",
                 observed={"stop_pct": stop * 100, "entry": entry, "sl": sl},
-                threshold={"min_pct": floor * 100, "max_pct": ceiling * 100},
+                threshold={"max_pct": pol.max_stop_pct * 100},
                 **fields,
             )
             continue
@@ -369,6 +320,7 @@ def evaluate_profile_strategy_detailed(
         if not target:
             best = best or skip("NO_STRUCTURAL_TP", "Нет встречного структурного уровня", **fields)
             continue
+        target = replace(target, price=round_tick(target.price, tick_size))
         ok, stop, rr = check_stop_and_net_rr(
             direction=direction,
             entry_price=entry,
@@ -422,7 +374,7 @@ def evaluate_profile_strategy_detailed(
                 continue
         scale = 0.5 if tf in ("15m", "1h") else 1.0
         tp1, tp1_id = intermediate_target(
-            target, entry, price, risk, sign, lower_zones() if lower_zones else ()
+            target, entry, price, risk, sign, lower_zones() if lower_zones else (), tick_size
         )
         setup = (
             z.state
@@ -457,8 +409,11 @@ def evaluate_profile_strategy_detailed(
             parent_structure=fields.pop("parent", None),
             outer_low=outer.structure_low if outer.structure_low is not None else outer.bottom,
             outer_high=outer.structure_high if outer.structure_high is not None else outer.top,
-            net_rr=round(rr, 3),
-            stop_pct=round(stop * 100, 3),
+            net_rr=rr,
+            planned_net_rr=rr,
+            volume_24h_usdt=volume_24h_usdt,
+            ticker_ts_ms=now_ms - ticker_age_ms if ticker_age_ms is not None else None,
+            stop_pct=stop * 100,
             bb_squeeze=bool(ma.squeeze[t]),
             ma_confluence=list(ma_confluence(ma, t, z.bottom, z.top, target.price, float(atr[t]))),
         )

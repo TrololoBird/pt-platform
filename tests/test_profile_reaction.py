@@ -17,11 +17,11 @@ def test_ttl_and_nearest_price() -> None:
     ctx = _context()
     wide = replace(ctx.frames[0].zones[0], bottom=104, top=110, poc=109)
     target = structural_target("LONG", 100, "15m", (wide,), ctx)
-    assert target and target.price == 105.5
+    assert target and target.price == 109
 
 
 @pytest.mark.parametrize("breakdown", [True, False])
-def test_first_touch_market_reaction(breakdown: bool) -> None:
+def test_first_touch_never_enters(breakdown: bool) -> None:
     bars = _make_base_breakout_and_retest().slice_prefix(34)
     if breakdown:
         bars.low[-1], bars.close[-1] = 98, 98.5
@@ -74,11 +74,7 @@ def test_short_volume_age_distance_and_long_independence() -> None:
     liq = compute_liquidity_detector(bars)
     long = liq.zones[0]
     short = replace(long, direction="BEAR", zone_id="short", bottom=102, top=104, poc=103.45)
-    for age, expected in [
-        (600000, "SHORT_LOW_VOLUME"),
-        (600001, "STALE_MARKET_DATA"),
-        (None, "STALE_MARKET_DATA"),
-    ]:
+    for age in (600000, 600001, None):
         for zones in [(short,), (replace(short, bottom=110, top=112, poc=111),), (short, long)]:
             result = evaluate_profile_strategy_detailed(
                 symbol="X",
@@ -91,13 +87,11 @@ def test_short_volume_age_distance_and_long_independence() -> None:
                 precomputed_liq=replace(liq, zones=zones),
             )
             if len(zones) == 2:
-                assert result.plan and result.direction == "LONG"
+                assert result.plan and result.direction == "SHORT"
             elif zones[0].bottom == 110:
                 assert result.reason_code == "ZONE_TOO_FAR"
             else:
-                assert result.reason_code == expected
-                assert result.observed["ticker_age_ms"] == age
-                assert result.observed["volume_24h_usdt"] == 4.2e6
+                assert result.reason_code == "NO_STRUCTURAL_TP"
 
 
 def test_htf_reaction_survives_mitigation_for_two_closes() -> None:
@@ -119,7 +113,7 @@ def test_htf_reaction_survives_mitigation_for_two_closes() -> None:
             now_ms=1,
             context=Context((higher,)),
         )
-        assert (result.reason_code == "HTF_LEVEL_REACTION") == (end >= 34)
+        assert result.reason_code == "NO_STRUCTURAL_TP"
 
 
 def test_nearest_poc_cannot_be_skipped_for_higher_rr() -> None:
@@ -185,7 +179,7 @@ def test_cooldown_skips_only_the_blocked_zone() -> None:
 
 
 @pytest.mark.parametrize("higher_tf", ["4h", "1d"])
-def test_reaction_expires_and_only_blocks_opposing_local_limits(higher_tf: str) -> None:
+def test_reaction_is_information_only(higher_tf: str) -> None:
     from pt_platform.strategies.higher_timeframes import frame
 
     bars = _make_base_breakout_and_retest()
@@ -205,7 +199,13 @@ def test_reaction_expires_and_only_blocks_opposing_local_limits(higher_tf: str) 
             ohlcv=native,
             volume_24h_usdt=1e8,
             now_ms=1,
-            context=replace(ctx, frames=(*ctx.frames, higher)),
+            context=replace(
+                ctx,
+                frames=(
+                    replace(ctx.frames[0], tf={"15m": "1h", "1h": "4h", "4h": "1d"}[tf]),
+                    higher,
+                ),
+            ),
         )
         assert result.plan and result.direction == "LONG"
 
@@ -225,3 +225,11 @@ def test_short_uses_nearest_true_pp_edge_beyond_close() -> None:
     early = replace(level, zone_id="early", top=95, construct="PP_EARLY")
     target = structural_target("SHORT", 100, "1h", (behind, early, level), ctx, close=96)
     assert target and target.price == 94 and target.source == "PP"
+
+
+def test_home_weekly_only_available_to_daily() -> None:
+    ctx = _context()
+    week = replace(ctx.frames[0], tf="1w")
+    ctx = replace(ctx, frames=(week,))
+    assert structural_target("LONG", 100, "4h", (), ctx) is None
+    assert structural_target("LONG", 100, "1d", (), ctx) is not None

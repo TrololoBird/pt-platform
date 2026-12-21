@@ -36,6 +36,7 @@ class CandleBar(BaseModel):
 
 
 class FormingBarDto(BaseModel):
+    observed_ms: int = 0
     time: int
     open_ts_ms: int
     close_ts_ms: int
@@ -439,9 +440,6 @@ class MarketContextDto(BaseModel):
     oi_delta_pct: float | None = None
     funding_rate: float | None = None
     next_funding_ts_ms: int | None = None
-    short_allowed: bool = False
-    short_block_reason: str = ""
-    short_min_volume_usdt: float = 25_000_000.0
     tradable_on_bingx: bool = False
     tradable_on_bingx_live: bool = False
     tradable_on_bingx_vst: bool = False
@@ -486,7 +484,6 @@ class DecisionTraceResponse(BaseModel):
 
 class SignalOutcomeDto(BaseModel):
     entry_mode: str
-    engine_cohort: str
     resolution_tf: str | None
     liquidity_class: str
     plan_id: str
@@ -524,6 +521,7 @@ class SignalSummaryDto(BaseModel):
     native_count: int
     total_signals: int
     pending_count: int
+    cancelled_before_fill_count: int
     expired_no_fill_count: int
     filled_count: int
     fill_rate_pct: float | None
@@ -544,13 +542,11 @@ class SignalSummaryDto(BaseModel):
 
 
 class SignalStatsResponse(BaseModel):
-    cohort: str
     by_liquidity: list[SignalGroupDto]
     by_stop: list[SignalGroupDto]
     top_winners: list[SignalGroupDto]
     top_losers: list[SignalGroupDto]
     summary: SignalSummaryDto
-    by_entry_mode: list[SignalGroupDto]
     by_tf: list[SignalGroupDto]
     by_direction: list[SignalGroupDto]
     by_structure: list[SignalGroupDto]

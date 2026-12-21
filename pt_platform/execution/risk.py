@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 
 from pt_platform.config import ExecutionConfig
+from pt_platform.core.json_codec import loads
 from pt_platform.core.types import TradePlan
 from pt_platform.execution.entry_policy import profile_rejection
-from pt_platform.strategies.common import check_stop_and_net_rr, profile_policy, stop_too_few_ticks
+from pt_platform.strategies.common import (
+    StrategyPolicy,
+    check_stop_and_net_rr,
+    round_tick,
+    stop_too_few_ticks,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,15 +93,23 @@ def evaluate_pre_trade_risk(
     if not all(math.isfinite(p) for p in (plan.entry_price, plan.sl_price, plan.tp_price)):
         return RiskEvaluation(False, "INVALID_PROFILE_PRICE")
 
-    # Apply tick rounding preview if tick_size is known
-    def _round_tick(val: float) -> float:
-        if tick_size > 0.0:
-            return round(round(val / tick_size) * tick_size, 12)
-        return val
+    if plan.direction == "SHORT":
+        meta = loads(plan.meta_json)
+        timestamp = meta.get("ticker_ts_ms")
+        volume = meta.get("volume_24h_usdt")
+        now = now_ms if now_ms is not None else time.time_ns() // 1_000_000
+        if not isinstance(timestamp, int) or not 0 <= now - timestamp <= 600_000:
+            return RiskEvaluation(False, "STALE_MARKET_DATA")
+        if (
+            not isinstance(volume, (int, float))
+            or not math.isfinite(volume)
+            or volume < cfg.min_short_volume_24h_usdt
+        ):
+            return RiskEvaluation(False, "SHORT_LOW_VOLUME")
 
-    eff_entry = _round_tick(plan.entry_price)
-    eff_sl = _round_tick(plan.sl_price)
-    eff_tp = _round_tick(plan.tp_price)
+    eff_entry = round_tick(plan.entry_price, tick_size)
+    eff_sl = round_tick(plan.sl_price, tick_size)
+    eff_tp = round_tick(plan.tp_price, tick_size)
 
     if plan.direction == "LONG" and eff_entry >= quote.ask:
         return RiskEvaluation(False, "LIMIT_ENTRY_ALREADY_CROSSED_ASK")
@@ -114,12 +129,9 @@ def evaluate_pre_trade_risk(
     if stop_too_few_ticks(stop_dist, tick_size):
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
-    policy = profile_policy(plan.tf, stop_cap=cfg.max_stop_pct)
-    raw_stop = abs(plan.entry_price - plan.sl_price) / plan.entry_price
-    if min(raw_stop, stop_pct) + 1e-12 < policy.min_stop_pct:
-        return RiskEvaluation(False, "STOP_TOO_TIGHT")
+    policy = StrategyPolicy(max_stop_pct=cfg.max_stop_pct)
     if stop_pct > policy.max_stop_pct + 1e-12:
-        return RiskEvaluation(False, f"STOP_EXCEEDS_CEILING({stop_pct:.4f})")
+        return RiskEvaluation(False, "STOP_TOO_WIDE")
     if (
         not math.isfinite(eff_tp)
         or not check_stop_and_net_rr(

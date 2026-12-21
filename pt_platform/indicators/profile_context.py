@@ -52,11 +52,6 @@ def ma_confluence(
     )
 
 
-def successive_lows(low: FloatArr) -> bool:
-    """Two daily record lows in available history. Never claim a lifetime ATL."""
-    return len(low) >= 3 and bool(low[-1] < low[-2] < np.min(low[:-2]))
-
-
 def closed_weeks(days: OHLCVArrays) -> OHLCVArrays:
     """Monday 00 UTC to Sunday close. Discard partial weeks and gaps."""
     day = 86_400_000

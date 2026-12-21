@@ -6,7 +6,7 @@ import numpy as np
 
 from pt_platform.core.types import TF_MS
 from pt_platform.indicators.divergences import compute_divergences
-from pt_platform.indicators.profile_context import closed_weeks, course_factors, successive_lows
+from pt_platform.indicators.profile_context import closed_weeks, course_factors
 from tests.test_indicators_v2 import _make_rich_ohlcv
 
 
@@ -25,9 +25,9 @@ def test_factors_and_macd_are_prefix_invariant() -> None:
     assert np.isnan(full.ma200[198]) and np.isfinite(full.ema200[199])
     assert np.isnan(full.width_percentile[:118]).all() and not full.squeeze[:118].any()
     for t in (118, 152, 399):
-        window = bars.close[t - 19:t + 1]
+        window = bars.close[t - 19 : t + 1]
         np.testing.assert_allclose(full.width[t], 4 * np.std(window) / window.mean())
-        rank = np.count_nonzero(full.width[t - 99:t + 1] <= full.width[t])
+        rank = np.count_nonzero(full.width[t - 99 : t + 1] <= full.width[t])
         assert full.width_percentile[t] == rank
         assert full.squeeze[t] == (rank <= 20)
     assert course_factors(np.r_[np.arange(100.0, 230), np.full(24, 230.0)]).squeeze[-1]
@@ -55,8 +55,6 @@ def test_week_requires_seven_contiguous_closed_utc_days() -> None:
     assert weeks.close[1] == bars.close[13] and weeks.volume[0] == sum(bars.volume[:7])
     bars.open_ts[8] += day
     assert len(closed_weeks(bars)) == 2
-    assert successive_lows(np.array([10.0, 9.0, 8.0, 7.0]))
-    assert not successive_lows(np.array([5.0, 9.0, 8.0, 7.0]))
 
 
 def test_outer_stops_and_range_middle() -> None:
@@ -122,8 +120,8 @@ def test_context_rejects_future_or_missing_higher_bars(tmp_path: Path) -> None:
         result = cache.load("X", "15m", end)
         assert not result.missing
         assert [f.tf for f in result.frames] == ["1w", "1d", "4h", "1h"]
-        assert all(f.close_ms <= end and f.trend == 0 for f in result.frames)
-        assert cache.load("X", "15m", end + TF_MS["1h"]).frames[-1].trend == 1
+        assert all(f.close_ms <= end for f in result.frames)
+        assert cache.load("X", "15m", end + TF_MS["1h"]).frames[-1].close_ms == end + TF_MS["1h"]
         assert cache.load("X", "15m", end) == result
 
 
@@ -132,13 +130,17 @@ def test_trace_facts_use_instrument_precision_and_correct_russian() -> None:
     from pt_platform.strategies.common import zone_count
 
     assert [zone_count(i) for i in (1, 2, 5, 11, 21)] == [
-        "1 нерасторгованная", "2 нерасторгованные", "5 нерасторгованных",
-        "11 нерасторгованных", "21 нерасторгованная",
+        "1 нерасторгованная",
+        "2 нерасторгованные",
+        "5 нерасторгованных",
+        "11 нерасторгованных",
+        "21 нерасторгованная",
     ]
     archived = _parse_facts('[{"module":"Liquidity","detail":"1 нерасторгованных"}]', 4)
     assert archived[0].detail == "1 нерасторгованная"
     facts = _parse_facts(
         '[{"module":"BB(20,2)","detail":"0.3182237 – 0.4332663"},'
-        '{"module":"MA / EMA 200","detail":"0.368891 / 0.3923987"}]', 4
+        '{"module":"MA / EMA 200","detail":"0.368891 / 0.3923987"}]',
+        4,
     )
     assert [f.detail for f in facts] == ["0.3182 – 0.4333", "0.3689 / 0.3924"]

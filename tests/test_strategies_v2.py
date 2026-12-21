@@ -66,18 +66,23 @@ def test_p0_3_profile_strategy_first_touch_vs_mitigated() -> None:
     full = _make_base_breakout_and_retest()
 
     # A confirmed reaction consumes the level. No second blind limit.
-    for end in (34,35):
+    for end in (34, 35):
         result = evaluate_profile_strategy_detailed(
-            symbol="BTC/USDT:USDT", tf="1h", ohlcv=full.slice_prefix(end),
-            volume_24h_usdt=5e8, now_ms=int(full.open_ts[end-1])+3_600_000,context=_context(),
+            symbol="BTC/USDT:USDT",
+            tf="1h",
+            ohlcv=full.slice_prefix(end),
+            volume_24h_usdt=5e8,
+            now_ms=int(full.open_ts[end - 1]) + 3_600_000,
+            context=_context(),
         )
         assert result.plan is None
 
 
 def _context() -> Context:
-    zone = LiquidityZone("4h-base","BASE","PURE_BASE","BEAR","ACTIVE",
-                        1,6,7,1,6,7,106,105,105.5,4)
-    return Context((Frame("4h", 8, 1, (zone,)),))
+    zone = LiquidityZone(
+        "4h-base", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 1, 6, 7, 1, 6, 7, 106, 105, 105.5, 4
+    )
+    return Context((Frame("4h", 8, (zone,)),))
 
 
 def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
@@ -133,10 +138,18 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
             trace_id=DecisionTraceRecord.make_trace_id(
                 symbol=plan.symbol, market="futures", tf=plan.tf, bar_open_ts=plan.strategy_bar_ts
             ),
-            symbol=plan.symbol, market="futures", tf=plan.tf, bar_open_ts=plan.strategy_bar_ts,
-            bar_close_ts=now_ms - 1, evaluated_at_ms=now_ms, verdict="PLAN_FORMED",
-            plan_id=plan.plan_id, expires_at_ms=plan.expires_at_ms,
-            observations_json="[]", reasons_json="[]", metrics_json="{}",
+            symbol=plan.symbol,
+            market="futures",
+            tf=plan.tf,
+            bar_open_ts=plan.strategy_bar_ts,
+            bar_close_ts=now_ms - 1,
+            evaluated_at_ms=now_ms,
+            verdict="PLAN_FORMED",
+            plan_id=plan.plan_id,
+            expires_at_ms=plan.expires_at_ms,
+            observations_json="[]",
+            reasons_json="[]",
+            metrics_json="{}",
         )
         p_ok, a_ok = publish_trade_plan_and_alert(
             writer, plan, title="Profile LONG", now_ms=now_ms, cooldown=cd, trace=trace
@@ -192,12 +205,14 @@ def test_missing_context_cannot_publish() -> None:
     bars.high[-1] = bars.close[-1]  # Isolate the base from an opposing wick.
     time = np.arange(97, dtype=np.int64) * TF_MS["15m"]
     bars = OHLCVArrays(
-        open_ts=time, close_ts=time + TF_MS["15m"] - 1,
+        open_ts=time,
+        close_ts=time + TF_MS["15m"] - 1,
         open=np.r_[165, np.full(65, 100), bars.open],
         high=np.r_[165, np.full(65, 100.5), bars.high],
         low=np.r_[165, np.full(65, 99.5), bars.low],
         close=np.r_[165, np.full(65, 100), bars.close],
-        volume=np.full(97, 100.0), quote_volume=np.full(97, 10000.0),
+        volume=np.full(97, 100.0),
+        quote_volume=np.full(97, 10000.0),
         taker_buy_quote_volume=np.full(97, 5500.0),
     )
     result = evaluate_profile_strategy_detailed(

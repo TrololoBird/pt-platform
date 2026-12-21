@@ -8,12 +8,12 @@ from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_de
 from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
 
 
-def test_tight_stop_rejected_before_target_selection() -> None:
+def test_tight_stop_keeps_structural_price() -> None:
     bars = _make_base_breakout_and_retest().slice_prefix(31)
     result = evaluate_profile_strategy_detailed(
-        symbol="X", tf="15m", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1, context=_context()
+        symbol="X", tf="1h", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1, context=_context()
     )
-    assert result.reason_code == "STOP_TOO_TIGHT" and result.plan is None
+    assert result.plan
     assert 0 < result.observed["stop_pct"] < 1
 
 
@@ -26,7 +26,7 @@ def test_no_synthetic_tp1_or_stop_floor() -> None:
     ctx = replace(_context(), frames=(replace(_context().frames[0], zones=(target,)),))
     result = evaluate_profile_strategy_detailed(
         symbol="X",
-        tf="15m",
+        tf="1h",
         ohlcv=bars,
         volume_24h_usdt=1e8,
         now_ms=1,
@@ -65,7 +65,7 @@ def test_rsi_is_context_only() -> None:
         frame = replace(ctx.frames[0], rsi=line)
         result = evaluate_profile_strategy_detailed(
             symbol="X",
-            tf="15m",
+            tf="1h",
             ohlcv=bars,
             volume_24h_usdt=1e8,
             now_ms=1,
@@ -74,7 +74,7 @@ def test_rsi_is_context_only() -> None:
         assert result.plan is not None
 
 
-def test_tf_specific_stop_ceiling_never_moves_the_structure() -> None:
+def test_uniform_stop_ceiling_never_moves_the_structure() -> None:
     from pt_platform.core.types import Timeframe
 
     bars = _make_base_breakout_and_retest().slice_prefix(31)
@@ -88,14 +88,16 @@ def test_tf_specific_stop_ceiling_never_moves_the_structure() -> None:
             ohlcv=bars,
             volume_24h_usdt=1e8,
             now_ms=1,
-            context=_context(),
+            context=replace(
+                _context(),
+                frames=(
+                    replace(_context().frames[0], tf={"15m": "1h", "1h": "4h", "4h": "1d"}[tf]),
+                ),
+            ),
             precomputed_liq=replace(liq, zones=(replace(zone, structure_low=93.5),)),
         )
-        if tf == "4h":
-            assert result.reason_code == "NEAR_OBSTACLE"
-        else:
-            assert result.reason_code == "STOP_TOO_WIDE"
-            assert 7 < result.observed["stop_pct"] < 8
+        assert result.reason_code == "NEAR_OBSTACLE"
+        assert 7 < result.observed["stop_pct"] < 8
 
 
 def test_last_closed_4h_bar_is_current_through_next_close_and_grace() -> None:
@@ -118,7 +120,6 @@ def test_same_symbol_impulse_projection_has_four_distinct_native_frames() -> Non
     frames = tuple(frame("WLD", tf, bars) for tf in ("1w", "1d", "4h", "1h"))
     summary = Context(frames[:2], display=frames).summary()
     assert [f.tf for f in frames] == ["1w", "1d", "4h", "1h"]
-    assert all(f.trend == 1 for f in frames)
     assert frames[0].rsi is None and all(f.rsi is not None for f in frames[1:])
     assert isinstance(summary["frames"], list) and len(summary["frames"]) == 4
 
