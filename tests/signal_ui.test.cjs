@@ -93,12 +93,13 @@ function terminalFunctions(names, context = {}) {
 test("FOGO prices use six catalog decimals in the chart and the signals table", () => {
   const symbol = "FOGO/USDT:USDT";
   const hud = {};
-  const api = terminalFunctions(["signalPrice", "fmtNum", "renderCrosshairHud"], {
+  const api = terminalFunctions(["signalPrice", "fmtNum", "compactVolume", "fmtCompactUsd", "renderCrosshairHud"], {
     state: {symbol, instBySymbol: new Map([[symbol,{price_precision: 6}]])}, crosshairHud: hud,
   });
   assert.equal(api.signalPrice(symbol, 0.001134), "0.001134");
   assert.equal(api.signalPrice(symbol, 0.001121), "0.001121");
-  api.renderCrosshairHud({open: .001134, high: .001202, low: .001121, close: .001189, volume: 100});
+  api.renderCrosshairHud({open: .001134, high: .001202, low: .001121, close: .001189, volume: 7436718602});
+  assert.match(hud.textContent, /V 7.44B/);
   assert.match(hud.textContent, /O 0.001134.*H 0.001202.*L 0.001121.*C 0.001189/);
 });
 
@@ -130,13 +131,14 @@ test("published stop percentages can be reproduced from displayed prices", () =>
   const api = terminalFunctions(["planPrices","fmtNum"], {state:{instBySymbol:new Map()}});
   for (const [entry,sl,precision] of [[.0011337890625,.00112125,6],[.00939326171875,.0093265,5],
     [.01409601171875,.0138545,5],[.054873125,.053766,5]]) {
-    const stop_pct = +(100*Math.abs(entry-sl)/entry).toFixed(2);
-    const p = api.planPrices({entry_price:entry,sl_price:sl,price_precision:precision,stop_pct});
+    const stop_pct = +(100*Math.abs(entry.toFixed(precision)-sl.toFixed(precision))/entry.toFixed(precision)).toFixed(2);
+    const p = api.planPrices({entry_price:+entry.toFixed(precision),sl_price:+sl.toFixed(precision),price_precision:precision,stop_pct});
+    assert.equal(p.stopPct, stop_pct.toFixed(2));
     assert.equal((100*Math.abs(p.entry-p.sl)/p.entry).toFixed(2), stop_pct.toFixed(2));
   }
 });
 
-test("Neon and Peak labels clear Last even on a compressed scale", () => {
+test("Three Peak labels clear Last even on a compressed scale", () => {
   const p = new window.PTPrimitives.PeakDumpPrimitive();
   const labels = [];
   const context = new Proxy({measureText: () => ({width: 100}),
@@ -144,12 +146,34 @@ test("Neon and Peak labels clear Last even on a compressed scale", () => {
     {get:(obj,key)=>obj[key] || (()=>{})});
   p.attached({series:{priceToCoordinate:v=>v}, chart:{}});
   p.setReservedPrices([55]);
-  p.setData({threshold_star_high:24,threshold_star_low:105},true,{upper_inner:28,lower_inner:80});
+  p.setData({threshold_star_high:54,overheat_zone:52,interest_zone:56},true);
   p.paneViews()[0].renderer().draw({useBitmapCoordinateSpace:fn=>fn({
     context,horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400},
     bitmapSize:{height:240,width:400},
   })});
-  assert.equal(labels.length,4);
-  assert.ok(labels.every(l=>Math.abs(l.y-55)>=18 && !l.text.includes("Зона интереса")));
-  assert.ok(labels.some(l=>l.text==="Низ канала (поддержка)"));
+  assert.deepEqual(labels.map(l => l.text), ["Порог ★", "Зона перегрева", "Зона интереса"]);
+  assert.ok(labels.every(l=>Math.abs(l.y-55)>=18 && l.y >= 8 && l.y <= 232));
+});
+
+test("heatmap ends swept pools at the sweep and extends only active pools", () => {
+  const p = new window.PTPrimitives.HeatmapPrimitive();
+  const rects = [];
+  const band = { start_time: 12, price_low: 10, price_high: 12, price: 11, tier: "HIGH" };
+  p.attached({
+    series: { priceToCoordinate: v => v },
+    chart: { timeScale: () => ({ timeToCoordinate: t => t }) },
+  });
+  p.setData([
+    {...band, state: "SWEPT", end_time: 47, side: "LONG_LIQ"},
+    {...band, state: "ACTIVE", side: "SHORT_LIQ"},
+    {...band, state: "SWEPT", end_time: null},
+  ], true);
+  p.paneViews()[0].renderer().draw({useBitmapCoordinateSpace: draw => draw({
+    horizontalPixelRatio: 2, verticalPixelRatio: 2,
+    mediaSize: {width: 200}, bitmapSize: {width: 400},
+    context: { save() {}, restore() {}, fillRect(x, y, w) { rects.push([x, x+w, this.fillStyle]); } },
+  })});
+  assert.deepEqual(rects.map(r => r.slice(0, 2)), [[24, 400], [24, 94]]);
+  assert.match(rects[0][2], /16, 185, 129/);
+  assert.match(rects[1][2], /239, 68, 68/);
 });

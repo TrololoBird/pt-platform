@@ -103,7 +103,7 @@ def evaluate_pre_trade_risk(
         if (
             not isinstance(volume, (int, float))
             or not math.isfinite(volume)
-            or volume < cfg.min_short_volume_24h_usdt
+            or volume < max(25_000_000.0, cfg.min_short_volume_24h_usdt)
         ):
             return RiskEvaluation(False, "SHORT_LOW_VOLUME")
 
@@ -129,7 +129,7 @@ def evaluate_pre_trade_risk(
     if stop_too_few_ticks(stop_dist, tick_size):
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
-    policy = StrategyPolicy(max_stop_pct=cfg.max_stop_pct)
+    policy = StrategyPolicy(max_stop_pct=min(0.10, cfg.max_stop_pct))
     if stop_pct > policy.max_stop_pct + 1e-12:
         return RiskEvaluation(False, "STOP_TOO_WIDE")
     if (

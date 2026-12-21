@@ -74,12 +74,13 @@ def test_pierce_does_not_flip_or_refresh() -> None:
     assert result.zones[0].state == "MITIGATED"
 
 
-def test_double_trap_needs_two_impulses_and_resets_contact() -> None:
+def test_two_crossings_without_deeper_level_are_independent_traps() -> None:
     data = bars([*BASE, BREAK, (103, 104, 96, 97), (97, 104, 96, 103), (103, 104, 100, 102)])
     result = compute_liquidity_detector(data)
     assert result.trap_signal[21] == -1
-    assert result.double_trap_signal[22] == 1
-    assert result.first_touch_events[-1].zone.state == "DOUBLE_TRAP"
+    assert result.double_trap_signal[22] == 0
+    assert result.trap_signal[22] == 1
+    assert result.first_touch_events[-1].zone.state == "TRAP"
     assert result.first_touch_events[-1].zone.direction == "BULL"
     assert result.first_touch_events[-1].bar_idx == 23
 
@@ -279,3 +280,56 @@ def test_small_reaction_is_not_mitigation_and_gap_is_not_traversal() -> None:
     result = compute_liquidity_detector(data)
     assert not result.mitigated_signal.any()
     assert not result.trap_signal.any()
+
+
+@pytest.mark.parametrize("mirror", [True, False])
+def test_pp_body_reentry_invalidates_instead_of_flipping(mirror: bool) -> None:
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 30
+    seq[3] = (96, 100, 90, 94)
+    seq[7] = (102, 105, 100, 104)
+    seq[11] = (97, 100, 92, 94)
+    seq[15] = (102, 108, 100, 104)
+    seq[19] = (99, 100, 96, 98)
+    seq[23] = (101, 110, 100, 102)
+    seq[27:] = [(99, 100, 94, 95), (95, 96, 92, 93), (93, 94, 90, 91)]
+    seq.extend([(91, 99, 90, 95), (95, 101, 94, 100)])
+    if mirror:
+        seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
+    data = bars(seq)
+    before = compute_liquidity_detector(data.slice_prefix(31))
+    assert next(z for z in before.zones if z.kind == "PP").state == "ACTIVE"
+    after = compute_liquidity_detector(data)
+    pp = next(z for z in after.zones if z.kind == "PP")
+    assert pp.state == "INVALIDATED" and pp.swept_idx == 31
+    assert not after.trap_signal[-1]
+
+
+def test_third_visit_requires_separate_half_range_pullback() -> None:
+    from pt_platform.indicators.accumulation import find_accumulation
+
+    highs = [101, 99.4, 101, 100.9]
+    assert find_accumulation(highs, [100.8, 99, 100.8, 100.01], 4, 1) is None
+    assert find_accumulation(highs, [100.8, 99, 100.8, 100], 4, 1)
+
+
+def test_value_area_reaction_without_poc_is_spent() -> None:
+    original = compute_liquidity_detector(bars([*BASE, BREAK])).zones[0]
+    assert original.vah is not None
+    low = (original.vah + original.poc) / 2
+    assert original.poc < low < original.vah
+    result = compute_liquidity_detector(bars([*BASE, BREAK, (102, 105, low, 104)]))
+    assert result.zones[0].state == "MITIGATED"
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_squeeze_consumes_deeper_base_and_preserves_intermediate(single: bool) -> None:
+    upper = [(o + 4, h + 4, low + 4, c + 4) for o, h, low, c in BASE]
+    squeeze: list[Bar] = (
+        [(107, 108, 100, 107)] if single else [(107, 108, 100, 102), (102, 108, 102, 107)]
+    )
+    data = bars([*BASE, BREAK, *upper, (104, 108, 104, 107), *squeeze])
+    result = compute_liquidity_detector(data)
+    deep, near = [z for z in result.zones if z.kind == "BASE"]
+    assert deep.state == "MITIGATED"
+    assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
+    assert near.first_touch_idx is None and result.double_trap_signal[-1] == 1

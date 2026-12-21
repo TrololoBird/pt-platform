@@ -221,8 +221,8 @@ def evaluate_profile_strategy_detailed(
         and z.first_touch_idx is None
         and z.construct != "PP_EARLY"
     ]
+    box = current_accumulation(bars)
     if not candidates:
-        box = current_accumulation(bars)
         if box and box.bottom <= price <= box.top:
             pos = (price - box.bottom) / (box.top - box.bottom)
             middle = 0.2 < pos < 0.8
@@ -268,6 +268,18 @@ def evaluate_profile_strategy_detailed(
         fields: dict[str, Any] = dict(
             direction=direction, best_candidate_zone_id=z.zone_id, trigger_type=trigger
         )
+        if box and 0.2 < (entry - box.bottom) / (box.top - box.bottom) < 0.8:
+            best = best or skip(
+                "RANGE_MIDDLE",
+                "Вход в середине незавершённого накопления",
+                observed={
+                    "range_top": box.top,
+                    "range_bottom": box.bottom,
+                    "range_start_ts": int(bars.open_ts[box.start_idx]),
+                },
+                **fields,
+            )
+            continue
         if (sign > 0 and price <= z.top) or (sign < 0 and price >= z.bottom):
             best = best or skip("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
             continue

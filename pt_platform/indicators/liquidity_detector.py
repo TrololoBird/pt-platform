@@ -125,7 +125,8 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
             construct = "BASE_PLUS_BASE"
         elif old.bottom <= near <= old.top and (
             near >= (old.val if old.val is not None else old.poc) - 0.2 * atr
-            if bull else near <= (old.vah if old.vah is not None else old.poc) + 0.2 * atr
+            if bull
+            else near <= (old.vah if old.vah is not None else old.poc) + 0.2 * atr
         ):
             construct = "BASE_ON_BASE"
         else:
@@ -137,6 +138,53 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
             structure_high=max(old.structure_high or old.top, zone.top),
         )
     return zone
+
+
+def _squeeze_target(
+    zone: LiquidityZone,
+    levels: list[LiquidityZone],
+    t: int,
+    o: float,
+    h: float,
+    low: float,
+    c: float,
+) -> int | None:
+    """R-15 requires an actual deeper level on the same excursion."""
+    if zone.kind == "PP" or zone.first_touch_idx is not None:
+        return None
+    returning = (
+        zone.state == "TRAP"
+        and zone.impulsive_break
+        and zone.trap_idx is not None
+        and t - zone.trap_idx <= 2
+    )
+    direction = zone.original_direction if returning else zone.direction
+    bull = direction == "BULL"
+    if returning:
+        crossed = o <= zone.bottom and c > zone.top if bull else o >= zone.top and c < zone.bottom
+    else:
+        crossed = (
+            min(o, c) >= zone.top and low < zone.bottom
+            if bull
+            else max(o, c) <= zone.bottom and h > zone.top
+        )
+    if not crossed:
+        return None
+    start = zone.trap_idx if returning and zone.trap_idx is not None else t
+    for idx, deep in enumerate(levels):
+        if deep.direction != direction or deep.kind == "PP" or deep.confirmed_idx >= start:
+            continue
+        if not (deep.top < zone.bottom if bull else deep.bottom > zone.top):
+            continue
+        if deep.first_touch_idx is not None and deep.first_touch_idx < start:
+            continue
+        if deep.state == "MITIGATED" and deep.swept_idx is not None and deep.swept_idx >= start:
+            return idx
+        if deep.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and (
+            (deep.first_touch_idx is not None) or (low <= deep.top and h >= deep.bottom)
+        ):
+            return idx
+    return None
 
 
 def _advance(
@@ -152,6 +200,10 @@ def _advance(
 ) -> tuple[LiquidityZone, FirstTouchEvent | None]:
     bull = zone.direction == "BULL"
     top, bottom = zone.top, zone.bottom
+    # R-13: a close back through the protected wick cancels the break.
+    # Only a traded FRVP level can reverse polarity as a trap.
+    if zone.kind == "PP" and (c < bottom if bull else c > top):
+        return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
     crossed = o >= top and c < bottom if bull else o <= bottom and c > top
     impulsive = crossed and abs(o - c) >= 0.5 * atr
     # A full body beyond the far value edge cancels the old polarity.
@@ -162,32 +214,10 @@ def _advance(
         else (zone.vah if zone.vah is not None else top)
     )
     held = max(o, c) < far if bull else min(o, c) > far
-    if (
-        held
-        and not impulsive
-        and (
-            zone.deepest_contact is None
-            or (zone.deepest_contact > far if bull else zone.deepest_contact < far)
-        )
-    ):
+    if held and not impulsive:
         return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
-    if impulsive or held:
+    if impulsive:
         flipped: ZoneDirection = "BEAR" if bull else "BULL"
-        if (
-            impulsive
-            and zone.state == "TRAP"
-            and zone.impulsive_break
-            and zone.trap_idx is not None
-            and t <= zone.trap_idx + 2
-            and zone.first_touch_idx is None
-        ):
-            return replace(
-                zone,
-                state="DOUBLE_TRAP",
-                direction=flipped,
-                flipped_direction=None,
-                impulsive_break=False,
-            ), None
         return replace(
             zone,
             state="TRAP",
@@ -338,6 +368,7 @@ def compute_liquidity_detector(
     for t in range(start_at, n):
         o, h, low, c = opens[t], highs[t], lows[t], closes[t]
         remaining: list[int] = []
+        consumed: set[int] = set()
         for idx in active:
             z = zones[idx]
             if z.first_touch_idx is None and (
@@ -345,7 +376,22 @@ def compute_liquidity_detector(
             ):
                 remaining.append(idx)
                 continue
-            updated, event = _advance(z, t, ts[t], o, h, low, c, closes, atr[t])
+            deep = _squeeze_target(z, zones, t, o, h, low, c)
+            if deep is not None:
+                consumed.add(deep)
+                returning = z.impulsive_break and z.trap_idx is not None and t - z.trap_idx <= 2
+                restored_direction = z.original_direction if returning else z.direction
+                updated = replace(
+                    z,
+                    state="DOUBLE_TRAP",
+                    direction=restored_direction or z.direction,
+                    flipped_direction=None,
+                    impulsive_break=False,
+                    trap_idx=None,
+                )
+                event = None
+            else:
+                updated, event = _advance(z, t, ts[t], o, h, low, c, closes, atr[t])
             zones[idx] = updated
             if updated.wick_poke_idx == t:
                 poke_sig[t] = 1 if z.direction == "BULL" else -1
@@ -361,7 +407,11 @@ def compute_liquidity_detector(
             if updated.state == "DOUBLE_TRAP" and z.state != "DOUBLE_TRAP":
                 double_trap_sig[t] = 1 if updated.direction == "BULL" else -1
             remaining.append(idx)
-        active = remaining
+        for idx in consumed:
+            if zones[idx].state != "MITIGATED":
+                zones[idx] = replace(zones[idx], state="MITIGATED", swept_idx=t, swept_ts=ts)
+                mitigated_sig[t] = True
+        active = [i for i in remaining if i not in consumed] if consumed else remaining
 
         if abs(c - o) >= 0.45 * atr[t]:
             box = find_accumulation(highs, lows, t, atr[t], floor=floor, exit_close=c)

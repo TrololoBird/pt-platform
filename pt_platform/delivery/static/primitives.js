@@ -350,9 +350,9 @@ class HeatmapPrimitive {
         const isFar = distPct > 0.05;
         const isSwept = b.state === "SWEPT";
         const alpha = isSwept ? 0.14 : (isFar ? (b.tier === "HIGH" ? 0.22 : 0.14) : (b.tier === "HIGH" ? 0.48 : 0.3));
-        ctx.fillStyle = b.tier === "HIGH"
+        ctx.fillStyle = b.side === "LONG_LIQ"
           ? `rgba(239, 68, 68, ${alpha})`
-          : `rgba(168, 85, 247, ${alpha})`;
+          : `rgba(16, 185, 129, ${alpha})`;
         ctx.fillRect(x1Px, centerY, x2Px - x1Px, bandH);
       }
       ctx.restore();

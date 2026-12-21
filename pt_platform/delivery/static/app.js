@@ -79,7 +79,7 @@
   };
 
   const PRESETS = {
-    structure: { liquidity: true, htf_1d: false, vrvp: false, heatmap: false, neon: false, disbalance: false, peak_dump: false, reversal: false, divergences: false },
+    structure: { liquidity: true, htf_1d: false, vrvp: true, heatmap: false, neon: false, disbalance: false, peak_dump: false, reversal: false, divergences: false },
     exhaustion: { liquidity: false, htf_1d: false, vrvp: false, heatmap: false, neon: false, disbalance: false, peak_dump: true, reversal: false, divergences: false },
     neon: { liquidity: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: false, divergences: false },
     bottom1d: { liquidity: true, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
@@ -454,7 +454,10 @@
 
   function planPrices(plan) {
     const digits = plan.price_precision ?? state.instBySymbol.get(plan.symbol)?.price_precision ?? 8;
-    return {entry: fmtNum(plan.entry_price, digits), sl: fmtNum(plan.sl_price, digits)};
+    const entry = fmtNum(plan.entry_price, digits);
+    const sl = fmtNum(plan.sl_price, digits);
+    const stopPct = 100 * Math.abs(Number(entry) - Number(sl)) / Number(entry);
+    return {entry, sl, stopPct: fmtNum(stopPct, 2)};
   }
 
   function fmtNum(v, prec = null) {
@@ -1135,7 +1138,7 @@
       const ttl = Math.round((p.expires_at_ms - trace.bar_close_time * 1000) / 3600000);
       rowsHtml.push(
         `<div class="reason-row tnum"><span class="${dirCls}">${p.direction}</span> ${trEnum(p.entry_mode)} · ${trEnum(signalSetup(p))} · цель: ${trEnum(m.tp_source)} ${m.target_tf || ""} · ${fmtNum(m.net_rr,2)}R ${planBadge(p)}</div>`,
-        `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${fmtNum(p.stop_pct,2)}%)</div>`,
+        `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${prices.stopPct}%)</div>`,
         `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · TTL ${ttl} ч</div>`
       );
       syncPlanPriceLines(p, trace.plan_status);
@@ -1587,7 +1590,7 @@
         <td>${stratLbl}</td>
         <td class="${cls}">${s.direction}</td>
         <td>${prices.entry}</td>
-        <td>${prices.sl} (${s.stop_pct.toFixed(2)}%)</td>
+        <td>${prices.sl} (${prices.stopPct}%)</td>
         <td>${signalPrice(s.symbol, s.tp_price)}</td>
         <td>${outcome}</td>
         <td class="signal-rr">${rr}</td>
@@ -1610,7 +1613,7 @@
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Entry</span>${prices.entry}</div>
-            <div class="m-card-kv"><span>SL (${s.stop_pct.toFixed(2)}%)</span>${prices.sl}</div>
+            <div class="m-card-kv"><span>SL (${prices.stopPct}%)</span>${prices.sl}</div>
             <div class="m-card-kv"><span>TP</span>${signalPrice(s.symbol, s.tp_price)}</div>
           </div>
           <div class="m-card-foot"><span class="m-reason"></span><span>${fmtTs(evTimeSec)}</span></div>

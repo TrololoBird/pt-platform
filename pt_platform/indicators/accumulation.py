@@ -76,7 +76,7 @@ def find_accumulation(
     floor: int = 0,
     exit_close: float | None = None,
 ) -> Accumulation | None:
-    """Find a compressed range ending at end (exclusive), with four alternating visits.
+    """Find a compressed range ending at end (exclusive), with three visits and a half-range return.
 
     Probe common scales first. Extend a match to include the entire contiguous run
     within its boundaries. A single candle can establish at most one visit.
@@ -112,6 +112,8 @@ def find_accumulation(
         tol = min(tol, (upper - lower) * 0.25)
         first = -1
         last = touches = 0
+        third = -1
+        third_side = 0
         for i in range(start, end):
             up, down = upper - highs[i], lows[i] - lower
             if min(up, down) > tol:
@@ -122,7 +124,17 @@ def find_accumulation(
             if side != last:
                 touches += 1
                 last = side
-        if touches >= 4:
+                if touches == 3:
+                    third, third_side = i, side
+        if third < 0 or third + 1 >= end:
+            continue
+        # The exit and the third visit cannot confirm their own pullback.
+        pullback = (
+            highs[third] - min(lows[third + 1 : end])
+            if third_side > 0
+            else max(highs[third + 1 : end]) - lows[third]
+        )
+        if 2 * pullback >= height:
             return Accumulation(
                 first, end - 1, min(lows[first:end]), max(highs[first:end]), touches
             )

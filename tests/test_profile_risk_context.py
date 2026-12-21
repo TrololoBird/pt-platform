@@ -22,6 +22,7 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
         ("15m", 99.96, "STOP_TOO_FEW_TICKS"),
         ("15m", 99.0, "OK"),
         ("15m", 99.4, "OK"),
+        ("15m", 99.45, "OK"),
         ("15m", 99.251, "OK"),
         ("15m", 99.351, "OK"),
         ("15m", 99.304, "OK"),
