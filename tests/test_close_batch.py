@@ -136,3 +136,15 @@ def test_oi_poll_prioritizes_old_measurements_and_bounds_retry() -> None:
     assert ring.take(1080) == ("older", 40)
     ring.record("older", 1_120_000, 1120)
     assert ring.take(1120) == ("recent", 122)
+
+
+def test_fresh_volume_allows_small_clock_skew(tmp_path: Path) -> None:
+    svc = _service(tmp_path)
+    try:
+        svc._latest_tickers["X"] = TickerSnapshot(
+            "X", 2200, 1, 1, 1, 0, 0, 123, 0, ts_ticker_ms=2200
+        )
+        assert svc._fresh_volume_24h("X", 2000, 5000) == 123
+        assert svc._fresh_volume_24h("X", 1199, 5000) == 0
+    finally:
+        svc._writer.close()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import ccxt.async_support as ccxt_async
@@ -168,11 +168,11 @@ async def _fetch_bingx_swap_symbols(*, sandbox: bool) -> set[str]:
     return tradable
 
 
-async def fetch_bingx_catalogs() -> tuple[set[str], set[str], int]:
+async def fetch_bingx_catalogs() -> tuple[set[str] | None, set[str] | None, int]:
     """Load public BingX Live and VST USDT-M swap catalogs separately."""
     checked_ms = int(time.time() * 1000)
-    live_syms: set[str] = set()
-    vst_syms: set[str] = set()
+    live_syms: set[str] | None = None
+    vst_syms: set[str] | None = None
     try:
         live_syms = await _fetch_bingx_swap_symbols(sandbox=False)
         LOGGER.info("Loaded %d active BingX LIVE USDT-M swap symbols", len(live_syms))
@@ -209,8 +209,23 @@ def cached_bingx_catalog(writer: DBWriter) -> dict[str, tuple[bool, bool, int]]:
         "SELECT symbol, tradable_on_bingx_live, tradable_on_bingx_vst, bingx_checked_ms "
         "FROM instruments"
     )
-    LOGGER.info("BingX catalog refresh disabled, using %d stored instrument records", len(rows))
+    LOGGER.info("Read %d stored BingX instrument records", len(rows))
     return {r[0]: (bool(r[1]), bool(r[2]), int(r[3])) for r in rows}
+
+
+def _catalog_flags(
+    symbol: str,
+    cached: tuple[bool, bool, int],
+    live: set[str] | None,
+    vst: set[str] | None,
+    checked_ms: int,
+) -> tuple[bool, bool, int]:
+    # One timestamp covers both venues. Advance only after both checks succeeded.
+    return (
+        cached[0] if live is None else symbol in live,
+        cached[1] if vst is None else symbol in vst,
+        cached[2] if live is None or vst is None else checked_ms,
+    )
 
 
 class BinanceRestBackfill:
@@ -241,13 +256,13 @@ class BinanceRestBackfill:
         await self._exchange.close()
 
     async def discover_instruments(
-        self, cached_catalog: Mapping[str, tuple[bool, bool, int]] | None = None,
+        self, cached_catalog: Mapping[str, tuple[bool, bool, int]], *, refresh: bool = True,
     ) -> list[Instrument]:
         """Discover all active Binance USD-M USDT perpetuals and mark BingX Live/VST flags."""
-        live_syms: set[str] = set()
-        vst_syms: set[str] = set()
+        live_syms: set[str] | None = None
+        vst_syms: set[str] | None = None
         checked_ms = 0
-        if cached_catalog is None:
+        if refresh:
             live_syms, vst_syms, checked_ms = await fetch_bingx_catalogs()
         markets = await self._exchange.load_markets()
 
@@ -293,11 +308,10 @@ class BinanceRestBackfill:
             if isinstance(ticker, dict) and ticker.get("quoteVolume") is not None:
                 vol_24h = float(ticker["quoteVolume"])
 
-            if cached_catalog is None:
-                on_live, on_vst = symbol in live_syms, symbol in vst_syms
-                bingx_checked_ms = checked_ms
-            else:
-                on_live, on_vst, bingx_checked_ms = cached_catalog.get(symbol, (False, False, 0))
+            on_live, on_vst, bingx_checked_ms = _catalog_flags(
+                symbol, cached_catalog.get(symbol, (False, False, 0)),
+                live_syms, vst_syms, checked_ms,
+            )
             instruments.append(
                 Instrument(
                     symbol=symbol,
@@ -609,6 +623,19 @@ async def run_initial_backfill(
     return written_total, failed_series
 
 
+def _write_healed_candles(
+    writer: DBWriter, candles: Sequence[Candle], *, prev_max_ts: int | None, queue_new_closes: bool,
+) -> tuple[int, list[Candle]]:
+    # A series without a prior watermark is a historical seed, never a live replay.
+    if not queue_new_closes or prev_max_ts is None:
+        return write_candles(writer, candles), []
+    history = [c for c in candles if c.open_ts <= prev_max_ts]
+    fresh = [c for c in candles if c.is_closed and c.open_ts > prev_max_ts]
+    count = write_candles(writer, history)
+    count += write_candles(writer, fresh, queue_evaluation=True)
+    return count, fresh
+
+
 async def heal_reconnected_series(
     *,
     rest: BinanceRestBackfill,
@@ -616,7 +643,9 @@ async def heal_reconnected_series(
     inst_map: Mapping[str, Instrument],
     bar_limits: Mapping[Timeframe, int],
     series_list: Sequence[tuple[str, Timeframe]],
-    unhealed_series: set[tuple[str, str]],
+    unhealed_series: set[tuple[str, Timeframe]],
+    queue_new_closes: bool,
+    on_new_closes: Callable[[Sequence[Candle]], None],
     concurrency: int = 4,
     on_error: Any | None = None,
 ) -> int:
@@ -651,7 +680,13 @@ async def heal_reconnected_series(
                     end_ms=now_ms,
                 )
                 if candles:
-                    written = await asyncio.to_thread(write_candles, writer, candles)
+                    written, fresh = await asyncio.to_thread(
+                        _write_healed_candles, writer, candles,
+                        prev_max_ts=prev[1] if prev is not None else None,
+                        queue_new_closes=queue_new_closes,
+                    )
+                    if fresh:
+                        on_new_closes(fresh)
                     written_total += written
                     last_ts = candles[-1].open_ts
                     if gaps == 0 and last_ts >= expected_open:
@@ -741,10 +776,21 @@ async def run_oi_funding_cycle(
     return written, errors
 
 
+def _futures_by_base(instruments: Sequence[Instrument]) -> dict[str, str]:
+    mapping = {inst.base.upper(): inst.symbol for inst in instruments if inst.is_active}
+    for base, symbol in list(mapping.items()):
+        for multiplier in ("1000000", "1000"):
+            if base.startswith(multiplier) and len(base) > len(multiplier):
+                mapping.setdefault(base[len(multiplier):], symbol)
+                break
+    return mapping
+
+
 class BinanceSpotBackfill:
     """Dedicated Binance Spot REST client for real Spot 1D candles (never uses fapi/Futures)."""
 
     def __init__(self, *, weight_per_sec: float = 16.0) -> None:
+        self.full_history_checked: dict[str, tuple[int, int]] = {}
         self._exchange = ccxt_async.binance(
             {
                 "enableRateLimit": True,
@@ -771,9 +817,7 @@ class BinanceSpotBackfill:
     ) -> list[SpotInstrument]:
         """Discover active Binance Spot USDT markets matching our active Futures universe."""
         markets = await self._exchange.load_markets()
-        futures_by_base: dict[str, str] = {
-            inst.base.upper(): inst.symbol for inst in futures_instruments if inst.is_active
-        }
+        futures_by_base = _futures_by_base(futures_instruments)
         now_ms = int(time.time() * 1000)
         spot_list: list[SpotInstrument] = []
         for market in markets.values():
@@ -855,6 +899,19 @@ class BinanceSpotBackfill:
         return ordered
 
 
+def _spot_fetch_limit(
+    prev: tuple[int, int] | None, expected_open: int, limit: int, checked: tuple[int, int] | None,
+) -> int:
+    """Probe a short history at most once per daily close and requested limit."""
+    if prev is None:
+        return limit
+    count, last_open = prev
+    missing = max((expected_open - last_open) // TF_MS["1d"], 0)
+    if count < limit:
+        return 0 if not missing and checked == (expected_open, limit) else limit
+    return min(missing + 3, limit) if missing else 0
+
+
 async def run_spot_1d_backfill(
     *,
     spot_rest: BinanceSpotBackfill,
@@ -879,30 +936,25 @@ async def run_spot_1d_backfill(
     expected_open = last_closed_open_ts(now_ms, TF_MS["1d"])
 
     jobs: list[tuple[SpotInstrument, int]] = []
-    skipped = 0
     for si in spot_insts:
-        prev = existing.get(si.symbol)
-        if prev is not None:
-            prev_cnt, prev_max_ts = prev
-            missing = max(int((expected_open - prev_max_ts) // TF_MS["1d"]), 0)
-            if prev_cnt >= min(limit, 180) and missing == 0:
-                skipped += 1
-                continue
-            if prev_cnt >= min(limit, 180) and missing < limit:
-                jobs.append((si, min(missing + 3, limit)))
-                continue
-        jobs.append((si, limit))
+        fetch_limit = _spot_fetch_limit(
+            existing.get(si.symbol), expected_open, limit,
+            spot_rest.full_history_checked.get(si.symbol),
+        )
+        if fetch_limit:
+            jobs.append((si, fetch_limit))
 
     LOGGER.info(
         "Spot 1D backfill plan: %d pairs (%d up-to-date, %d to fetch)",
         len(spot_insts),
-        skipped,
+        len(spot_insts) - len(jobs),
         len(jobs),
     )
 
     sem = asyncio.Semaphore(max(concurrency, 1))
     pending: list[Candle] = []
     pending_lock = asyncio.Lock()
+    checked_symbols: dict[str, tuple[int, int]] = {}
     updated_symbols: list[str] = []
     written_total = 0
 
@@ -936,6 +988,8 @@ async def run_spot_1d_backfill(
             if not candles:
                 return
             async with pending_lock:
+                if lim == limit and candles[-1].open_ts >= expected_open:
+                    checked_symbols[si.symbol] = (expected_open, limit)
                 pending.extend(candles)
                 updated_symbols.append(si.symbol)
                 if len(pending) >= 2_500:
@@ -944,6 +998,7 @@ async def run_spot_1d_backfill(
     await asyncio.gather(*(_worker(si, lim) for si, lim in jobs))
     async with pending_lock:
         await _flush_locked()
+    spot_rest.full_history_checked.update(checked_symbols)
     LOGGER.info(
         "Spot 1D backfill finished: pairs=%d written=%d updated=%d",
         len(spot_insts),

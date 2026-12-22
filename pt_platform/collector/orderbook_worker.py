@@ -463,13 +463,12 @@ class OrderBookWorker:
         ws_market_url: str = "wss://fstream.binance.com/market/stream",
         delivery_db_path: Path | None = None,
         max_symbols: int = 8,
-        min_agg_notional_usdt: float = 25_000.0,
     ) -> None:
         self._ws_public_url = ws_public_url
         self._ws_market_url = ws_market_url
         self._delivery_db_path = delivery_db_path
         self._max_symbols = min(max(max_symbols, 1), 12)
-        self._min_agg_notional = min_agg_notional_usdt
+        self._focus_pool: ReadOnlyPool | None = None
 
         self._generation = 0
         self._public_acked = False
@@ -532,9 +531,10 @@ class OrderBookWorker:
         if self._delivery_db_path is None or not self._delivery_db_path.is_file():
             return None
         try:
-            with ReadOnlyPool(self._delivery_db_path, pool_size=1) as pool:
-                row = pool.fetchone("SELECT symbol FROM ui_focus WHERE slot = 'primary';")
-                return str(row["symbol"]) if row is not None else None
+            if self._focus_pool is None:
+                self._focus_pool = ReadOnlyPool(self._delivery_db_path, pool_size=1)
+            row = self._focus_pool.fetchone("SELECT symbol FROM ui_focus WHERE slot = 'primary';")
+            return str(row["symbol"]) if row is not None else None
         except Exception as exc:
             LOGGER.debug("read_ui_focus_symbol failed: %s", exc)
             return None
@@ -625,7 +625,7 @@ class OrderBookWorker:
             price = float(msg.get("p") or 0.0)
             qty = float(msg.get("q") or 0.0)
             notional = price * qty
-            if notional >= self._min_agg_notional:
+            if price > 0 and qty > 0:
                 tracker = self._trackers.get(ex_id)
                 book = self._books.get(ex_id)
                 if tracker is not None and book is not None and book.synced:
@@ -709,6 +709,13 @@ class OrderBookWorker:
                 self._books.clear()
                 self._latest_radar.clear()
                 self._last_depth_ms = self._last_book_ticker_ms = self._last_agg_trade_ms = 0
+
+    def close(self) -> None:
+        """Release the long-lived focus reader only on service shutdown."""
+        self.stop()
+        if self._focus_pool is not None:
+            self._focus_pool.close()
+            self._focus_pool = None
 
     def stop(self) -> None:
         self._stop_evt.set()

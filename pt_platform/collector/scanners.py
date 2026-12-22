@@ -130,6 +130,7 @@ def refresh_futures(writer: DBWriter, series: Sequence[tuple[str, Timeframe]]) -
         if snap is None:
             continue
         data = OHLCVArrays.from_snapshot(snap)
-        publish_futures(writer, snap, compute_divergences(data), compute_peak_dump(data))
+        div = compute_divergences(data, confirmations_from=max(0, len(data) - 35))
+        publish_futures(writer, snap, div, compute_peak_dump(data))
         completed.append(bar)
     return completed

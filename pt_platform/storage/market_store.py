@@ -835,7 +835,7 @@ def prune_auxiliary_tables(
     """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
     ticker_cutoff = now_ms - 1_800_000          # 30m of ticker-only rows
     oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding & force_orders
-    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts, trade_plans & decision_traces
+    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts & decision_traces
     deleted = 0
     with writer.transaction() as conn:
         for sql, param in (

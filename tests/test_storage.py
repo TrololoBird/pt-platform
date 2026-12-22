@@ -364,3 +364,22 @@ def test_defer_checkpoint_only_during_one_commit(tmp_path: Path) -> None:
             raise ValueError
         assert writer.execute("SELECT COUNT(*) FROM example").fetchone()[0] == 0
         assert writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 37
+
+
+def test_alert_expiry_backfill_is_only_for_legacy_versions(tmp_path: Path) -> None:
+    from pt_platform.storage.schemas import migrate_market_schema
+
+    with DBWriter(tmp_path / "market.db") as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        writer.execute(
+            """INSERT INTO alerts (alert_id, symbol, tf, module, severity, title, body,
+                                   payload_json, bar_ts, created_at_ms)
+               VALUES ('id', 'BTC', '15m', 'signals', 'P1', '', '', '{}', 1, 2)"""
+        )
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        row = writer.fetchone("SELECT expires_at_ms FROM alerts")
+        assert row and row[0] == 0
+        writer.execute("PRAGMA user_version=6")
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        row = writer.fetchone("SELECT expires_at_ms FROM alerts")
+        assert row and row[0] == 3_600_002

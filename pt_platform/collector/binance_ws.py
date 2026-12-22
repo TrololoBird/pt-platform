@@ -324,12 +324,17 @@ class BinanceMarketWS:
     async def _run_shard(self, shard_id: int, streams: list[str]) -> None:
         backoff = self._reconnect_min_s
 
+        def _on_ack(ready_id: int) -> None:
+            nonlocal backoff
+            backoff = self._reconnect_min_s
+            self._mark_ack_ready(ready_id)
+
         def _make_listener() -> picows.WSListener:
             return _BinanceShardListener(
                 shard_id=shard_id,
                 streams=streams,
                 on_payload=self._handle_payload,
-                on_ack_ready=self._mark_ack_ready,
+                on_ack_ready=_on_ack,
                 on_subscribe_error=self._handle_subscribe_error,
                 on_disconnected=self._mark_disconnected,
             )
@@ -346,7 +351,6 @@ class BinanceMarketWS:
                     enable_auto_pong=True,
                 )
                 self._transports[shard_id] = transport
-                backoff = self._reconnect_min_s
                 await transport.wait_disconnected()
             except asyncio.CancelledError:
                 raise
@@ -483,12 +487,13 @@ class BinanceMarketWS:
         if symbol is None:
             return
         ev_ms = int(order.get("T") or event.get("E") or time.time() * 1000)
-        if ev_ms > self._last_force_order_ms:
-            self._last_force_order_ms = ev_ms
         side_raw = str(order.get("S") or "SELL").upper()
         side = "BUY" if side_raw == "BUY" else "SELL"
         price = float(order.get("ap") or order.get("p") or 0.0)
         qty = float(order.get("z") or order.get("q") or 0.0)
+        if not (price > 0.0 and qty > 0.0):
+            return
+        self._last_force_order_ms = max(self._last_force_order_ms, ev_ms)
         fo = ForceOrderEvent(
             symbol=symbol,
             ts_ms=ev_ms,

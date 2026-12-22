@@ -82,6 +82,7 @@ LOGGER = logging.getLogger("pt_platform.collector.service")
 _MAX_STARTUP_CANDLES = 50_000
 _MAX_PENDING_CANDLES = 20_000
 _MAX_PENDING_FORCE_ORDERS = 10_000
+_HEAL_RETRY_S = 15.0
 _MAX_HEAL_QUEUE = 64
 _SIGNAL_CHUNK_SIZE = 8
 
@@ -218,7 +219,7 @@ class CollectorService:
         self._live_candles: list[Candle] = []
         self._force_orders: list[ForceOrderEvent] = []
         self._latest_tickers: dict[str, TickerSnapshot] = {}
-        self._unhealed_series: set[tuple[str, str]] = set()
+        self._unhealed_series: set[tuple[str, Timeframe]] = set()
         self._heal_queue: asyncio.Queue[list[tuple[str, Timeframe]]] = asyncio.Queue(
             maxsize=_MAX_HEAL_QUEUE
         )
@@ -336,12 +337,10 @@ class CollectorService:
         self._telemetry.install_gc_hook()
         bg_tasks: list[asyncio.Task[None]] = []
         try:
-            catalog = (
-                cached_bingx_catalog(self._writer)
-                if os.environ.get("PT_BINGX_CATALOG_OFFLINE") == "1"
-                else None
+            catalog = await asyncio.to_thread(cached_bingx_catalog, self._writer)
+            self._instruments = await self._rest.discover_instruments(
+                catalog, refresh=os.environ.get("PT_BINGX_CATALOG_OFFLINE") != "1"
             )
-            self._instruments = await self._rest.discover_instruments(catalog)
             self._inst_map = {inst.symbol: inst for inst in self._instruments}
             self._ex_id_to_inst = {inst.exchange_id.upper(): inst for inst in self._instruments}
             await asyncio.to_thread(write_instruments, self._writer, self._instruments)
@@ -487,11 +486,12 @@ class CollectorService:
                 await asyncio.gather(*bg_tasks, return_exceptions=True)
             if self._ws is not None:
                 await self._ws.stop()
-            self._ob_worker.stop()
+            self._ob_worker.close()
             await self._rest.close()
             await self._spot_rest.close()
             try:
-                self._live_candles.extend(self._ws_candle_buffer)
+                if self._backfill_complete:
+                    self._live_candles.extend(self._ws_candle_buffer)
                 self._ws_candle_buffer.clear()
                 await asyncio.wait_for(self._flush_pending_writes(), timeout=10.0)
                 await asyncio.to_thread(self._persist_health)
@@ -519,19 +519,29 @@ class CollectorService:
 
     async def _reconnect_heal_loop(self) -> None:
         while not self._stop_evt.is_set():
-            series_list = await self._heal_queue.get()
+            try:
+                series_list = await asyncio.wait_for(self._heal_queue.get(), timeout=_HEAL_RETRY_S)
+            except TimeoutError:
+                series_list = list(self._unhealed_series)
             if not series_list:
                 continue
-            healed = await heal_reconnected_series(
-                rest=self._rest,
-                writer=self._writer,
-                inst_map=self._inst_map,
-                bar_limits=self._cfg.bar_limits,
-                series_list=series_list,
-                unhealed_series=self._unhealed_series,
-                concurrency=max(self._cfg.collector.backfill_concurrency // 2, 2),
-                on_error=self._telemetry.record_error,
-            )
+            try:
+                healed = await heal_reconnected_series(
+                    rest=self._rest,
+                    writer=self._writer,
+                    inst_map=self._inst_map,
+                    bar_limits=self._cfg.bar_limits,
+                    series_list=series_list,
+                    unhealed_series=self._unhealed_series,
+                    queue_new_closes=self._backfill_complete,
+                    on_new_closes=self._enqueue_evaluations,
+                    concurrency=max(self._cfg.collector.backfill_concurrency // 2, 2),
+                    on_error=self._telemetry.record_error,
+                )
+            except Exception:
+                self._telemetry.record_error("reconnect_heal")
+                LOGGER.exception("Reconnect batch failed, retaining series for retry")
+                continue
             self._candles_written += healed
             if healed > 0:
                 self._scanner_refresh.update(series_list)
@@ -678,7 +688,8 @@ class CollectorService:
         )
         while not self._stop_evt.is_set():
             if self._eval_queue.empty() and (symbol := next(warmup, None)) is not None:
-                assert self._ws is not None
+                if self._ws is None:
+                    raise RuntimeError("Higher timeframe warmup requires market WS")
                 await asyncio.to_thread(self._higher.warm, symbol, self._ws.last_exchange_event_ms)
                 continue
             if self._eval_queue.empty() and self._prepare_next:
@@ -734,7 +745,7 @@ class CollectorService:
             snap is not None
             and snap.volume_24h_usdt > 0.0
             and snap.ts_ticker_ms > 0
-            and 0 <= now_ms - snap.ts_ticker_ms <= max_age_ms
+            and -1_000 <= now_ms - snap.ts_ticker_ms <= max_age_ms
         ):
             return snap.volume_24h_usdt
         return 0.0
@@ -742,7 +753,7 @@ class CollectorService:
     def _eval_chunk_sync(
         self,
         chunk: Sequence[Candle],
-        blocked: set[tuple[str, str]],
+        blocked: set[tuple[str, Timeframe]],
     ) -> tuple[int, int, list[Candle], list[Candle]]:
         plans_written = 0
         alerts_written = 0
@@ -797,7 +808,8 @@ class CollectorService:
         context = self._higher.load(c.symbol, c.tf, c.close_ts)
         result = job.result()
         div, pd_res, hm = result.div, result.peak, result.heatmap
-        assert hm is not None
+        if hm is None:
+            raise RuntimeError(f"Missing heatmap for {c.symbol} {c.tf}")
         neon = compute_neon_channel(ohlcv)
         disb = compute_disbalance_zones(ohlcv)
         last_idx = len(ohlcv) - 1

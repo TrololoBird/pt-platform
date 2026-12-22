@@ -2,6 +2,9 @@
 
 import asyncio
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from pt_platform.collector.service import CollectorService
 from pt_platform.config import DatabasePaths, PlatformConfig
@@ -134,3 +137,115 @@ def test_empty_queue_does_not_scan_candles(tmp_path: Path) -> None:
                 conn.set_progress_handler(None, 0)
     finally:
         svc._writer.close()
+
+
+def test_spot_multipliers_preserve_exact_matches() -> None:
+    from pt_platform.collector.backfill import _futures_by_base
+
+    def inst(base: str) -> Instrument:
+        return Instrument(
+            f"{base}/USDT:USDT", base, base, "USDT", 1, 1, 1, 1, 1, 1, 1, False, True, 0
+        )
+
+    futures = [inst("1000PEPE"), inst("1000000MOG"), inst("1INCH")]
+    mapping = _futures_by_base(futures)
+    assert mapping["PEPE"] == "1000PEPE/USDT:USDT"
+    assert mapping["MOG"] == "1000000MOG/USDT:USDT"
+    assert "INCH" not in mapping
+    assert _futures_by_base([inst("PEPE"), *futures])["PEPE"] == "PEPE/USDT:USDT"
+
+
+def test_heal_retries_and_enqueues_only_new_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pt_platform.collector import backfill, service
+
+    svc = _service(tmp_path)
+    bars = [
+        Candle("X", "15m", i * 900000, (i + 1) * 900000 - 1, 1, 2, 1, 2, 1, 1, 1, 1)
+        for i in range(2)
+    ]
+    write_candles(svc._writer, bars[:1])
+    attempts = 0
+
+    async def heal(**kwargs: Any) -> int:
+        nonlocal attempts
+        attempts += 1
+        assert kwargs["series_list"] == [("X", "15m")]
+        if attempts == 1:
+            raise TimeoutError("time sync failed")
+        svc._stop_evt.set()
+        count, fresh = backfill._write_healed_candles(
+            svc._writer, bars, prev_max_ts=0, queue_new_closes=kwargs["queue_new_closes"]
+        )
+        kwargs["on_new_closes"](fresh)
+        kwargs["unhealed_series"].clear()
+        return count
+
+    monkeypatch.setattr(service, "_HEAL_RETRY_S", 0.01)
+    monkeypatch.setattr(service, "heal_reconnected_series", heal)
+    svc._enqueue_heal([("X", "15m")])
+    try:
+        asyncio.run(asyncio.wait_for(svc._reconnect_heal_loop(), 3.0))
+        assert attempts == 2
+        assert load_pending_evaluations(svc._writer) == bars[1:]
+        assert list(svc._incomplete_eval_bars.values()) == bars[1:]
+    finally:
+        svc._writer.close()
+
+
+def test_warmup_projects_same_recent_divergences_as_full_window(tmp_path: Path) -> None:
+    from pt_platform.collector.scanners import publish_futures, refresh_futures
+    from pt_platform.indicators.common import OHLCVArrays
+    from pt_platform.indicators.divergences import compute_divergences
+    from pt_platform.indicators.peak_dump import compute_peak_dump
+    from pt_platform.storage.market_store import load_market_snapshot
+    from tests.test_indicators_v2 import _make_rich_ohlcv
+
+    svc = _service(tmp_path)
+    d = _make_rich_ohlcv(500, seed=1)
+    assert d.quote_volume is not None and d.taker_buy_quote_volume is not None
+    bars = [
+        Candle(
+            "X",
+            "1h",
+            int(ts),
+            int(ts) + TF_MS["1h"] - 1,
+            float(d.open[i]),
+            float(d.high[i]),
+            float(d.low[i]),
+            float(d.close[i]),
+            float(d.volume[i]),
+            float(d.quote_volume[i]),
+            float(d.taker_buy_quote_volume[i]),
+            4,
+        )
+        for i, ts in enumerate(d.open_ts)
+    ]
+    try:
+        db = svc._writer
+        write_candles(db, bars)
+        snap = load_market_snapshot(db, "X", "1h", include_force_orders=False)
+        assert snap and snap.n_bars == 500
+        full = OHLCVArrays.from_snapshot(snap)
+        publish_futures(db, snap, compute_divergences(full), compute_peak_dump(full))
+        sql = "SELECT items_json FROM scanner_divergences"
+        row = db.fetchone(sql)
+        assert row and row[0] != "[]"
+        db.execute("DELETE FROM scanner_divergences")
+        assert refresh_futures(db, [("X", "1h")]) == bars[-1:]
+        assert db.fetchone(sql) == row
+    finally:
+        svc._writer.close()
+
+
+def test_spot_1d_requests_full_window_once_for_young_assets() -> None:
+    from pt_platform.collector.backfill import _spot_fetch_limit
+
+    now = 900 * TF_MS["1d"]
+    assert _spot_fetch_limit((180, now), now, 500, None) == 500
+    assert _spot_fetch_limit((499, now), now, 500, None) == 500
+    assert _spot_fetch_limit((180, now), now, 500, (now, 500)) == 0
+    assert _spot_fetch_limit((180, now), now, 600, (now, 500)) == 600
+    assert _spot_fetch_limit((500, now), now, 500, None) == 0
+    assert _spot_fetch_limit((500, now), now + TF_MS["1d"], 500, None) == 4

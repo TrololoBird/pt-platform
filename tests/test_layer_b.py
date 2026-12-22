@@ -1,5 +1,7 @@
 """USD-M focus isolation and Radar invalidation."""
 
+from pathlib import Path
+
 from pt_platform.collector.orderbook_worker import (
     DepthDelta,
     LocalOrderBook,
@@ -41,3 +43,37 @@ def test_gap_and_reconnect_clear_radar_and_buffer() -> None:
     worker._on_public_disconnected(0)
     assert book.apply_snapshot(last_update_id=120, bids=[], asks=[])
     assert not book.synced
+
+
+def test_focus_pool_reused_across_symbol_switches(tmp_path: Path) -> None:
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL
+
+    path = tmp_path / "delivery.db"
+    worker = OrderBookWorker(delivery_db_path=path)
+    with DBWriter(path) as db:
+        db.init_schema(DELIVERY_SCHEMA_SQL)
+        db.execute("INSERT INTO ui_focus VALUES ('primary', 'A', '15m', 1)")
+        assert worker.read_ui_focus_symbol() == "A"
+        pool = worker._focus_pool
+        worker.stop()
+        db.execute("UPDATE ui_focus SET symbol='B'")
+        assert worker.read_ui_focus_symbol() == "B"
+        assert pool is not None and worker._focus_pool is pool
+        worker.close()
+        assert worker._focus_pool is None
+
+
+def test_small_executions_consume_the_wall() -> None:
+    worker = OrderBookWorker()
+    book = LocalOrderBook("BTCUSDT")
+    worker._books[book.symbol] = book
+    tracker = OrderBookSpoofTracker(tick_size=1.0)
+    worker._trackers[book.symbol] = tracker
+    assert book.on_ws_delta(DepthDelta(90, 100, 89, (), ()))
+    assert book.apply_snapshot(last_update_id=100, bids=[(100, 100)], asks=[(101, 5)])
+    tracker.observe(side="BID", price=100, notional_usdt=10_000, now_s=1)
+    for _ in range(5):
+        worker._handle_payload(0, dict(e="aggTrade", s=book.symbol, m=True, p="100", q="20"))
+    tracker.mark_absent_and_prune(set(), now_s=2)
+    assert tracker._levels[("BID", 100)].cancel_events == 0

@@ -296,3 +296,36 @@ def test_orderbook_spoof_tracker_absolute_tick_identity() -> None:
     tracker.reset()
     lt_reset, _ = tracker.observe(side="BID", price=100.0, notional_usdt=500_000.0, now_s=120.0)
     assert lt_reset == 0.0
+
+
+def test_catalog_preserves_only_unavailable_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from pt_platform.collector import backfill
+
+    async def interrupted_refresh(*, sandbox: bool) -> set[str]:
+        if sandbox:
+            raise TimeoutError
+        return set()
+
+    monkeypatch.setattr(backfill, "_fetch_bingx_swap_symbols", interrupted_refresh)
+    live, vst, checked = asyncio.run(backfill.fetch_bingx_catalogs())
+    assert live == set() and vst is None
+    assert backfill._catalog_flags("X", (True, True, 123), live, vst, checked) == (False, True, 123)
+    assert backfill._catalog_flags("X", (True, True, 123), set(), set(), 456) == (False, False, 456)
+
+
+def test_invalid_force_order_does_not_refresh_channel() -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+    from pt_platform.core.types import ForceOrderEvent
+
+    ws = object.__new__(BinanceMarketWS)
+    ws._id_to_symbol = {"X": "X"}
+    ws._last_force_order_ms = 0
+    events: list[ForceOrderEvent] = []
+    ws._on_force_order = events.append
+    for p, q in [("0", "1"), ("1", "0"), ("-1", "1")]:
+        ws._handle_force_order({"o": {"s": "X", "p": p, "q": q, "T": 1}})
+    assert not events and ws._last_force_order_ms == 0
+    ws._handle_force_order({"o": {"s": "X", "p": "4", "q": "5", "T": 1}})
+    assert events[0].quote_qty == 20

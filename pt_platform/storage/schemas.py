@@ -14,8 +14,6 @@ from pt_platform.storage.outcome_context import backfill_outcomes
 from pt_platform.storage.trade_journal import JOURNAL_SCHEMA_SQL
 
 MARKET_SCHEMA_SQL = """
-PRAGMA user_version = 7;
-
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
     exchange_id TEXT NOT NULL,
@@ -556,6 +554,7 @@ def _add_column_if_missing(
 
 def migrate_market_schema(conn: sqlite3.Connection) -> None:
     """Upgrade market tables in the collector transaction."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
@@ -745,34 +744,35 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at_ms DESC);"
         )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts (seq_id ASC);")
-    # Backfill plan_id & expires_at_ms on legacy alerts so Telegram skips expired archive
-    conn.execute(
-        """
-        UPDATE alerts
-        SET plan_id = json_extract(payload_json, '$.plan_id')
-        WHERE plan_id IS NULL
-          AND module = 'signals'
-          AND json_valid(payload_json)
-          AND json_extract(payload_json, '$.plan_id') IS NOT NULL;
-        """
-    )
-    conn.execute(
-        """
-        UPDATE alerts
-        SET expires_at_ms = COALESCE(
-            (SELECT tp.expires_at_ms FROM trade_plans tp WHERE tp.plan_id = alerts.plan_id),
-            CASE
-                WHEN json_valid(payload_json)
-                     AND json_extract(payload_json, '$.expires_at_ms') IS NOT NULL
-                THEN CAST(json_extract(payload_json, '$.expires_at_ms') AS INTEGER)
-                ELSE alerts.created_at_ms + 3600000
-            END
+    if version < 7:
+        # Backfill plan_id & expires_at_ms on legacy alerts so Telegram skips expired archive
+        conn.execute(
+            """
+            UPDATE alerts
+            SET plan_id = json_extract(payload_json, '$.plan_id')
+            WHERE plan_id IS NULL
+              AND module = 'signals'
+              AND json_valid(payload_json)
+              AND json_extract(payload_json, '$.plan_id') IS NOT NULL;
+            """
         )
-        WHERE expires_at_ms = 0
-          AND module = 'signals';
-        """
-    )
-    conn.execute("PRAGMA user_version = 7;")
+        conn.execute(
+            """
+            UPDATE alerts
+            SET expires_at_ms = COALESCE(
+                (SELECT tp.expires_at_ms FROM trade_plans tp WHERE tp.plan_id = alerts.plan_id),
+                CASE
+                    WHEN json_valid(payload_json)
+                         AND json_extract(payload_json, '$.expires_at_ms') IS NOT NULL
+                    THEN CAST(json_extract(payload_json, '$.expires_at_ms') AS INTEGER)
+                    ELSE alerts.created_at_ms + 3600000
+                END
+            )
+            WHERE expires_at_ms = 0
+              AND module = 'signals';
+            """
+        )
+        conn.execute("PRAGMA user_version = 7;")
 
 
 def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:
