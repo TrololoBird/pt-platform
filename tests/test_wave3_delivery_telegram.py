@@ -254,3 +254,70 @@ def test_t1_late_expiry_rebuilds_text_and_terminal_failure_is_distinct(tmp_path:
             "SENT",
             "FAILED",
         ]
+
+
+def test_long_telegram_title_and_oms_cursor(tmp_path: Path) -> None:
+    from xml.etree.ElementTree import fromstring
+
+    from pt_platform.delivery.service import _drain_oms_p0_events
+    from pt_platform.delivery.telegram import PRIORITY_P0, truncate_safe_html
+    from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL
+
+    for limit in (7, 40, 1000):
+        text = truncate_safe_html("<&>" * 1000, "&body" * 500, max_len=limit)
+        assert len(text) <= limit
+        fromstring(f"<root>{text}</root>")
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "tg.db")
+    with DBWriter(dbs.market_db) as market:
+        market.init_schema(MARKET_SCHEMA_SQL)
+    with DBWriter(dbs.execution_db) as execution:
+        execution.init_schema(EXECUTION_SCHEMA_SQL)
+        sql = """INSERT INTO oms_events(severity,event_type,message,created_at_ms)
+                 VALUES (?, 'event', 'test', 1)"""
+        execution.execute(sql, ("P0",))
+        rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+        try:
+            tg = TelegramDispatcher(rt.delivery_writer, TelegramConfig("dummy", "-1"))
+            assert _drain_oms_p0_events(rt, tg) == 0
+            assert tg.get_state("last_oms_event_id") == "1"
+            execution.execute(sql, ("P0",))
+            execution.execute(sql, ("INFO",))
+            assert _drain_oms_p0_events(rt, tg) == 1
+            assert tg.get_state("last_oms_event_id") == "3"
+            assert [i.priority for i in tg.fetch_due_outbox()] == [PRIORITY_P0]
+        finally:
+            rt.close()
+
+
+def test_terminal_plan_expires_before_chart(tmp_path: Path) -> None:
+    from pt_platform.delivery.service import _drain_market_alerts, _expire_terminal_signal
+    from pt_platform.storage.market_store import seed_signal_outcomes
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "tg.db")
+    now = int(time.time() * 1000)
+    with DBWriter(dbs.market_db) as market:
+        market.init_schema(MARKET_SCHEMA_SQL)
+        rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+        try:
+            tg = TelegramDispatcher(rt.delivery_writer, TelegramConfig("dummy", "-1"))
+            _init_alert_cursor_safe(rt, tg)
+            with market.transaction() as conn:
+                conn.execute("""INSERT INTO trade_plans VALUES (
+                    'p','BTC','15m','profile_strategy',1,'LONG','LIMIT',100,98,106,
+                    ?,0,1,'base','{"policy_version":"profile-2026"}')""", (now,))
+                seed_signal_outcomes(conn, now)
+            write_alert(
+                market, alert_id="card", plan_id="p", symbol="BTC", tf="15m", module="signals",
+                severity="P1", title="new", body="body", payload_json="{}", bar_ts=1,
+                created_at_ms=now, expires_at_ms=0,
+            )
+            assert _drain_market_alerts(rt, tg) == 1
+            item, = tg.fetch_due_outbox()
+            assert item.photo_path and item.expires_at_ms == now + 900_000
+            assert not _expire_terminal_signal(rt, tg, item.photo_path, [item.id])
+            market.execute("UPDATE signal_outcomes SET status='CANCELLED_BEFORE_FILL'")
+            assert _expire_terminal_signal(rt, tg, item.photo_path, [item.id])
+            row = rt.delivery_writer.fetchone("SELECT status FROM tg_outbox")
+            assert row and row[0] == "EXPIRED"
+        finally:
+            rt.close()

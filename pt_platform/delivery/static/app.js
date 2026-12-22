@@ -599,11 +599,16 @@
     return `${datePart} ${oHm}–${cHm} UTC`;
   }
 
+  function escapeHtml(s) {
+    return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  }
+
   function tickerHtml(sym) {
     const inst = state.instBySymbol.get(sym);
     const label = shortTicker(sym);
     const badge = inst && inst.tradable_on_bingx ? '<span class="badge-bingx">BingX</span>' : "";
-    return `<strong>${label}</strong>${badge}`;
+    return `<strong>${escapeHtml(label)}</strong>${badge}`;
   }
 
   function calcPriceFormat(precision) {
@@ -716,8 +721,8 @@
       const pctTxt = pct !== null ? `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%` : "";
       const pctCls = pct !== null && pct >= 0 ? "tag-bull" : "tag-bear";
       row.innerHTML = `
-        <span><strong>${item.exchange_id}</strong>${item.tradable_on_bingx ? '<span class="badge-bingx">BingX</span>' : ""}</span>
-        <span class="tnum ${pctCls}">${item.last_price ? fmtNum(item.last_price, item.price_precision) : ""} ${pctTxt}</span>
+        <span><strong>${escapeHtml(item.exchange_id)}</strong>${item.tradable_on_bingx ? '<span class="badge-bingx">BingX</span>' : ""}</span>
+        <span class="tnum ${pctCls}">${escapeHtml(item.last_price ? fmtNum(item.last_price, item.price_precision) : "")} ${escapeHtml(pctTxt)}</span>
       `;
       row.addEventListener("mousedown", (e) => {
         e.preventDefault();
@@ -756,8 +761,8 @@
     const el = document.getElementById("chart-empty-state");
     if (!el) return;
     el.innerHTML = `
-      <div class="chart-empty-title">${title}</div>
-      <div class="chart-empty-sub">${sub}</div>
+      <div class="chart-empty-title">${escapeHtml(title)}</div>
+      <div class="chart-empty-sub">${escapeHtml(sub)}</div>
       <div class="chart-empty-actions"></div>
     `;
     const actions = el.querySelector(".chart-empty-actions");
@@ -953,7 +958,7 @@
     verdictEl.textContent = "Анализ недоступен";
     mobVerdictEl.className = "verdict-badge verdict-error";
     mobVerdictEl.textContent = "Анализ недоступен";
-    factsEl.innerHTML = `<span class="fact-chip tone-bear">Не удалось загрузить анализ (${errMsg})</span>`;
+    factsEl.innerHTML = `<span class="fact-chip tone-bear">Не удалось загрузить анализ (${escapeHtml(errMsg)})</span>`;
     reasonsEl.innerHTML = "";
     const row = document.createElement("div");
     row.className = "reason-row";
@@ -1072,13 +1077,13 @@
       factsEl.innerHTML = trace.facts.map((f) => {
         const m = trace.metrics || {};
         if (f.module === "BB(20,2)" && m.bb_percentile != null)
-          return `<span class="fact-chip"><strong>BB(20,2)</strong> ${f.label} (${fmtNum(m.bb_percentile,0)}%) · ${f.detail}</span>`;
+          return `<span class="fact-chip"><strong>BB(20,2)</strong> ${escapeHtml(f.label)} (${fmtNum(m.bb_percentile,0)}%) · ${escapeHtml(f.detail)}</span>`;
         if (f.module === "MA / EMA 200") {
           const matches = m.ma_locations || m.ma_confluence || [];
-          return `<span class="fact-chip"><strong>MA / EMA 200</strong> ${f.detail}${matches.length ? " · " + matches.join(", ") : ""}</span>`;
+          return `<span class="fact-chip"><strong>MA / EMA 200</strong> ${escapeHtml(f.detail)}${escapeHtml(matches.length ? " · " + matches.join(", ") : "")}</span>`;
         }
         const tCls = f.tone === "bull" ? "tone-bull" : f.tone === "bear" ? "tone-bear" : f.tone === "warn" ? "tone-warn" : "";
-        return `<span class="fact-chip ${tCls}"><strong>${f.module}:</strong> ${translateFact(f.label)} · ${f.module === "PT Зоны разворота" ? f.detail : translateFact(f.detail)}</span>`;
+        return `<span class="fact-chip ${tCls}"><strong>${escapeHtml(f.module)}:</strong> ${escapeHtml(translateFact(f.label))} · ${escapeHtml(f.module === "PT Зоны разворота" ? f.detail : translateFact(f.detail))}</span>`;
       }).join("");
     }
 
@@ -1121,7 +1126,7 @@
       const prices = planPrices(p);
       const m = p.meta || {};
       rowsHtml.push(
-        `<div class="reason-row tnum"><span class="${dirCls}">${p.direction}</span> ${trEnum(p.entry_mode)} · ${trEnum(signalSetup(p))} · цель: ${trEnum(m.tp_source)} ${m.target_tf || ""} · ${fmtNum(m.net_rr,2)}R</div>`,
+        `<div class="reason-row tnum"><span class="${dirCls}">${escapeHtml(p.direction)}</span> ${escapeHtml(trEnum(p.entry_mode))} · ${escapeHtml(trEnum(signalSetup(p)))} · цель: ${escapeHtml(trEnum(m.tp_source))} ${escapeHtml(m.target_tf || "")} · ${fmtNum(m.net_rr,2)}R</div>`,
         `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${prices.stopPct}%)</div>`,
         `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · До входа ${distanceText(p)}</div>`
       );
@@ -1131,10 +1136,10 @@
     }
     for (const s of (trace.strategies || [])) {
       for (const line of candidateRows(s, trace.market_context?.price_precision ?? 8))
-        rowsHtml.push(`<div class="reason-row tnum">${line}</div>`);
+        rowsHtml.push(`<div class="reason-row tnum">${escapeHtml(line)}</div>`);
       if (s.status === "PLAN_FORMED") continue;
       const stCls = (s.status === "REJECTED") ? "tag-bear" : "";
-      rowsHtml.unshift(`<div class="reason-row"><span class="reason-strat">${s.label}:</span><span class="${stCls}">${s.reason_text}</span></div>`);
+      rowsHtml.unshift(`<div class="reason-row"><span class="reason-strat">${escapeHtml(s.label)}:</span><span class="${stCls}">${escapeHtml(s.reason_text)}</span></div>`);
     }
     reasonsEl.innerHTML = rowsHtml.join("") || '<div class="reason-row">Нет активных условий</div>';
 
@@ -1175,7 +1180,7 @@
     const metrics = state.lastDecisionTrace?.metrics;
     body.innerHTML = `
       <div class="ms-row"><strong>Контекст BTC · RSI(14)</strong></div>
-      ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] ? mc.btc[tf].rsi.toFixed(1) + " · " + trEnum(mc.btc[tf].trend) : "Нет данных"}</span></div>`).join("")}
+      ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] ? mc.btc[tf].rsi.toFixed(1) + " · " + escapeHtml(trEnum(mc.btc[tf].trend)) : "Нет данных"}</span></div>`).join("")}
       <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">${fmtCompactUsd(mc.volume_24h_usdt)}${volAge}</span></div>
       <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">${oiTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">${fundTxt}</span></div>
@@ -1246,10 +1251,10 @@
       const sign = it.distPct >= 0 ? "+" : "";
       row.innerHTML = `
         <div class="zone-row-left">
-          <span class="zone-title">${it.kind}</span>
-          <span class="zone-sub">${it.range}</span>
+          <span class="zone-title">${escapeHtml(it.kind)}</span>
+          <span class="zone-sub">${escapeHtml(it.range)}</span>
         </div>
-        <span class="zone-dist ${it.tone}">${sign}${it.distPct.toFixed(2)}%</span>
+        <span class="zone-dist ${escapeHtml(it.tone)}">${sign}${it.distPct.toFixed(2)}%</span>
       `;
       row.addEventListener("click", () => centerOnTime(it.time, it.price));
       listEl.appendChild(row);
@@ -1572,9 +1577,9 @@
       tr.className = "clickable";
       tr.innerHTML = `
         <td>${tickerHtml(s.symbol)}</td>
-        <td>${s.tf}</td>
+        <td>${escapeHtml(s.tf)}</td>
         <td>${distanceText(s)}</td>
-        <td class="${cls}">${s.direction}</td>
+        <td class="${cls}">${escapeHtml(s.direction)}</td>
         <td>${prices.entry}</td>
         <td>${prices.sl} (${prices.stopPct}%)</td>
         <td>${signalPrice(s.symbol, s.tp_price)}</td>
@@ -1594,7 +1599,7 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title">${tickerHtml(s.symbol)} <span>${s.tf}</span> <span class="${cls}">${s.direction}</span></div>
+            <div class="m-card-title">${tickerHtml(s.symbol)} <span>${escapeHtml(s.tf)}</span> <span class="${cls}">${escapeHtml(s.direction)}</span></div>
             <div>${outcome}</div>
           </div>
           <div class="m-card-grid">
@@ -1670,9 +1675,9 @@
       tr.className = "clickable";
       tr.innerHTML = `
         <td>${tickerHtml(d.symbol)}</td>
-        <td>${d.tf}</td>
-        <td class="${cls}">${trEnum(d.kind)}</td>
-        <td>${d.metric}</td>
+        <td>${escapeHtml(d.tf)}</td>
+        <td class="${cls}">${escapeHtml(trEnum(d.kind))}</td>
+        <td>${escapeHtml(d.metric)}</td>
         <td>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</td>
         <td>${d.strength.toFixed(1)}</td>
         <td>${fmtTs(d.confirmed_time)}</td>
@@ -1685,8 +1690,8 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title">${tickerHtml(d.symbol)} <span>${d.tf}</span> <span class="${cls}">${trEnum(d.kind)}</span></div>
-            <span>${d.metric} · ${d.strength.toFixed(1)}</span>
+            <div class="m-card-title">${tickerHtml(d.symbol)} <span>${escapeHtml(d.tf)}</span> <span class="${cls}">${escapeHtml(trEnum(d.kind))}</span></div>
+            <span>${escapeHtml(d.metric)} · ${d.strength.toFixed(1)}</span>
           </div>
           <div class="m-card-foot"><span>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</span><span>${fmtTs(d.confirmed_time)}</span></div>
         `;
@@ -1728,9 +1733,9 @@
       tr.className = "clickable";
       tr.innerHTML = `
         <td>${tickerHtml(item.symbol)}</td>
-        <td>${item.tf}</td>
-        <td class="${cls}">${trEnum(item.side)}</td>
-        <td><strong>${trEnum(item.grade)}</strong></td>
+        <td>${escapeHtml(item.tf)}</td>
+        <td class="${cls}">${escapeHtml(trEnum(item.side))}</td>
+        <td><strong>${escapeHtml(trEnum(item.grade))}</strong></td>
         <td>${item.z_dev.toFixed(2)}</td>
         <td>${item.rsi7.toFixed(1)}</td>
         <td>${item.v_spike.toFixed(2)}x</td>
@@ -1744,8 +1749,8 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title">${tickerHtml(item.symbol)} <span>${item.tf}</span> <span class="${cls}">${trEnum(item.side)}</span></div>
-            <strong>${trEnum(item.grade)}</strong>
+            <div class="m-card-title">${tickerHtml(item.symbol)} <span>${escapeHtml(item.tf)}</span> <span class="${cls}">${escapeHtml(trEnum(item.side))}</span></div>
+            <strong>${escapeHtml(trEnum(item.grade))}</strong>
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Z-dev</span>${item.z_dev.toFixed(2)}</div>
@@ -1792,7 +1797,7 @@
         <td>${fmtNum(item.macro_floor)}</td>
         <td>-${item.drawdown_pct.toFixed(1)}%</td>
         <td>${item.capitulation.toFixed(1)}</td>
-        <td class="${cls}">${item.status}</td>
+        <td class="${cls}">${escapeHtml(item.status)}</td>
       `;
       tr.addEventListener("click", openSpot);
       tbody.appendChild(tr);
@@ -1803,7 +1808,7 @@
         card.innerHTML = `
           <div class="m-card-top">
             <div class="m-card-title">${tickerHtml(targetSym)} <span>Spot 1D</span></div>
-            <span class="${cls}">${item.status}</span>
+            <span class="${cls}">${escapeHtml(item.status)}</span>
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Цена</span>${fmtNum(item.close)}</div>
@@ -1847,13 +1852,13 @@
       const tr = document.createElement("tr");
       tr.className = "clickable";
       tr.innerHTML = `
-        <td>${trEnum(z.kind)}</td>
-        <td>${trEnum(z.structure)}</td>
-        <td class="${cls}">${z.direction}</td>
-        <td>${trEnum(z.state)}</td>
+        <td>${escapeHtml(trEnum(z.kind))}</td>
+        <td>${escapeHtml(trEnum(z.structure))}</td>
+        <td class="${cls}">${escapeHtml(z.direction)}</td>
+        <td>${escapeHtml(trEnum(z.state))}</td>
         <td>${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}</td>
         <td>${candleSeries.priceFormatter().format(z.poc)}</td>
-        <td>${z.touches}</td>
+        <td>${escapeHtml(z.touches)}</td>
         <td>${fmtTs(z.confirmed_time)}</td>
       `;
       tr.addEventListener("click", () => centerOnTime(z.confirmed_time, z.poc));
@@ -1864,15 +1869,15 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title"><strong>${z.kind}</strong> <span class="${cls}">${z.direction}</span></div>
-            <span>${z.state}</span>
+            <div class="m-card-title"><strong>${escapeHtml(z.kind)}</strong> <span class="${cls}">${escapeHtml(z.direction)}</span></div>
+            <span>${escapeHtml(z.state)}</span>
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Границы</span>${signalPrice(state.symbol, z.bottom)}–${signalPrice(state.symbol, z.top)}</div>
             <div class="m-card-kv"><span>POC</span>${candleSeries.priceFormatter().format(z.poc)}</div>
-            <div class="m-card-kv"><span>Касаний</span>${z.touches}</div>
+            <div class="m-card-kv"><span>Касаний</span>${escapeHtml(z.touches)}</div>
           </div>
-          <div class="m-card-foot"><span>${z.structure}</span><span>${fmtTs(z.confirmed_time)}</span></div>
+          <div class="m-card-foot"><span>${escapeHtml(z.structure)}</span><span>${fmtTs(z.confirmed_time)}</span></div>
         `;
         card.addEventListener("click", () => centerOnTime(z.confirmed_time, z.poc));
         cards.appendChild(card);
@@ -1894,7 +1899,7 @@
     const wrTxt = tr.total_trades > 0 ? `${tr.winrate_pct.toFixed(2)}%` : "—";
 
     kpiEl.innerHTML = `
-      <div class="kpi-card"><div class="kpi-label">Закрытых сделок</div><div class="kpi-value">${tr.total_trades}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Закрытых сделок</div><div class="kpi-value">${escapeHtml(tr.total_trades)}</div></div>
       <div class="kpi-card"><div class="kpi-label">Winrate</div><div class="kpi-value">${wrTxt}</div></div>
       <div class="kpi-card"><div class="kpi-label">Profit Factor</div><div class="kpi-value">${pfTxt}</div></div>
       <div class="kpi-card"><div class="kpi-label">Max Drawdown</div><div class="kpi-value tag-bear">${tr.max_drawdown_usdt.toFixed(2)}</div></div>
@@ -1908,7 +1913,7 @@
         ? `Схема v${tr.schema_version}, исполнитель выключен`
         : `execution.db (${schemaTxt})`;
     const exCls = tr.executor_status === "ONLINE" ? "tag-bull" : "tag-bear";
-    summaryEl.innerHTML = `${dbTxt} · pt-executor: <span class="${exCls}">${tr.executor_status}</span> (${tr.executor_mode}) · Сверка: ${recTxt}`;
+    summaryEl.innerHTML = `${escapeHtml(dbTxt)} · pt-executor: <span class="${exCls}">${escapeHtml(tr.executor_status)}</span> (${escapeHtml(tr.executor_mode)}) · Сверка: ${recTxt}`;
 
     const f = state.filters;
     let rows = (tr.trades || []).filter((item) => {
@@ -1939,15 +1944,15 @@
       const row = document.createElement("tr");
       row.className = "clickable";
       row.innerHTML = `
-        <td>${item.trade_id.slice(0, 10)}</td>
+        <td>${escapeHtml(item.trade_id.slice(0, 10))}</td>
         <td>${tickerHtml(item.symbol)}</td>
-        <td class="${sideCls}">${item.side}</td>
+        <td class="${sideCls}">${escapeHtml(item.side)}</td>
         <td>${fmtNum(item.entry_price)}</td>
         <td>${fmtNum(item.exit_price)}</td>
         <td>${fmtNum(item.amount, 4)}</td>
         <td class="${netCls}">${item.net_pnl >= 0 ? "+" : ""}${item.net_pnl.toFixed(2)}</td>
-        <td>${setup}</td>
-        <td>${excursion}</td>
+        <td>${escapeHtml(setup)}</td>
+        <td>${escapeHtml(excursion)}</td>
         <td>${fmtTs(closedSec)}</td>
       `;
       row.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf || state.tf, market: "futures", focusTimeSec: closedSec }));
@@ -1957,7 +1962,7 @@
       card.className = "m-card";
       card.innerHTML = `
         <div class="m-card-top">
-          <div class="m-card-title">${tickerHtml(item.symbol)} <span class="${sideCls}">${item.side}</span></div>
+          <div class="m-card-title">${tickerHtml(item.symbol)} <span class="${sideCls}">${escapeHtml(item.side)}</span></div>
           <strong class="${netCls}">${item.net_pnl >= 0 ? "+" : ""}${item.net_pnl.toFixed(2)} VST</strong>
         </div>
         <div class="m-card-grid">
@@ -1965,8 +1970,8 @@
           <div class="m-card-kv"><span>Выход</span>${fmtNum(item.exit_price)}</div>
           <div class="m-card-kv"><span>Объём</span>${fmtNum(item.amount, 4)}</div>
         </div>
-        <div>${setup}</div><div>MFE / MAE · ${excursion}</div>
-        <div class="m-card-foot"><span>${item.trade_id.slice(0, 10)}</span><span>${fmtTs(closedSec)}</span></div>
+        <div>${escapeHtml(setup)}</div><div>MFE / MAE · ${escapeHtml(excursion)}</div>
+        <div class="m-card-foot"><span>${escapeHtml(item.trade_id.slice(0, 10))}</span><span>${fmtTs(closedSec)}</span></div>
       `;
       card.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf || state.tf, market: "futures", focusTimeSec: closedSec }));
       cards.appendChild(card);
@@ -2092,13 +2097,13 @@
     const barAge = (h.last_bar_age_ms || 0) + extraAge;
     const colFresh = barAge < 10 * 60 * 1000 && !(h.collector && h.collector.degraded);
     const colDot = colFresh ? "dot-live" : "dot-warn";
-    collectorPill.innerHTML = `<span class="dot ${colDot}"></span> <strong class="tnum">${h.market_symbols}</strong> пар · бар <span class="tnum">${fmtAge(barAge)}</span>`;
+    collectorPill.innerHTML = `<span class="dot ${colDot}"></span> <strong class="tnum">${escapeHtml(h.market_symbols)}</strong> пар · бар <span class="tnum">${fmtAge(barAge)}</span>`;
 
     const ex = h.executor || { status: "OFFLINE", mode: "UNKNOWN", schema_version: 0 };
     const exOnline = ex.status === "ONLINE";
     const exDot = exOnline ? "dot-live" : "dot-off";
     const modeLbl = ex.mode && ex.mode !== "UNKNOWN" ? ex.mode : (ex.schema_version > 0 && ex.schema_version < 3 ? `v${ex.schema_version}` : "OMS");
-    executorPill.innerHTML = `<span class="dot ${exDot}"></span> Схема v${ex.schema_version} · ${ex.status === "OFFLINE" ? "Исполнитель выключен" : modeLbl + " " + ex.status}`;
+    executorPill.innerHTML = `<span class="dot ${exDot}"></span> Схема v${escapeHtml(ex.schema_version)} · ${escapeHtml(ex.status === "OFFLINE" ? "Исполнитель выключен" : modeLbl + " " + ex.status)}`;
   }
 
   function clearLivePriceState() {
@@ -2276,7 +2281,8 @@
     const last = state.lastBars.at(-1);
     if (!last) return "";
     const now = Date.now() + state.serverOffsetMs;
-    const step = ({ "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440 })[state.tf] * 60000;
+    const step = ({ "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440 })[state.tf] * 60000;
+    if (!step) return "";
     const target = state.formingBar ? state.formingBar.close_ts_ms + 1 : (Math.floor(now / step) + 1) * step;
     const remaining = target - now;
     if (remaining <= 0) return "00:00 · закрытие…";

@@ -65,12 +65,34 @@ def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto 
     )
 
 
+def _load_json_dict(raw: str, field: str) -> dict[str, Any]:
+    try:
+        value = loads(raw)
+        if isinstance(value, dict):
+            return value
+        raise ValueError("expected an object")
+    except (ValueError, TypeError) as exc:
+        LOGGER.warning("Invalid %s: %s", field, exc)
+        return {}
+
+
+def _integer_metrics(data: dict[str, Any], field: str) -> dict[str, int]:
+    result = {}
+    for key, value in data.items():
+        try:
+            result[key] = int(value)
+        except (ValueError, TypeError, OverflowError) as exc:
+            LOGGER.warning("Invalid %s.%s: %s", field, key, exc)
+    return result
+
+
 def update_forming_bar(
     bar: FormingBarDto | None, price: float | None, tick_ms: int | None, now: int,
 ) -> FormingBarDto | None:
     if bar is None or not bar.open_ts_ms <= now <= bar.close_ts_ms:
         return None
-    if (tick_ms is None or not bar.open_ts_ms <= tick_ms <= now or price is None
+    if (tick_ms is None or not bar.open_ts_ms <= tick_ms <= min(now + 1_000, bar.close_ts_ms)
+            or price is None
             or not math.isfinite(price) or price <= 0):
         return bar
     return bar.model_copy(update={
@@ -173,7 +195,8 @@ class DeliveryRuntime:
             if row is None:
                 return 0, 0
             return int(row["p_cnt"] or 0), int(row["f_cnt"] or 0)
-        except Exception:
+        except sqlite3.Error as exc:
+            LOGGER.warning("Cannot read outbox counts: %s", exc)
             return 0, 0
 
     def load_telegram_health(self) -> dict[str, Any]:
@@ -201,7 +224,7 @@ class DeliveryRuntime:
             info["alert_cursor_seq"] = cursor_seq
             info["alert_max_seq"] = max_seq
             info["alert_cursor_lag"] = max(max_seq - cursor_seq, 0)
-        except Exception as exc:
+        except (sqlite3.Error, ValueError, TypeError) as exc:
             info["cursor_error"] = str(exc)
         return info
 
@@ -255,49 +278,27 @@ class DeliveryRuntime:
     def load_collector_telemetry(self) -> CollectorTelemetryDto:
         try:
             row = self.health_pool.fetchone("SELECT * FROM collector_health WHERE id = 1;")
-        except Exception:
+        except sqlite3.Error as exc:
+            LOGGER.warning("Cannot read collector telemetry: %s", exc)
             return CollectorTelemetryDto()
         if row is None:
             return CollectorTelemetryDto()
         keys = set(row.keys())
-        errs: dict[str, int] = {}
-        try:
-            raw_err = loads(str(row["runtime_errors_json"] or "{}"))
-            if isinstance(raw_err, dict):
-                errs = {str(k): int(v) for k, v in raw_err.items()}
-        except Exception:
-            errs = {}
-        tf_closes: dict[str, int] = {}
-        if "tf_last_close_json" in keys:
-            try:
-                raw_tf = loads(str(row["tf_last_close_json"] or "{}"))
-                if isinstance(raw_tf, dict):
-                    tf_closes = {str(k): int(v) for k, v in raw_tf.items()}
-            except Exception:
-                tf_closes = {}
-        tf_batch: dict[str, dict[str, int]] = {}
-        if "tf_batch_state_json" in keys:
-            try:
-                raw_bs = loads(str(row["tf_batch_state_json"] or "{}"))
-                if isinstance(raw_bs, dict):
-                    tf_batch = {
-                        str(k): {str(sk): int(sv) for sk, sv in v.items()}
-                        for k, v in raw_bs.items()
-                        if isinstance(v, dict)
-                    }
-            except Exception:
-                tf_batch = {}
-        ob_status: dict[str, Any] = {}
-        if "orderbook_status_json" in keys:
-            try:
-                raw_ob = loads(str(row["orderbook_status_json"] or "{}"))
-                if isinstance(raw_ob, dict):
-                    ob_status = raw_ob
-            except Exception:
-                ob_status = {}
-        metrics = loads(row["close_metrics_json"]) if "close_metrics_json" in keys else {}
+        def read(field: str) -> dict[str, Any]:
+            return _load_json_dict(row[field], field) if field in keys else {}
+
+        errs = _integer_metrics(read("runtime_errors_json"), "runtime_errors_json")
+        tf_closes = _integer_metrics(read("tf_last_close_json"), "tf_last_close_json")
+        tf_batch = {
+            k: _integer_metrics(v, "tf_batch_state_json")
+            for k, v in read("tf_batch_state_json").items() if isinstance(v, dict)
+        }
+        ob_status = read("orderbook_status_json")
+        metrics = _integer_metrics(read("close_metrics_json"), "close_metrics_json")
+        ages = read("channel_ages_json")
+        skew = ages.get("clock_skew_ms")
         return CollectorTelemetryDto(
-            clock_skew_ms=loads(row["channel_ages_json"]).get("clock_skew_ms"),
+            clock_skew_ms=skew if isinstance(skew, int) else None,
             updated_at_ms=int(row["updated_at_ms"]),
             ws_shards_connected=int(row["ws_shards_connected"]),
             ws_shards_total=int(row["ws_shards_total"]),
@@ -344,8 +345,8 @@ class DeliveryRuntime:
             uv_row = self.execution_pool.fetchone("PRAGMA user_version;")
             if uv_row is not None:
                 schema_ver = int(uv_row[0])
-        except Exception:
-            schema_ver = 0
+        except sqlite3.Error as exc:
+            LOGGER.warning("Cannot read execution schema: %s", exc)
         if schema_ver < 3:
             return ExecutorTelemetryDto(
                 status="OFFLINE",
@@ -356,7 +357,7 @@ class DeliveryRuntime:
             )
         try:
             row = self.execution_pool.fetchone("SELECT * FROM executor_heartbeat WHERE id = 1;")
-        except Exception as exc:
+        except (sqlite3.Error, ValueError, TypeError) as exc:
             return ExecutorTelemetryDto(
                 status="OFFLINE",
                 mode="UNKNOWN",
@@ -660,7 +661,8 @@ class DeliveryRuntime:
             opened = now // interval * interval
             if bar is None and market == "futures":
                 price = source["last_price"]
-                if price and opened <= source["ts_ticker_ms"] <= now:
+                tick = source["ts_ticker_ms"]
+                if price and tick and opened <= tick <= min(now + 1_000, opened + interval - 1):
                     o = source["close"]
                     bar = parse_forming_bar(
                         [opened, o, max(o, price), min(o, price), price, 0, opened + interval - 1],

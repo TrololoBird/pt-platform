@@ -26,6 +26,8 @@ def test_forming_bar_window_and_ticks() -> None:
     assert parse_forming_bar(row, interval, 2 * interval) is None
     assert parse_forming_bar(row, TF_MS["5m"], interval) is None
     assert update_forming_bar(bar, 125, interval - 1, interval + 2) == bar
+    ahead = update_forming_bar(bar, 125, interval + 202, interval + 2)
+    assert ahead and ahead.close == 125
     advanced = update_forming_bar(bar, 125, interval + 1, interval + 2)
     assert advanced and advanced.close == advanced.high == 125
     assert advanced.volume == bar.volume and bar.close == 105
@@ -153,3 +155,27 @@ def test_ws_live_and_plan_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             await task
 
     asyncio.run(exercise())
+
+
+def test_corrupt_telemetry_and_idle_subscription(tmp_path: Path, caplog) -> None:
+    from pt_platform.delivery.web_api import _LiveBars
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "tg.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        writer.execute("""INSERT OR REPLACE INTO collector_health (
+            id, updated_at_ms, symbols_total, symbols_bingx, ws_shards_connected, ws_shards_total,
+            candles_written, force_orders_written, oi_points_written, cpu_pct, loop_lag_p95_ms,
+            backfill_complete, close_metrics_json, channel_ages_json
+        ) VALUES (1, 123, 1, 1, 2, 3, 0, 0, 0, 0, 0, 1, '{bad', '[]')""")
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        tel = rt.load_collector_telemetry()
+        assert tel.updated_at_ms == 123 and tel.clock_skew_ms is None
+        assert tel.eval_queue_depth == 0 and tel.ws_shards_connected == 2
+        assert "close_metrics_json" in caplog.text and "channel_ages_json" in caplog.text
+        bars = _LiveBars("BTC/USDT:USDT", "1h", "futures", next_refresh=time.monotonic() + 60)
+        assert asyncio.run(bars.poll(rt, changed=False)) is None
+        assert bars.last_sent is None and bars.refresh is None
+    finally:
+        rt.close()

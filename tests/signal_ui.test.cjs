@@ -262,3 +262,15 @@ test("stats handle unknown liquidity, unsigned MAE and seven PF columns", async 
     delete global.document;
   }
 });
+
+test("terminal escapes dynamic HTML and counts down one-minute bars", () => {
+  const source = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const read = name => source.match(new RegExp("  function " + name + "\\([^]*?\\n  }"))[0];
+  const state = { tf: "1m", lastBars: [{}], serverOffsetMs: 0 };
+  const { escapeHtml, countdownText } = Function("state",
+    read("escapeHtml") + read("countdownText") + ";return {escapeHtml,countdownText}")(state);
+  assert.equal(escapeHtml('"<img onerror=alert(1)>&\''), "&quot;&lt;img onerror=alert(1)&gt;&amp;&#39;");
+  assert.match(countdownText(), /^\d\d:\d\d$/);
+  state.tf = "invalid";
+  assert.equal(countdownText(), "");
+});

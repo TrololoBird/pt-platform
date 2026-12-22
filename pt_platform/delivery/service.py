@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 from typing import cast
 
@@ -78,7 +79,7 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         rows = runtime.market_pool.fetchall(
             """
             SELECT seq_id, alert_id, plan_id, symbol, tf, module, severity,
-                   title, body, bar_ts, expires_at_ms
+                   title, body, bar_ts, expires_at_ms, created_at_ms
             FROM alerts
             WHERE seq_id > ?
             ORDER BY seq_id ASC
@@ -95,6 +96,9 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
             prio = _SEVERITY_MAP.get(str(r["severity"]), PRIORITY_P1)
             text = truncate_safe_html(str(r["title"]), str(r["body"]), max_len=1000)
             exp_ms = int(r["expires_at_ms"] or 0)
+            if topic == "signals" and not exp_ms:
+                # Delivery freshness is independent of the lifetime of the limit plan.
+                exp_ms = int(r["created_at_ms"]) + TF_MS["15m"]
             plan_id = str(r["plan_id"] or "") or None
             bar_open_ms = int(r["bar_ts"] or 0)
             market: MarketKind = "spot" if mod == "spot_bottom" else "futures"
@@ -126,11 +130,25 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
     return enqueued
 
 
+def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> None:
+    pool = runtime.execution_pool
+    if pool is None or tg.get_state("last_oms_event_id") is not None:
+        return
+    row = pool.fetchone("SELECT COALESCE(MAX(id), 0) FROM oms_events")
+    if row is not None:
+        tg.init_cursor_if_missing("last_oms_event_id", str(row[0]))
+
+
 def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
     """Drain P0/P1 OMS events from execution.db (mode=ro) into Telegram priority queue."""
     runtime.ensure_execution_pool()
     if runtime.execution_pool is None:
         runtime.tg_worker_status["oms_events_error"] = ""
+        return 0
+    try:
+        _init_oms_cursor_safe(runtime, tg)
+    except sqlite3.Error as exc:
+        runtime.tg_worker_status["oms_events_error"] = str(exc)
         return 0
     cursor = int(tg.get_state("last_oms_event_id") or "0")
     enqueued = 0
@@ -147,7 +165,7 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
                 (cursor,),
             )
             runtime.tg_worker_status["oms_events_error"] = ""
-        except Exception as exc:
+        except sqlite3.Error as exc:
             runtime.tg_worker_status["oms_events_error"] = str(exc)
             break
         if not rows:
@@ -155,7 +173,11 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         for r in rows:
             eid = int(r["id"])
             sev = str(r["severity"])
-            prio = _SEVERITY_MAP.get(sev, PRIORITY_P0)
+            if sev not in ("P0", "P1"):
+                tg.set_state("last_oms_event_id", str(eid))
+                cursor = eid
+                continue
+            prio = _SEVERITY_MAP[sev]
             sym = str(r["symbol"] or "")
             header = f"{sev} {r['event_type']}" + (f" | {sym}" if sym else "")
             text = truncate_safe_html(header, str(r["message"]), max_len=3500)
@@ -219,6 +241,21 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
     )
 
 
+def _expire_terminal_signal(
+    runtime: DeliveryRuntime, tg: TelegramDispatcher, photo: str, ids: list[int],
+) -> bool:
+    plan_id = loads(photo).get("plan_id")
+    if not plan_id:
+        return False
+    row = runtime.market_pool.fetchone(
+        "SELECT status FROM signal_outcomes WHERE plan_id=?", (plan_id,),
+    )
+    if row is None or row["status"] in ("PENDING", "ACTIVE"):
+        return False
+    tg.mark_expired(ids)
+    return True
+
+
 async def _dispatch_lane(
     runtime: DeliveryRuntime,
     tg: TelegramDispatcher,
@@ -254,6 +291,10 @@ async def _dispatch_lane(
                 photo = items[0].photo_path
                 png = None
                 if renderer is not None and photo and prio == PRIORITY_P1:
+                    if topic == "signals" and await asyncio.to_thread(
+                        _expire_terminal_signal, runtime, tg, photo, ids,
+                    ):
+                        continue
                     try:
                         request = await asyncio.to_thread(
                             _load_chart_request, runtime, photo, topic

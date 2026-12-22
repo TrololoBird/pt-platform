@@ -14,6 +14,7 @@ import asyncio
 import datetime
 import io
 import logging
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
@@ -397,7 +398,9 @@ class AsyncChartRenderer:
     """Async wrapper over ProcessPoolExecutor(max_workers=1) with strict timeout guard."""
 
     def __init__(self) -> None:
-        self._pool = ProcessPoolExecutor(max_workers=1)
+        self._pool = ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn")
+        )
 
     async def render_png(
         self,

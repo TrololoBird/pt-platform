@@ -79,7 +79,16 @@ class _LiveBars:
             self.refresh.cancel()
             await asyncio.gather(self.refresh, return_exceptions=True)
 
-    async def poll(self, rt: DeliveryRuntime) -> dict[str, Any] | None:
+    def _start_refresh(self, rt: DeliveryRuntime) -> None:
+        self.started_ms = int(time.time() * 1000)
+        self.refresh = asyncio.create_task(rt.fetch_forming_bar(self.symbol, self.tf, self.market))
+        self.next_refresh = time.monotonic() + (6 if self.market == "spot" else 3)
+
+    async def poll(self, rt: DeliveryRuntime, *, changed: bool = True) -> dict[str, Any] | None:
+        if not changed and (self.refresh is None or not self.refresh.done()):
+            if self.refresh is None and time.monotonic() >= self.next_refresh:
+                self._start_refresh(rt)
+            return None
         if self.refresh is not None and self.refresh.done():
             fresh = self.refresh.result()
             self.refresh = None
@@ -96,11 +105,7 @@ class _LiveBars:
                 # Reapply a tick received while the REST request was still in flight.
                 self.last_tick = self.started_ms
         if self.refresh is None and time.monotonic() >= self.next_refresh:
-            self.started_ms = int(time.time() * 1000)
-            self.refresh = asyncio.create_task(
-                rt.fetch_forming_bar(self.symbol, self.tf, self.market)
-            )
-            self.next_refresh = time.monotonic() + (6 if self.market == "spot" else 3)
+            self._start_refresh(rt)
 
         snap = await asyncio.to_thread(
             rt.load_latest_bar_and_price, self.symbol, self.tf, market=self.market,
@@ -115,7 +120,7 @@ class _LiveBars:
         self.forming = update_forming_bar(
             self.forming, snap["last_price"], tick if tick > self.last_tick else None, now,
         )
-        if tick <= now:
+        if tick <= now + 1_000:
             self.last_tick = max(self.last_tick, tick)
         sig = (cb["time"], snap["last_price"], tick, self.forming)
         if sig == self.last_sent:
@@ -616,35 +621,42 @@ def create_app(
         cur_market: MarketKind = "spot" if market == "spot" else "futures"
         seq = 0
         last_tf_closes: dict[str, int] = {}
+        last_dv = -1
         bars = _LiveBars(cur_sym, "1d" if cur_market == "spot" else cur_tf, cur_market)
         try:
             while True:
-                for plan in await asyncio.to_thread(rt.plans_after, cursor):
-                    cursor = plan["plan_id"]
-                    seq += 1
-                    await ws.send_json({"seq": seq, "event": "plan_created", **dict(plan)})
+                dv = await asyncio.to_thread(rt.market_pool.data_version)
+                changed = dv != last_dv
+                if changed:
+                    plans = await asyncio.to_thread(rt.plans_after, cursor)
+                    # Keep polling full pages even when the last write was a bulk insert.
+                    last_dv = dv if len(plans) < 100 else -1
+                    for plan in plans:
+                        cursor = plan["plan_id"]
+                        seq += 1
+                        await ws.send_json({"seq": seq, "event": "plan_created", **dict(plan)})
 
-                snap = await bars.poll(rt)
+                    # Emit explicit bar_closed events when collector finishes a TF batch
+                    tel = await asyncio.to_thread(rt.load_collector_telemetry)
+                    for tf_k, close_ts_v in tel.tf_last_close_ms.items():
+                        prev_v = last_tf_closes.get(tf_k, 0)
+                        if close_ts_v > prev_v:
+                            last_tf_closes[tf_k] = close_ts_v
+                            if prev_v > 0:
+                                seq += 1
+                                await ws.send_json(
+                                    {
+                                        "seq": seq,
+                                        "event": "bar_closed",
+                                        "tf": tf_k,
+                                        "bar_close_ts": close_ts_v,
+                                    }
+                                )
+
+                snap = await bars.poll(rt, changed=changed)
                 if snap is not None:
                     seq += 1
                     await ws.send_json({"seq": seq, **snap})
-
-                # Emit explicit bar_closed events when collector finishes a TF batch
-                tel = await asyncio.to_thread(lambda: _rt().load_collector_telemetry())
-                for tf_k, close_ts_v in tel.tf_last_close_ms.items():
-                    prev_v = last_tf_closes.get(tf_k, 0)
-                    if close_ts_v > prev_v:
-                        last_tf_closes[tf_k] = close_ts_v
-                        if prev_v > 0:
-                            seq += 1
-                            await ws.send_json(
-                                {
-                                    "seq": seq,
-                                    "event": "bar_closed",
-                                    "tf": tf_k,
-                                    "bar_close_ts": close_ts_v,
-                                }
-                            )
 
                 try:
                     msg = await asyncio.wait_for(ws.receive_json(), timeout=0.75)
@@ -661,6 +673,7 @@ def create_app(
                     cur_market = msg["market"]
                 if previous != (cur_sym, cur_tf, cur_market):
                     await bars.close()
+                    last_dv = -1
                     bars = _LiveBars(
                         cur_sym, "1d" if cur_market == "spot" else cur_tf, cur_market,
                     )

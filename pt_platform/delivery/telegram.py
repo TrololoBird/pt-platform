@@ -41,23 +41,37 @@ def escape_html(text: str) -> str:
     return html.escape(text, quote=False)
 
 
-def truncate_safe_html(title: str, body: str, *, max_len: int = 1000) -> str:
-    """Build `<b>title</b>\\nbody` safely truncated without splitting HTML entities."""
-    safe_title = escape_html(title)
-    prefix = f"<b>{safe_title}</b>\n"
-    avail = max(max_len - len(prefix), 32)
-    safe_body = escape_html(body)
-    if len(safe_body) <= avail:
-        return prefix + safe_body
-    # Shrink raw body until escaped version fits cleanly within avail (zero broken &amp; entities)
-    lo, hi = 0, len(body)
+def _escaped_prefix(raw: str, budget: int) -> str:
+    if budget <= 0:
+        return ""
+    escaped = escape_html(raw)
+    if len(escaped) <= budget:
+        return escaped
+    lo, hi = 0, min(len(raw), budget)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if len(escape_html(body[:mid])) + 1 <= avail:
+        if len(escape_html(raw[:mid])) < budget:
             lo = mid
         else:
             hi = mid - 1
-    return prefix + escape_html(body[:lo]) + "…"
+    return escape_html(raw[:lo]) + "…"
+
+
+def truncate_safe_html(title: str, body: str, *, max_len: int = 1000) -> str:
+    """Reserve space for the body and keep both tags and entities intact."""
+    if max_len < 10:
+        return _escaped_prefix(title, max_len)
+    available = max_len - len("<b></b>\n")
+    title_budget = available - min(32, available // 2) if body else available
+    prefix = "<b>" + _escaped_prefix(title, title_budget) + "</b>\n"
+    return prefix + _escaped_prefix(body, max_len - len(prefix))
+
+
+def _bounded_message(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    # Oversized legacy outbox messages can contain multiple formatted blocks.
+    return _escaped_prefix(html.unescape(text.replace("<b>", "").replace("</b>", "")), limit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,7 +357,7 @@ class TelegramDispatcher:
         if png_bytes is not None:
             form = aiohttp.FormData()
             form.add_field("chat_id", self._cfg.chat_id)
-            form.add_field("caption", text[:1024])
+            form.add_field("caption", _bounded_message(text, 1024))
             form.add_field("parse_mode", "HTML")
             if thread_id is not None:
                 form.add_field("message_thread_id", str(thread_id))
@@ -353,7 +367,7 @@ class TelegramDispatcher:
         else:
             payload: dict[str, object] = {
                 "chat_id": self._cfg.chat_id,
-                "text": text[:4096],
+                "text": _bounded_message(text, 4096),
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             }

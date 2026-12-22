@@ -10,6 +10,7 @@ Hard invariant:
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import time
@@ -40,6 +41,8 @@ from pt_platform.strategies.common import (
     zone_count,
 )
 from pt_platform.strategies.higher_timeframes import cached_summary
+
+LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle
@@ -152,7 +155,8 @@ def load_market_context(
 
     vol_age_ms = max(now_ms - ts_ticker_ms, 0) if ts_ticker_ms > 0 else 0
     volume_fresh = (
-        0 < ts_ticker_ms <= now_ms and vol_24h > 0.0 and vol_age_ms <= _VOLUME_FRESHNESS_MAX_AGE_MS
+        0 < ts_ticker_ms <= now_ms + 1_000
+        and vol_24h > 0.0 and vol_age_ms <= _VOLUME_FRESHNESS_MAX_AGE_MS
     )
     return MarketContextDto(
         symbol=symbol,
@@ -205,14 +209,14 @@ def plan_row_to_dto(
 ) -> tuple[LiveSignalDto, str]:
     entry = float(row["entry_price"])
     sl = float(row["sl_price"])
-    stop_pct = abs(entry - sl) / entry * 100
+    stop_pct = abs(entry - sl) / entry * 100 if entry > 0 else 0.0
     meta_dict: dict[str, Any] = {}
     try:
         raw_meta = loads(str(row["meta_json"] or "{}"))
         if isinstance(raw_meta, dict):
             meta_dict = raw_meta
-    except Exception:
-        meta_dict = {}
+    except (ValueError, TypeError) as exc:
+        LOGGER.warning("Invalid plan metadata: %s", exc)
 
     keys = row.keys()
     exec_status, filled = execution if execution else (None, 0.0)
@@ -313,14 +317,16 @@ def _parse_facts(raw_json: str, precision: int) -> list[DecisionFactDto]:
             for it in items
             if isinstance(it, dict)
         ]
-    except Exception:
+    except (ValueError, TypeError, OverflowError) as exc:
+        LOGGER.warning("Invalid decision facts: %s", exc)
         return []
 
 
 def _parse_reasons(raw_json: str, precision: int | None = None) -> list[dict[str, Any]]:
     try:
         items = loads(raw_json)
-    except TypeError, ValueError:
+    except (TypeError, ValueError) as exc:
+        LOGGER.warning("Invalid decision reasons: %s", exc)
         return []
     reasons = [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
     for reason in reasons:
@@ -339,7 +345,8 @@ def _parse_metrics(raw_json: str) -> dict[str, Any]:
     try:
         obj = loads(raw_json)
         return obj if isinstance(obj, dict) else {}
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        LOGGER.warning("Invalid decision metrics: %s", exc)
         return {}
 
 

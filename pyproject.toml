@@ -31,7 +31,7 @@ line-length = 100
 exclude = [".venv", "pt_platform/delivery/static/vendor", "docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S110", "S112"]
 ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.pytest.ini_options]
