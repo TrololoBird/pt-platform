@@ -2812,6 +2812,7 @@
 
   fltActiveEl.addEventListener("change", (e) => {
     state.filters.activeOnly = e.target.checked;
+    if (state.activeTab === "zones") renderZonesTab();
     persistState();
     loadSignalsTab();
   });

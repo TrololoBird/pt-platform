@@ -211,14 +211,33 @@ test("only historical traces carry the archive label", () => {
   }
 });
 
-test("active signals toggle reloads the filtered URL", () => {
-  const state = {filters:{activeOnly:true}};
+test("active filter reloads signals and immediately refreshes visible zones", () => {
+  const state = {activeTab:"zones", filters:{activeOnly:false}};
+  const near = {checked:false};
   const {signalsUrl} = terminalFunctions(["signalsUrl"], {
-    state, document:{getElementById: () => ({checked:false})},
+    state, document:{getElementById: () => near},
   });
-  assert.equal(signalsUrl(), "/api/signals?limit=300&active_only=true");
-  state.filters.activeOnly = false;
-  assert.equal(signalsUrl(), "/api/signals?limit=300");
-  const app = require("node:fs").readFileSync("pt_platform/delivery/static/app.js","utf8");
-  assert.match(app, /fltActiveEl.addEventListener\("change",[^}]*loadSignalsTab\(\)/);
+  const app = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const listener = app.match(/fltActiveEl\.addEventListener\("change",[\s\S]*?\n  }\);/)[0];
+  const urls = [];
+  const zones = [];
+  let change;
+  require("node:vm").runInNewContext(listener, {
+    state, persistState() {},
+    fltActiveEl:{addEventListener: (_, fn) => { change = fn; }},
+    loadSignalsTab: () => urls.push(signalsUrl()),
+    renderZonesTab: () => zones.push(state.filters.activeOnly),
+  });
+  change({target:{checked:true}});
+  assert.deepEqual(zones, [true]);
+  state.activeTab = "signals";
+  near.checked = true;
+  change({target:{checked:false}});
+  change({target:{checked:true}});
+  assert.deepEqual(zones, [true]);
+  assert.deepEqual(urls, [
+    "/api/signals?limit=300&active_only=true",
+    "/api/signals?limit=300&nearest=true",
+    "/api/signals?limit=300&active_only=true&nearest=true",
+  ]);
 });
