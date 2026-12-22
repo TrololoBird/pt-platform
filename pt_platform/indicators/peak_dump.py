@@ -73,6 +73,8 @@ def compute_peak_dump(
     wick_min_ratio: float = 0.35,
 ) -> PeakDumpResult:
     """Compute strictly causal PT Peak & Dump signals with per-bar OI freshness & episode dedup."""
+    if not 0 < z_diamond < z_sniper:
+        raise ValueError("Expected 0 < z_diamond < z_sniper")
     n = len(ohlcv)
     if n == 0:
         empty_f = np.empty(0, dtype=np.float64)

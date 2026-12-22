@@ -1378,7 +1378,7 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .decision-bar:not(.compact).mobile-open { max-height: none; }
 }
 
-.decision-bar.compact .facts-list > :not(.liquidity-brief),
+.decision-bar.compact .facts-list > :not(.liquidity-brief):not(.htf-map),
 .decision-bar:not(.compact) .liquidity-brief { display: none; }
 .decision-bar.compact .reasons-list { overflow: visible; max-height: none; }
 .decision-col-verdict .reason-row { white-space: normal; overflow: visible; }
@@ -1395,4 +1395,15 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .decision-bar.compact .decision-col-verdict .decision-col-title { display: none; }
   .decision-bar.compact .decision-col-verdict { border: none; }
   .decision-bar.compact .decision-grid { grid-template-columns: minmax(0, 1fr) auto; }
+}
+
+.htf-map { font-size: 11px; line-height: 1.35; color: var(--text-soft); overflow-wrap: anywhere; }
+#decision-verdict[title="Открыть план"] { cursor: pointer; }
+.decision-head-right .verdict-badge { white-space: normal; }
+@media (max-width: 640px) {
+  .toolbar { position: sticky; top: 0; z-index: 40; background: var(--surface); }
+  body::before { content: ""; position: fixed; inset: 0 0 auto; z-index: 1000;
+    height: env(safe-area-inset-top, 0px); background: var(--surface); pointer-events: none; }
+  .status-bar { padding-top: env(safe-area-inset-top, 0px); }
+  .decision-bar.compact .facts-list { max-height: none; overflow: visible; }
 }

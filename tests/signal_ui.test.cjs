@@ -144,13 +144,14 @@ test("Three Peak labels clear Last even on a compressed scale", () => {
   const context = new Proxy({measureText: () => ({width: 100}),
     fillText: (text,x,y) => labels.push({text,y:y-3.2})},
     {get:(obj,key)=>obj[key] || (()=>{})});
-  p.attached({series:{priceToCoordinate:v=>v}, chart:{}});
+  p.attached({series:{priceToCoordinate:v=>110-v}, chart:{}});
   p.setReservedPrices([55]);
-  p.setData({threshold_star_high:54,overheat_zone:52,interest_zone:56},true);
+  p.setData({threshold_star_high:58,overheat_zone:56,interest_zone:54},true);
   p.paneViews()[0].renderer().draw({useBitmapCoordinateSpace:fn=>fn({
     context,horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400},
     bitmapSize:{height:240,width:400},
   })});
+  assert.ok(labels[0].y < labels[1].y && labels[1].y < labels[2].y);
   assert.deepEqual(labels.map(l => l.text), ["Порог ★", "Зона перегрева", "Зона интереса"]);
   assert.ok(labels.every(l=>Math.abs(l.y-55)>=18 && l.y >= 8 && l.y <= 232));
 });
@@ -176,4 +177,23 @@ test("heatmap ends swept pools at the sweep and extends only active pools", () =
   assert.deepEqual(rects.map(r => r.slice(0, 2)), [[24, 400], [24, 94]]);
   assert.match(rects[0][2], /16, 185, 129/);
   assert.match(rects[1][2], /239, 68, 68/);
+});
+
+test("peak badges preserve price order across reserved lines", () => {
+  const {spreadLabels} = window.PTPrimitives;
+  const items = [20,21,23].map(rawY => ({rawY}));
+  const placed = spreadLabels(items,21,13,200,[40,65]);
+  assert.deepEqual(placed.map(v=>v.rawY),[20,21,23]);
+  assert.ok(placed.slice(1).every((v,i)=>v.y-placed[i].y>=21));
+});
+
+test("closed outcomes and HTF map have no timer or cooldown", () => {
+  const app = require("node:fs").readFileSync("pt_platform/delivery/static/app.js","utf8");
+  assert.doesNotMatch(app,/TTL|data-ttl-exp|COOLDOWN|Кулдаун по паре|expires_at_ms/);
+  const trace = {metrics:{peak_level:76,higher_timeframes:{map:{below:{tf:"1d",structure:"PP_TRUE",price:52,distance_pct:20}}}},
+    verdict_label:"Перегрев пампа · ждать проторговку или слом"};
+  const render=()=>window.PTPrimitives.mapText(trace,String,String);
+  assert.match(render(),/Peak & Dump 76 · Карта СТФ .*нет СТФ-уровней выше.*1d PP_TRUE 52/);
+  trace.active_plan={outcome_status:"HIT_SL"};
+  assert.doesNotMatch(render(),/Peak & Dump/);
 });

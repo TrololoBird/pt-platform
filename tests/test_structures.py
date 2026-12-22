@@ -48,9 +48,11 @@ def test_pp_requires_two_full_bodies_after_swing_sequence(early: bool, mirror: b
     assert zone.start_idx == 19
     assert (zone.bottom, zone.top) == ((102, 104) if mirror else (96, 98))
     assert zone.construct == ("PP_EARLY" if early else "PP_TRUE")
-    assert [(z.start_idx, z.construct) for z in result.zones if z.kind == "PP"][1:] == [
-        (11, "PP_TRUE")
-    ]
+    assert sum(z.construct == "PP_TRUE" for z in result.zones) == 1
+    if not early:
+        from pt_platform.strategies.profile_strategy import structural_stop
+
+        assert structural_stop(zone) == pytest.approx(87.9 if mirror else 112.1)
     for end in range(1, len(data) + 1):
         pref = compute_liquidity_detector(data.slice_prefix(end))
         assert pref.pp_signal[-1] == result.pp_signal[end - 1]

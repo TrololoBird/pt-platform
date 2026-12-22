@@ -298,6 +298,9 @@ class TradesSummaryResponse(BaseModel):
 
 
 class LiveSignalDto(BaseModel):
+    distance_pct: float | None = None
+    distance_atr: float | None = None
+    cancel_reason: str | None = None
     outcome_status: str | None = None
     outcome_r: float | None = None
     outcome_tp1_hit: bool = False
@@ -314,7 +317,6 @@ class LiveSignalDto(BaseModel):
     stop_pct: float
     price_precision: int | None = None
     created_at_ms: int
-    expires_at_ms: int = 0
     is_active: bool = True
     execution_status: str | None = None
     filled_amount: float = 0.0
@@ -328,6 +330,7 @@ class LiveSignalsResponse(BaseModel):
 
 
 class CollectorTelemetryDto(BaseModel):
+    clock_skew_ms: int | None = None
     updated_at_ms: int = 0
     ws_shards_connected: int = 0
     ws_shards_total: int = 0
@@ -419,7 +422,6 @@ class StrategyDecisionDto(BaseModel):
     zone_id: str | None = None
     trigger_type: str | None = None
     linked_plan_id: str | None = None
-    cooldown_remaining_ms: int = 0
 
 
 class MarketContextDto(BaseModel):
@@ -469,7 +471,6 @@ class DecisionTraceResponse(BaseModel):
     verdict_label: str
     plan_id: str | None = None
     plan_status: str | None = None
-    expires_at_ms: int = 0
     facts: list[DecisionFactDto]
     strategies: list[StrategyDecisionDto]
     active_plan: LiveSignalDto | None = None

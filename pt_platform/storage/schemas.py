@@ -148,6 +148,14 @@ CREATE TABLE IF NOT EXISTS force_orders (
 CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts
     ON force_orders (symbol, ts_ms DESC);
 
+CREATE TABLE IF NOT EXISTS htf_cache (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    close_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY(symbol,tf,close_ms)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS collector_health (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     updated_at_ms INTEGER NOT NULL,
@@ -223,7 +231,13 @@ CREATE TABLE IF NOT EXISTS trade_plans (
 CREATE INDEX IF NOT EXISTS idx_trade_plans_created
     ON trade_plans (created_at_ms DESC);
 
+CREATE INDEX IF NOT EXISTS idx_zone_lookup ON trade_plans(symbol,tf,created_at_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_zone ON trade_plans(
+    json_extract(meta_json,'$.zone_id'),tf,direction
+) WHERE expires_at_ms=0 AND json_valid(meta_json);
+
 CREATE TABLE IF NOT EXISTS signal_outcomes (
+    cancel_reason TEXT,
     entry_mode TEXT NOT NULL DEFAULT 'AUTO_LIMIT',
     engine_cohort TEXT NOT NULL DEFAULT 'legacy' CHECK(engine_cohort IN ('profile_2026','legacy')),
     resolution_tf TEXT,
@@ -542,6 +556,7 @@ def _add_column_if_missing(
 
 def migrate_market_schema(conn: sqlite3.Connection) -> None:
     """Upgrade market tables in the collector transaction."""
+    _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
     )

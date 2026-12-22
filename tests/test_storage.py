@@ -188,7 +188,7 @@ def test_config_bar_limits_and_json_codec(tmp_path: Path) -> None:
     cfg = load_config(base_dir=tmp_path, env_path=None)
     assert cfg.bar_limits == {
         "1m": 300,
-        "5m": 400,
+        "5m": 600,
         "15m": 500,
         "30m": 400,
         "1h": 600,

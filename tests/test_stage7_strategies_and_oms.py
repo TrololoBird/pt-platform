@@ -25,7 +25,6 @@ from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import list_expired_bot_entries, record_fill
 from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL
 from pt_platform.strategies.common import (
-    StrategyCooldownTracker,
     StrategyPolicy,
     check_stop_and_net_rr,
 )
@@ -69,7 +68,7 @@ def _make_plan(
     )
 
 
-def test_strategy_stop_ceiling_and_cooldown() -> None:
+def test_strategy_stop_ceiling() -> None:
     policy = StrategyPolicy(max_stop_pct=0.07)
 
     # Hard stop ceiling (> 7%) rejected
@@ -95,14 +94,6 @@ def test_strategy_stop_ceiling_and_cooldown() -> None:
     )
     assert ok_good is True
     assert net_rr >= 2.5
-
-    cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
-    assert cd.is_allowed(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=1_000_000)
-    cd.record(symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", ts_ms=1_000_000)
-    assert not cd.is_allowed(
-        symbol="BTC/USDT:USDT", strategy="s1", direction="LONG", now_ms=2_000_000
-    )
-    assert cd.is_allowed(symbol="BTC/USDT:USDT", strategy="s1", direction="SHORT", now_ms=2_000_000)
 
 
 def test_profile_and_peak_dump_strategies_signal_rules() -> None:

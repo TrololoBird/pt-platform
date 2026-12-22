@@ -345,7 +345,9 @@ class ExecutorService:
                        entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
                        risk_scale, reason, meta_json
                 FROM trade_plans
-                WHERE expires_at_ms > ?
+                WHERE (expires_at_ms > ? OR (COALESCE(expires_at_ms,0)=0 AND EXISTS (
+                    SELECT 1 FROM signal_outcomes o WHERE o.plan_id=trade_plans.plan_id
+                    AND o.status='PENDING')))
                   AND (created_at_ms > ? OR (created_at_ms = ? AND plan_id > ?))
                 ORDER BY created_at_ms ASC, plan_id ASC
                 LIMIT ?;
@@ -410,7 +412,7 @@ class ExecutorService:
                 bid, ask, mark, ts, mark_ts = await self._gw.fetch_quote(sym)
                 now = int(time.time() * 1000)
                 allowed, reason = self._can_accept_new_entries(now)
-                if not allowed or plan.expires_at_ms <= now:
+                if not allowed or (plan.expires_at_ms and plan.expires_at_ms <= now):
                     rejection = reason if not allowed else "EXPIRED_BEFORE_SEND"
                     return 0.0, rejection
                 amount, rejection = size_entry(

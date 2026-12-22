@@ -115,8 +115,8 @@ def test_d1_plan_formed_trace_cannot_be_overwritten(tmp_path: Path) -> None:
         assert p_ok2 is False
         assert a_ok2 is False
 
-        # Re-evaluating the same bar with COOLDOWN must NOT overwrite PLAN_FORMED
-        cooldown_trace = DecisionTraceRecord(
+        # Re-evaluating the same bar with WATCH must NOT overwrite PLAN_FORMED
+        watch_trace = DecisionTraceRecord(
             trace_id=trace_id,
             symbol="BTC/USDT:USDT",
             market="futures",
@@ -124,14 +124,14 @@ def test_d1_plan_formed_trace_cannot_be_overwritten(tmp_path: Path) -> None:
             bar_open_ts=bar_open,
             bar_close_ts=bar_close,
             evaluated_at_ms=bar_close + 1000,
-            verdict="COOLDOWN",
+            verdict="WATCH",
             plan_id=None,
             expires_at_ms=0,
             observations_json="[]",
-            reasons_json='[{"code":"COOLDOWN","count":1}]',
+            reasons_json='[{"code":"WATCH","count":1}]',
             metrics_json="{}",
         )
-        write_decision_trace(writer, cooldown_trace)
+        write_decision_trace(writer, watch_trace)
         row = load_decision_trace_by_bar(writer, "BTC/USDT:USDT", "futures", "15m", bar_open)
         assert row is not None
         assert str(row["verdict"]) == "PLAN_FORMED"

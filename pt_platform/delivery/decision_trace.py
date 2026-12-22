@@ -39,7 +39,7 @@ from pt_platform.strategies.common import (
     build_indicator_facts_and_metrics,
     zone_count,
 )
-from pt_platform.strategies.higher_timeframes import HigherTimeframes
+from pt_platform.strategies.higher_timeframes import cached_summary
 
 if TYPE_CHECKING:
     from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle
@@ -50,11 +50,8 @@ _REASON_LABELS: dict[str, str] = {
     "INVALIDATED_WICK": "Свеча уже пробила стоп-уровень зоны",
     "STOP_TOO_FEW_TICKS": "До стопа меньше пяти тиков",
     "NEAR_OBSTACLE": "Близкое встречное препятствие не даёт требуемого R:R",
-    "COOLDOWN": "Активен кулдаун по зоне/направлению",
     "WIDE_CANDLE": "Аномально широкая свеча относительно предыдущего ATR",
     "CONFLICT_RESOLVED": "Конфликт стратегий разрешён в пользу более приоритетного плана",
-    "EXPIRED_BEFORE_PUBLISH": "Срок сигнала истёк до публикации",
-    "ZONE_TOO_FAR": "Цена далеко от активных зон (ожидание подхода)",
     "MICRO_BASE_SKIPPED": "Только микро-базы вне старшей конструкции",
     "WEAK_REACTION": "Первое касание зоны без подтверждённой свечной реакции",
     "NO_CANDIDATE_ZONES": "Нет активных нерасторгованных зон ликвидности",
@@ -64,14 +61,13 @@ _REASON_LABELS: dict[str, str] = {
 }
 
 _VERDICT_LABELS: dict[str, str] = {
-    "PLAN_FORMED": "Торговый план сформирован",
+    "PLAN_FORMED": "План ожидает входа",
     "WATCH": "Наблюдение",
     "REJECTED": "Отклонено фильтром риска",
-    "COOLDOWN": "Кулдаун по паре",
     "CONFLICT": "Конфликт стратегий",
     "NO_SETUP": "Нет торгового сетапа",
     "NO_STRATEGY_TF": "Неторговый ТФ (только анализ)",
-    "NO_DATA": "Ожидание закрытия свечи коллектором",
+    "NO_DATA": "Нет решения на этом закрытии",
 }
 
 
@@ -181,6 +177,27 @@ def load_market_context(
     )
 
 
+def decision_label(verdict: str, plan: LiveSignalDto | None, metrics: dict[str, Any]) -> str:
+    if plan:
+        status = plan.outcome_status
+        if status in ("HIT_SL", "HIT_TP"):
+            r = plan.outcome_r
+            return "Закрыт по " + status[4:] + (f" {r:+.1f}R" if r is not None else "")
+        return {
+            "ACTIVE": "Позиция в работе",
+            "CANCELLED_BEFORE_FILL": "Отменён до входа",
+            "PENDING": "План ожидает входа",
+        }.get(status or "", "Архив")
+    code = metrics.get("peak_dump_code") or 0
+    if code:
+        sign = 1 if code < 0 else -1
+        if metrics.get("outer_break") == sign or sign * (metrics.get("disbalance") or 0) >= 55:
+            return (
+                "Перегрев пампа" if sign > 0 else "Перепроданность дампа"
+            ) + " · ждать проторговку или слом"
+    return _VERDICT_LABELS.get(verdict, verdict)
+
+
 def plan_row_to_dto(
     row: sqlite3.Row,
     now_ms: int,
@@ -188,7 +205,6 @@ def plan_row_to_dto(
 ) -> tuple[LiveSignalDto, str]:
     entry = float(row["entry_price"])
     sl = float(row["sl_price"])
-    expires_at_ms = int(row["expires_at_ms"])
     stop_pct = abs(entry - sl) / entry * 100
     meta_dict: dict[str, Any] = {}
     try:
@@ -200,17 +216,12 @@ def plan_row_to_dto(
 
     keys = row.keys()
     exec_status, filled = execution if execution else (None, 0.0)
-    if exec_status not in (None, "UNAVAILABLE"):
-        plan_status = "CONSUMED"
-    elif meta_dict.get("policy_version") != "profile-2026":
-        plan_status = "ARCHIVED"
-    elif "outcome_status" in keys and row["outcome_status"] == "CANCELLED_BEFORE_FILL":
-        plan_status = "CANCELLED_BEFORE_FILL"
-    elif expires_at_ms > now_ms:
-        plan_status = "ACTIVE"
-    else:
-        plan_status = "EXPIRED"
-
+    outcome = row["outcome_status"] if "outcome_status" in keys else None
+    plan_status = outcome or (
+        "ARCHIVED" if meta_dict.get("policy_version") != "profile-2026" else "PENDING"
+    )
+    price = row["last_price"] if "last_price" in keys else None
+    atr = meta_dict.get("atr")
     dto = LiveSignalDto(
         plan_id=str(row["plan_id"]),
         symbol=str(row["symbol"]),
@@ -225,8 +236,10 @@ def plan_row_to_dto(
         stop_pct=stop_pct,
         price_precision=row["price_precision"] if "price_precision" in keys else None,
         created_at_ms=int(row["created_at_ms"]),
-        expires_at_ms=expires_at_ms,
-        is_active=(plan_status == "ACTIVE"),
+        is_active=plan_status in ("ACTIVE", "PENDING"),
+        cancel_reason=row["cancel_reason"] if "cancel_reason" in keys else None,
+        distance_pct=abs(price - entry) * 100 / price if price else meta_dict.get("distance_pct"),
+        distance_atr=abs(price - entry) / atr if price and atr else meta_dict.get("distance_atr"),
         execution_status=exec_status,
         outcome_status=row["outcome_status"] if "outcome_status" in keys else None,
         outcome_r=row["outcome_r"] if "outcome_r" in keys else None,
@@ -416,7 +429,6 @@ def _build_strategy_summaries(
                     linked_plan_id=(
                         str(rec["linked_plan_id"]) if rec.get("linked_plan_id") else None
                     ),
-                    cooldown_remaining_ms=int(rec.get("cooldown_remaining_ms") or 0),
                 )
             )
         elif tf not in allowed:
@@ -434,7 +446,7 @@ def _build_strategy_summaries(
                 StrategyDecisionDto(
                     strategy=strat_key,
                     label=label,
-                    status=verdict if verdict in ("REJECTED", "COOLDOWN", "CONFLICT") else "WATCH",
+                    status=verdict if verdict in ("REJECTED", "CONFLICT") else "WATCH",
                     reason_code=legacy_top,
                     reason_text=_REASON_LABELS.get(
                         legacy_top, _VERDICT_LABELS.get(verdict, verdict)
@@ -492,7 +504,8 @@ def build_decision_trace(
     # Mode 1: Historical event lookup by plan_id
     if plan_id:
         plan_row = rt.market_pool.fetchone(
-            "SELECT p.*, o.status AS outcome_status FROM trade_plans p "
+            "SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,"
+            " q.last_price FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol) "
             "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
             (plan_id,),
         )
@@ -522,10 +535,8 @@ def build_decision_trace(
 
         active_plan: LiveSignalDto | None = None
         plan_status: str | None = None
-        expires_at_ms = 0
         if plan_row is not None:
             active_plan, plan_status = plan_row_to_dto(plan_row, now_ms, exec_status)
-            expires_at_ms = active_plan.expires_at_ms
 
         if trace_row is not None:
             facts = _parse_facts(str(trace_row["observations_json"]), mctx.price_precision)
@@ -563,10 +574,9 @@ def build_decision_trace(
             evaluated_at_ms=evaluated_at_ms,
             calc_window=calc_window,
             verdict=verdict,
-            verdict_label=_VERDICT_LABELS.get(verdict, verdict),
+            verdict_label=decision_label(verdict, active_plan, metrics),
             plan_id=plan_id,
             plan_status=plan_status,
-            expires_at_ms=expires_at_ms,
             facts=facts,
             strategies=_build_strategy_summaries(
                 tf=eff_tf, verdict=verdict, reasons=reasons, active_plan=active_plan
@@ -598,10 +608,12 @@ def build_decision_trace(
     bundle_facts, bundle_metrics = _facts_from_bundle(bundle, mctx.price_precision)
 
     if market == "futures" and eff_tf in TF_MS and eff_tf not in TRADING_TFS:
-        bundle_metrics["higher_timeframes"] = (
-            HigherTimeframes(rt.market_pool)
-            .load(symbol, cast(Timeframe, eff_tf), bar_close_ms)
-            .summary()
+        bundle_metrics["higher_timeframes"] = cached_summary(
+            rt.market_pool,
+            symbol,
+            cast(Timeframe, eff_tf),
+            bar_close_ms,
+            float(bundle_metrics["close"]),
         )
 
     # Non-trading TFs (5m, 30m) or Spot market: never form plans
@@ -617,10 +629,11 @@ def build_decision_trace(
             evaluated_at_ms=now_ms,
             calc_window=CANONICAL_CALC_WINDOW,
             verdict="NO_STRATEGY_TF",
-            verdict_label=_VERDICT_LABELS["NO_STRATEGY_TF"],
+            verdict_label=decision_label("NO_STRATEGY_TF", None, bundle_metrics)
+            if market == "futures"
+            else _VERDICT_LABELS["NO_STRATEGY_TF"],
             plan_id=None,
             plan_status=None,
-            expires_at_ms=0,
             facts=bundle_facts,
             strategies=_build_strategy_summaries(
                 tf=eff_tf, verdict="NO_STRATEGY_TF", reasons=[], active_plan=None
@@ -642,22 +655,20 @@ def build_decision_trace(
         tr_plan_id = str(trace_row["plan_id"]) if trace_row["plan_id"] is not None else None
         active_plan = None
         plan_status = None
-        expires_at_ms = int(trace_row["expires_at_ms"] or 0)
         if tr_plan_id:
             plan_row = rt.market_pool.fetchone(
-                "SELECT p.*, o.status AS outcome_status FROM trade_plans p "
+                "SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,"
+                " q.last_price FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol) "
                 "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
                 (tr_plan_id,),
             )
             if plan_row is not None:
                 exec_status = rt.get_plan_execution_status(tr_plan_id)
                 active_plan, plan_status = plan_row_to_dto(plan_row, now_ms, exec_status)
-                expires_at_ms = active_plan.expires_at_ms
             else:
                 # Hard invariant: never show PLAN_FORMED if the plan row doesn't exist in market.db
                 verdict = "NO_DATA"
                 tr_plan_id = None
-                expires_at_ms = 0
         facts = (
             _parse_facts(str(trace_row["observations_json"]), mctx.price_precision) or bundle_facts
         )
@@ -667,10 +678,12 @@ def build_decision_trace(
             # Preserve the recorded verdict. Enrich legacy bars from closed data as of that bar.
             metrics = {**metrics, **bundle_metrics}
             facts = bundle_facts
-            metrics["higher_timeframes"] = (
-                HigherTimeframes(rt.market_pool)
-                .load(symbol, cast(Timeframe, eff_tf), bar_close_ms)
-                .summary()
+            metrics["higher_timeframes"] = cached_summary(
+                rt.market_pool,
+                symbol,
+                cast(Timeframe, eff_tf),
+                bar_close_ms,
+                float(bundle_metrics["close"]),
             )
         return DecisionTraceResponse(
             symbol=symbol,
@@ -684,10 +697,9 @@ def build_decision_trace(
             evaluated_at_ms=int(trace_row["evaluated_at_ms"]),
             calc_window=int(trace_row["calc_window"]),
             verdict=verdict,
-            verdict_label=_VERDICT_LABELS.get(verdict, verdict),
+            verdict_label=decision_label(verdict, active_plan, metrics),
             plan_id=tr_plan_id,
             plan_status=plan_status,
-            expires_at_ms=expires_at_ms,
             facts=facts,
             strategies=_build_strategy_summaries(
                 tf=eff_tf, verdict=verdict, reasons=reasons, active_plan=active_plan
@@ -697,17 +709,21 @@ def build_decision_trace(
             market_context=mctx,
         )
 
-    bundle_metrics["higher_timeframes"] = (
-        HigherTimeframes(rt.market_pool)
-        .load(symbol, cast(Timeframe, eff_tf), bar_close_ms)
-        .summary()
+    bundle_metrics["higher_timeframes"] = cached_summary(
+        rt.market_pool,
+        symbol,
+        cast(Timeframe, eff_tf),
+        bar_close_ms,
+        float(bundle_metrics["close"]),
     )
     # Check if a real persisted trade_plan exists for this exact bar (pre-upgrade plan)
     plan_row = rt.market_pool.fetchone(
         """
-        SELECT * FROM trade_plans
-        WHERE symbol = ? AND tf = ? AND strategy_bar_ts = ?
-        ORDER BY created_at_ms DESC
+        SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,q.last_price
+        FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol)
+        LEFT JOIN signal_outcomes o USING(plan_id)
+        WHERE p.symbol = ? AND p.tf = ? AND p.strategy_bar_ts = ?
+        ORDER BY p.created_at_ms DESC
         LIMIT 1;
         """,
         (symbol, eff_tf, bar_open_ms),
@@ -727,10 +743,9 @@ def build_decision_trace(
             evaluated_at_ms=active_plan.created_at_ms,
             calc_window=CANONICAL_CALC_WINDOW,
             verdict="PLAN_FORMED",
-            verdict_label=_VERDICT_LABELS["PLAN_FORMED"],
+            verdict_label=decision_label("PLAN_FORMED", active_plan, bundle_metrics),
             plan_id=pid,
             plan_status=plan_status,
-            expires_at_ms=active_plan.expires_at_ms,
             facts=bundle_facts,
             strategies=_build_strategy_summaries(
                 tf=eff_tf, verdict="PLAN_FORMED", reasons=[], active_plan=active_plan
@@ -752,10 +767,9 @@ def build_decision_trace(
         evaluated_at_ms=0,
         calc_window=CANONICAL_CALC_WINDOW,
         verdict="NO_DATA",
-        verdict_label=_VERDICT_LABELS["NO_DATA"],
+        verdict_label=decision_label("NO_DATA", None, bundle_metrics),
         plan_id=None,
         plan_status=None,
-        expires_at_ms=0,
         facts=bundle_facts,
         strategies=_build_strategy_summaries(
             tf=eff_tf, verdict="NO_DATA", reasons=[], active_plan=None

@@ -55,10 +55,10 @@ from pt_platform.storage.market_store import (
     CANONICAL_CALC_WINDOW,
     load_median_5m_quote_volume,
     load_pending_evaluations,
-    load_recent_trade_plans,
     load_spot_market_snapshot,
     prune_auxiliary_tables,
     prune_candles_for_tf,
+    registered_zones,
     write_alert,
     write_candles,
     write_collector_health,
@@ -70,7 +70,6 @@ from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
 from pt_platform.strategies.btc_context import btc_context
 from pt_platform.strategies.common import (
     RejectionFunnel,
-    StrategyCooldownTracker,
     StrategyPolicy,
     build_indicator_facts_and_metrics,
     publish_trade_plan_and_alert,
@@ -200,11 +199,9 @@ class CollectorService:
 
         self._policy = StrategyPolicy(
             max_stop_pct=config.execution.max_stop_pct,
-            cooldown_ms=config.execution.strategy_cooldown_ms,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
         self._higher = HigherTimeframes(self._writer)
-        self._cooldown = StrategyCooldownTracker(self._policy.cooldown_ms)
         self._funnel = RejectionFunnel()
 
         self._ob_worker = OrderBookWorker(
@@ -336,13 +333,6 @@ class CollectorService:
     async def run(self, *, duration_s: float | None = None) -> None:
         """Start collector, supervise background tasks from launch, and run zero-gap backfill."""
         self._writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
-        now_boot_ms = int(time.time() * 1000)
-        recent_plans = load_recent_trade_plans(
-            self._writer, now_boot_ms - max(self._policy.cooldown_ms, 7_200_000)
-        )
-        restored_cd = self._cooldown.restore_from_plans(recent_plans)
-        if restored_cd > 0:
-            LOGGER.info("Restored %d cooldown entries from market.db trade_plans", restored_cd)
         self._telemetry.install_gc_hook()
         bg_tasks: list[asyncio.Task[None]] = []
         try:
@@ -384,7 +374,7 @@ class CollectorService:
                     self._ws.unacked_shard_streams(), self._ex_id_to_inst
                 )
                 self._enqueue_heal(unacked)
-            ws_ready_ms = int(time.time() * 1000)
+            ws_ready_ms = await self._rest.exchange_time()
             LOGGER.info(
                 "WS shards ACKed (%d/%d) at %d; starting supervised loops + backfill",
                 self._ws.shards_connected,
@@ -453,7 +443,7 @@ class CollectorService:
                         track_signals,
                         self._writer,
                         self._policy,
-                        now_ms=int(time.time() * 1000),
+                        now_ms=self._ws.last_exchange_event_ms,
                         catch_up=True,
                     )
                     LOGGER.info("Signal outcome catch-up: %d published plans added", seeded)
@@ -550,7 +540,7 @@ class CollectorService:
                         track_signals,
                         self._writer,
                         self._policy,
-                        now_ms=int(time.time() * 1000),
+                        now_ms=self._ws.last_exchange_event_ms if self._ws else 0,
                         symbols={sym for sym, tf in series_list if tf == "5m"},
                     )
             if not self._unhealed_series:
@@ -645,7 +635,7 @@ class CollectorService:
                 track_signals,
                 self._writer,
                 self._policy,
-                now_ms=committed,
+                now_ms=max(c.close_ts for c in batch if c.is_closed),
                 symbols=symbols,
             )
 
@@ -688,7 +678,8 @@ class CollectorService:
         )
         while not self._stop_evt.is_set():
             if self._eval_queue.empty() and (symbol := next(warmup, None)) is not None:
-                await asyncio.to_thread(self._higher.warm, symbol, int(time.time() * 1000))
+                assert self._ws is not None
+                await asyncio.to_thread(self._higher.warm, symbol, self._ws.last_exchange_event_ms)
                 continue
             if self._eval_queue.empty() and self._prepare_next:
                 await asyncio.to_thread(self._higher.prepare_next, *self._prepare_next.pop())
@@ -827,7 +818,7 @@ class CollectorService:
             policy=self._policy,
             tick_size=inst.tick_size if (inst := self._inst_map.get(c.symbol)) else 0.0,
             price_precision=inst.price_precision if inst else 8,
-            cooldown=self._cooldown,
+            registered=registered_zones(self._writer, c.symbol, c.tf),
             funnel=bar_funnel,
             context=context,
             precomputed_liq=liq,
@@ -863,7 +854,8 @@ class CollectorService:
         pd_code = int(metrics["peak_dump_code"])
         div_last = [s for s in div.signals if s.confirmed_idx == last_idx]
 
-        metrics["higher_timeframes"] = context.summary()
+        metrics["higher_timeframes"] = context.summary(float(ohlcv.close[-1]))
+        metrics["candidate_stats"] = bar_funnel.counts
         chosen = prof_eval.plan
         metrics["ticker_age_ms"] = ticker_age
         if chosen:
@@ -875,7 +867,7 @@ class CollectorService:
             symbol=c.symbol, market="futures", tf=c.tf, bar_open_ts=bar_open_ts
         )
 
-        if chosen is not None and chosen.expires_at_ms > now_ms:
+        if chosen is not None:
             trace = DecisionTraceRecord(
                 trace_id=trace_id,
                 symbol=c.symbol,
@@ -898,7 +890,6 @@ class CollectorService:
                 chosen,
                 title=f"{prefix} {chosen.direction} | {c.symbol} ({c.tf})",
                 now_ms=now_ms,
-                cooldown=self._cooldown,
                 trace=trace,
             )
             if p_ok:
@@ -907,13 +898,8 @@ class CollectorService:
                 alerts_written += 1
         else:
             verdict: DecisionVerdict
-            if chosen is not None and chosen.expires_at_ms <= now_ms:
-                verdict = "REJECTED"
-                reasons.append({"code": "EXPIRED_BEFORE_PUBLISH", "count": 1})
-            elif prof_eval.status == "WATCH":
+            if prof_eval.status == "WATCH" or prof_eval.linked_plan_id:
                 verdict = "WATCH"
-            elif "COOLDOWN" in bar_funnel.counts:
-                verdict = "COOLDOWN"
             elif bar_funnel.counts:
                 verdict = "REJECTED"
             elif ft_last or div_last or pd_code != 0 or abs(disb_val) >= 55.0:
@@ -929,7 +915,7 @@ class CollectorService:
                 bar_close_ts=bar_close_ts,
                 evaluated_at_ms=now_ms,
                 verdict=verdict,
-                plan_id=None,
+                plan_id=prof_eval.linked_plan_id,
                 expires_at_ms=0,
                 observations_json=dumps_str(observations),
                 reasons_json=dumps_str(reasons),

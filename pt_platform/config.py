@@ -15,7 +15,7 @@ DEFAULT_LOCAL_TOML = Path("config.local.toml")
 
 DEFAULT_BAR_LIMITS: dict[Timeframe, int] = {
     "1m": 300,
-    "5m": 400,
+    "5m": 600,
     "15m": 500,
     "30m": 400,
     "1h": 600,
@@ -79,7 +79,6 @@ class ExecutionConfig:
     max_exposure_usdt: float = 1500.0
     max_stop_pct: float = 0.10
     min_short_volume_24h_usdt: float = 25_000_000.0
-    strategy_cooldown_ms: int = 3_600_000
     plan_poll_interval_s: float = 2.0
     enable_tp1_breakeven: bool = False
     kill_switch: bool = False
@@ -243,11 +242,11 @@ def load_config(
         max_exposure_usdt=float(ex_cfg.get("max_exposure_usdt", 1500.0)),
         max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.10)),
         min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
-        strategy_cooldown_ms=int(ex_cfg.get("strategy_cooldown_ms", 3_600_000)),
         enable_tp1_breakeven=ex_cfg.get("enable_tp1_breakeven") is True,
         plan_poll_interval_s=max(float(ex_cfg.get("plan_poll_interval_s", 2.0)), 0.25),
         kill_switch=kill_raw.strip().lower() in ("1", "true", "yes"),
     )
+    bar_limits["5m"] = max(576, bar_limits["5m"])
     return PlatformConfig(
         base_dir=root,
         dbs=dbs,

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Prizrak Trade Platform — Terminal v3</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261222" />
 </head>
 <body>
   <div class="app-shell">
@@ -170,6 +170,7 @@
           </div>
 
           <div id="scanner-filters" class="scanner-filters">
+            <label class="filter-check" data-for="signals"><input type="checkbox" id="flt-near" /> Близкие первыми</label>
             <label class="filter-check" data-for="signals,zones">
               <input id="flt-active" type="checkbox" /> <span>Только активные</span>
             </label>
@@ -199,7 +200,7 @@
                     <tr>
                       <th data-sort="symbol">Монета</th>
                       <th data-sort="tf">ТФ</th>
-                      <th data-sort="entry_mode">Тип входа</th>
+                      <th data-sort="distance_pct">До входа</th>
                       <th data-sort="direction">Сторона</th>
                       <th data-sort="entry_price">Вход</th>
                       <th data-sort="stop_pct">SL (Стоп %)</th>
@@ -414,8 +415,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=18"></script>
-  <script src="/static/signal-stats.js?v=5"></script>
-  <script src="/static/app.js?v=23"></script>
+  <script src="/static/primitives.js?v=20261222"></script>
+  <script src="/static/signal-stats.js?v=20261222"></script>
+  <script src="/static/app.js?v=20261222"></script>
 </body>
 </html>

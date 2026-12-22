@@ -748,7 +748,7 @@ class OrderManagementSystem:
                 return OrderStatus.REJECTED
 
             now_ms = int(time.time() * 1000)
-            if plan.expires_at_ms <= now_ms:
+            if plan.expires_at_ms and plan.expires_at_ms <= now_ms:
                 return OrderStatus.EXPIRED
 
             existing = self._writer.fetchone(
@@ -789,7 +789,7 @@ class OrderManagementSystem:
                     role="ENTRY",
                     reduce_only=False,
                     position_side=pos_side,
-                    expires_at_ms=plan.expires_at_ms,
+                    expires_at_ms=plan.expires_at_ms or None,
                     account_id=self.account_id,
                     mode=self.mode,
                 )

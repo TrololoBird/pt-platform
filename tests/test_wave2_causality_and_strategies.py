@@ -21,7 +21,7 @@ from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
-from pt_platform.strategies.common import StrategyCooldownTracker, StrategyPolicy
+from pt_platform.strategies.common import StrategyPolicy
 from pt_platform.strategies.higher_timeframes import Context
 from pt_platform.strategies.profile_strategy import (
     evaluate_profile_strategy_detailed,
@@ -150,78 +150,6 @@ def test_q3_stable_zone_id_across_window_shift_and_ft_unblocked() -> None:
     # Every zone detected after warmup overlap keeps the exact same zone_id
     assert ids_full
     assert ids_full.intersection(ids_shift)
-
-    # Cooldown: 15m BREAKOUT_LIMIT must not block another zone, or another TF
-    cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
-    t0 = 1_700_000_000_000
-    cd.record(
-        symbol="ZEC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="SHORT",
-        ts_ms=t0,
-        tf="15m",
-        zone_id="PP_BEAR_100_200",
-        trigger_type="BREAKOUT_LIMIT",
-        plan_id="plan_lim_1",
-        expires_at_ms=t0 + 1_200_000,  # 20m TTL
-    )
-    # Same zone BREAKOUT_LIMIT within 20m TTL -> blocked with linked plan_id
-    ok_same, linked, rem = cd.check_cooldown(
-        symbol="ZEC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="SHORT",
-        now_ms=t0 + 600_000,
-        tf="15m",
-        zone_id="PP_BEAR_100_200",
-        trigger_type="BREAKOUT_LIMIT",
-    )
-    assert ok_same is False
-    assert linked == "plan_lim_1"
-    assert rem == 600_000
-
-    # Same zone BREAKOUT_LIMIT after 20m TTL -> allowed (not blocked for 1 hour!)
-    ok_after_ttl, _, _ = cd.check_cooldown(
-        symbol="ZEC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="SHORT",
-        now_ms=t0 + 1_200_001,
-        tf="15m",
-        zone_id="PP_BEAR_100_200",
-        trigger_type="BREAKOUT_LIMIT",
-    )
-    assert ok_after_ttl is True
-
-    # No first-touch bypass during TTL
-    ok_ft, _, _ = cd.check_cooldown(
-        symbol="ZEC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="SHORT",
-        now_ms=t0 + 600_000,
-        tf="15m",
-        zone_id="PP_BEAR_100_200",
-        trigger_type="FIRST_TOUCH",
-    )
-    assert ok_ft is False
-
-    # Different zone or different TF -> ALLOWED!
-    assert cd.is_allowed(
-        symbol="ZEC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="SHORT",
-        now_ms=t0 + 600_000,
-        tf="15m",
-        zone_id="BASE_BEAR_300_400",
-        trigger_type="BREAKOUT_LIMIT",
-    )
-    assert cd.is_allowed(
-        symbol="ZEC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="SHORT",
-        now_ms=t0 + 600_000,
-        tf="1h",
-        zone_id="PP_BEAR_100_200",
-        trigger_type="BREAKOUT_LIMIT",
-    )
 
 
 def test_q4_near_obstacle_and_structural_poc() -> None:

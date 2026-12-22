@@ -231,6 +231,12 @@ class BinanceRestBackfill:
         self._kline_budget = AsyncWeightBudget(rate_per_sec=backfill_weight_per_sec, capacity=40.0)
         self._oi_budget = AsyncWeightBudget(rate_per_sec=oi_requests_per_sec, capacity=8.0)
 
+    async def exchange_time(self) -> int:
+        timestamp = await self._exchange.fetch_time()
+        if not timestamp:
+            raise ValueError("Binance server time missing")
+        return timestamp
+
     async def close(self) -> None:
         await self._exchange.close()
 
@@ -337,8 +343,7 @@ class BinanceRestBackfill:
     ) -> tuple[list[Candle], int]:
         """Fetch exactly up to *limit* closed candles ending at or before the last closed bar."""
         tf_ms = TF_MS[tf]
-        now_ms = int(time.time() * 1000)
-        eff_now = min(now_ms, end_ms)
+        eff_now = end_ms
         expected_last_open = last_closed_open_ts(eff_now, tf_ms)
         strict_end_ms = expected_last_open + tf_ms - 1
 
@@ -476,6 +481,26 @@ class BinanceRestBackfill:
         )
 
 
+def recent_gap_windows(
+    writer: DBWriter, timeframes: Sequence[Timeframe], cutoff: int
+) -> dict[tuple[str, str], int]:
+    """A current tail and a large archive do not prove a contiguous two-day window."""
+    gaps = {}
+    for tf in timeframes:
+        step = TF_MS[tf]
+        end = cutoff // step * step
+        size = 48 * 3600000 // step
+        if size > _MAX_KLINE_LIMIT - 1:
+            continue
+        for row in writer.fetchall(
+            """SELECT symbol FROM candles WHERE tf=? AND open_ts>=? AND open_ts<?
+               AND close_ts=open_ts+?-1 GROUP BY symbol HAVING count(*) < ?""",
+            (tf, end - size * step, end, step, size),
+        ):
+            gaps[row["symbol"], tf] = size
+    return gaps
+
+
 async def run_initial_backfill(
     *,
     rest: BinanceRestBackfill,
@@ -493,6 +518,7 @@ async def run_initial_backfill(
     Returns `(candles_written, failed_or_gapped_series)`.
     """
     existing = await asyncio.to_thread(get_candle_series_state, writer)
+    holes = await asyncio.to_thread(recent_gap_windows, writer, timeframes, ws_ready_ms)
     jobs: list[tuple[Instrument, Timeframe, int]] = []
     skipped = 0
     for inst in instruments:
@@ -504,6 +530,10 @@ async def run_initial_backfill(
             if prev is not None:
                 prev_cnt, prev_max_ts = prev
                 missing = max(int((expected_open - prev_max_ts) // tf_ms), 0)
+                window = holes.get((inst.symbol, tf), 0)
+                if window and prev_cnt >= target and missing < window:
+                    jobs.append((inst, tf, window))
+                    continue
                 if prev_cnt >= target and missing == 0:
                     skipped += 1
                     continue
@@ -594,7 +624,7 @@ async def heal_reconnected_series(
     if not series_list:
         return 0
     existing = await asyncio.to_thread(get_candle_series_state, writer)
-    now_ms = int(time.time() * 1000)
+    now_ms = await rest.exchange_time()
     sem = asyncio.Semaphore(max(concurrency, 1))
     written_total = 0
 
@@ -726,6 +756,12 @@ class BinanceSpotBackfill:
         )
         self._budget = AsyncWeightBudget(rate_per_sec=weight_per_sec, capacity=24.0)
 
+    async def exchange_time(self) -> int:
+        timestamp = await self._exchange.fetch_time()
+        if not timestamp:
+            raise ValueError("Binance server time missing")
+        return timestamp
+
     async def close(self) -> None:
         await self._exchange.close()
 
@@ -782,8 +818,7 @@ class BinanceSpotBackfill:
     ) -> list[Candle]:
         """Fetch closed Binance Spot 1D candles strictly via Spot publicGetKlines."""
         tf_ms = TF_MS["1d"]
-        now_ms = int(time.time() * 1000)
-        eff_now = min(now_ms, end_ms) if end_ms is not None else now_ms
+        eff_now = end_ms if end_ms is not None else await self.exchange_time()
         expected_last_open = last_closed_open_ts(eff_now, tf_ms)
         strict_end_ms = expected_last_open + tf_ms - 1
 
@@ -840,7 +875,7 @@ async def run_spot_1d_backfill(
     await asyncio.to_thread(write_spot_instruments, writer, spot_insts)
 
     existing = await asyncio.to_thread(get_spot_1d_series_state, writer)
-    now_ms = int(time.time() * 1000)
+    now_ms = await spot_rest.exchange_time()
     expected_open = last_closed_open_ts(now_ms, TF_MS["1d"])
 
     jobs: list[tuple[SpotInstrument, int]] = []

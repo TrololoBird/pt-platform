@@ -62,9 +62,9 @@ def test_migration_causality_expiry_and_pruning(db: DBWriter) -> None:
     assert row["structure_type"] == "PP" and row["entry_source"] == "FRVP_POC"
     assert row["tp_source"] == "BASE" and row["planned_net_rr"] == 2.8
     row = check(db, 4 * M, bar(3, 101, 105, 102))
-    assert row["status"] == "EXPIRED_NO_FILL" and row["result_r"] is None
+    assert row["status"] == "PENDING" and row["result_r"] is None
     prune_auxiliary_tables(db, 15 * DAY)
-    assert db.fetchone("SELECT 1 FROM signal_outcomes") is None
+    assert db.fetchone("SELECT 1 FROM signal_outcomes") is not None
 
 
 def test_five_minute_order_net_r_and_restart(db: DBWriter) -> None:
@@ -103,7 +103,7 @@ def test_pruned_history_then_five_minute_resume_and_timeout(db: DBWriter) -> Non
     assert row["status"] == "ACTIVE" and row["filled_bar_ts"] == 3 * M
     assert row["tp1_hit"] and row["tp1_hit_at_ms"] == 7 * M - 1
     row = check(db, 3 * DAY + 7 * M, bar(3 * DAY // M + 6, 99, 104, 103))
-    assert row["status"] == "EXPIRED_OPEN" and row["resolved_price"] == 103
+    assert row["status"] == "ACTIVE" and row["resolved_price"] is None
 
 
 def test_restart_before_buffered_last_eligible_close(db: DBWriter) -> None:
@@ -186,8 +186,7 @@ def test_tp_before_fill_cancels_permanently(db: DBWriter) -> None:
     row = check(db, 2 * M, bar(1, 101, 106, 102), catch_up=True)
     assert row["status"] == "CANCELLED_BEFORE_FILL"
     assert check(db, 3 * M, bar(2, 99, 101, 100))["filled_at_ms"] is None
-    plan = db.fetchone("SELECT expires_at_ms FROM trade_plans")
-    assert plan and plan[0] == 2 * M - 1 < row["expires_at_ms"]
+    assert row["cancel_reason"] == "TP_BEFORE_FILL"
 
 
 def test_zone_gone_before_fill(db: DBWriter) -> None:
@@ -220,3 +219,10 @@ def test_late_native_close_retires_pending_after_five_minute_progress(db: DBWrit
     assert check(db, 3 * M, bar(2, 101, 104, 102), catch_up=True)["status"] == "PENDING"
     row = check(db, 3 * M, bar(0, 101, 104, 102, "15m"))
     assert row["status"] == "CANCELLED_BEFORE_FILL" and row["filled_at_ms"] is None
+
+
+def test_source_left_window(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET expires_at_ms=0,
+                  meta_json='{"zone_id":"futures:BTC:15m:BASE:0:1"}'""")
+    row = check(db, 6 * M, bar(3, 101, 104, 102, "15m"), bar(5, 101, 104, 102), catch_up=True)
+    assert row["status"] == "CANCELLED_BEFORE_FILL" and row["cancel_reason"] == "WINDOW_EXPIRED"

@@ -403,6 +403,26 @@ def _trendline_events(
                 float(rsi[bar]), "SIDEWAYS" if flat else f"RSI_TRENDLINE_BREAK_{side}",
                 touches, float(line[i]), side, flat,
             )
+        if tf == "1d" and len(points) >= 4:
+            # A higher low above support (lower high below resistance) does
+            # not erase the previous three clean daily touches.
+            for bar in range(max(start, int(confirmations[3]) + 1), n):
+                if events[bar - start].touches:
+                    continue
+                k = int(np.searchsorted(confirmations, bar, side="left"))
+                first, left, right, last = points[k - 4 : k]
+                if right - first < 15 or not np.all(
+                    sign * np.diff(rsi[[first, left, right, last]]) < 0
+                ):
+                    continue
+                rate = (rsi[right] - rsi[left]) / (right - left)
+                span = np.arange(first, bar + 1)
+                trend = rsi[right] + (span - right) * rate
+                error = sign * (rsi[span] - trend)
+                if abs(error[0]) <= 2 and np.all(error <= np.where(span > right, 0.0, 2.0) + 1e-9):
+                    events[bar - start] = RSITrendline(
+                        float(rsi[bar]), touches=3, line_value=float(trend[-1])
+                    )
     return tuple(events)
 
 

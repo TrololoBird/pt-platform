@@ -7,7 +7,12 @@ from typing import Literal
 
 import numpy as np
 
-from pt_platform.indicators.accumulation import Accumulation, find_accumulation, fixed_range_profile
+from pt_platform.indicators.accumulation import (
+    Accumulation,
+    compact_body_range,
+    find_accumulation,
+    fixed_range_profile,
+)
 from pt_platform.indicators.common import (
     BoolArr,
     IntArr,
@@ -357,7 +362,15 @@ def compute_liquidity_detector(
         trap_sig[:-1] = prior.trap_signal
         double_trap_sig[:-1] = prior.double_trap_signal
         mitigated_sig[:-1] = prior.mitigated_signal
-    # Replay swing confirmations to preserve the full protected-swing stack.
+    macro_floor = max(
+        (
+            z.confirmed_idx + 1
+            for z in zones
+            if z.kind != "PP" and z.confirmed_idx - z.start_idx > 22
+        ),
+        default=0,
+    )
+    # Rebuild the protected leg from causal pivot confirmations.
     pending = next((item for item in breaks if item[0] >= start_at), None)
 
     def add(zone: LiquidityZone) -> None:
@@ -414,8 +427,35 @@ def compute_liquidity_detector(
         active = [i for i in remaining if i not in consumed] if consumed else remaining
 
         if abs(c - o) >= 0.45 * atr[t]:
-            box = find_accumulation(highs, lows, t, atr[t], floor=floor, exit_close=c)
-            if box is not None and (profile := fixed_range_profile(ohlcv, box)) is not None:
+            macro = (
+                find_accumulation(
+                    highs, lows, t, atr[t], floor=macro_floor, min_width=23, exit_close=c
+                )
+                if tf in ("4h", "1d", "1w")
+                else None
+            )
+            box = find_accumulation(
+                highs,
+                lows,
+                t,
+                atr[t],
+                floor=floor,
+                exit_close=c,
+                max_width=90 if not tf else 22,
+                exit_margin=0.15 if tf == "1h" else 0.5,
+            )
+            # Compact hourly ranges can have isolated, long shadows on both sides.
+            # Confirm a close outside every body. Keep all wicks for FRVP and risk.
+            body_box = None
+            if box is None and tf == "1h" and t >= 7 and t - floor >= 6:
+                body_box = compact_body_range(opens, closes, t, max(0, floor - 1), atr[t])
+                if body_box:
+                    start = body_box.start_idx
+                    box = replace(body_box, bottom=min(lows[start:t]), top=max(highs[start:t]))
+            for confirmed in (box, macro):
+                if confirmed is None or (profile := fixed_range_profile(ohlcv, confirmed)) is None:
+                    continue
+                box = confirmed
                 start = box.start_idx
                 kind: ZoneKind = (
                     "RANGE"
@@ -424,7 +464,7 @@ def compute_liquidity_detector(
                     if t - start < 7
                     else "BASE"
                 )
-                direction: ZoneDirection = "BULL" if c > box.top else "BEAR"
+                direction: ZoneDirection = "BULL" if c > (body_box or box).top else "BEAR"
                 zone = LiquidityZone(
                     "",
                     kind,
@@ -448,6 +488,8 @@ def compute_liquidity_detector(
                 zone = _combine(zone, zones, atr[t])
                 add(zone)
                 floor = t + 1
+                if t - start > 22:
+                    macro_floor = floor
         while pending is not None and pending[0] == t:
             turn = pending[1]
             p = turn.pivot
@@ -455,13 +497,34 @@ def compute_liquidity_detector(
             pending = next(breaks, None)
             forming = find_accumulation(highs, lows, t + 1, atr[t], floor=floor)
             if (
-                forming is not None and forming.bottom <= turn.bottom <= turn.top <= forming.top
-            ) or any(
-                zones[i].kind != "PP" and zones[i].bottom <= turn.bottom <= turn.top <= zones[i].top
-                for i in active
+                forming is not None
+                and forming.bottom <= turn.bottom <= turn.top <= forming.top
+                and forming.bottom <= c <= forming.top
             ):
                 continue
             direction = "BULL" if turn.bull else "BEAR"
+            base = next(
+                (
+                    z
+                    for z in reversed(zones)
+                    if z.kind != "PP"
+                    and z.direction == direction
+                    and z.confirmed_idx >= p
+                    and z.bottom <= (turn.top + turn.bottom) / 2 <= z.top
+                    and z.state == "ACTIVE"
+                ),
+                None,
+            )
+            stop_low = (
+                (base.structure_low or base.bottom)
+                if base
+                else (turn.extreme if turn.bull else turn.bottom)
+            )
+            stop_high = (
+                (base.structure_high or base.top)
+                if base
+                else (turn.top if turn.bull else turn.extreme)
+            )
             add(
                 LiquidityZone(
                     "",
@@ -479,6 +542,8 @@ def compute_liquidity_detector(
                     turn.bottom,
                     (turn.top + turn.bottom) / 2,
                     1,
+                    structure_low=stop_low,
+                    structure_high=stop_high,
                     original_direction=direction,
                 )
             )

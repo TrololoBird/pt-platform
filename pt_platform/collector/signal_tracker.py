@@ -12,9 +12,9 @@ from pt_platform.storage.market_store import load_market_snapshot, seed_signal_o
 from pt_platform.strategies.common import StrategyPolicy
 
 _STEP = TF_MS["5m"]
-_HOLD_DAYS = {"15m": 3, "30m": 3, "1h": 7, "4h": 14, "1d": 14}
 _UPDATE = """
-    UPDATE signal_outcomes SET status=:status, entry_price=:entry_price,
+    UPDATE signal_outcomes SET status=:status, cancel_reason=:cancel_reason,
+        entry_price=:entry_price,
         tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
         same_bar_conflict=:same_bar_conflict, filled_at_ms=:filled_at_ms,
         filled_bar_ts=:filled_bar_ts, resolved_at_ms=:resolved_at_ms,
@@ -30,7 +30,7 @@ _PROGRESS = """
     WHERE plan_id=:plan_id
 """
 _OPEN = """
-    SELECT plan_id, symbol, tf, direction, status, created_at_ms, expires_at_ms,
+    SELECT plan_id, symbol, tf, direction, status, created_at_ms, cancel_reason,
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
         resolved_at_ms, resolved_price, resolution_tf,
@@ -80,14 +80,13 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     if filling or state["resolution_tf"] in (None, "5m"):
         state["resolution_tf"] = source
     if filling:
-        if ts > state["expires_at_ms"]:
-            state.update(status="EXPIRED_NO_FILL", resolved_at_ms=state["expires_at_ms"])
-            return True
         long = state["direction"] == "LONG"
         if (opening >= tp if long else opening <= tp) or (
             not low <= entry <= high and (high >= tp if long else low <= tp)
         ):
-            state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end)
+            state.update(
+                status="CANCELLED_BEFORE_FILL", resolved_at_ms=end, cancel_reason="TP_BEFORE_FILL"
+            )
             return True
         if not low <= entry <= high:
             return False
@@ -116,9 +115,6 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     elif sign * (confirmed - tp) >= 0:
         price = tp
         state["status"] = "HIT_TP"
-    elif end - state["filled_at_ms"] > _HOLD_DAYS.get(state["tf"], 3) * TF_MS["1d"]:
-        state["status"] = "EXPIRED_OPEN"
-
     exit_fee = price * policy.taker_fee_rate
     state["result_r"] = (sign * (price - entry) - cost - exit_fee) / risk
     if state["status"] == "ACTIVE":
@@ -143,14 +139,21 @@ def _zone_retired(writer: DBWriter, state: dict[str, Any], end: int) -> bool:
     result = compute_liquidity_detector(
         OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=state["symbol"], tf=state["tf"]
     )
-    if any(
-        z.zone_id == state["zone_id"]
-        and z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-        and (z.direction == "BULL") == (state["direction"] == "LONG")
-        for z in result.zones
+    zone = next((z for z in result.zones if z.zone_id == state["zone_id"]), None)
+    if (
+        zone
+        and zone.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+        and ((zone.direction == "BULL") == (state["direction"] == "LONG"))
     ):
         return False
-    state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end)
+    origin = state["zone_id"].rsplit(":", 2)
+    outside = len(origin) == 3 and origin[-2].isdigit() and int(origin[-2]) < snap.open_ts[0]
+    reason = (
+        "WINDOW_EXPIRED"
+        if outside
+        else (zone.state if zone and zone.state in ("CHOPPED", "MITIGATED") else "INVALIDATED")
+    )
+    state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end, cancel_reason=reason)
     return True
 
 
@@ -180,7 +183,7 @@ def _advance_closed(
             state["tf"],
             since + 1 - step,
             now_ms,
-            min(now_ms, state["expires_at_ms"]),
+            now_ms,
         ),
     )
     bar = next(bars, None)
@@ -228,29 +231,15 @@ def track_signals(
                 continue
             state = dict(zip(columns, plan, strict=True))
             _advance_closed(writer, conn, plan, state, policy, now_ms, catch_up)
-            # Wall time can run ahead of a buffered WS close during restart. Only a
-            # persisted candle that covers the TTL boundary can confirm expiry.
-            if (
-                state["status"] == "PENDING"
-                and state["last_checked_ts"] is not None
-                and state["last_checked_ts"] >= state["expires_at_ms"]
-            ):
-                state.update(status="EXPIRED_NO_FILL", resolved_at_ms=state["expires_at_ms"])
             if (
                 state["last_checked_ts"] != plan["last_checked_ts"]
                 or state["status"] != plan["status"]
             ):
-                state["updated_at_ms"] = now_ms
+                state["updated_at_ms"] = state["resolved_at_ms"] or state["last_checked_ts"]
                 if state["status"] == plan["status"]:
                     progress.append(state)
                 else:
                     updates.append(state)
         conn.executemany(_PROGRESS, progress)
         conn.executemany(_UPDATE, updates)
-        cancelled = [s for s in updates if s["status"] == "CANCELLED_BEFORE_FILL"]
-        for table in ("trade_plans", "alerts"):
-            conn.executemany(
-                f"UPDATE {table} SET expires_at_ms=:resolved_at_ms WHERE plan_id=:plan_id",
-                cancelled,
-            )
     return seeded

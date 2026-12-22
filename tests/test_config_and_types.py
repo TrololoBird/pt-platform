@@ -10,7 +10,6 @@ from pt_platform.config import load_config
 from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import Candle, TradePlan
 from pt_platform.execution.oms import make_client_order_id
-from pt_platform.strategies.common import tf_ttl_ms
 
 
 def test_load_config_from_env_and_toml_overrides(tmp_path: Path) -> None:
@@ -42,7 +41,7 @@ def test_load_config_from_env_and_toml_overrides(tmp_path: Path) -> None:
     assert cfg.execution.kill_switch is True
     assert cfg.execution.api_key == "demo_key_123"
     assert cfg.execution.api_secret == "demo_sec_456"
-    assert cfg.bar_limits["5m"] == 450
+    assert cfg.bar_limits["5m"] == 576
     assert cfg.bar_limits["1h"] == 720
     assert cfg.bar_limits["15m"] == 500
     assert cfg.collector.ws_max_streams_per_shard == 150
@@ -56,7 +55,7 @@ def test_load_config_rejects_excessive_ws_shard_size(tmp_path: Path) -> None:
         load_config(base_dir=tmp_path, env_path=None, toml_path=toml_file)
 
 
-def test_plan_id_client_order_id_and_tf_ttl() -> None:
+def test_plan_id_client_order_id_stable() -> None:
     base_id = TradePlan.make_plan_id(
         symbol="ETH/USDT:USDT",
         tf="1h",
@@ -86,8 +85,6 @@ def test_plan_id_client_order_id_and_tf_ttl() -> None:
     assert len(coid) <= 36
     assert "-" not in coid
     assert coid.startswith("pt_abcd1234")
-
-    assert tf_ttl_ms("5m") < tf_ttl_ms("1h") < tf_ttl_ms("1d")
 
 
 def test_json_codec_dataclass_indent_and_decode_error() -> None:

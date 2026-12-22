@@ -137,29 +137,10 @@
     return String(text).replace("WICK_REJECTION (WICK_REJECTION, ", "WICK_REJECTION (").split(/([A-Z][A-Z_]+)/).map(token => ENUM_RU[token] || token).join("");
   }
 
-  function formatExecutionBadge(execStatus, expiresAtMs, filled = 0) {
-    if (execStatus) {
-      const st = String(execStatus).toUpperCase();
-      const map = {
-        CLAIMED: { lbl: "Взят", cls: "badge-active" },
-        QUEUED: { lbl: "В очереди", cls: "badge-active" },
-        IN_FLIGHT: { lbl: "Отправка", cls: "badge-active" },
-        SUBMITTED: { lbl: "Отправлен", cls: "badge-active" },
-        WORKING: { lbl: "В работе", cls: "badge-active" },
-        PARTIALLY_FILLED: { lbl: `Частично · ${filled}`, cls: "badge-active" },
-        FILLED: { lbl: "Исполнен", cls: "badge-active" },
-        CANCELLED: { lbl: "Отменён", cls: "badge-expired" },
-        REJECTED: { lbl: "Отклонён", cls: "badge-expired" },
-        EXPIRED: { lbl: "Истёк", cls: "badge-expired" },
-        ERROR: { lbl: "Ошибка", cls: "badge-expired" },
-        UNAVAILABLE: { lbl: "Нет статуса", cls: "badge-expired" },
-      };
-      const entry = map[st] || map.UNAVAILABLE;
-      return `<span class="${entry.cls}">${entry.lbl}</span>`;
-    }
-    const ttlStr = fmtTtl(expiresAtMs);
-    if (ttlStr) return `<span class="badge-active" data-ttl-exp="${expiresAtMs}">${ttlStr}</span>`;
-    return '<span class="badge-expired">Истёк</span>';
+  function distanceText(p) {
+    return Number.isFinite(p.distance_pct)
+      ? fmtNum(p.distance_pct, 2) + "%" + (Number.isFinite(p.distance_atr) ? " · " + fmtNum(p.distance_atr, 2) + " ATR" : "")
+      : "—";
   }
 
   const savedTheme = localStorage.getItem(LS.theme) === "light" ? "light" : "dark";
@@ -498,17 +479,6 @@
     return `${h}ч ${m % 60}м`;
   }
 
-  function fmtTtl(expiresMs) {
-    const rem = Math.floor((expiresMs - Date.now()) / 1000);
-    if (rem <= 0) return null;
-    const h = Math.floor(rem / 3600);
-    const m = Math.floor((rem % 3600) / 60);
-    const s = rem % 60;
-    const mm = String(m).padStart(2, "0");
-    const ss = String(s).padStart(2, "0");
-    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-  }
-
   function fmtTs(sec) {
     if (!sec) return "—";
     return new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ");
@@ -529,7 +499,7 @@
     if (plan.meta?.policy_version !== "profile-2026" && (!plan.execution_status || plan.execution_status === "UNAVAILABLE")) {
       return '<span class="badge">Архив</span>';
     }
-    return formatExecutionBadge(plan.execution_status, plan.expires_at_ms, plan.filled_amount);
+    return window.PTSignalStats.badge(plan.outcome_status, plan.outcome_r, plan.outcome_tp1_hit);
   }
 
   function signalSetup(plan) {
@@ -568,15 +538,15 @@
   }
 
   function syncPlanPriceLines(plan, planStatus) {
-    if (!plan || planStatus === "CANCELLED_BEFORE_FILL" || (plan.plan_id !== state.historicalPlanId && (planStatus === "ARCHIVED" || plan.expires_at_ms <= Date.now())) || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
+    if (!plan || planStatus === "ARCHIVED" || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
       clearPlanLines();
       return;
     }
-    const suffix = planStatus === "EXPIRED" ? " (истёк)" : "";
+    const suffix = {HIT_SL:" · SL -1.0R", HIT_TP:" · TP", CANCELLED_BEFORE_FILL:" · отменён", ACTIVE:" · в работе", PENDING:" · ждёт"}[planStatus] || "";
     const specs = [
       { key: "entry", price: plan.entry_price, color: "#38bdf8", title: `Entry ${plan.direction}${suffix}`, style: LightweightCharts.LineStyle.Solid },
-      { key: "sl", price: plan.sl_price, color: "#ef4444", title: `SL${suffix}`, style: LightweightCharts.LineStyle.Dashed },
-      { key: "tp", price: plan.tp_price, color: "#14b8a6", title: `TP${suffix}`, style: LightweightCharts.LineStyle.Dashed },
+      { key: "sl", price: plan.sl_price, color: "#ef4444", title: "SL", style: LightweightCharts.LineStyle.Dashed },
+      { key: "tp", price: plan.tp_price, color: "#14b8a6", title: "TP", style: LightweightCharts.LineStyle.Dashed },
     ];
     if (Number.isFinite(plan.meta?.tp1_price)) {
       specs.push({ key: "tp1", price: plan.meta.tp1_price, title: "TP1", color: "#2dd4bf", style: LightweightCharts.LineStyle.Dotted });
@@ -1058,8 +1028,6 @@
     }
     if (s.status !== "PLAN_FORMED" && o.sl != null && !s.reason_code?.startsWith("STOP_TOO_"))
       rows.push(`SL ${price(o.sl)} · ${fmtNum(o.stop_pct, 2)}%`);
-    if (s.cooldown_remaining_ms > 0)
-      rows.push("Осталось до истечения заявки · " + Math.ceil(s.cooldown_remaining_ms / 60000) + " мин");
     if (o.range_top != null)
       rows.push(`Границы ${price(o.range_bottom)} – ${price(o.range_top)} · цена на ${fmtNum(100*o.position, 1)}% диапазона`);
     return rows;
@@ -1083,15 +1051,15 @@
     if (trace.mode === "historical") {
       histBanner.style.display = "flex";
       const pidTxt = trace.plan_id ? ` · Plan ID ${trace.plan_id.slice(0, 10)}` : "";
-      const stTxt = trace.plan_status ? ` · ${trace.plan_status === "CANCELLED_BEFORE_FILL" ? "Отменён до входа" : trace.plan_status === "ARCHIVED" ? "Архив" : trace.plan_status === "ACTIVE" ? "Активен" : trace.plan_status === "CONSUMED" ? trace.active_plan?.execution_status || "Нет статуса" : "Истёк"}` : "";
+      const stTxt = trace.plan_status ? " · " + trace.verdict_label : "";
       histTitle.textContent = `Анализ выбранного сигнала · Свеча ${rangeTxt}${pidTxt}${stTxt}`;
     } else {
       histBanner.style.display = "none";
     }
 
     const vCls =
-      trace.verdict === "PLAN_FORMED" ? "verdict-plan"
-        : (trace.verdict === "REJECTED" || trace.verdict === "COOLDOWN" || trace.verdict === "CONFLICT") ? "verdict-reject"
+      trace.active_plan ? (trace.plan_status === "HIT_SL" ? "verdict-reject" : trace.plan_status === "HIT_TP" ? "verdict-plan" : "verdict-watch")
+        : (trace.verdict === "REJECTED" || trace.verdict === "CONFLICT") ? "verdict-reject"
           : "verdict-watch";
     verdictEl.className = `verdict-badge ${vCls}`;
     verdictEl.textContent = trace.verdict_label;
@@ -1128,18 +1096,26 @@
     const liquidity = trace.facts?.find(f => f.module === "Liquidity");
     brief.textContent = "Liquidity · " + (liquidity?.label === "Активные зоны" ? liquidity.detail : translateFact(liquidity?.label || "нет событий"));
     factsEl.prepend(brief);
+    if (trace.market === "futures") {
+      const map = document.createElement("div");
+      map.className = "htf-map tnum";
+      map.textContent = window.PTPrimitives.mapText(trace, trEnum, p => signalPrice(trace.symbol,p));
+      factsEl.prepend(map);
+    }
+    verdictEl.onclick = trace.active_plan ? () => openPublishedSignal(trace.active_plan) : null;
+    verdictEl.title = trace.active_plan ? "Открыть план" : "";
+
     renderTraceFactors(factsEl, trace.metrics);
     const rowsHtml = [];
-    if (trace.verdict === "PLAN_FORMED" && trace.active_plan) {
+    if (trace.active_plan) {
       const p = trace.active_plan;
       const dirCls = p.direction === "LONG" ? "tag-bull" : "tag-bear";
       const prices = planPrices(p);
       const m = p.meta || {};
-      const ttl = Math.round((p.expires_at_ms - trace.bar_close_time * 1000) / 3600000);
       rowsHtml.push(
         `<div class="reason-row tnum"><span class="${dirCls}">${p.direction}</span> ${trEnum(p.entry_mode)} · ${trEnum(signalSetup(p))} · цель: ${trEnum(m.tp_source)} ${m.target_tf || ""} · ${fmtNum(m.net_rr,2)}R ${planBadge(p)}</div>`,
         `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${prices.stopPct}%)</div>`,
-        `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · TTL ${ttl} ч</div>`
+        `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · До входа ${distanceText(p)}</div>`
       );
       syncPlanPriceLines(p, trace.plan_status);
     } else {
@@ -1149,7 +1125,7 @@
       for (const line of candidateRows(s, trace.market_context?.price_precision ?? 8))
         rowsHtml.push(`<div class="reason-row tnum">${line}</div>`);
       if (s.status === "PLAN_FORMED") continue;
-      const stCls = (s.status === "REJECTED" || s.status === "COOLDOWN") ? "tag-bear" : "";
+      const stCls = (s.status === "REJECTED") ? "tag-bear" : "";
       rowsHtml.unshift(`<div class="reason-row"><span class="reason-strat">${s.label}:</span><span class="${stCls}">${s.reason_text}</span></div>`);
     }
     reasonsEl.innerHTML = rowsHtml.join("") || '<div class="reason-row">Нет активных условий</div>';
@@ -1552,12 +1528,14 @@
     const cards = document.getElementById("signals-cards");
     const f = state.filters;
     let rows = (state.tabData.signals || []).filter((s) => {
-      if (f.activeOnly && (!s.is_active || s.expires_at_ms <= Date.now())) return false;
+      if (f.activeOnly && !s.is_active) return false;
       if (f.side !== "ALL" && s.direction !== f.side) return false;
       if (f.vstOnly && !isVstSymbol(s.symbol)) return false;
       return true;
     });
-    rows = sortItems(rows, "signals");
+    rows = document.getElementById("flt-near").checked
+      ? rows.sort((a,b) => (a.distance_pct ?? Infinity) - (b.distance_pct ?? Infinity))
+      : sortItems(rows, "signals");
     document.getElementById("cnt-signals").textContent = String(rows.length);
     updateSortHeaders("signals");
 
@@ -1587,7 +1565,7 @@
       tr.innerHTML = `
         <td>${tickerHtml(s.symbol)}</td>
         <td>${s.tf}</td>
-        <td>${stratLbl}</td>
+        <td>${distanceText(s)}</td>
         <td class="${cls}">${s.direction}</td>
         <td>${prices.entry}</td>
         <td>${prices.sl} (${prices.stopPct}%)</td>
@@ -1618,7 +1596,7 @@
           </div>
           <div class="m-card-foot"><span class="m-reason"></span><span>${fmtTs(evTimeSec)}</span></div>
         `;
-        card.querySelector(".m-reason").textContent = `${stratLbl} · R:R ${rr} · ${niceReason}`;
+        card.querySelector(".m-reason").textContent = `${stratLbl} · ${distanceText(s)} · R:R ${rr} · ${niceReason}`;
         card.addEventListener("click", openSignal);
         cards.appendChild(card);
       }
@@ -1995,7 +1973,7 @@
     state.tabSeq.signals += 1;
     const seq = state.tabSeq.signals;
     try {
-      const data = await apiJson("/api/signals?limit=120", { signal: ac.signal });
+      const data = await apiJson("/api/signals?limit=300" + (document.getElementById("flt-near").checked ? "&nearest=true" : ""), { signal: ac.signal });
       if (seq !== state.tabSeq.signals) return;
       state.tabData.signals = data.items || [];
       renderSignalsTab();
@@ -2603,6 +2581,7 @@
     loadPeakDumpTab(state.tf);
     loadReversalTab();
     loadTradesAndHealth();
+    if (state.lastDecisionTrace?.active_plan) loadDecisionTrace(state.symbol,state.tf,{planId:state.historicalPlanId,retry:1});
     if (state.activeTab === "stats") loadStats(true);
   });
 
@@ -2812,6 +2791,7 @@
   const fltSideEl = document.getElementById("flt-side");
   const fltGradeEl = document.getElementById("flt-grade");
   const fltVstEl = document.getElementById("flt-vst");
+  document.getElementById("flt-near").addEventListener("change", loadSignalsTab);
   fltActiveEl.checked = Boolean(state.filters.activeOnly);
   fltSideEl.value = state.filters.side || "ALL";
   fltGradeEl.value = state.filters.grade || "ALL";
@@ -2842,25 +2822,13 @@
     rerenderActiveTab();
   });
 
-  // 1-second live tick: TTL countdowns + snapshot age + collector age
+  // 1-second live tick: snapshot age + collector age
   setInterval(() => {
     updateLivePriceLine();
-    document.querySelectorAll("[data-ttl-exp]").forEach((el) => {
-      const exp = Number(el.dataset.ttlExp);
-      const txt = fmtTtl(exp);
-      if (txt) {
-        el.textContent = txt;
-      } else {
-        el.className = "badge-expired";
-        el.textContent = "Истёк";
-        el.removeAttribute("data-ttl-exp");
-      }
-    });
     if (state.lastPriceTsMs > 0 && state.marketMode === "futures") {
       const ageMs = Math.max(0, Date.now() + state.serverOffsetMs - state.lastPriceTsMs);
       applyLiveFreshness(ageMs);
     }
-    if (!state.historicalPlanId && state.planLines.planId && state.lastDecisionTrace?.active_plan?.expires_at_ms <= Date.now()) clearPlanLines();
     if (state.lastDecisionTrace) renderBarTime(state.lastDecisionTrace);
     if (state.lastDecisionTrace?.market_context) renderMarketState(state.lastDecisionTrace.market_context);
     if (state.lastHealth) renderStatusPills();
@@ -2870,6 +2838,7 @@
   setInterval(() => {
     loadTradesAndHealth();
     loadSignalsTab();
+    if (state.lastDecisionTrace?.active_plan) loadDecisionTrace(state.symbol,state.tf,{planId:state.historicalPlanId,retry:1});
     if (state.activeTab === "stats") loadStats(true);
   }, 20_000);
 

@@ -549,6 +549,7 @@ def create_app(
     @app.get("/api/signals", response_model=LiveSignalsResponse)
     async def get_live_signals(
         limit: int = Query(default=100, ge=1, le=300),
+        nearest: bool = False,
     ) -> LiveSignalsResponse:
         def _load() -> LiveSignalsResponse:
             rt = _rt()
@@ -556,13 +557,15 @@ def create_app(
             rows = rt.market_pool.fetchall(
                 """
                 SELECT p.*, i.price_precision, o.status AS outcome_status, o.result_r AS outcome_r,
-                       o.tp1_hit AS outcome_tp1_hit
+                       o.tp1_hit AS outcome_tp1_hit,o.cancel_reason,q.last_price
                 FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
                 LEFT JOIN instruments i ON i.symbol=p.symbol
-                ORDER BY p.created_at_ms DESC
+                LEFT JOIN latest_quotes q ON q.symbol=p.symbol
+                ORDER BY CASE WHEN ? THEN abs(p.entry_price-q.last_price)
+                    /nullif(q.last_price,0) END ASC NULLS LAST, p.created_at_ms DESC
                 LIMIT ?;
                 """,
-                (limit,),
+                (nearest,limit),
             )
             plan_ids = [str(r["plan_id"]) for r in rows]
             exec_statuses = rt.get_plans_execution_statuses(plan_ids)

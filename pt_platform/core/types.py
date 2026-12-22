@@ -38,7 +38,6 @@ DecisionVerdict = Literal[
     "PLAN_FORMED",
     "WATCH",
     "REJECTED",
-    "COOLDOWN",
     "CONFLICT",
     "NO_SETUP",
     "NO_STRATEGY_TF",

@@ -67,6 +67,37 @@ def fixed_range_profile(
     )
 
 
+def compact_body_range(
+    opens: list[float], closes: list[float], end: int, floor: int, atr: float
+) -> Accumulation | None:
+    """Repeated closing levels inside a wick-heavy range, confirmed by a body exit."""
+    exit_price = closes[end]
+    for start in range(max(floor, end - 22), end - 6):
+        values = closes[start:end]
+        if (
+            min(min(values), min(opens[start:end]))
+            <= exit_price
+            <= max(max(values), max(opens[start:end]))
+        ):
+            continue
+        ordered = sorted(values)
+        lo, hi = ordered[1], ordered[-2]
+        if hi <= lo or max(values) - min(values) > atr:
+            continue
+        side = count = 0
+        for i, v in enumerate(values):
+            visit = 1 if v >= hi - (hi - lo) * 0.25 else -1 if v <= lo + (hi - lo) * 0.25 else 0
+            if visit and side != visit:
+                side = visit
+                count += 1
+                if count == 3:
+                    after = values[i + 1 :]
+                    if after and (v - min(after) if side > 0 else max(after) - v) >= (hi - lo) / 2:
+                        return Accumulation(start, end - 1, lo, hi, count)
+                    break
+    return None
+
+
 def find_accumulation(
     highs: list[float],
     lows: list[float],
@@ -74,6 +105,9 @@ def find_accumulation(
     atr: float,
     *,
     floor: int = 0,
+    max_width: int = 90,
+    min_width: int = 4,
+    exit_margin: float = 0.5,
     exit_close: float | None = None,
 ) -> Accumulation | None:
     """Find a compressed range ending at end (exclusive), with three visits and a half-range return.
@@ -81,25 +115,32 @@ def find_accumulation(
     Probe common scales first. Extend a match to include the entire contiguous run
     within its boundaries. A single candle can establish at most one visit.
     """
-    if end - floor < 4 or atr <= 0:
+    if end - floor < min_width or atr <= 0:
         return None
-    # Every admissible window includes the last four bars. Reject an incomplete
-    # displacement once before probing the different scales.
-    if exit_close is not None and (
-        min(lows[end - 4 : end]) - 0.5 * atr < exit_close < max(highs[end - 4 : end]) + 0.5 * atr
-    ):
-        return None
-    for width in range(min(22, end - floor), 3, -1):
-        start = end - width
-        if start < floor:
-            continue
-        top, bottom = max(highs[start:end]), min(lows[start:end])
+    # An exit must clear all prior extremes. Scan backwards once and stop at
+    # the first bar that makes every larger interval impossible.
+    floor = max(floor, end - max_width)
+    windows = []
+    top, bottom = highs[end - 1], lows[end - 1]
+    for start in range(end - 2, floor - 1, -1):
+        top, bottom = max(top, highs[start]), min(bottom, lows[start])
+        if (
+            exit_close is not None
+            and bottom - exit_margin * atr <= exit_close <= top + exit_margin * atr
+        ):
+            break
+        width = end - start
         height = top - bottom
-        max_height = 3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
-        if height <= 0 or height > max_height * atr:
+        if width < min_width or height <= 0:
             continue
-        if exit_close is not None and max(exit_close - top, bottom - exit_close) < 0.5 * atr:
-            continue
+        # Long distributions can contain several smaller bases. Validate them
+        # by complete cross-range swings instead of a single-day ATR ceiling.
+        if (width > 22 and exit_close is not None) or height <= (
+            3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
+        ) * atr:
+            windows.append((start, top, bottom))
+    for start, top, bottom in reversed(windows):
+        height = top - bottom
         tol = min(0.25 * height, max(0.18 * height, 0.15 * atr))
         while start > floor and highs[start - 1] <= top and lows[start - 1] >= bottom:
             start -= 1
@@ -134,7 +175,7 @@ def find_accumulation(
             if third_side > 0
             else max(highs[third + 1 : end]) - lows[third]
         )
-        if 2 * pullback >= height:
+        if end - first >= min_width and 2 * pullback >= height:
             return Accumulation(
                 first, end - 1, min(lows[first:end]), max(highs[first:end]), touches
             )

@@ -43,7 +43,9 @@ function spreadLabels(items, minGap, minY, maxY, reserved = []) {
       placed.push({...item, y});
     }
   }
-  return placed;
+  // Assign occupied slots in screen order so collisions cannot invert price labels.
+  const slots = placed.map(v => v.y).sort((a,b) => a-b);
+  return placed.sort((a,b) => a.rawY-b.rawY).map((item,i) => ({...item,y:slots[i]}));
 }
 
 function drawRoundedPill(ctx, x, y, w, h, r) {
@@ -860,7 +862,7 @@ class VisibleVolumeProfile {
         if (i === poc) {
           ctx.fillStyle = "#d69c35";
           ctx.fillRect(width - max * unit, (y + bottom) / 2, max * unit, 1);
-          ctx.fillText("VRVP", width - max * unit, (y + bottom) / 2 - 3);
+          ctx.fillText("VRVP", Math.max(4, width - Math.max(max * unit + 36, 196)), (y + bottom) / 2 - 3);
         }
       }
       ctx.restore();
@@ -873,7 +875,19 @@ function zoneDistancePct({ marketMode, formingBar, lastPrice, lastBars }, level)
   return ref > 0 ? ((level - ref) / ref) * 100 : null;
 }
 
+function mapText(trace, translate, price) {
+  const htf = trace.metrics?.higher_timeframes;
+  if (!htf?.map) return "Карта СТФ · нет данных";
+  const level = (item, side) => item
+    ? side + " " + item.tf + " " + translate(item.structure) + " " + price(item.price) + " (" + item.distance_pct.toFixed(2) + "%)"
+    : htf.missing?.length ? side + " неполные данные" : side === "↑" ? "пустота / нет СТФ-уровней выше" : "нет СТФ-уровней ниже";
+  const peak = !trace.active_plan && trace.verdict_label?.includes("ждать проторговку") && trace.metrics.peak_level
+    ? "Peak & Dump " + price(trace.metrics.peak_level) + " · " : "";
+  return peak + "Карта СТФ · " + level(htf.map.above, "↑") + " · " + level(htf.map.below, "↓");
+}
+
 window.PTPrimitives = {
+  spreadLabels, mapText,
   zoneDistancePct,
   VisibleVolumeProfile,
   LiquidityDetectorPrimitive,

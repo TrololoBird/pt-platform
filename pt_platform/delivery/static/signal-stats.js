@@ -6,7 +6,7 @@ window.PTSignalStats = (() => {
 
   function badge(status, result, tp1, conflict) {
     const labels = {
-      PENDING: "Ожидает", CANCELLED_BEFORE_FILL: "Отменён до входа", EXPIRED_NO_FILL: "Не забран", ACTIVE: "В работе",
+      PENDING: "Ожидает входа", CANCELLED_BEFORE_FILL: "Отменён до входа", EXPIRED_NO_FILL: "Не забран", ACTIVE: "В работе",
       HIT_TP: "TP ✓", HIT_SL: "SL ✗", EXPIRED_OPEN: "По сроку",
     };
     const value = Number.isFinite(result) ? " " + signed(result, 1) : "";
@@ -29,8 +29,8 @@ window.PTSignalStats = (() => {
     ];
     return '<div class="stats-kpis">' + kpis.map(([title, value]) =>
       `<div><span>${title}</span><strong>${value}</strong></div>`).join("") + '</div>' +
-      `<div class="stats-detail">Ожидают ${s.pending_count} · Отменены до входа ${s.cancelled_before_fill_count} · Истёк срок ${s.expired_no_fill_count} · ` +
-      `Закрыты ${s.closed_count} (TP ${s.tp_count} / SL ${s.sl_count} / по сроку ${s.expired_open_count}) · ` +
+      `<div class="stats-detail">Ожидают ${s.pending_count} · Отменены до входа ${s.cancelled_before_fill_count} · ` +
+      `Закрыты ${s.closed_count} (TP ${s.tp_count} / SL ${s.sl_count}) · ` +
       `Проверка закрытых · 5m ${s.five_minute_count} / родной ТФ ${s.native_count} · ` +
       (s.closed_count < 30 ? '<span class="tag-warn">Малая выборка · менее 30 закрытых</span> · ' : "") +
       `Спорные свечи ${s.same_bar_conflict_count} · PF ${s.profit_factor_r?.toFixed(2) ?? "—"}</div>`;

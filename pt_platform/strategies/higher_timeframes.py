@@ -1,9 +1,11 @@
 """Same-symbol structural context as of a closed Futures candle."""
 
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 
+from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import TF_MS, Timeframe
 from pt_platform.indicators.common import OHLCVArrays, rsi_wilder
 from pt_platform.indicators.divergences import RSITrendline, rsi_trendline_last
@@ -28,14 +30,70 @@ class Frame:
     reactions: tuple[str, ...] = ()
 
 
+def _levels(f: Frame) -> list[tuple[str, float, float]]:
+    return [
+        (z.construct, z.bottom if z.kind == "PP" else z.poc, z.top if z.kind == "PP" else z.poc)
+        for z in f.zones
+        if z.state == "ACTIVE"
+        and z.first_touch_idx is None
+        and z.construct != "PP_EARLY"
+        and z.kind != "WICK_REJECTION"
+    ]
+
+
+def _nearest(
+    frames: dict[str, list[tuple[str, float, float]]], price: float
+) -> dict[str, dict[str, Any]]:
+    levels: dict[str, dict[str, Any]] = {}
+    for tf, items in frames.items():
+        for structure, low, high in items:
+            if low <= price <= high:
+                continue
+            p = low if low > price else high
+            side = "above" if p > price else "below"
+            d = abs(p - price) / price * 100
+            if side not in levels or d < levels[side]["distance_pct"]:
+                levels[side] = dict(tf=tf, structure=structure, price=p, distance_pct=d)
+    return levels
+
+
+def cached_summary(
+    db: ReadOnlyPool, symbol: str, tf: Timeframe, end: int, price: float
+) -> dict[str, Any]:
+    """Delivery reads the collector's closed projections only, including before a first trace."""
+    frames = []
+    levels = {}
+    missing = []
+    for higher in ("1w", "1d", "4h", "1h"):
+        step = 7 * TF_MS["1d"] if higher == "1w" else TF_MS[higher]
+        row = db.fetchone(
+            """SELECT payload_json FROM htf_cache
+           WHERE symbol=? AND tf=? AND close_ms<=? AND close_ms>? ORDER BY close_ms DESC LIMIT 1""",
+            (symbol, higher, end, end - step),
+        )
+        if row:
+            item = loads(row[0])
+            points = item.pop("points")
+            frames.append(item)
+            if step > TF_MS[tf]:
+                levels[higher] = points
+        elif step > TF_MS[tf]:
+            missing.append(higher)
+    return dict(frames=frames, missing=missing, map=_nearest(levels, price))
+
+
 @dataclass(frozen=True, slots=True)
 class Context:
     frames: tuple[Frame, ...] = ()
     missing: tuple[str, ...] = ()
     display: tuple[Frame, ...] = ()
 
-    def summary(self) -> dict[str, object]:
+    def level_map(self, price: float) -> dict[str, dict[str, Any]]:
+        return _nearest({f.tf: _levels(f) for f in self.frames}, price)
+
+    def summary(self, price: float | None = None) -> dict[str, object]:
         return {
+            **({"map": self.level_map(price)} if price and price > 0 else {}),
             "missing": list(self.missing),
             "frames": [
                 dict(
@@ -134,6 +192,30 @@ class HigherTimeframes:
         self.cache = HTFContextCache()
         self._prefix: dict[tuple[str, Timeframe], LiquidityPrefix] = {}
 
+    def _compute(
+        self, symbol: str, tf: Timeframe, bars: OHLCVArrays, prefix: LiquidityPrefix | None = None
+    ) -> _ClosedContext:
+        previous = self.cache.get(symbol, tf, int(bars.open_ts[-1]))
+        if previous:
+            return previous
+        result = self.cache.compute(symbol, tf, bars, prefix)
+        if isinstance(self.db, DBWriter):
+            for f in (result.native, result.week):
+                if f is not None:
+                    payload = dict(
+                        tf=f.tf,
+                        close_ms=f.close_ms,
+                        levels=len(f.zones),
+                        points=_levels(f),
+                        reactions=f.reactions,
+                        rsi=asdict(f.rsi) if f.rsi else None,
+                    )
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO htf_cache VALUES (?,?,?,?)",
+                        (symbol, f.tf, f.close_ms, dumps_str(payload)),
+                    )
+        return result
+
     def prepare_next(self, symbol: str, tf: Timeframe) -> None:
         snap = load_market_snapshot(
             self.db,
@@ -165,7 +247,7 @@ class HigherTimeframes:
             or np.any(np.diff(bars.open_ts[-20:]) != TF_MS[tf])
         ):
             return compute_liquidity_detector(bars, symbol=symbol, tf=tf, prefix=prefix)
-        return self.cache.compute(symbol, tf, bars, prefix).liquidity
+        return self._compute(symbol, tf, bars, prefix).liquidity
 
     def intermediate(self, symbol: str, tf: Timeframe, close_ms: int) -> tuple[LiquidityZone, ...]:
         """Load TF-1 only after an entry and the primary target pass risk checks."""
@@ -217,7 +299,7 @@ class HigherTimeframes:
                         missing.append(higher)
                     continue
                 bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
-                cached = self.cache.compute(symbol, higher, bars)
+                cached = self._compute(symbol, higher, bars)
             f = cached.native
             if higher == "1d":
                 week = cached.week

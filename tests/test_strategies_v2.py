@@ -1,4 +1,4 @@
-"""Unit tests for Stage 3 v2 strategies: P0.3 first-touch vs breakout, per-leg fees, cooldown."""
+"""Unit tests for Stage 3 v2 strategies: P0.3 first-touch vs breakout, per-leg fees, registry."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from pt_platform.strategies.common import (
     RejectionFunnel,
-    StrategyCooldownTracker,
     StrategyPolicy,
     check_stop_and_net_rr,
     publish_trade_plan_and_alert,
@@ -85,7 +84,7 @@ def _context() -> Context:
     return Context((Frame("4h", 8, (zone,)),))
 
 
-def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
+def test_per_leg_fee_model_and_post_commit_registry(tmp_path: Path) -> None:
     pol = StrategyPolicy(maker_fee_rate=0.0002, taker_fee_rate=0.0005, spread_cost_rate=0.0002)
     ok_maker, _, rr_maker = check_stop_and_net_rr(
         direction="LONG",
@@ -106,11 +105,9 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
     assert ok_maker and ok_taker
     assert rr_maker > rr_taker
 
-    # Cooldown must NOT trigger before commit, and MUST trigger after publish commit
     full = _make_base_breakout_and_retest().slice_prefix(31)
     # Genuine outer wick gives the 1h setup sufficient risk without a stop floor.
     full.low[9] = 99.15
-    cd = StrategyCooldownTracker(default_cooldown_ms=3_600_000)
     funnel = RejectionFunnel()
     now_ms = int(full.open_ts[-1]) + 3_600_000
     plan = evaluate_profile_strategy_detailed(
@@ -120,18 +117,13 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
         ohlcv=full,
         volume_24h_usdt=500_000_000.0,
         now_ms=now_ms,
-        cooldown=cd,
         funnel=funnel,
     ).plan
     assert plan is not None
     assert plan.tp_price == 105.5 and plan.risk_scale == 0.5
     assert loads(plan.meta_json)["target_source"] == "HTF_POC"
     assert loads(plan.meta_json)["net_rr"] >= 2.5
-    # Still allowed before COMMIT
-    assert cd.is_allowed(
-        symbol="BTC/USDT:USDT", strategy="profile_strategy", direction="LONG", now_ms=now_ms + 1000
-    )
-
+    assert plan.created_at_ms == now_ms - 1 and plan.expires_at_ms == 0
     with DBWriter(tmp_path / "market.db") as writer:
         writer.init_schema(MARKET_SCHEMA_SQL)
         trace = DecisionTraceRecord(
@@ -152,20 +144,12 @@ def test_per_leg_fee_model_and_post_commit_cooldown(tmp_path: Path) -> None:
             metrics_json="{}",
         )
         p_ok, a_ok = publish_trade_plan_and_alert(
-            writer, plan, title="Profile LONG", now_ms=now_ms, cooldown=cd, trace=trace
+            writer, plan, title="Profile LONG", now_ms=now_ms, trace=trace
         )
         assert p_ok is True and a_ok is True
-    # Blocked after COMMIT for the same (symbol, tf, strategy, direction, zone_id)
-    plan_meta = loads(plan.meta_json)
-    plan_zone_id = str(plan_meta.get("zone_id", ""))
-    assert not cd.is_allowed(
-        symbol="BTC/USDT:USDT",
-        strategy="profile_strategy",
-        direction="LONG",
-        now_ms=now_ms + 1000,
-        tf=plan.tf,
-        zone_id=plan_zone_id,
-    )
+        assert publish_trade_plan_and_alert(
+            writer, plan, title="duplicate", now_ms=now_ms, trace=trace
+        ) == (False, False)
 
 
 def test_chop_after_first_touch_and_namespace() -> None:

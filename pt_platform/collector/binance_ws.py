@@ -203,6 +203,7 @@ class BinanceMarketWS:
         self._reconnect_count = 0
         self._subscribe_error_count = 0
         self._last_exchange_event_ms = 0
+        self.clock_skew_ms: int | None = None
         self._last_kline_ms = 0
         self._last_ticker_ms = 0
         self._last_mark_ms = 0
@@ -238,6 +239,7 @@ class BinanceMarketWS:
             return max(now_ms - ts, 0) if ts > 0 else -1
 
         return {
+            **({"clock_skew_ms": self.clock_skew_ms} if self.clock_skew_ms is not None else {}),
             "kline": _age(self._last_kline_ms),
             "ticker": _age(self._last_ticker_ms),
             "mark": _age(self._last_mark_ms),
@@ -381,6 +383,7 @@ class BinanceMarketWS:
             ev_ms = int(ev_ts)
             if ev_ms > self._last_exchange_event_ms:
                 self._last_exchange_event_ms = ev_ms
+                self.clock_skew_ms = int(time.time() * 1000) - ev_ms
         etype = event.get("e")
         if etype == "kline":
             self._handle_kline(event)

@@ -4,7 +4,6 @@ import pytest
 
 from pt_platform.core.json_codec import loads
 from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
-from pt_platform.strategies.common import tf_ttl_ms
 from pt_platform.strategies.profile_strategy import (
     evaluate_profile_strategy_detailed,
     structural_target,
@@ -12,8 +11,7 @@ from pt_platform.strategies.profile_strategy import (
 from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
 
 
-def test_ttl_and_nearest_price() -> None:
-    assert [tf_ttl_ms(t) // 3600000 for t in ("15m", "1h", "4h", "1d")] == [4, 12, 48, 96]
+def test_nearest_price() -> None:
     ctx = _context()
     wide = replace(ctx.frames[0].zones[0], bottom=104, top=110, poc=109)
     target = structural_target("LONG", 100, "15m", (wide,), ctx)
@@ -56,7 +54,7 @@ def test_limit_too_far_and_parent_precision() -> None:
         price_precision=3,
         context=replace(ctx, frames=(replace(frame, zones=(parent,)),)),
     )
-    assert result.reason_code == "ZONE_TOO_FAR" and "POC 100.123" in result.detail
+    assert result.reason_code == "NO_TARGET" and "POC 100.123" in result.detail
     assert "1234" not in result.detail
 
 
@@ -89,9 +87,9 @@ def test_short_volume_age_distance_and_long_independence() -> None:
             if len(zones) == 2:
                 assert result.plan and result.direction == "SHORT"
             elif zones[0].bottom == 110:
-                assert result.reason_code == "ZONE_TOO_FAR"
+                assert result.reason_code == "NO_TARGET"
             else:
-                assert result.reason_code == "NO_STRUCTURAL_TP"
+                assert result.reason_code == "NO_TARGET"
 
 
 def test_htf_reaction_survives_mitigation_for_two_closes() -> None:
@@ -113,7 +111,7 @@ def test_htf_reaction_survives_mitigation_for_two_closes() -> None:
             now_ms=1,
             context=Context((higher,)),
         )
-        assert result.reason_code == "NO_STRUCTURAL_TP"
+        assert result.reason_code == "NO_TARGET"
 
 
 def test_nearest_poc_cannot_be_skipped_for_higher_rr() -> None:
@@ -146,25 +144,12 @@ def test_nearest_poc_cannot_be_skipped_for_higher_rr() -> None:
             assert loads(result.plan.meta_json)["entry_mode"] == "AUTO_LIMIT"
 
 
-def test_cooldown_skips_only_the_blocked_zone() -> None:
-    from pt_platform.strategies.common import StrategyCooldownTracker
-
+def test_registry_skips_only_the_used_zone() -> None:
     bars = _make_base_breakout_and_retest().slice_prefix(31)
     bars.low[9] = 99.15
     liq = compute_liquidity_detector(bars)
     z = liq.zones[0]
     other = replace(z, zone_id="other", poc=z.poc - 0.1, bottom=98.95)
-    tracker = StrategyCooldownTracker()
-    tracker.record(
-        symbol="X",
-        tf="1h",
-        strategy="profile_strategy",
-        direction="LONG",
-        ts_ms=1,
-        zone_id=z.zone_id,
-        trigger_type="BREAKOUT_LIMIT",
-        expires_at_ms=tf_ttl_ms("1h"),
-    )
     result = evaluate_profile_strategy_detailed(
         symbol="X",
         tf="1h",
@@ -172,7 +157,7 @@ def test_cooldown_skips_only_the_blocked_zone() -> None:
         volume_24h_usdt=1e8,
         now_ms=10 * 3600000,
         context=_context(),
-        cooldown=tracker,
+        registered={(z.zone_id, "LONG"): ("pid", "PENDING")},
         precomputed_liq=replace(liq, zones=(z, other)),
     )
     assert result.plan and result.best_candidate_zone_id == "other"

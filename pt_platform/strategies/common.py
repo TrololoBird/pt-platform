@@ -1,16 +1,14 @@
-"""Shared strategy rules: per-leg fees, post-COMMIT cooldown, publish."""
+"""Shared strategy rules: per-leg fees, zone registry, publish."""
 
 from __future__ import annotations
 
 import hashlib
-import sqlite3
-from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from pt_platform.core.json_codec import dumps_str, loads
-from pt_platform.core.types import TF_MS, DecisionTraceRecord, Direction, Timeframe, TradePlan
+from pt_platform.core.json_codec import dumps_str
+from pt_platform.core.types import DecisionTraceRecord, Direction, TradePlan
 from pt_platform.indicators.common import atr_wilder
 from pt_platform.indicators.divergences import rsi_trendline_last
 from pt_platform.indicators.profile_context import course_factors, ma_confluence
@@ -37,7 +35,6 @@ class StrategyPolicy:
     maker_fee_rate: float = 0.0002
     taker_fee_rate: float = 0.0005
     spread_cost_rate: float = 0.0002
-    cooldown_ms: int = 3_600_000
 
 
 def round_tick(price: float, tick_size: float) -> float:
@@ -57,7 +54,7 @@ class StrategyEvaluation:
     """Structured per-strategy evaluation outcome for transparent DecisionTrace."""
 
     strategy: str
-    status: str  # PLAN_FORMED | REJECTED | COOLDOWN | WATCH | NO_SETUP | NO_STRATEGY_TF
+    status: str  # PLAN_FORMED | REJECTED | WATCH | NO_SETUP | NO_STRATEGY_TF
     reason_code: str
     direction: Direction | None = None
     observed: dict[str, Any] = field(default_factory=dict)
@@ -65,7 +62,6 @@ class StrategyEvaluation:
     best_candidate_zone_id: str | None = None
     trigger_type: str | None = None
     linked_plan_id: str | None = None
-    cooldown_remaining_ms: int = 0
     detail: str = ""
     plan: TradePlan | None = None
 
@@ -96,7 +92,6 @@ class StrategyEvaluation:
             "zone_id": self.best_candidate_zone_id,
             "trigger_type": self.trigger_type,
             "linked_plan_id": self.linked_plan_id,
-            "cooldown_remaining_ms": self.cooldown_remaining_ms,
             "detail": self.detail,
         }
 
@@ -109,131 +104,6 @@ class RejectionFunnel:
 
     def reject(self, reason: str) -> None:
         self.counts[reason] = self.counts.get(reason, 0) + 1
-
-
-@dataclass(frozen=True, slots=True)
-class _CooldownEntry:
-    ts_ms: int
-    expires_at_ms: int
-    plan_id: str | None
-    trigger_type: str
-
-
-class StrategyCooldownTracker:
-    """Zone/TF-aware anti-spam cooldown tracker.
-
-    Keyed by `(symbol, tf, strategy, direction, zone_id)` so a short-TTL BREAKOUT_LIMIT
-    on 15m never blocks another zone, or another TF for an hour.
-    Use `check_cooldown()` / `is_allowed()` before evaluation and `record()` strictly AFTER COMMIT.
-    """
-
-    def __init__(self, default_cooldown_ms: int = 3_600_000) -> None:
-        self._default_cd = max(default_cooldown_ms, 0)
-        self._entries: dict[tuple[str, str, str, Direction, str], _CooldownEntry] = {}
-
-    def check_cooldown(
-        self,
-        *,
-        symbol: str,
-        strategy: str,
-        direction: Direction,
-        now_ms: int,
-        tf: str = "",
-        zone_id: str = "",
-        trigger_type: str = "",
-        cooldown_ms: int | None = None,
-    ) -> tuple[bool, str | None, int]:
-        """Return `(allowed, blocked_by_plan_id, remaining_ms)`."""
-        cd = self._default_cd if cooldown_ms is None else max(cooldown_ms, 0)
-        key = (symbol, tf, strategy, direction, zone_id)
-        prev = self._entries.get(key)
-        if prev is None:
-            return True, None, 0
-        until_ms = prev.expires_at_ms if prev.expires_at_ms > prev.ts_ms else (prev.ts_ms + cd)
-        if prev.trigger_type != "BREAKOUT_LIMIT":
-            until_ms = max(until_ms, prev.ts_ms + cd)
-        remaining = until_ms - now_ms
-        if remaining > 0:
-            return False, prev.plan_id, remaining
-        return True, None, 0
-
-    def is_allowed(
-        self,
-        *,
-        symbol: str,
-        strategy: str,
-        direction: Direction,
-        now_ms: int,
-        tf: str = "",
-        zone_id: str = "",
-        trigger_type: str = "",
-        cooldown_ms: int | None = None,
-    ) -> bool:
-        allowed, _, _ = self.check_cooldown(
-            symbol=symbol,
-            strategy=strategy,
-            direction=direction,
-            now_ms=now_ms,
-            tf=tf,
-            zone_id=zone_id,
-            trigger_type=trigger_type,
-            cooldown_ms=cooldown_ms,
-        )
-        return allowed
-
-    def record(
-        self,
-        *,
-        symbol: str,
-        strategy: str,
-        direction: Direction,
-        ts_ms: int,
-        tf: str = "",
-        zone_id: str = "",
-        trigger_type: str = "",
-        plan_id: str | None = None,
-        expires_at_ms: int = 0,
-    ) -> None:
-        key = (symbol, tf, strategy, direction, zone_id)
-        self._entries[key] = _CooldownEntry(
-            ts_ms=ts_ms,
-            expires_at_ms=expires_at_ms,
-            plan_id=plan_id,
-            trigger_type=trigger_type,
-        )
-
-    def restore_from_plans(self, rows: Sequence[sqlite3.Row]) -> int:
-        """Restore active cooldown entries from persisted trade_plans after collector restart."""
-        restored = 0
-        for r in rows:
-            sym = str(r["symbol"])
-            tf = str(r["tf"])
-            strat = str(r["strategy"])
-            direction_raw = str(r["direction"])
-            direction: Direction = "LONG" if direction_raw == "LONG" else "SHORT"
-            created = int(r["created_at_ms"])
-            expires = int(r["expires_at_ms"])
-            pid = str(r["plan_id"])
-            zone_id = ""
-            trigger_type = ""
-            try:
-                meta = loads(str(r["meta_json"] or "{}"))
-                if isinstance(meta, dict):
-                    zone_id = str(meta.get("zone_id") or "")
-                    trigger_type = str(meta.get("trigger_type") or "")
-            except Exception:
-                zone_id = ""
-            key = (sym, tf, strat, direction, zone_id)
-            prev = self._entries.get(key)
-            if prev is None or created >= prev.ts_ms:
-                self._entries[key] = _CooldownEntry(
-                    ts_ms=created,
-                    expires_at_ms=expires,
-                    plan_id=pid,
-                    trigger_type=trigger_type,
-                )
-                restored += 1
-        return restored
 
 
 def check_stop_and_net_rr(
@@ -286,44 +156,20 @@ def check_stop_and_net_rr(
     return net_rr >= policy.min_net_rr, stop_pct, net_rr
 
 
-def tf_ttl_ms(tf: Timeframe) -> int:
-    """Default TradePlan expiration window scaled to timeframe."""
-    mapping: dict[Timeframe, int] = {
-        "1m": 180_000,
-        "5m": 600_000,
-        "15m": 4 * TF_MS["1h"],
-        "30m": 1_800_000,
-        "1h": 12 * TF_MS["1h"],
-        "4h": 12 * TF_MS["4h"],
-        "1d": 4 * TF_MS["1d"],
-    }
-    return mapping[tf]
-
-
-def compute_expires_at_ms(bar_open_ts: int, tf: Timeframe, bar_close_ts: int | None = None) -> int:
-    """Compute plan expiration strictly from the strategy bar's close timestamp."""
-    close_ts = bar_close_ts if bar_close_ts is not None else (bar_open_ts + TF_MS[tf] - 1)
-    return close_ts + tf_ttl_ms(tf)
-
-
 def publish_trade_plan_and_alert(
     writer: DBWriter,
     plan: TradePlan,
     *,
     title: str,
     now_ms: int,
-    cooldown: StrategyCooldownTracker | None = None,
     trace: DecisionTraceRecord,
 ) -> tuple[bool, bool]:
-    """Atomically write Plan + Alert + DecisionTrace and record cooldown AFTER COMMIT."""
-    if plan.expires_at_ms <= now_ms:
-        return False, False
+    """Publish the plan, alert and trace in a single transaction."""
     key_str = f"{plan.strategy}|{plan.symbol}|{plan.tf}|{plan.strategy_bar_ts}|{plan.direction}"
     aid = hashlib.sha256(key_str.encode()).hexdigest()[:24]
-    ttl_min = max((plan.expires_at_ms - now_ms) // 60_000, 1)
     body = (
         f"Entry {plan.entry_price:.6g} | SL {plan.sl_price:.6g} | "
-        f"TP {plan.tp_price:.6g} | TTL {ttl_min}m ({plan.reason})"
+        f"TP {plan.tp_price:.6g} ({plan.reason})"
     )
     p_ok, a_ok = write_trade_plan_and_alert(
         writer,
@@ -335,30 +181,9 @@ def publish_trade_plan_and_alert(
         body=body,
         payload_json=dumps_str(plan),
         bar_ts=plan.strategy_bar_ts,
-        created_at_ms=now_ms,
+        created_at_ms=plan.created_at_ms,
         trace=trace,
     )
-    if p_ok and cooldown is not None:
-        zone_id = ""
-        trigger_type = ""
-        try:
-            meta = loads(plan.meta_json)
-            if isinstance(meta, dict):
-                zone_id = str(meta.get("zone_id") or "")
-                trigger_type = str(meta.get("trigger_type") or "")
-        except Exception:
-            zone_id = ""
-        cooldown.record(
-            symbol=plan.symbol,
-            strategy=plan.strategy,
-            direction=plan.direction,
-            ts_ms=now_ms,
-            tf=plan.tf,
-            zone_id=zone_id,
-            trigger_type=trigger_type,
-            plan_id=plan.plan_id,
-            expires_at_ms=plan.expires_at_ms,
-        )
     return p_ok, a_ok
 
 
@@ -585,6 +410,16 @@ def build_indicator_facts_and_metrics(
     metrics: dict[str, Any] = {
         "close": float(ohlcv.close[last_idx]),
         "disbalance": disb_val,
+        "peak_level": pd_res.overheat_zone
+        if pd_code < 0
+        else pd_res.interest_zone
+        if pd_code > 0
+        else None,
+        "outer_break": 1
+        if ohlcv.close[-1] > neon.upper_outer[-1]
+        else -1
+        if ohlcv.close[-1] < neon.lower_outer[-1]
+        else 0,
         "rsi": round(float(div.rsi[last_idx]), 2),
         "rsi_trendline": asdict(line) if line else None,
         "ma_confluence": list(matches),

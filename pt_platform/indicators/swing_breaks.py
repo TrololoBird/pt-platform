@@ -15,6 +15,7 @@ class SwingBreak:
     early: bool
     bottom: float
     top: float
+    extreme: float
 
 
 def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
@@ -22,7 +23,7 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
 
     For a bearish reversal the sequence is L H HL HH. An optional subsequent
     HL and failed high protect an additional, early level. Mirror for bulls.
-    The stack retains older protected swings for a cascading reversal.
+    Each new trend extreme replaces the protected leg. A break consumes it.
     """
     ph, pl = causal_pivot_confirmations(data.high, data.low)
     upper = np.maximum(data.open, data.close).tolist()
@@ -30,7 +31,7 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
     highs, lows = data.high.tolist(), data.low.tolist()
     pivots: list[int] = []
     last_high = False
-    protected: dict[bool, list[SwingBreak]] = {False: [], True: []}
+    protected: dict[bool, SwingBreak] = {}
     failed: dict[bool, tuple[SwingBreak, float]] = {}
     for t, (h, low) in enumerate(zip(ph.tolist(), pl.tolist(), strict=True)):
         # An outside bar cannot establish an order between its own extremes.
@@ -56,10 +57,11 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                 )
                 if trend_leg and continuation:
                     failed.clear()
-                    protected[not bull].clear()
-                    stack = protected[bull]
-                    if top > bottom and (not stack or stack[-1].pivot != origin):
-                        stack.append(SwingBreak(origin, bull, False, bottom, top))
+                    protected.clear()
+                    if top > bottom:
+                        protected[bull] = SwingBreak(
+                            origin, bull, False, bottom, top, extrema[extreme]
+                        )
                 elif (
                     trend_leg
                     and not continuation
@@ -68,7 +70,10 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                     and sign * (extrema[b] - extrema[pivots[1]]) > 0
                     and top > bottom
                 ):
-                    failed[bull] = SwingBreak(origin, bull, True, bottom, top), extrema[b]
+                    failed[bull] = (
+                        SwingBreak(origin, bull, True, bottom, top, extrema[b]),
+                        extrema[b],
+                    )
 
         for bull in (False, True):
             if bull in failed:
@@ -83,6 +88,9 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                 if edge > candidate.top if bull else edge < candidate.bottom:
                     del failed[bull]
                     yield t, candidate
-            stack = protected[bull]
-            while stack and (edge > stack[-1].top if bull else edge < stack[-1].bottom):
-                yield t, stack.pop()
+            armed = protected.get(bull)
+            if armed and (edge > armed.top if bull else edge < armed.bottom):
+                del protected[bull]
+                failed.clear()
+                pivots.clear()
+                yield t, armed

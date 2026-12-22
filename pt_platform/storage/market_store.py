@@ -530,7 +530,7 @@ def load_decision_trace_by_plan_id(
     return db.fetchone(
         """
         SELECT * FROM decision_traces
-        WHERE plan_id = ?
+        WHERE plan_id = ? AND verdict='PLAN_FORMED'
         ORDER BY evaluated_at_ms DESC
         LIMIT 1;
         """,
@@ -812,20 +812,16 @@ def write_collector_health(
         )
 
 
-def load_recent_trade_plans(
-    writer: DBWriter,
-    since_ms: int,
-) -> list[sqlite3.Row]:
-    """Load recent trade_plans for restoring cooldown state after collector restart."""
-    return writer.fetchall(
-        """
-        SELECT plan_id, symbol, tf, strategy, direction, created_at_ms, expires_at_ms, meta_json
-        FROM trade_plans
-        WHERE created_at_ms >= ? OR expires_at_ms >= ?
-        ORDER BY created_at_ms ASC;
-        """,
-        (since_ms, since_ms),
+def registered_zones(
+    writer: DBWriter, symbol: str, tf: str
+) -> dict[tuple[str, str], tuple[str, str]]:
+    rows = writer.fetchall(
+        """SELECT json_extract(p.meta_json,'$.zone_id') AS zone, p.direction,p.plan_id,o.status
+           FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
+           WHERE p.symbol=? AND p.tf=? ORDER BY p.created_at_ms DESC""",
+        (symbol, tf),
     )
+    return {(r["zone"], r["direction"]): (r["plan_id"], r["status"]) for r in rows if r["zone"]}
 
 
 def prune_auxiliary_tables(
@@ -845,12 +841,9 @@ def prune_auxiliary_tables(
             ),
             ("DELETE FROM market_context WHERE ts_ms < ?;", oi_cutoff),
             ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
+            ("DELETE FROM htf_cache WHERE close_ms < ?", alerts_cutoff),
             ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", alerts_cutoff),
             ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
-            # A 4h/1d fill can still be under observation after 14 days.
-            ("""DELETE FROM trade_plans WHERE created_at_ms < ?
-                AND NOT EXISTS (SELECT 1 FROM signal_outcomes o
-                    WHERE o.plan_id=trade_plans.plan_id AND o.status='ACTIVE')""", alerts_cutoff),
         ):
             cur = conn.execute(sql, (param,))
             if cur.rowcount > 0:
@@ -1203,7 +1196,6 @@ def load_market_snapshot(
         oi_prev_value=oi_prev_value,
         oi_prev_ts_ms=oi_prev_ts_ms,
         oi_prev_valid=oi_prev_valid,
-
         force_orders=force_orders,
         closed_through_ms=last_close_ts,
         version=version,

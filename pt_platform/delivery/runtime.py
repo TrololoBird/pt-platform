@@ -297,6 +297,7 @@ class DeliveryRuntime:
                 ob_status = {}
         metrics = loads(row["close_metrics_json"]) if "close_metrics_json" in keys else {}
         return CollectorTelemetryDto(
+            clock_skew_ms=loads(row["channel_ages_json"]).get("clock_skew_ms"),
             updated_at_ms=int(row["updated_at_ms"]),
             ws_shards_connected=int(row["ws_shards_connected"]),
             ws_shards_total=int(row["ws_shards_total"]),
@@ -329,7 +330,6 @@ class DeliveryRuntime:
             last_close_eval_max_ms=int(metrics.get("last_close_eval_max_ms", 0)),
             last_close_ts_ms=int(metrics.get("last_close_ts_ms", 0)),
             last_close_eval_count=int(metrics.get("last_close_eval_count", 0)),
-
             orderbook_status=ob_status,
         )
 

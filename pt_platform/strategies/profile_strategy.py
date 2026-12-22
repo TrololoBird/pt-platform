@@ -18,11 +18,9 @@ from pt_platform.indicators.liquidity_detector import (
 from pt_platform.indicators.profile_context import course_factors, ma_confluence
 from pt_platform.strategies.common import (
     RejectionFunnel,
-    StrategyCooldownTracker,
     StrategyEvaluation,
     StrategyPolicy,
     check_stop_and_net_rr,
-    compute_expires_at_ms,
     round_tick,
     stop_too_few_ticks,
 )
@@ -91,6 +89,10 @@ def structural_target(
 def structural_stop(z: LiquidityZone) -> float:
     bottom = min(z.bottom, z.structure_low if z.structure_low is not None else z.bottom)
     top = max(z.top, z.structure_high if z.structure_high is not None else z.top)
+    if z.kind == "PP":
+        if z.structure_low is None or z.structure_high is None:
+            raise ValueError("PP requires the confirmed wave or breakout base")
+        bottom, top = z.structure_low, z.structure_high
     buffer = min(0.15 * (top - bottom), 0.05 * (bottom if z.direction == "BULL" else top))
     return bottom - buffer if z.direction == "BULL" else top + buffer
 
@@ -101,6 +103,8 @@ def _protected_zone(
     price_precision: int,
 ) -> tuple[LiquidityZone, str | None]:
     """Keep the native POC and the enclosing structure's stop bounds."""
+    if zone.kind == "PP":
+        return zone, None
     parent = min(
         (
             (frame.tf, other)
@@ -181,7 +185,7 @@ def evaluate_profile_strategy_detailed(
     policy: StrategyPolicy | None = None,
     tick_size: float = 0.0,
     price_precision: int = 8,
-    cooldown: StrategyCooldownTracker | None = None,
+    registered: dict[tuple[str, str], tuple[str, str]] | None = None,
     funnel: RejectionFunnel | None = None,
     context: Context | None = None,
     precomputed_liq: LiquidityDetectorResult | None = None,
@@ -194,7 +198,7 @@ def evaluate_profile_strategy_detailed(
         kwargs["observed"] = {**candidate, **kwargs.get("observed", {})}
         if parent := kwargs.pop("parent", None):
             detail += f" · внешняя структура {parent}"
-        if funnel and status in ("REJECTED", "COOLDOWN"):
+        if funnel and "best_candidate_zone_id" in kwargs:
             funnel.reject(code)
         return StrategyEvaluation(
             strategy=STRATEGY_NAME, status=status, reason_code=code, detail=detail, **kwargs
@@ -222,6 +226,27 @@ def evaluate_profile_strategy_detailed(
         and z.construct != "PP_EARLY"
     ]
     box = current_accumulation(bars)
+    linked = next(
+        (
+            (pid, status)
+            for pid, status in (registered or {}).values()
+            if status in ("ACTIVE", "PENDING")
+        ),
+        None,
+    )
+    existing = (
+        StrategyEvaluation(
+            strategy=STRATEGY_NAME,
+            status=linked[1],
+            reason_code=linked[1],
+            linked_plan_id=linked[0],
+            detail="Позиция в работе" if linked[1] == "ACTIVE" else "План ожидает входа",
+        )
+        if linked
+        else None
+    )
+    if not candidates and existing:
+        return existing
     if not candidates:
         if box and box.bottom <= price <= box.top:
             pos = (price - box.bottom) / (box.top - box.bottom)
@@ -248,6 +273,12 @@ def evaluate_profile_strategy_detailed(
             return skip("WAIT_REACTION", "Ждём подтверждённой реакции, повторный лимит запрещён")
         return skip("NO_CANDIDATE_ZONES", "Нет свежей структуры", "NO_SETUP")
     best: StrategyEvaluation | None = None
+    selected: StrategyEvaluation | None = None
+
+    def reject(*args: Any, **kwargs: Any) -> StrategyEvaluation:
+        current = skip(*args, **kwargs)
+        return best or current
+
     candidates.sort(key=lambda z: abs(price - _entry(z)))
     for z in candidates:
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
@@ -255,7 +286,8 @@ def evaluate_profile_strategy_detailed(
         entry = round_tick(_entry(z), tick_size)
         trigger = "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
-        max_atr = 3 if tf in ("15m", "1h") else 4
+        if registered and (z.zone_id, direction) in registered:
+            continue
         candidate = dict(
             structure=z.state if "TRAP" in z.state else z.construct,
             bottom=z.bottom,
@@ -269,7 +301,7 @@ def evaluate_profile_strategy_detailed(
             direction=direction, best_candidate_zone_id=z.zone_id, trigger_type=trigger
         )
         if box and 0.2 < (entry - box.bottom) / (box.top - box.bottom) < 0.8:
-            best = best or skip(
+            best = reject(
                 "RANGE_MIDDLE",
                 "Вход в середине незавершённого накопления",
                 observed={
@@ -281,29 +313,19 @@ def evaluate_profile_strategy_detailed(
             )
             continue
         if (sign > 0 and price <= z.top) or (sign < 0 and price >= z.bottom):
-            best = best or skip("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
+            best = reject("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
             continue
         outer, parent = _protected_zone(z, ctx, price_precision)
         if parent:
             fields["parent"] = parent
-        if distance_atr > max_atr:
-            best = best or skip(
-                "ZONE_TOO_FAR",
-                f"До входа {distance_atr:.2f} ATR > {max_atr} ATR",
-                threshold={"max_atr": max_atr},
-                **fields,
-            )
-            continue
         if ctx.missing:
-            best = best or skip(
-                "MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing), **fields
-            )
+            best = reject("MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing), **fields)
             continue
         sl = round_tick(structural_stop(outer), tick_size)
         risk = abs(entry - sl)
         candidate.update(sl=sl, stop_pct=risk / entry * 100)
         if stop_too_few_ticks(risk, tick_size):
-            best = best or skip(
+            best = reject(
                 "STOP_TOO_FEW_TICKS",
                 f"До SL {sl:.{price_precision}f} · {risk / tick_size:.2f} < 5 тиков",
                 "REJECTED",
@@ -314,7 +336,7 @@ def evaluate_profile_strategy_detailed(
             continue
         stop = risk / entry
         if stop > pol.max_stop_pct + 1e-12:
-            best = best or skip(
+            best = reject(
                 "STOP_TOO_WIDE",
                 f"Структурный SL {sl:.{price_precision}f} · {stop:.3%} > {pol.max_stop_pct:.2%}",
                 "REJECTED",
@@ -324,13 +346,11 @@ def evaluate_profile_strategy_detailed(
             )
             continue
         if (sign > 0 and bars.low[t] <= sl) or (sign < 0 and bars.high[t] >= sl):
-            best = best or skip(
-                "INVALIDATED_WICK", "Свеча пробила уровень стопа", "REJECTED", **fields
-            )
+            best = reject("INVALIDATED_WICK", "Свеча пробила уровень стопа", "REJECTED", **fields)
             continue
         target = structural_target(direction, entry, tf, liq.zones, ctx, close=price)
         if not target:
-            best = best or skip("NO_STRUCTURAL_TP", "Нет встречного структурного уровня", **fields)
+            best = reject("NO_TARGET", "Нет встречного структурного уровня", **fields)
             continue
         target = replace(target, price=round_tick(target.price, tick_size))
         ok, stop, rr = check_stop_and_net_rr(
@@ -353,7 +373,7 @@ def evaluate_profile_strategy_detailed(
         )
         if not ok:
             source = "ПП" if target.source == "PP" else "POC"
-            best = best or skip(
+            best = reject(
                 "NEAR_OBSTACLE",
                 f"Ближайший встречный уровень "
                 f"{target.price:.{price_precision}f} ({source} {target.tf}) "
@@ -363,27 +383,8 @@ def evaluate_profile_strategy_detailed(
                 **fields,
             )
             continue
-        if cooldown:
-            allowed, linked, remaining = cooldown.check_cooldown(
-                symbol=symbol,
-                strategy=STRATEGY_NAME,
-                direction=direction,
-                now_ms=now_ms,
-                tf=tf,
-                zone_id=z.zone_id,
-                trigger_type=trigger,
-                cooldown_ms=pol.cooldown_ms,
-            )
-            if not allowed:
-                best = best or skip(
-                    "COOLDOWN",
-                    "Уровень уже в работе",
-                    "COOLDOWN",
-                    linked_plan_id=linked,
-                    cooldown_remaining_ms=remaining,
-                    **fields,
-                )
-                continue
+        if selected is not None:
+            continue
         scale = 0.5 if tf in ("15m", "1h") else 1.0
         tp1, tp1_id = intermediate_target(
             target, entry, price, risk, sign, lower_zones() if lower_zones else (), tick_size
@@ -402,6 +403,8 @@ def evaluate_profile_strategy_detailed(
             setup_class="AUTO_LIMIT",
             entry_mode="AUTO_LIMIT",
             distance_atr=round(distance_atr, 4),
+            distance_pct=candidate["distance_pct"],
+            atr=float(atr[t]),
             risk_scale=scale,
             zone_id=z.zone_id,
             kind=z.kind,
@@ -444,13 +447,13 @@ def evaluate_profile_strategy_detailed(
             entry_price=entry,
             sl_price=sl,
             tp_price=target.price,
-            created_at_ms=now_ms,
-            expires_at_ms=compute_expires_at_ms(ts, tf, close_ts),
+            created_at_ms=close_ts if close_ts is not None else ts + TF_MS[tf] - 1,
+            expires_at_ms=0,
             risk_scale=scale,
             reason=reason,
             meta_json=dumps_str(meta),
         )
-        return StrategyEvaluation(
+        selected = StrategyEvaluation(
             strategy=STRATEGY_NAME,
             status="PLAN_FORMED",
             reason_code="PLAN_FORMED",
@@ -460,10 +463,7 @@ def evaluate_profile_strategy_detailed(
             observed={
                 **candidate,
                 "tp1": tp1,
-                "ttl_ms": plan.expires_at_ms
-                - (close_ts if close_ts is not None else ts + TF_MS[tf] - 1),
             },
             **fields,
         )
-    assert best is not None
-    return best
+    return selected or existing or best or skip("ZONE_USED", "Все зоны уже отработаны")
