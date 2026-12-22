@@ -262,7 +262,7 @@ def test_retirement_on_native_close_and_immediate_api_status(db: DBWriter, reaso
     joined = db.fetchone("""SELECT p.*,o.status outcome_status,o.cancel_reason
       FROM trade_plans p JOIN signal_outcomes o USING(plan_id)""")
     assert joined
-    dto, status = plan_row_to_dto(joined, end)
+    dto, status = plan_row_to_dto(joined)
     assert not dto.is_active and status == "CANCELLED_BEFORE_FILL" and dto.cancel_reason == reason
 
 

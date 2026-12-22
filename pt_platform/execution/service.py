@@ -35,6 +35,10 @@ from pt_platform.storage.execution_store import (
 
 LOGGER = logging.getLogger("pt_platform.execution.service")
 
+_SERVICE_ERRORS = (
+    ccxt.BaseError, OSError, RuntimeError, sqlite3.Error, ValueError, TypeError,
+    ArithmeticError, KeyError,
+)
 _MAX_BALANCE_AGE_MS = 120_000
 _TRANSIENT_REJECTIONS = frozenset({
     "INTRADAY_SLOT_OCCUPIED", "SYMBOL_POSITION_ALREADY_OPEN", "MAX_OPEN_POSITIONS_REACHED",
@@ -127,7 +131,8 @@ class ExecutorService:
                 ok = await self._oms.startup_reconciliation()
                 await self._refresh_balance()
                 self._last_error = "" if ok else "protection_unverified"
-            except Exception as exc:
+            except _SERVICE_ERRORS as exc:
+                self._oms.reconciled = False
                 self._last_error = f"reconcile: {exc}"
                 LOGGER.warning("Post-disconnect reconciliation failed: %s", exc)
             finally:
@@ -196,9 +201,11 @@ class ExecutorService:
                 t.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            await self._gw.close()
-            self._market_pool.close()
-            self._writer.close()
+            try:
+                await self._gw.close()
+            finally:
+                self._market_pool.close()
+                self._writer.close()
             LOGGER.info("ExecutorService stopped cleanly")
 
     async def _stop_after(self, duration_s: float) -> None:
@@ -250,7 +257,7 @@ class ExecutorService:
                         last_fill_sync = time.monotonic()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except _SERVICE_ERRORS as exc:
                 self._last_error = f"prot_ttl: {exc}"
                 LOGGER.warning("Protection/TTL loop error: %s", exc)
             await asyncio.sleep(3.0)
@@ -276,7 +283,7 @@ class ExecutorService:
                                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except _SERVICE_ERRORS as exc:
                 # P0.8: Immediately block entries on WS disconnect before sleeping
                 self._ws_orders_ok = False
                 self._oms.reconciled = False
@@ -297,7 +304,7 @@ class ExecutorService:
                             await self._oms.sync_recent_fills(c_sym)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except _SERVICE_ERRORS as exc:
                 self._ws_positions_ok = False
                 self._oms.reconciled = False
                 LOGGER.warning("watch_positions disconnected (entries blocked): %s", exc)
@@ -315,13 +322,13 @@ class ExecutorService:
                     self._balance_updated_ms = int(time.time() * 1000)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except _SERVICE_ERRORS as exc:
                 LOGGER.debug("watch_balance retry: %s", exc)
                 await asyncio.sleep(5.0)
                 if not self._stop_evt.is_set():
                     try:
                         await self._refresh_balance()
-                    except Exception as bal_exc:
+                    except _SERVICE_ERRORS as bal_exc:
                         LOGGER.debug("Balance fallback refresh failed: %s", bal_exc)
 
     async def _plan_poll_loop(self) -> None:
@@ -338,7 +345,7 @@ class ExecutorService:
                         self._last_market_dv = dv
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except _SERVICE_ERRORS as exc:
                 self._last_error = f"plan_poll: {exc}"
                 LOGGER.warning("Plan poll error: %s", exc)
             await asyncio.sleep(self._cfg.execution.plan_poll_interval_s)
@@ -501,6 +508,6 @@ class ExecutorService:
         except (ccxt.NetworkError, OSError) as exc:
             self._finish_plan(plan_id, "REJECTED", "NETWORK_ERROR")
             LOGGER.warning("Plan %s network error: %s", plan_id[:10], exc)
-        except Exception as exc:
+        except _SERVICE_ERRORS as exc:
             self._finish_plan(plan_id, "ERROR", str(exc)[:200])
             LOGGER.warning("Plan %s processing error: %s", plan_id[:10], exc)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -415,6 +416,7 @@ class _PublicStreamListener(picows.WSListener):
         transport.send(picows.WSMsgType.TEXT, payload)
 
     def on_ws_disconnected(self, transport: picows.WSTransport) -> None:
+        del transport
         self._on_disconnected(self._gen)
 
     def on_ws_frame(self, transport: picows.WSTransport, frame: picows.WSFrame) -> None:
@@ -535,8 +537,8 @@ class OrderBookWorker:
                 self._focus_pool = ReadOnlyPool(self._delivery_db_path, pool_size=1)
             row = self._focus_pool.fetchone("SELECT symbol FROM ui_focus WHERE slot = 'primary';")
             return str(row["symbol"]) if row is not None else None
-        except Exception as exc:
-            LOGGER.debug("read_ui_focus_symbol failed: %s", exc)
+        except (sqlite3.Error, OSError) as exc:
+            LOGGER.warning("read_ui_focus_symbol failed: %s", exc)
             return None
 
     async def fetch_depth_snapshot(
@@ -734,8 +736,8 @@ class OrderBookWorker:
             transport.disconnect()
             try:
                 await asyncio.wait_for(transport.wait_disconnected(), timeout=3.0)
-            except Exception:
-                LOGGER.debug("Layer B transport disconnect wait timed out")
+            except (TimeoutError, OSError, picows.WSError):
+                LOGGER.warning("Layer B disconnect failed", exc_info=True)
 
     def _reset_all_books_unsynced(self, gen: int) -> None:
         if gen != self._generation:
@@ -780,7 +782,7 @@ class OrderBookWorker:
                 if transport is not None:
                     transport.disconnect()
                 raise
-            except Exception as exc:
+            except (OSError, picows.WSError, RuntimeError) as exc:
                 self._last_error = f"ws({'public' if is_public else 'market'}): {exc}"
                 LOGGER.warning("Layer B %s WS error: %s", "public" if is_public else "market", exc)
             finally:
@@ -817,7 +819,9 @@ class OrderBookWorker:
                     self._resync_queue.put_nowait((gen, ex))
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except (
+                aiohttp.ClientError, OSError, ValueError, KeyError, TypeError, RuntimeError,
+            ) as exc:
                 self._last_error = f"snapshot({ex}): {exc}"
                 LOGGER.warning("L2 snapshot failed for %s: %s", ex, exc)
                 await asyncio.sleep(2.0)

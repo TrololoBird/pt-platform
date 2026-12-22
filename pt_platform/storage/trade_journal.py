@@ -3,9 +3,9 @@
 import math
 import sqlite3
 
-from pt_platform.core.json_codec import loads
 from pt_platform.core.types import TradePlan
 from pt_platform.storage.db import DBWriter
+from pt_platform.storage.outcome_context import plan_metadata
 
 JOURNAL_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS entry_journal (
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS position_marks (
 
 def record_entry_plan(writer: DBWriter, plan: TradePlan, *, account_id: str, mode: str) -> None:
     """Freeze the original entry context before submitting an order."""
-    meta = loads(plan.meta_json)
+    meta = plan_metadata(plan.meta_json)
     keys = ("setup_type", "entry_origin", "target_source", "policy_version")
     values = [meta.get(key) for key in keys]
     if any(value is not None and not isinstance(value, str) for value in values):

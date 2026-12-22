@@ -11,6 +11,7 @@ from typing import cast
 
 import aiohttp
 import uvicorn
+from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import dumps_str, loads
@@ -301,7 +302,15 @@ async def _dispatch_lane(
                         )
                         png = await renderer.render_png(request)
                         status["png_error"] = "" if png else "timeout"
-                    except Exception as exc:
+                    except (
+                        HTTPException,
+                        sqlite3.Error,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        OSError,
+                        RuntimeError,
+                    ) as exc:
                         status["png_error"] = str(exc)
                         LOGGER.warning("Skipping chart for outbox id %d: %s", ids[0], exc)
                 status[prefix + "last_outcome"] = await tg.dispatch_attempt(
@@ -313,7 +322,7 @@ async def _dispatch_lane(
                 )
             status[prefix + "last_loop_ms"] = int(time.time() * 1000)
             status[prefix + "last_error"] = ""
-        except Exception as exc:
+        except (aiohttp.ClientError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
             status[prefix + "last_error"] = type(exc).__name__
             LOGGER.warning("Telegram %sloop error (%s)", prefix, type(exc).__name__)
         await asyncio.sleep(0.5 if emergency else 3.0)
@@ -333,12 +342,12 @@ async def _telegram_alert_loop(
             group.create_task(_dispatch_lane(runtime, tg, session, stop_evt, renderer))
     finally:
         runtime.tg_worker_status["state"] = "stopped"
-        renderer.close()
+        await asyncio.to_thread(renderer.close)
 
 
 async def run_delivery_service(config: PlatformConfig) -> None:
     """Start Uvicorn serving pt-delivery FastAPI app + optional Telegram worker (1 DBWriter)."""
-    runtime = DeliveryRuntime(config)
+    runtime = await asyncio.to_thread(DeliveryRuntime, config)
     app = create_app(config, runtime=runtime)
     uv_cfg = uvicorn.Config(
         app,
@@ -376,4 +385,4 @@ async def run_delivery_service(config: PlatformConfig) -> None:
         if tg_task is not None:
             tg_task.cancel()
             await asyncio.gather(tg_task, return_exceptions=True)
-        runtime.close()
+        await asyncio.to_thread(runtime.close)

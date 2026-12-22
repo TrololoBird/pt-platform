@@ -1,5 +1,7 @@
 """Final synchronous sizing against the current account state and venue limits."""
 
+import math
+
 from pt_platform.config import ExecutionConfig
 from pt_platform.core.types import TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
@@ -49,7 +51,8 @@ def size_entry(
         return 0.0, decision.reason
     amount = gateway.format_amount(symbol, decision.amount)
     if (
-        amount > decision.amount
+        not math.isfinite(amount)
+        or amount > decision.amount
         or amount < min_qty
         or amount * decision.notional_usdt / decision.amount < max(5, min_notional)
     ):

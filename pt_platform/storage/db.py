@@ -24,12 +24,16 @@ class DBWriter:
             check_same_thread=False,
             timeout=busy_timeout_ms / 1000.0,
         )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._conn.execute("PRAGMA synchronous = NORMAL;")
-        self._conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA temp_store = MEMORY;")
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA synchronous = NORMAL;")
+            self._conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA temp_store = MEMORY;")
+        except BaseException:
+            self._conn.close()
+            raise
 
     @property
     def path(self) -> Path:
@@ -151,15 +155,20 @@ class ReadOnlyPool:
         self._busy_timeout_ms = int(busy_timeout_ms)
         self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=pool_size)
         self._all_conns: list[sqlite3.Connection] = []
-        for _ in range(pool_size):
-            conn = self._open_ro_connection()
-            self._all_conns.append(conn)
-            self._pool.put(conn)
-        self._observer_conn = self._open_ro_connection()
+        try:
+            for _ in range(pool_size):
+                conn = self._open_ro_connection()
+                self._all_conns.append(conn)
+                self._pool.put(conn)
+            self._observer_conn = self._open_ro_connection()
+        except BaseException:
+            for opened in self._all_conns:
+                opened.close()
+            raise
         self._observer_lock = threading.Lock()
 
     def _open_ro_connection(self) -> sqlite3.Connection:
-        uri = f"file:{self._path.as_posix()}?mode=ro"
+        uri = f"{self._path.as_uri()}?mode=ro"
         conn = sqlite3.connect(
             uri,
             uri=True,
@@ -167,9 +176,13 @@ class ReadOnlyPool:
             check_same_thread=False,
             timeout=self._busy_timeout_ms / 1000.0,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON;")
-        conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms};")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms};")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     @contextmanager

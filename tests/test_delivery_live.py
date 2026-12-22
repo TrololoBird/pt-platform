@@ -115,6 +115,9 @@ def test_ws_live_and_plan_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         task = asyncio.create_task(server.serve())
         try:
             while not server.started:
+                if task.done():
+                    await task
+                    pytest.fail("Server stopped before startup")
                 await asyncio.sleep(0.02)
             async with (
                 aiohttp.ClientSession() as session,

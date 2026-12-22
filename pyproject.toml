@@ -20,6 +20,13 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "pytest-cov==7.1.0",
+    "pytest-timeout==2.4.0",
+    "hypothesis==6.177.3",
+    "beartype==0.23.1",
+    "vulture==2.16",
+    "import-linter==2.18",
+    "radon==6.0.1",
     "pyright==1.1.414",
     "ruff==0.17.7",
     "pytest==9.2.0",
@@ -31,10 +38,36 @@ line-length = 100
 exclude = [".venv", "pt_platform/delivery/static/vendor", "docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "S110", "S112"]
-ignore = ["RUF001", "RUF002", "RUF003"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "BLE", "S", "ASYNC", "DTZ", "NPY", "TRY", "RET", "ARG", "PLW"]
+ignore = ["RUF001", "RUF002", "RUF003", "TRY003", "TRY301"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "ARG", "PLW", "BLE001", "S105", "S106", "S314"]
+"audit/forensics/*" = ["S101", "PLW3301"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+filterwarnings = ["error"]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.importlinter]
+root_package = "pt_platform"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Pure indicators"
+type = "forbidden"
+source_modules = ["pt_platform.indicators"]
+forbidden_modules = [
+    "pt_platform.storage", "pt_platform.delivery", "pt_platform.execution",
+    "aiohttp", "ccxt", "picows",
+]
+
+[[tool.importlinter.contracts]]
+name = "Acyclic subsystems"
+type = "acyclic_siblings"
+ancestors = [
+    "pt_platform.delivery", "pt_platform.collector",
+    "pt_platform.execution", "pt_platform.strategies",
+]

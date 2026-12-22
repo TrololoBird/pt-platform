@@ -176,12 +176,12 @@ async def fetch_bingx_catalogs() -> tuple[set[str] | None, set[str] | None, int]
     try:
         live_syms = await _fetch_bingx_swap_symbols(sandbox=False)
         LOGGER.info("Loaded %d active BingX LIVE USDT-M swap symbols", len(live_syms))
-    except Exception as exc:
+    except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
         LOGGER.warning("Failed to load BingX LIVE catalog: %s", exc)
     try:
         vst_syms = await _fetch_bingx_swap_symbols(sandbox=True)
         LOGGER.info("Loaded %d active BingX VST USDT-M swap symbols", len(vst_syms))
-    except Exception as exc:
+    except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
         LOGGER.warning("Failed to load BingX VST catalog: %s", exc)
     return live_syms, vst_syms, checked_ms
 
@@ -269,7 +269,7 @@ class BinanceRestBackfill:
         tickers: dict[str, Any] = {}
         try:
             tickers = await self._exchange.fetch_tickers()
-        except Exception as exc:
+        except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
             LOGGER.warning("Initial fetch_tickers failed (will populate via WS): %s", exc)
 
         now_ms = int(time.time() * 1000)
@@ -474,8 +474,8 @@ class BinanceRestBackfill:
             LOGGER.warning("Rate limit on fetch_open_interest(%s): %s", symbol, exc)
             await asyncio.sleep(2.0)
             return None
-        except Exception as exc:
-            LOGGER.debug("fetch_open_interest(%s) failed: %s", symbol, exc)
+        except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
+            LOGGER.warning("fetch_open_interest(%s) failed: %s", symbol, exc)
             return None
 
         oi_amount = float(data.get("openInterestAmount") or 0.0)
@@ -597,7 +597,7 @@ async def run_initial_backfill(
                 )
                 if gaps > 0:
                     failed_series.append((inst.symbol, tf))
-            except Exception as exc:
+            except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
                 LOGGER.warning("Backfill failed for %s %s: %s", inst.symbol, tf, exc)
                 if on_error is not None:
                     on_error("backfill_fetch")
@@ -693,7 +693,7 @@ async def heal_reconnected_series(
                         unhealed_series.discard((symbol, tf))
                 elif prev is not None and prev[1] >= expected_open:
                     unhealed_series.discard((symbol, tf))
-            except Exception as exc:
+            except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
                 LOGGER.warning("Reconnect heal failed for %s %s: %s", symbol, tf, exc)
                 if on_error is not None:
                     on_error("reconnect_heal")
@@ -980,7 +980,7 @@ async def run_spot_1d_backfill(
                     limit=lim,
                     end_ms=now_ms,
                 )
-            except Exception as exc:
+            except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
                 LOGGER.warning("Spot 1D fetch failed for %s: %s", si.symbol, exc)
                 if on_error is not None:
                     on_error("spot_1d_fetch")

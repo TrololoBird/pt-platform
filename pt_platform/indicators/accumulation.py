@@ -75,9 +75,9 @@ def compact_body_range(
     for start in range(max(floor, end - 22), end - 6):
         values = closes[start:end]
         if (
-            min(min(values), min(opens[start:end]))
+            min(*values, *opens[start:end])
             <= exit_price
-            <= max(max(values), max(opens[start:end]))
+            <= max(*values, *opens[start:end])
         ):
             continue
         ordered = sorted(values)
@@ -140,7 +140,8 @@ def find_accumulation(
             3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
         ) * atr:
             windows.append((start, top, bottom))
-    for start, top, bottom in reversed(windows):
+    for win_start, top, bottom in reversed(windows):
+        start = win_start
         height = top - bottom
         tol = min(0.25 * height, max(0.18 * height, 0.15 * atr))
         while start > floor and highs[start - 1] <= top and lows[start - 1] >= bottom:

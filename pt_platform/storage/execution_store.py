@@ -11,6 +11,7 @@ from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
 from pt_platform.storage.trade_journal import enrich_closed_trade
 
+_NO_CANCELLED_PLANS: frozenset[str] = frozenset()
 _STATUS_RANK: dict[str, int] = {
     OrderStatus.QUEUED.value: 1,
     OrderStatus.IN_FLIGHT.value: 2,
@@ -442,7 +443,7 @@ def list_expired_bot_entries(
     *,
     account_id: str = "default",
     mode: str = "VST",
-    cancelled_plans: frozenset[str] = frozenset(),
+    cancelled_plans: frozenset[str] = _NO_CANCELLED_PLANS,
 ) -> list[tuple[str, str, str, float, str, float | None, float | None, str | None]]:
     """Only BOT entries whose TTL expired or whose source signal was cancelled."""
     rows = writer.fetchall(

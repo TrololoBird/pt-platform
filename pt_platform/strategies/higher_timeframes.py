@@ -1,6 +1,7 @@
 """Same-symbol structural context as of a closed Futures candle."""
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -43,7 +44,7 @@ def _levels(f: Frame) -> list[tuple[str, float, float]]:
 
 
 def _nearest(
-    frames: dict[str, list[tuple[str, float, float]]], price: float
+    frames: Mapping[str, Sequence[tuple[str, float, float] | list[Any]]], price: float
 ) -> dict[str, dict[str, Any]]:
     if not math.isfinite(price) or price <= 0:
         return {}

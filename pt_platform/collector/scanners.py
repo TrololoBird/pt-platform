@@ -18,17 +18,25 @@ from pt_platform.storage.market_store import load_market_snapshot
 Scanner = Literal["divergences", "peak_dump", "reversal_1d"]
 
 
+_UPSERT_SUFFIX = (
+    " (symbol, tf, bar_open_ms, bar_close_ms, items_json) VALUES (?, ?, ?, ?, ?) "
+    "ON CONFLICT(symbol, tf) DO UPDATE SET "
+    "bar_open_ms=excluded.bar_open_ms, bar_close_ms=excluded.bar_close_ms, "
+    "items_json=excluded.items_json WHERE excluded.bar_open_ms >= bar_open_ms"
+)
+_UPSERT_SQL: dict[Scanner, str] = {
+    "divergences": f"INSERT INTO scanner_divergences{_UPSERT_SUFFIX}",
+    "peak_dump": f"INSERT INTO scanner_peak_dump{_UPSERT_SUFFIX}",
+    "reversal_1d": f"INSERT INTO scanner_reversal_1d{_UPSERT_SUFFIX}",
+}
+
+
 def _upsert(
     conn: sqlite3.Connection, name: Scanner, snap: MarketSnapshot, items: list[dict[str, Any]]
 ) -> None:
     # A delayed warmup or retry must never replace a newer live close.
     conn.execute(
-        f"""INSERT INTO scanner_{name} (symbol, tf, bar_open_ms, bar_close_ms, items_json)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(symbol, tf) DO UPDATE SET
-                bar_open_ms=excluded.bar_open_ms, bar_close_ms=excluded.bar_close_ms,
-                items_json=excluded.items_json
-            WHERE excluded.bar_open_ms >= scanner_{name}.bar_open_ms""",
+        _UPSERT_SQL[name],
         (snap.symbol, snap.tf, int(snap.open_ts[-1]), int(snap.close_ts[-1]), dumps_str(items)),
     )
 

@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 import ccxt
 import ccxt.pro as ccxtpro
+from ccxt.base.types import ConstructorArgs
 
 from pt_platform.config import ExecutionConfig
 
@@ -79,7 +80,7 @@ class BingXGateway:
         self.account_id: str = (
             f"bingx_{self.mode_label.lower()}_{sha256(cfg.api_key.encode()).hexdigest()[:20]}"
         )
-        ex_cfg: dict[str, Any] = {
+        ex_cfg: ConstructorArgs = {
             "apiKey": cfg.api_key,
             "secret": cfg.api_secret,
             "enableRateLimit": True,
@@ -88,7 +89,7 @@ class BingXGateway:
                 "listenKeyRefreshRate": cfg.listen_key_refresh_ms,
             },
         }
-        self._ex: Any = ccxtpro.bingx(ex_cfg)  # type: ignore[arg-type]
+        self._ex: Any = ccxtpro.bingx(ex_cfg)
         self._ex.newUpdates = True
         self._ex.streaming.update(
             {
@@ -115,25 +116,26 @@ class BingXGateway:
         if self._cfg.api_key and self._cfg.api_secret:
             await self.sync_position_mode(self._cfg.hedged)
 
+    async def _read_hedged(self) -> bool:
+        mode = await self._ex.fetch_position_mode()
+        hedged = mode.get("hedged") if isinstance(mode, dict) else None
+        if not isinstance(hedged, bool):
+            raise TypeError("Missing or invalid BingX hedged flag")
+        return hedged
+
     async def sync_position_mode(self, desired_hedged: bool) -> bool:
-        try:
-            mode_info = await self._ex.fetch_position_mode()
-            current = bool(mode_info.get("hedged", False))
+        self.position_mode_synced = False
+        current = await self._read_hedged()
+        if current != desired_hedged:
+            await self._ex.set_position_mode(desired_hedged)
+            current = await self._read_hedged()
             if current != desired_hedged:
-                await self._ex.set_position_mode(desired_hedged)
-                verify_info = await self._ex.fetch_position_mode()
-                current = bool(verify_info.get("hedged", False))
-                if current != desired_hedged:
-                    raise RuntimeError(
-                        f"Position mode verify mismatch: wanted {desired_hedged}, got {current}"
-                    )
-            self.hedged = current
-            self.position_mode_synced = True
-            return self.hedged
-        except Exception as exc:
-            self.position_mode_synced = False
-            LOGGER.error("Position mode sync failed (entries blocked): %s", exc)
-            raise
+                raise RuntimeError(
+                    f"Position mode verify mismatch: wanted {desired_hedged}, got {current}"
+                )
+        self.hedged = current
+        self.position_mode_synced = True
+        return current
 
     def has_market(self, symbol: str) -> bool:
         m = (self._ex.markets or {}).get(symbol)
@@ -198,10 +200,18 @@ class BingXGateway:
         free_map = bal.get("free") or {}
         for code in self.balance_codes:
             entry = bal.get(code)
-            if isinstance(entry, dict) and entry.get("free") is not None:
-                return float(entry["free"])
-            if free_map.get(code) is not None:
-                return float(free_map[code])
+            raw = entry.get("free") if isinstance(entry, dict) else None
+            if raw is None and isinstance(free_map, dict):
+                raw = free_map.get(code)
+            if raw is None:
+                continue
+            if isinstance(raw, bool):
+                return None
+            try:
+                amount = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return amount if math.isfinite(amount) else None
         return None
 
     async def fetch_free_balance_usdt(self) -> float:
@@ -225,8 +235,11 @@ class BingXGateway:
         fmt_sl = self.format_price(symbol, sl_price)
         fmt_tp = self.format_price(symbol, tp_price)
 
-        if fmt_amt <= 0.0:
+        if not math.isfinite(fmt_amt) or fmt_amt <= 0.0:
             raise ValueError(f"Rounded amount <= 0 for {symbol}: {fmt_amt}")
+        prices = (fmt_sl, fmt_tp) if fmt_price is None else (fmt_sl, fmt_price, fmt_tp)
+        if not all(math.isfinite(value) and value > 0.0 for value in prices):
+            raise ValueError(f"Invalid rounded price for {symbol}")
         if fmt_price is not None:
             if side == "buy" and not (fmt_sl < fmt_price < fmt_tp):
                 raise ValueError(
@@ -279,6 +292,7 @@ class BingXGateway:
         fmt_amt = self.format_amount(symbol, amount)
         fmt_trig = self.format_price(symbol, trigger_price)
         key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
+        LOGGER.info("Submitting %s on %s for local attempt %s", kind, symbol, client_order_id)
         # Conditional orders are linked by exchange IDs only. Never send a client ID.
         params: dict[str, Any] = {
             **self._close_params(close_side),

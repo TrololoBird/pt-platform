@@ -2,8 +2,11 @@
 
 import asyncio
 import logging
+import sqlite3
 import time
 from typing import Any
+
+import ccxt
 
 from pt_platform.execution.bingx_gateway import BingXGateway
 from pt_platform.execution.oms import OrderManagementSystem
@@ -61,5 +64,5 @@ async def sample_open_positions(
                 hedged=gateway.hedged,
                 observed_at_ms=int(time.time() * 1000),
             )
-        except Exception as exc:
+        except (ccxt.BaseError, OSError, sqlite3.Error, ValueError, TypeError) as exc:
             LOGGER.warning("Position mark sampling failed: %s", exc)

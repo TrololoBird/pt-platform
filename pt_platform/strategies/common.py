@@ -162,7 +162,6 @@ def publish_trade_plan_and_alert(
     plan: TradePlan,
     *,
     title: str,
-    now_ms: int,
     trace: DecisionTraceRecord,
 ) -> tuple[bool, bool]:
     """Publish the plan, alert and trace in a single transaction."""

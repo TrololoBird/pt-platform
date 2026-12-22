@@ -2,8 +2,16 @@
 
 import math
 import sqlite3
+from typing import Any
 
 from pt_platform.core.json_codec import loads
+
+
+def plan_metadata(raw: str) -> dict[str, Any]:
+    context = loads(raw)
+    if not isinstance(context, dict):
+        raise TypeError("Plan metadata must be a JSON object")
+    return context
 
 
 def engine_cohort(strategy: str, version: object) -> str:
@@ -12,8 +20,10 @@ def engine_cohort(strategy: str, version: object) -> str:
     return "legacy"
 
 
-def liquidity_class(symbol: str, volume: float | None) -> str:
-    if volume is None or not math.isfinite(volume) or volume <= 0:
+def liquidity_class(symbol: str, volume: object) -> str:
+    if isinstance(volume, bool) or not isinstance(volume, int | float):
+        return "unknown"
+    if volume <= 0 or (isinstance(volume, float) and not math.isfinite(volume)):
         return "unknown"
     if symbol.partition("/")[0] in {"BTC", "ETH", "SOL", "BNB"}:
         return "major"
@@ -27,7 +37,7 @@ def backfill_outcomes(conn: sqlite3.Connection) -> None:
         """SELECT plan_id, p.strategy, p.meta_json, p.symbol
            FROM trade_plans p JOIN signal_outcomes USING(plan_id)"""
     ):
-        context = loads(meta)
+        context = plan_metadata(meta)
         updates.append(
             (
                 engine_cohort(strategy, context.get("policy_version")),

@@ -104,7 +104,7 @@ class _BinanceShardListener(picows.WSListener):
                     await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except (picows.WSError, OSError, RuntimeError, ValueError) as exc:
             LOGGER.warning("Shard %d subscription send error: %s", self._shard_id, exc)
             self._on_subscribe_error(self._shard_id, str(exc))
             transport.disconnect()
@@ -154,6 +154,7 @@ class _BinanceShardListener(picows.WSListener):
         self._on_payload(parsed)
 
     def on_ws_disconnected(self, transport: picows.WSTransport) -> None:
+        del transport
         if self._sub_task is not None and not self._sub_task.done():
             self._sub_task.cancel()
         self._on_disconnected(self._shard_id)
@@ -354,7 +355,7 @@ class BinanceMarketWS:
                 await transport.wait_disconnected()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except (picows.WSError, OSError, RuntimeError, ValueError) as exc:
                 LOGGER.warning("WS shard %d error: %s (reconnect in %.1fs)", shard_id, exc, backoff)
             finally:
                 self._transports.pop(shard_id, None)

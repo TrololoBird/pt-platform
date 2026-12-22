@@ -10,11 +10,14 @@ import logging
 import multiprocessing
 import os
 import resource
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
+
+import ccxt.async_support as ccxt_async
 
 from pt_platform.collector.backfill import (
     BinanceRestBackfill,
@@ -211,7 +214,7 @@ class CollectorService:
             delivery_db_path=config.dbs.delivery_db,
             max_symbols=4,
         )
-        self._backfill_complete = False
+        self._backfill_ready = asyncio.Event()
         self._stop_evt = asyncio.Event()
         self._telemetry = CollectorTelemetry()
 
@@ -250,7 +253,7 @@ class CollectorService:
             loop_lag_max_ms=round(self._telemetry.loop_lag_max_ms(), 2),
             gc_pause_max_ms=round(self._telemetry.gc_pause_max_ms, 2),
             last_exchange_event_ms=self._ws.last_exchange_event_ms if self._ws is not None else 0,
-            backfill_complete=self._backfill_complete,
+            backfill_complete=self._backfill_ready.is_set(),
             degraded=self._telemetry.degraded,
             degraded_reasons=sorted(self._telemetry.degraded_reasons),
             wal_busy=busy,
@@ -282,7 +285,7 @@ class CollectorService:
         if not candle.is_closed:
             return
         self._close_timing.received(candle, int(time.time() * 1000))
-        if not self._backfill_complete:
+        if not self._backfill_ready.is_set():
             self._ws_candle_buffer.append(candle)
             if len(self._ws_candle_buffer) > _MAX_STARTUP_CANDLES:
                 dropped = self._ws_candle_buffer[:-_MAX_STARTUP_CANDLES]
@@ -455,7 +458,7 @@ class CollectorService:
                         if inst.is_active
                         for tf in self._cfg.collector.timeframes
                     )
-                    self._backfill_complete = True
+                    self._backfill_ready.set()
                     await self._run_chunked_prune()
                     await asyncio.to_thread(self._persist_health)
                     LOGGER.info(
@@ -490,15 +493,15 @@ class CollectorService:
             await self._rest.close()
             await self._spot_rest.close()
             try:
-                if self._backfill_complete:
+                if self._backfill_ready.is_set():
                     self._live_candles.extend(self._ws_candle_buffer)
                 self._ws_candle_buffer.clear()
                 await asyncio.wait_for(self._flush_pending_writes(), timeout=10.0)
                 await asyncio.to_thread(self._persist_health)
-            except Exception as exc:
+            except (sqlite3.Error, OSError, RuntimeError) as exc:
                 LOGGER.warning("Final flush error during shutdown: %s", exc)
             self._telemetry.uninstall_gc_hook()
-            self._analysis.shutdown(cancel_futures=True)
+            await asyncio.to_thread(self._analysis.shutdown, cancel_futures=True)
             self._writer.close()
             LOGGER.info("CollectorService stopped cleanly")
 
@@ -533,7 +536,7 @@ class CollectorService:
                     bar_limits=self._cfg.bar_limits,
                     series_list=series_list,
                     unhealed_series=self._unhealed_series,
-                    queue_new_closes=self._backfill_complete,
+                    queue_new_closes=self._backfill_ready.is_set(),
                     on_new_closes=self._enqueue_evaluations,
                     concurrency=max(self._cfg.collector.backfill_concurrency // 2, 2),
                     on_error=self._telemetry.record_error,
@@ -545,7 +548,7 @@ class CollectorService:
             self._candles_written += healed
             if healed > 0:
                 self._scanner_refresh.update(series_list)
-                if self._backfill_complete:
+                if self._backfill_ready.is_set():
                     await asyncio.to_thread(
                         track_signals,
                         self._writer,
@@ -559,7 +562,7 @@ class CollectorService:
     async def _scanner_refresh_loop(self) -> None:
         """Compute startup and healed snapshots, leaving live closes to the signal loop."""
         while not self._stop_evt.is_set():
-            if not self._backfill_complete or not self._scanner_refresh:
+            if not self._backfill_ready.is_set() or not self._scanner_refresh:
                 await asyncio.sleep(1)
                 continue
             pending = {(sym, tf) for sym, tf, _ in self._incomplete_eval_bars}
@@ -675,8 +678,9 @@ class CollectorService:
         self._enqueue_evaluations(pending)
 
     async def _evaluation_loop(self) -> None:
-        while not self._backfill_complete and not self._stop_evt.is_set():
-            await asyncio.sleep(0.2)
+        await self._backfill_ready.wait()
+        if self._stop_evt.is_set():
+            return
         await self._recover_evaluations()
         warmup = iter(inst.symbol for inst in self._instruments if inst.is_active)
         self._prepare_next.update(
@@ -764,7 +768,7 @@ class CollectorService:
             if (c.symbol, c.tf) not in blocked:
                 try:
                     self._batch.prepare(self._writer, self._analysis, c)
-                except Exception as exc:
+                except (sqlite3.Error, ValueError, RuntimeError) as exc:
                     self._telemetry.record_error("snapshot_load")
                     LOGGER.warning("Cannot prepare %s %s: %s", c.symbol, c.tf, exc)
                     blocked.add((c.symbol, c.tf))
@@ -778,7 +782,7 @@ class CollectorService:
                 plans_written += p_w
                 alerts_written += a_w
                 ok_bars.append(c)
-            except Exception as exc:
+            except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
                 del self._batch.traces[before:]
                 blocked.add((c.symbol, c.tf))
                 failed_bars.append(c)
@@ -901,7 +905,6 @@ class CollectorService:
                 self._writer,
                 chosen,
                 title=f"{prefix} {chosen.direction} | {c.symbol} ({c.tf})",
-                now_ms=now_ms,
                 trace=trace,
             )
             if p_ok:
@@ -987,7 +990,7 @@ class CollectorService:
                     self._spot_1d_ready = True
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except (ccxt_async.BaseError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                 self._telemetry.record_error("spot_1d_loop")
                 LOGGER.warning("Spot 1D refresh loop error: %s", exc)
             # Re-check every 10 minutes (picks up 00:00 UTC daily close promptly)
@@ -1052,7 +1055,7 @@ class CollectorService:
                     self._ob_worker.stop()
                     try:
                         await asyncio.wait_for(worker_task, timeout=4.0)
-                    except Exception as exc:
+                    except (OSError, RuntimeError, ExceptionGroup) as exc:
                         LOGGER.warning("Layer B shutdown for %s: %s", current_ex_id, exc)
                     worker_task = None
                     current_ex_id = None
@@ -1134,7 +1137,7 @@ class CollectorService:
                 self._oi_errors += errs
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except (ccxt_async.BaseError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                 self._telemetry.record_error("oi_funding")
                 LOGGER.warning("OI/funding poll cycle error: %s", exc)
                 await asyncio.sleep(5)
@@ -1142,12 +1145,12 @@ class CollectorService:
     async def _run_chunked_prune(self) -> None:
         """Prune each TF separately in worker thread with event-loop yields (lagMax < 1s)."""
         deleted = 0
-        for tf, limit in self._cfg.bar_limits.items():
+        for tf, configured in self._cfg.bar_limits.items():
             if self._stop_evt.is_set():
                 return
             # Retain the signal candle plus chart context for the 14-day archive.
             # Grow locally without requesting extra history on every bootstrap.
-            limit = max(limit, {"15m": 1400, "30m": 700}.get(tf, 0))
+            limit = max(configured, {"15m": 1400, "30m": 700}.get(tf, 0))
             deleted += await asyncio.to_thread(prune_candles_for_tf, self._writer, tf, limit)
             await asyncio.sleep(0)
         aux_del, ckpt = await asyncio.to_thread(
@@ -1161,7 +1164,7 @@ class CollectorService:
         interval = self._cfg.collector.prune_interval_s
         while not self._stop_evt.is_set():
             await asyncio.sleep(interval)
-            if self._backfill_complete:
+            if self._backfill_ready.is_set():
                 await self._run_chunked_prune()
 
     async def _lag_probe_loop(self) -> None:

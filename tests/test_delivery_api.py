@@ -89,9 +89,12 @@ def _seed_market_db(db_path: Path) -> None:
                 )
                 for i in range(len(ohlcv))
             ]
-            for table in ("scanner_divergences", "scanner_peak_dump"):
+            for query in (
+                "INSERT INTO scanner_divergences VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO scanner_peak_dump VALUES (?, ?, ?, ?, ?)",
+            ):
                 conn.execute(
-                    f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?)",
+                    query,
                     ("BTC/USDT:USDT", "1h", rows[-1][2], rows[-1][3], "[]"),
                 )
             conn.executemany(
@@ -139,6 +142,9 @@ def test_delivery_api_read_only_and_endpoints(
         server = uvicorn.Server(uv_cfg)
         task = asyncio.create_task(server.serve())
         while not server.started:
+            if task.done():
+                await task
+                pytest.fail("Server stopped before startup")
             await asyncio.sleep(0.02)
         try:
             async with aiohttp.ClientSession() as session:

@@ -1,0 +1,203 @@
+"""Migration, SQL plan and aggregation contracts on isolated SQLite files."""
+
+from pathlib import Path
+
+import pytest
+
+from pt_platform.config import DatabasePaths, PlatformConfig
+from pt_platform.delivery.runtime import DeliveryRuntime
+from pt_platform.delivery.signal_stats import load_signal_stats
+from pt_platform.execution.entry_policy import intraday_occupied
+from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.market_store import seed_signal_outcomes
+from pt_platform.storage.outcome_context import engine_cohort, liquidity_class
+from pt_platform.storage.schemas import (
+    DELIVERY_SCHEMA_SQL,
+    EXECUTION_SCHEMA_SQL,
+    MARKET_SCHEMA_SQL,
+    migrate_delivery_schema,
+    migrate_execution_schema,
+    migrate_market_schema,
+)
+
+
+def _check_integrity(db: DBWriter, version: int) -> None:
+    assert db.execute("PRAGMA user_version").fetchone()[0] == version
+    assert [r[0] for r in db.fetchall("PRAGMA integrity_check")] == ["ok"]
+    assert db.fetchall("PRAGMA foreign_key_check") == []
+    assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+
+def _indexed(db: DBWriter, sql: str, *params: str | int) -> None:
+    steps = [row["detail"] for row in db.fetchall("EXPLAIN QUERY PLAN " + sql, params)]
+    assert any(step.startswith("SEARCH ") for step in steps), steps
+    assert not any(step.startswith("SCAN ") for step in steps), steps
+
+
+def _plan(db: DBWriter, meta: str) -> None:
+    db.execute(
+        """INSERT INTO trade_plans VALUES
+           ('p','ALT/USDT','1h','profile_strategy',1,'LONG','POST_ONLY',
+            100,90,130,1,2,0.5,'reason',?)""",
+        (meta,),
+    )
+
+
+def test_market_v4_to_v7(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL.replace("'CANCELLED_BEFORE_FILL',", ""))
+        _plan(db, '{"policy_version":"profile-2026","volume_24h_usdt":25000000}')
+        with db.transaction() as conn:
+            assert seed_signal_outcomes(conn, 1) == 1
+        db.execute("UPDATE signal_outcomes SET filled_at_ms=599999,filled_bar_ts=300000")
+        for column in (
+            "engine_cohort",
+            "resolution_tf",
+            "liquidity_class",
+            "cancel_reason",
+            "entry_mode",
+        ):
+            db.execute(f"ALTER TABLE signal_outcomes DROP COLUMN {column}")
+        db.execute("PRAGMA user_version=4")
+        for _ in range(2):
+            db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+            _check_integrity(db, 7)
+            row = db.execute(
+                "SELECT plan_id,engine_cohort,liquidity_class,resolution_tf FROM signal_outcomes"
+            ).fetchone()
+            assert tuple(row) == ("p", "profile_2026", "25-100M", "5m")
+        _indexed(
+            db,
+            "SELECT * FROM candles WHERE symbol=? AND tf=? ORDER BY open_ts DESC LIMIT 500",
+            "ALT/USDT",
+            "1h",
+        )
+        _indexed(db, "SELECT * FROM market_context WHERE symbol=?", "ALT/USDT")
+        _indexed(
+            db,
+            "SELECT * FROM signal_outcomes WHERE status=? ORDER BY created_at_ms DESC",
+            "PENDING",
+        )
+
+
+def test_execution_v1_to_v5(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as db:
+        db.init_schema("""
+            PRAGMA user_version=1;
+            CREATE TABLE consumed_plans(plan_id TEXT PRIMARY KEY,status TEXT,ts_ms INTEGER);
+            INSERT INTO consumed_plans VALUES ('plan','SKIPPED',5);
+            CREATE TABLE orders(client_order_id TEXT PRIMARY KEY, symbol TEXT, side TEXT,
+                order_type TEXT,status TEXT,amount REAL,created_at_ms INT,updated_at_ms INT);
+            INSERT INTO orders VALUES ('abc','ALT','BUY','LIMIT','FILLED',1,10,20);
+        """)
+        for _ in range(2):
+            db.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
+            _check_integrity(db, 5)
+            assert not db.try_consume_plan(plan_id="plan", status="NEW", ts_ms=7)
+            assert tuple(
+                db.execute("SELECT client_order_id, account_id, mode FROM orders").fetchone()
+            ) == ("abc", "default", "VST")
+        _indexed(
+            db,
+            "SELECT * FROM orders WHERE account_id=? AND mode=? AND symbol=? AND status=?",
+            "default",
+            "VST",
+            "ALT",
+            "FILLED",
+        )
+        _indexed(
+            db,
+            "SELECT * FROM fills WHERE account_id=? AND mode=? AND symbol=? ORDER BY ts_ms DESC",
+            "default",
+            "VST",
+            "ALT",
+        )
+        _indexed(
+            db,
+            "SELECT * FROM trades_pnl WHERE account_id=? AND mode=? "
+            "ORDER BY closed_at_ms DESC LIMIT 50",
+            "default",
+            "VST",
+        )
+        assert not intraday_occupied(db, account_id="default", mode="VST")
+        db.execute("UPDATE orders SET owner='BOT'")
+        assert intraday_occupied(db, account_id="default", mode="VST")
+
+
+def test_delivery_v1_to_v2(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "delivery.db") as db:
+        db.init_schema(DELIVERY_SCHEMA_SQL)
+        db.execute("ALTER TABLE tg_outbox DROP COLUMN expires_at_ms")
+        db.execute("PRAGMA user_version=1")
+        db.execute("INSERT INTO tg_outbox(topic,text,created_at_ms) VALUES ('t','test',1)")
+        for _ in range(2):
+            db.init_schema(DELIVERY_SCHEMA_SQL, migrate_fn=migrate_delivery_schema)
+            _check_integrity(db, 2)
+            assert tuple(db.execute("SELECT text,expires_at_ms FROM tg_outbox").fetchone()) == (
+                "test",
+                0,
+            )
+
+
+def test_future_versions_are_preserved(tmp_path: Path) -> None:
+    for name, schema, migrate in (
+        ("delivery", DELIVERY_SCHEMA_SQL, migrate_delivery_schema),
+        ("market", MARKET_SCHEMA_SQL, migrate_market_schema),
+        ("execution", EXECUTION_SCHEMA_SQL, migrate_execution_schema),
+    ):
+        with DBWriter(tmp_path / name) as db:
+            db.execute("PRAGMA user_version=99")
+            with pytest.raises(RuntimeError, match="Unsupported"):
+                db.init_schema(schema, migrate_fn=migrate)
+            _check_integrity(db, 99)
+            assert db.fetchall("SELECT name FROM sqlite_master") == []
+
+
+def test_empty_and_null_aggregates(tmp_path: Path) -> None:
+    paths = DatabasePaths(tmp_path / "market.db", tmp_path / "exec.db", tmp_path / "delivery.db")
+    with DBWriter(paths.market_db) as db:
+        db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        runtime = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=paths))
+        try:
+            assert runtime.load_telegram_queue_counts() == (0, 0)
+            empty = load_signal_stats(
+                runtime.market_pool, since_ms=0, tf="all", vst_only=False, limit=10
+            )
+            assert empty.summary.total_signals == 0
+            assert empty.summary.avg_net_r is None
+            assert empty.summary.profit_factor_r is None
+            _plan(db, '{"volume_24h_usdt":null}')
+            with db.transaction() as conn:
+                assert seed_signal_outcomes(conn, 1, "p") == 1
+                assert seed_signal_outcomes(conn, 1) == 0
+            db.execute("UPDATE signal_outcomes SET status='EXPIRED_OPEN'")
+            stats = load_signal_stats(
+                runtime.market_pool, since_ms=0, tf="all", vst_only=False, limit=10
+            )
+            assert stats.summary.closed_count == 1
+            assert stats.summary.total_net_r == stats.summary.avg_net_r == 0
+            assert stats.summary.avg_mfe_r == stats.summary.avg_mae_r == 0
+            assert stats.items[0].liquidity_class == "unknown"
+            assert stats.items[0].result_r == 0
+        finally:
+            runtime.close()
+
+
+def test_publication_context_boundaries() -> None:
+    assert engine_cohort("profile_strategy", "profile-2026") == "profile_2026"
+    assert engine_cohort("profile_strategy", None) == "legacy"
+    assert engine_cohort("other", "profile-2026") == "legacy"
+    for value in (None, 0.0, -1.0, float("inf"), float("nan"), "", True):
+        assert liquidity_class("BTC/USDT", value) == "unknown"
+    assert liquidity_class("BTC/USDT", 1.0) == "major"
+    assert liquidity_class("ALT/USDT", 24_999_999.0) == "<25M"
+    assert liquidity_class("ALT/USDT", 25_000_000.0) == "25-100M"
+    assert liquidity_class("ALT/USDT", 99_999_999.0) == "25-100M"
+    assert liquidity_class("ALT/USDT", 100_000_000.0) == "100M+"
+
+
+def test_read_only_uri_escapes_filename(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "market?#.db") as db:
+        db.execute("CREATE TABLE proof (id INT)")
+        with ReadOnlyPool(db.path) as pool:
+            assert pool.fetchall("SELECT * FROM proof") == []

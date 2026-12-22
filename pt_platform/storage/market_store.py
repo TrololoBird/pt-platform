@@ -8,7 +8,7 @@ from typing import Literal
 
 import numpy as np
 
-from pt_platform.core.json_codec import dumps_str, loads
+from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import (
     TF_MS,
     Candle,
@@ -25,7 +25,7 @@ from pt_platform.core.types import (
     TradePlan,
 )
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
-from pt_platform.storage.outcome_context import engine_cohort, liquidity_class
+from pt_platform.storage.outcome_context import engine_cohort, liquidity_class, plan_metadata
 
 DEFAULT_OI_MAX_AGE_MS = 1_800_000
 CANONICAL_CALC_WINDOW = 500
@@ -135,11 +135,10 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
             rows,
         )
         if active_symbols:
-            placeholders = ",".join("?" for _ in active_symbols)
             conn.execute(
-                f"UPDATE instruments SET is_active = 0 "
-                f"WHERE is_active = 1 AND symbol NOT IN ({placeholders});",
-                active_symbols,
+                """UPDATE instruments SET is_active = 0
+                   WHERE is_active = 1 AND symbol NOT IN (SELECT value FROM json_each(?))""",
+                (dumps_str(active_symbols),),
             )
     return len(rows)
 
@@ -558,18 +557,21 @@ def load_decision_trace_by_bar(
 
 def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | None = None) -> int:
     """Snapshot plan metadata and catalog eligibility on publication or initial catch-up."""
-    where = (
-        "p.plan_id=?" if plan_id is not None else
-        "NOT EXISTS (SELECT 1 FROM signal_outcomes o WHERE o.plan_id=p.plan_id)"
-    )
-    plans = conn.execute(
-        f"""SELECT p.*, COALESCE(i.tradable_on_bingx_vst,0) AS vst FROM trade_plans p
-            LEFT JOIN instruments i ON i.symbol=p.symbol WHERE {where}""",
-        (plan_id,) if plan_id is not None else (),
-    )
+    if plan_id is None:
+        plans = conn.execute(
+            """SELECT p.*, COALESCE(i.tradable_on_bingx_vst,0) AS vst FROM trade_plans p
+               LEFT JOIN instruments i ON i.symbol=p.symbol
+               WHERE NOT EXISTS (SELECT 1 FROM signal_outcomes o WHERE o.plan_id=p.plan_id)"""
+        )
+    else:
+        plans = conn.execute(
+            """SELECT p.*, COALESCE(i.tradable_on_bingx_vst,0) AS vst FROM trade_plans p
+               LEFT JOIN instruments i ON i.symbol=p.symbol WHERE p.plan_id=?""",
+            (plan_id,),
+        )
     rows = []
     for p in plans:
-        meta = loads(p["meta_json"])
+        meta = plan_metadata(p["meta_json"])
         rr = meta.get("planned_net_rr", meta.get("net_rr"))
         structure = meta.get("structure_type") or meta.get("setup_type") or "UNKNOWN"
         rows.append((
@@ -890,11 +892,10 @@ def write_spot_instruments(writer: DBWriter, instruments: Sequence[SpotInstrumen
             rows,
         )
         if active_syms:
-            placeholders = ",".join("?" for _ in active_syms)
             conn.execute(
-                f"UPDATE spot_instruments SET is_active = 0 "
-                f"WHERE is_active = 1 AND symbol NOT IN ({placeholders});",
-                active_syms,
+                """UPDATE spot_instruments SET is_active = 0
+                   WHERE is_active = 1 AND symbol NOT IN (SELECT value FROM json_each(?))""",
+                (dumps_str(active_syms),),
             )
     return len(rows)
 

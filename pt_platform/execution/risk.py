@@ -72,6 +72,15 @@ def evaluate_pre_trade_risk(
     if has_symbol_position:
         return RiskEvaluation(False, "SYMBOL_POSITION_ALREADY_OPEN")
 
+    if open_positions_count < 0 or not math.isfinite(open_exposure_usdt) or open_exposure_usdt < 0:
+        return RiskEvaluation(False, "UNKNOWN_OPEN_EXPOSURE")
+    if not all(math.isfinite(v) and v >= 0 for v in (min_qty, min_notional, step_size, tick_size)):
+        return RiskEvaluation(False, "INVALID_MARKET_RULES")
+    if not all(math.isfinite(v) and v > 0 for v in (
+        cfg.max_exposure_usdt, cfg.max_stop_pct, cfg.risk_usdt, cfg.risk_pct
+    )):
+        return RiskEvaluation(False, "INVALID_RISK_BUDGET")
+
     if open_positions_count >= cfg.max_open_positions:
         return RiskEvaluation(False, "MAX_OPEN_POSITIONS_REACHED")
 
@@ -96,15 +105,16 @@ def evaluate_pre_trade_risk(
         return RiskEvaluation(False, "INVALID_PROFILE_PRICE")
 
     if plan.direction == "SHORT":
-        meta = loads(plan.meta_json)
-        timestamp = live_ticker_ts_ms if live_ticker_ts_ms is not None else meta.get("ticker_ts_ms")
-        volume = (
-            live_volume_24h_usdt
-            if live_volume_24h_usdt is not None
-            else meta.get("volume_24h_usdt")
-        )
+        # Timestamp and turnover must describe the same snapshot.
+        timestamp, volume = live_ticker_ts_ms, live_volume_24h_usdt
+        if timestamp is None and volume is None:
+            meta = loads(plan.meta_json)
+            timestamp, volume = meta.get("ticker_ts_ms"), meta.get("volume_24h_usdt")
         now = now_ms if now_ms is not None else time.time_ns() // 1_000_000
-        if not isinstance(timestamp, int) or not -1_000 <= now - timestamp <= 600_000:
+        if (
+            not isinstance(timestamp, int) or isinstance(timestamp, bool)
+            or timestamp <= 0 or not -1_000 <= now - timestamp <= 600_000
+        ):
             return RiskEvaluation(False, "STALE_MARKET_DATA")
         if (
             not isinstance(volume, (int, float))
@@ -165,7 +175,11 @@ def evaluate_pre_trade_risk(
     budget_risk = min(cfg.risk_usdt, free_balance_usdt * min(cfg.risk_pct, 0.01)) * plan.risk_scale
     if not math.isfinite(budget_risk) or budget_risk <= 0:
         return RiskEvaluation(False, "INVALID_RISK_BUDGET")
+    if not math.isfinite(effective_risk_per_unit) or effective_risk_per_unit <= 0:
+        return RiskEvaluation(False, "INVALID_RISK_BUDGET")
     amount = budget_risk / effective_risk_per_unit
+    if not math.isfinite(amount) or (step_size > 0 and not math.isfinite(amount / step_size)):
+        return RiskEvaluation(False, "INVALID_RISK_BUDGET")
     if step_size > 0.0:
         amount = math.floor(amount / step_size) * step_size
     notional = amount * eff_entry

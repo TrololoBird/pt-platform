@@ -501,8 +501,6 @@ CREATE INDEX IF NOT EXISTS idx_oms_events_id
 )
 
 DELIVERY_SCHEMA_SQL = """
-PRAGMA user_version = 2;
-
 CREATE TABLE IF NOT EXISTS tg_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     dedup_key TEXT UNIQUE,
@@ -552,9 +550,24 @@ def _add_column_if_missing(
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition};")
 
 
+def _copy_rows(
+    conn: sqlite3.Connection, source: str, target: str, columns: set[str],
+) -> None:
+    """Copy only canonical columns between migration tables, without interpolating values."""
+    if not columns or not all(name.isidentifier() for name in (source, target, *columns)):
+        raise ValueError("Invalid migration identifier")
+    names = ", ".join(f'"{name}"' for name in sorted(columns))
+    statement = " ".join((
+        "INSERT INTO", f'"{target}"', f"({names})", "SELECT", names, "FROM", f'"{source}"',
+    ))
+    conn.execute(statement)
+
+
 def migrate_market_schema(conn: sqlite3.Connection) -> None:
     """Upgrade market tables in the collector transaction."""
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version > 7:
+        raise RuntimeError(f"Unsupported market schema v{version}")
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
@@ -577,8 +590,8 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         end = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS decision_traces", start)
         table, *indexes = MARKET_SCHEMA_SQL[start:end].strip().rstrip(";").split(";")
         conn.execute(table)
-        columns = ",".join(sorted(_table_columns(conn, "signal_outcomes")))
-        conn.execute(f"INSERT INTO signal_outcomes ({columns}) SELECT {columns} FROM old_outcomes")
+        columns = _table_columns(conn, "signal_outcomes")
+        _copy_rows(conn, "old_outcomes", "signal_outcomes", columns)
         conn.execute("DROP TABLE old_outcomes")
         for index in indexes:
             conn.execute(index)
@@ -801,14 +814,14 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         start = EXECUTION_SCHEMA_SQL.index(f"CREATE TABLE IF NOT EXISTS {table} (")
         ddl = EXECUTION_SCHEMA_SQL[start : EXECUTION_SCHEMA_SQL.index(";", start)]
         current = conn.execute(f"PRAGMA table_info({table})").fetchall()
-        conn.execute(ddl.replace(f" {table} (", f" {table}_new (", 1))
+        replacement = ddl.replace("IF NOT EXISTS ", "", 1)
+        conn.execute(replacement.replace(f" {table} (", f" {table}_new (", 1))
         desired = conn.execute(f"PRAGMA table_info({table}_new)").fetchall()
         if [tuple(r) for r in desired] == [tuple(r) for r in current]:
             conn.execute(f"DROP TABLE {table}_new")
             continue
         common = {r[1] for r in current} & {r[1] for r in desired}
-        cols = ", ".join(r[1] for r in desired if r[1] in common)
-        conn.execute(f"INSERT INTO {table}_new ({cols}) SELECT {cols} FROM {table}")
+        _copy_rows(conn, table, f"{table}_new", common)
         conn.execute(f"DROP TABLE {table}")
         conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_oms_events_id ON oms_events(id)")
@@ -843,4 +856,9 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:
     """Idempotently migrate existing delivery.db tables to v2 columns."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version > 2:
+        raise RuntimeError(f"Unsupported delivery schema v{version}")
     _add_column_if_missing(conn, "tg_outbox", "expires_at_ms", "INTEGER NOT NULL DEFAULT 0")
+    if version < 2:
+        conn.execute("PRAGMA user_version = 2;")

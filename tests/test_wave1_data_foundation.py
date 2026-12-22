@@ -21,7 +21,7 @@ from pt_platform.core.types import (
     TickerSnapshot,
     TradePlan,
 )
-from pt_platform.delivery.decision_trace import load_market_context
+from pt_platform.delivery.market_context import load_market_context
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.market_store import (
@@ -151,7 +151,7 @@ def test_d1_batch_dedup_keeps_distinct_open_ts_and_tracks_failed_eval(tmp_path: 
     )
     svc = CollectorService(cfg)
     svc._writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
-    svc._backfill_complete = True
+    svc._backfill_ready.set()
     try:
         t1 = 1_700_000_000_000
         t2 = t1 + TF_MS["15m"]

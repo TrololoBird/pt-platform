@@ -146,11 +146,11 @@ def test_per_leg_fee_model_and_post_commit_registry(tmp_path: Path) -> None:
             metrics_json="{}",
         )
         p_ok, a_ok = publish_trade_plan_and_alert(
-            writer, plan, title="Profile LONG", now_ms=now_ms, trace=trace
+            writer, plan, title="Profile LONG", trace=trace
         )
         assert p_ok is True and a_ok is True
         assert publish_trade_plan_and_alert(
-            writer, plan, title="duplicate", now_ms=now_ms, trace=trace
+            writer, plan, title="duplicate", trace=trace
         ) == (False, False)
 
 

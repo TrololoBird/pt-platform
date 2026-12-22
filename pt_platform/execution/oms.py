@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from decimal import Decimal
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import ccxt
 
@@ -43,6 +45,12 @@ LOGGER = logging.getLogger("pt_platform.execution.oms")
 ProtectionTrigger = tuple[str, Literal["LONG", "SHORT"], float, float, float, str, str]
 
 
+_NO_CANCELLATIONS: frozenset[str] = frozenset()
+_EXCHANGE_ERRORS = (ccxt.BaseError, OSError, RuntimeError, ValueError, TypeError, ArithmeticError)
+_RECONCILIATION_ERRORS = (*_EXCHANGE_ERRORS, sqlite3.Error, KeyError)
+
+
+@runtime_checkable
 class ExchangeGatewayProtocol(Protocol):
     """Protocol implemented by BingXGateway."""
 
@@ -157,13 +165,14 @@ class OrderManagementSystem:
                 account_id=self.account_id,
                 mode=self.mode,
             )
-        except Exception as exc:
+        except sqlite3.Error as exc:
             LOGGER.critical("Failed to persist P0 event [%s]: %s", event_type, exc)
         if self._on_p0_alert is not None:
             try:
                 self._on_p0_alert(msg)
-            except Exception as exc:
-                LOGGER.critical("P0 alert callback failed [%s]: %s", event_type, exc)
+            except Exception:
+                # A third-party alert callback must never interrupt an emergency close.
+                LOGGER.exception("P0 alert callback failed [%s]", event_type)
 
     def persist_queued_order(self, state: OrderState) -> None:
         insert_queued_order(
@@ -417,7 +426,7 @@ class OrderManagementSystem:
                         symbol=sym,
                     )
                     raise
-                except Exception as exc:
+                except _RECONCILIATION_ERRORS as exc:
                     LOGGER.debug("Order resolve retry for %s (%s): %s", coid, sym, exc)
 
     async def _resolve_missing_order(
@@ -559,7 +568,7 @@ class OrderManagementSystem:
                 clear_pending()
                 return True
             orders = await self._gw.fetch_open_orders(symbol)
-        except Exception as exc:
+        except _RECONCILIATION_ERRORS as exc:
             self.reconciled = False
             self._safe_emit_p0(
                 f"Protection blocked on {symbol}: {exc}",
@@ -630,7 +639,7 @@ class OrderManagementSystem:
                 order_id, trigger = exchange_ids(response)
                 if not order_id and not trigger:
                     raise ValueError("Missing conditional order ID")
-            except Exception as exc:
+            except _EXCHANGE_ERRORS as exc:
                 if role == "TP":
                     raise
                 self._safe_emit_p0(
@@ -647,10 +656,8 @@ class OrderManagementSystem:
                     if oid in entries and order.get("symbol") == symbol:
                         try:
                             await self._gw.cancel_order(oid, symbol)
-                        except Exception as cancel_error:
-                            LOGGER.error(
-                                "Emergency entry cancellation %s failed: %s", oid, cancel_error
-                            )
+                        except _EXCHANGE_ERRORS:
+                            LOGGER.exception("Emergency entry cancellation %s failed", oid)
                 await self.sync_recent_fills(symbol)
                 if symbol in self.fill_gaps:
                     return False
@@ -685,14 +692,14 @@ class OrderManagementSystem:
                 self.reconciled = False
                 self._safe_emit_p0(f"No verified stop on {symbol}", symbol=symbol)
                 return False
-        except Exception as exc:
+        except _RECONCILIATION_ERRORS as exc:
             self.reconciled = False
             self._safe_emit_p0(f"Stop verification blocked on {symbol}: {exc}", symbol=symbol)
             return False
         try:
             if not await repair("TAKE_PROFIT_MARKET", tp_price):
                 raise RuntimeError("TP not confirmed by open orders")
-        except Exception as exc:
+        except _RECONCILIATION_ERRORS as exc:
             LOGGER.warning("TP retry on %s, verified stop preserved: %s", symbol, exc)
             self._writer.execute(
                 """UPDATE orders SET protection_pending=1
@@ -771,7 +778,7 @@ class OrderManagementSystem:
             if self.auth_locked or profile_rejection(plan):
                 return OrderStatus.REJECTED
             amount, reason = await recheck_before_send()
-            if amount <= 0:
+            if not math.isfinite(amount) or amount <= 0:
                 LOGGER.info("Pre-send lock recheck rejected %s: %s", plan.symbol, reason)
                 return OrderStatus.REJECTED
 
@@ -866,7 +873,7 @@ class OrderManagementSystem:
                     raw_error=str(val_exc),
                 )
                 return OrderStatus.REJECTED
-            except Exception as exc:
+            except _EXCHANGE_ERRORS as exc:
                 kind = classify_ccxt_error(exc)
                 err_ts = int(time.time() * 1000)
                 if kind == GatewayErrorKind.AUTH_P0:
@@ -1091,7 +1098,7 @@ class OrderManagementSystem:
         return closed_syms
 
     async def poll_and_expire_orders(
-        self, cancelled_plans: frozenset[str] = frozenset()
+        self, cancelled_plans: frozenset[str] = _NO_CANCELLATIONS
     ) -> None:
         """Resolve non-terminal orders and cancel strictly expired BOT ENTRY orders (P0.3/P0.7)."""
         now_ms = int(time.time() * 1000)
@@ -1105,7 +1112,7 @@ class OrderManagementSystem:
             async with self.symbol_lock(sym):
                 try:
                     await self._gw.cancel_order(ex_id, sym)
-                except Exception as exc:
+                except _EXCHANGE_ERRORS as exc:
                     LOGGER.warning("Cancel expired BOT ENTRY %s (%s) error: %s", coid, sym, exc)
                 # P0.7: Always re-fetch final order state after cancel to capture any race fill!
                 final_filled = _prev_filled
@@ -1120,7 +1127,7 @@ class OrderManagementSystem:
                             now_ms=int(time.time() * 1000),
                             hedged=self._gw.hedged,
                         )
-                except Exception as f_exc:
+                except _RECONCILIATION_ERRORS as f_exc:
                     LOGGER.warning(
                         "Post-cancel fetch failed for %s (%s); keeping IN_FLIGHT: %s",
                         coid,
@@ -1336,14 +1343,16 @@ class OrderManagementSystem:
                         or side not in ("BUY", "SELL")
                         or ps not in ("LONG", "SHORT", "BOTH")
                         or ts_ms <= 0
-                        or price <= 0
-                        or qty <= 0
+                        or not math.isfinite(price) or price <= 0
+                        or not math.isfinite(qty) or qty <= 0
                         or tr.get("symbol") not in (None, sym)
                     ):
                         raise ValueError("Incomplete or misrouted fill")
                     fee = tr.get("fee") or {}
                     currency = str(fee.get("currency") or info.get("currency") or "UNKNOWN")
                     cost = float(fee.get("cost") or 0)
+                    if not math.isfinite(cost):
+                        raise ValueError("Non-finite fill fee")
                     fid = str(tr.get("id") or "")
                     if not fid:
                         # Count identical fills per window when tradeId is absent.
@@ -1398,7 +1407,7 @@ class OrderManagementSystem:
                         self._writer, sym, account_id=self.account_id, mode=self.mode
                     )
                     total_inserted += inserted
-            except Exception as exc:
+            except _RECONCILIATION_ERRORS as exc:
                 self.fill_gaps.add(sym)
                 self._safe_emit_p0(
                     f"Fill history incomplete on {sym}: {exc}",

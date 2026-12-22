@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pt_platform.storage.execution_store import infer_order_meta
+from pt_platform.storage.execution_store import infer_order_meta, parse_positive_float
 
 Kind = Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"]
 
@@ -66,7 +66,7 @@ def inspect_coverage(
             continue
         owned.append(oid)
         trigger_key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
-        stop = float(
+        stop = parse_positive_float(
             info.get("stopPrice")
             or order.get(trigger_key)
             or order.get("stopPrice")
@@ -74,7 +74,7 @@ def inspect_coverage(
             or 0
         )
         remaining = order.get("remaining")
-        amount = float(
+        amount = parse_positive_float(
             remaining
             if remaining is not None
             else info.get("origQty") or info.get("quantity") or order.get("amount") or 0

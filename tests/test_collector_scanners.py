@@ -23,7 +23,7 @@ def _service(root: Path) -> CollectorService:
     dbs = DatabasePaths(root / "market.db", root / "execution.db", root / "delivery.db")
     svc = CollectorService(PlatformConfig(base_dir=root, dbs=dbs))
     svc._writer.init_schema(MARKET_SCHEMA_SQL)
-    svc._backfill_complete = True
+    svc._backfill_ready.set()
     return svc
 
 
@@ -63,8 +63,8 @@ def test_shutdown_does_not_ack_unscanned_bars(tmp_path: Path) -> None:
         asyncio.run(svc._drain_evaluations())
         assert not load_pending_evaluations(svc._writer)
         assert svc._tf_last_close_ms["5m"] == bars[-1].close_ts
-        for table in ("scanner_divergences", "scanner_peak_dump"):
-            rows = svc._writer.fetchall(f"SELECT * FROM {table}")
+        for query in ("SELECT * FROM scanner_divergences", "SELECT * FROM scanner_peak_dump"):
+            rows = svc._writer.fetchall(query)
             assert len(rows) == 1
             assert rows[0]["bar_open_ms"] == bars[-1].open_ts
         assert not svc._writer.fetchall("SELECT * FROM trade_plans")

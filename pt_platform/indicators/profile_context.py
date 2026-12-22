@@ -34,7 +34,8 @@ def course_factors(close: FloatArr) -> CourseFactors:
         valid = np.isfinite(widths).all(axis=1)
         ranks = np.count_nonzero(widths <= widths[:, -1:], axis=1)
         percentile[118:] = np.where(valid, ranks, np.nan)
-    return CourseFactors(ma, exp, mid + half, mid - half, percentile <= 20, width, percentile)
+    lower = np.maximum(mid - half, 0.0)
+    return CourseFactors(ma, exp, mid + half, lower, percentile <= 20, width, percentile)
 
 
 def ma_confluence(

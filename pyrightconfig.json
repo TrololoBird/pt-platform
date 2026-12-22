@@ -7,6 +7,11 @@
   "include": ["pt_platform", "tests"],
   "exclude": [".venv", "**/__pycache__", "pt_platform/delivery/static/vendor", "docs"],
   "reportMissingTypeStubs": "none",
+  "reportOptionalMemberAccess": "error",
+  "reportOptionalSubscript": "error",
+  "reportOptionalOperand": "error",
+  "reportUnnecessaryComparison": "error",
+  "reportCallInDefaultInitializer": "error",
   "reportUnusedImport": "error",
   "reportUnusedVariable": "error",
   "reportUnnecessaryIsInstance": "warning"

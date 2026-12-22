@@ -16,9 +16,9 @@ import aiohttp
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.json_codec import loads
+from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
-from pt_platform.delivery.decision_trace import load_market_context
+from pt_platform.delivery.market_context import load_market_context
 from pt_platform.delivery.schemas import (
     CollectorTelemetryDto,
     ExecutorTelemetryDto,
@@ -240,24 +240,23 @@ class DeliveryRuntime:
         self.ensure_execution_pool()
         if self.execution_pool is None:
             return {pid: ("UNAVAILABLE", 0.0) for pid in plan_ids}
-        placeholders = ",".join("?" for _ in plan_ids)
         try:
             version = self.execution_pool.fetchone("PRAGMA user_version")
             if version and int(version[0]) >= 3:
-                query = f"""
+                query = """
                     SELECT c.plan_id, COALESCE(o.status,c.status) AS status,
                            COALESCE(o.filled,0) AS filled
                     FROM executor_heartbeat h JOIN consumed_plans c
                       ON c.account_id=h.account_id AND c.mode=h.mode
                     LEFT JOIN orders o ON o.plan_id=c.plan_id AND o.account_id=c.account_id
                       AND o.mode=c.mode AND o.owner='BOT' AND o.role='ENTRY'
-                    WHERE h.id=1 AND c.plan_id IN ({placeholders})
+                    WHERE h.id=1 AND c.plan_id IN (SELECT value FROM json_each(?))
                     ORDER BY o.updated_at_ms ASC
                 """
             else:
                 query = ("SELECT plan_id, status, 0 AS filled FROM consumed_plans "
-                         f"WHERE plan_id IN ({placeholders})")
-            rows = self.execution_pool.fetchall(query, tuple(plan_ids))
+                         "WHERE plan_id IN (SELECT value FROM json_each(?))")
+            rows = self.execution_pool.fetchall(query, (dumps_str(list(plan_ids)),))
             return {str(r["plan_id"]): (str(r["status"]), float(r["filled"])) for r in rows}
         except sqlite3.Error:
             return {pid: ("UNAVAILABLE", 0.0) for pid in plan_ids}
@@ -747,34 +746,30 @@ class DeliveryRuntime:
         side: str | None = None, grade: str | None = None,
     ) -> dict[str, Any]:
         """Read coverage and hits from one SQLite snapshot, including empty scans."""
-        table, order = {
-            "divergences": ("scanner_divergences",
-                            "j.value->>'confirmed_time' DESC, j.value->>'strength'"),
-            "peak_dump": ("scanner_peak_dump", "j.value->>'time' DESC, abs(j.value->>'z_dev')"),
-            "reversal": ("scanner_reversal_1d",
-                         "j.value->>'accumulation' DESC, j.value->>'touch' DESC, "
-                         "(j.value->>'regime' IN ('RECLAIM','NEAR_FLOOR','BELOW_FLOOR')) DESC, "
-                         "j.value->>'capitulation'"),
-        }[scanner]
         spot = scanner == "reversal"
-        universe = "spot_instruments" if spot else "instruments"
-        vst = "AND i.tradable_on_bingx_vst=1" if vst_only and not spot else ""
-        filters = ""
-        params: list[object] = [tf]
-        if side:
-            filters += " AND j.value->>'side' = ?"
-            params.append(side)
-        if grade:
-            filters += " AND j.value->>'grade' = ?"
-            params.append(grade)
-        params.append(limit)
-        # Restrict output to one bar. Partial generations must not borrow older rows.
-        rows = self.market_pool.fetchall(
-            f"""
-            WITH universe AS MATERIALIZED (
-                SELECT i.symbol, s.bar_open_ms, s.bar_close_ms, s.items_json
-                FROM {universe} i LEFT JOIN {table} s ON s.symbol=i.symbol AND s.tf=?
-                WHERE i.is_active=1 {vst}
+        source = {
+            "divergences": "FROM instruments i LEFT JOIN scanner_divergences s",
+            "peak_dump": "FROM instruments i LEFT JOIN scanner_peak_dump s",
+            "reversal": "FROM spot_instruments i LEFT JOIN scanner_reversal_1d s",
+        }[scanner]
+        # Only fixed schema fragments are selected here. All values are bound.
+        universe = " ".join((
+            "WITH universe AS MATERIALIZED (",
+            "SELECT i.symbol, s.bar_open_ms, s.bar_close_ms, s.items_json",
+            source, "ON s.symbol=i.symbol AND s.tf=? WHERE i.is_active=1",
+            "AND i.tradable_on_bingx_vst=1" if vst_only and not spot else "",
+        ))
+        order = {
+            "divergences": "j.value->>'confirmed_time' DESC, j.value->>'strength'",
+            "peak_dump": "j.value->>'time' DESC, abs(j.value->>'z_dev')",
+            "reversal": (
+                "j.value->>'accumulation' DESC, j.value->>'touch' DESC, "
+                "(j.value->>'regime' IN ('RECLAIM','NEAR_FLOOR','BELOW_FLOOR')) DESC, "
+                "j.value->>'capitulation'"
+            ),
+        }[scanner]
+        # Partial generations must not borrow older rows.
+        hits = """
             ), coverage AS (
                 SELECT count(*) AS total, max(bar_open_ms) AS opened,
                        max(bar_close_ms) AS closed FROM universe
@@ -782,11 +777,16 @@ class DeliveryRuntime:
                 SELECT u.* FROM universe u JOIN coverage c ON u.bar_open_ms=c.opened
             ), hits AS (
                 SELECT j.value AS item FROM current_bar b, json_each(b.items_json) j
-                WHERE 1 {filters} ORDER BY {order} DESC, b.symbol LIMIT ?
+                WHERE (? IS NULL OR j.value->>'side' = ?)
+                  AND (? IS NULL OR j.value->>'grade' = ?) ORDER BY
+        """
+        page = """DESC, b.symbol LIMIT ?
             )
             SELECT c.*, (SELECT count(*) FROM current_bar) AS scanned, h.item
             FROM coverage c LEFT JOIN hits h ON 1
-            """, params,
+        """
+        rows = self.market_pool.fetchall(
+            " ".join((universe, hits, order, page)), (tf, side, side, grade, grade, limit)
         )
         meta = rows[0]
         return dict(

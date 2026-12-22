@@ -225,7 +225,7 @@ def test_daily_tick_geometry_published_to_stats(tmp_path: Path) -> None:
     path = tmp_path / "market.db"
     with DBWriter(path) as writer:
         writer.init_schema(MARKET_SCHEMA_SQL)
-        assert publish_trade_plan_and_alert(writer, plan, title="BTC", now_ms=now, trace=trace) == (
+        assert publish_trade_plan_and_alert(writer, plan, title="BTC", trace=trace) == (
             True,
             True,
         )

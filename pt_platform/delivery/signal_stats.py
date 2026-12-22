@@ -120,19 +120,13 @@ def load_signal_stats(
     vst_only: bool,
     limit: int,
 ) -> SignalStatsResponse:
-    where = "o.created_at_ms >= ?"
-    params: list[int | str] = [since_ms]
-    if tf != "all":
-        where += " AND o.tf = ?"
-        params.append(tf)
-    if vst_only:
-        where += " AND o.tradable_on_bingx_vst = 1"
+    params = (since_ms, tf, tf, vst_only)
     # One WAL snapshot for all groups and the independently limited detail page.
     with pool.connection() as conn:
         conn.execute("BEGIN")
         try:
             rows = conn.execute(
-                f"""
+                """
                 SELECT tf, direction, structure_type, status, symbol, liquidity_class,
                        CASE WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
                                  <1 THEN '<1%'
@@ -148,14 +142,16 @@ def load_signal_stats(
                        COALESCE(SUM(MAX(result_r, 0)),0) AS gains,
                        COALESCE(SUM(MAX(-result_r, 0)),0) AS losses,
                        COALESCE(SUM(mfe_r),0) AS mfe, COALESCE(SUM(mae_r),0) AS mae
-                FROM signal_outcomes o WHERE {where}
+                FROM signal_outcomes o WHERE o.created_at_ms >= ?
+                  AND (? = 'all' OR o.tf = ?)
+                  AND (NOT ? OR o.tradable_on_bingx_vst = 1)
                 GROUP BY tf, direction, structure_type, status, symbol, liquidity_class,
                          stop_band
             """,
                 params,
             ).fetchall()
             items = conn.execute(
-                f"""
+                """
                 SELECT o.entry_mode, o.resolution_tf, o.liquidity_class, o.plan_id, o.symbol,
                        o.tf, o.direction, o.structure_type, o.status, o.entry_price, o.sl_price,
                        o.tp1_price, o.tp_price, COALESCE(o.result_r,0.0) AS result_r,
@@ -164,7 +160,10 @@ def load_signal_stats(
                        o.created_at_ms, o.resolved_at_ms
                 FROM signal_outcomes o
                 JOIN trade_plans p USING(plan_id)
-                WHERE {where} AND o.status IN ('ACTIVE','HIT_TP','HIT_SL','EXPIRED_OPEN')
+                WHERE o.created_at_ms >= ?
+                  AND (? = 'all' OR o.tf = ?)
+                  AND (NOT ? OR o.tradable_on_bingx_vst = 1)
+                  AND o.status IN ('ACTIVE','HIT_TP','HIT_SL','EXPIRED_OPEN')
                 ORDER BY o.created_at_ms DESC, o.plan_id LIMIT ?
             """,
                 (*params, limit),

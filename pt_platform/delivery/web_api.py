@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -409,10 +409,10 @@ def create_app(
 
     @app.get("/api/instruments", response_model=list[InstrumentItem])
     async def get_instruments(
-        q: str = Query(default=""),
-        bingx_only: bool = Query(default=False),
-        vst_only: bool = Query(default=False),
-        limit: int = Query(default=550, ge=1, le=1000),
+        q: str = "",
+        bingx_only: bool = False,
+        vst_only: bool = False,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 550,
     ) -> list[InstrumentItem]:
         return await _run_offloaded(
             lambda: _rt().load_instruments(
@@ -422,10 +422,10 @@ def create_app(
 
     @app.get("/api/candles", response_model=CandlesResponse)
     async def get_candles(
-        symbol: str = Query(...),
-        tf: str = Query(default="1h"),
-        market: str = Query(default="futures"),
-        limit: int = Query(default=CANONICAL_CALC_WINDOW, ge=10, le=1400),
+        symbol: str,
+        tf: str = "1h",
+        market: str = "futures",
+        limit: Annotated[int, Query(ge=10, le=1400)] = CANONICAL_CALC_WINDOW,
     ) -> CandlesResponse:
         m_lit = _validate_market(market)
         eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
@@ -470,13 +470,11 @@ def create_app(
 
     @app.get("/api/indicators", response_model=IndicatorsResponse)
     async def get_indicators(
-        symbol: str = Query(...),
-        tf: str = Query(default="1h"),
-        market: str = Query(default="futures"),
-        limit: int = Query(default=CANONICAL_CALC_WINDOW, ge=20, le=1000),
-        layers: str = Query(
-            default="liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal"
-        ),
+        symbol: str,
+        tf: str = "1h",
+        market: str = "futures",
+        limit: Annotated[int, Query(ge=20, le=1000)] = CANONICAL_CALC_WINDOW,
+        layers: str = "liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal",
     ) -> IndicatorsResponse:
         m_lit = _validate_market(market)
         eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
@@ -486,11 +484,11 @@ def create_app(
 
     @app.get("/api/decision-trace", response_model=DecisionTraceResponse)
     async def get_decision_trace(
-        symbol: str | None = Query(default=None),
-        tf: str = Query(default="1h"),
-        market: str = Query(default="futures"),
-        plan_id: str | None = Query(default=None),
-        bar_ts: int | None = Query(default=None),
+        symbol: str | None = None,
+        tf: str = "1h",
+        market: str = "futures",
+        plan_id: str | None = None,
+        bar_ts: int | None = None,
     ) -> DecisionTraceResponse:
         m_lit = _validate_market(market)
         if not plan_id:
@@ -508,9 +506,9 @@ def create_app(
 
     @app.get("/api/divergences", response_model=DivergencesScannerResponse)
     async def get_divergences_scanner(
-        tf: str = Query(default="1h"),
-        limit: int = Query(default=200, ge=10, le=500),
-        vst_only: bool = Query(default=False),
+        tf: str = "1h",
+        limit: Annotated[int, Query(ge=10, le=500)] = 200,
+        vst_only: bool = False,
     ) -> DivergencesScannerResponse:
         _validate_tf(tf)
         return await _run_offloaded(lambda: DivergencesScannerResponse(
@@ -519,9 +517,9 @@ def create_app(
 
     @app.get("/api/scanners/peak-dump", response_model=PeakDumpScannerResponse)
     async def get_peak_dump_scanner(
-        tf: str = Query(default="15m"),
-        limit: int = Query(default=150, ge=10, le=500),
-        vst_only: bool = Query(default=False),
+        tf: str = "15m",
+        limit: Annotated[int, Query(ge=10, le=500)] = 150,
+        vst_only: bool = False,
         side: Literal["PEAK", "DUMP"] | None = None,
         grade: Literal["DIAMOND", "GOLDEN", "SNIPER"] | None = None,
     ) -> PeakDumpScannerResponse:
@@ -532,7 +530,7 @@ def create_app(
 
     @app.get("/api/scanners/reversal", response_model=ReversalScannerResponse)
     async def get_reversal_scanner(
-        limit: int = Query(default=150, ge=10, le=500),
+        limit: Annotated[int, Query(ge=10, le=500)] = 150,
     ) -> ReversalScannerResponse:
         return await _run_offloaded(lambda: ReversalScannerResponse(
             **_rt().scanner_page("reversal", "1d", limit)
@@ -543,7 +541,7 @@ def create_app(
         period: Literal["24h", "7d", "all"] = "24h",
         tf: Literal["all", "15m", "30m", "1h", "4h", "1d"] = "all",
         vst_only: bool = False,
-        limit: int = Query(default=100, ge=1, le=300),
+        limit: Annotated[int, Query(ge=1, le=300)] = 100,
     ) -> SignalStatsResponse:
         days = {"24h": 1, "7d": 7, "all": 0}[period]
         since = int(time.time() * 1000) - days * 86_400_000 if days else 0
@@ -553,13 +551,12 @@ def create_app(
 
     @app.get("/api/signals", response_model=LiveSignalsResponse)
     async def get_live_signals(
-        limit: int = Query(default=100, ge=1, le=300),
+        limit: Annotated[int, Query(ge=1, le=300)] = 100,
         nearest: bool = False,
         active_only: bool = False,
     ) -> LiveSignalsResponse:
         def _load() -> LiveSignalsResponse:
             rt = _rt()
-            now_ms = int(time.time() * 1000)
             rows = rt.market_pool.fetchall(
                 """
                 SELECT p.*, i.price_precision, o.status AS outcome_status, o.result_r AS outcome_r,
@@ -579,7 +576,7 @@ def create_app(
             items: list[LiveSignalDto] = []
             for r in rows:
                 pid = str(r["plan_id"])
-                dto, _ = plan_row_to_dto(r, now_ms, exec_statuses.get(pid))
+                dto, _ = plan_row_to_dto(r, exec_statuses.get(pid))
                 items.append(dto)
             return LiveSignalsResponse(total=len(items), items=items)
 
@@ -609,9 +606,9 @@ def create_app(
     @app.websocket("/ws/live")
     async def ws_live(
         ws: WebSocket,
-        symbol: str = Query(default="BTC/USDT:USDT"),
-        tf: str = Query(default="1h"),
-        market: str = Query(default="futures"),
+        symbol: str = "BTC/USDT:USDT",
+        tf: str = "1h",
+        market: str = "futures",
     ) -> None:
         rt = _rt()
         cursor = await asyncio.to_thread(rt.latest_plan_cursor)
