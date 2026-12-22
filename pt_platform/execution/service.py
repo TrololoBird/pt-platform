@@ -16,6 +16,8 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 
+import ccxt
+
 from pt_platform.config import PlatformConfig
 from pt_platform.core.types import OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
@@ -34,6 +36,13 @@ from pt_platform.storage.execution_store import (
 LOGGER = logging.getLogger("pt_platform.execution.service")
 
 _MAX_BALANCE_AGE_MS = 120_000
+_TRANSIENT_REJECTIONS = frozenset({
+    "INTRADAY_SLOT_OCCUPIED", "SYMBOL_POSITION_ALREADY_OPEN", "MAX_OPEN_POSITIONS_REACHED",
+    "UNKNOWN_OPEN_EXPOSURE", "MAX_EXPOSURE_EXCEEDED", "ZERO_FREE_BALANCE", "STALE_BALANCE",
+    "STALE_MARKET_DATA", "STALE_BINGX_QUOTE", "STALE_BINGX_MARK_QUOTE", "INVALID_BINGX_QUOTE",
+    "BINGX_QUOTE_CLOCK_SKEW", "NOT_RECONCILED", "FILL_HISTORY_GAP", "POS_MODE_UNSYNCED",
+    "AUTH_LOCKED", "CRITICAL_TASK_FAILED", "SHORT_LOW_VOLUME", "NETWORK_ERROR",
+})
 
 
 class ExecutorService:
@@ -59,6 +68,7 @@ class ExecutorService:
         self._stop_evt = asyncio.Event()
         self._reconcile_lock = asyncio.Lock()
         self._last_market_dv = -1
+        self._retry_at: dict[str, float] = {}
         self._free_balance_usdt = 0.0
         self._balance_updated_ms = 0
         self._ws_orders_ok = False
@@ -200,6 +210,21 @@ class ExecutorService:
             self._write_heartbeat()
             await asyncio.sleep(5.0)
 
+    def _cancelled_entry_plans(self) -> frozenset[str]:
+        rows = self._writer.fetchall(
+            """SELECT DISTINCT plan_id FROM orders WHERE account_id=? AND mode=?
+               AND owner='BOT' AND role='ENTRY' AND plan_id IS NOT NULL
+               AND status IN ('WORKING','PARTIALLY_FILLED','IN_FLIGHT','SUBMITTED')""",
+            (self._gw.account_id, self._gw.mode_label),
+        )
+        return frozenset(
+            row[0] for row in rows
+            if self._market_pool.fetchone(
+                "SELECT 1 FROM signal_outcomes WHERE plan_id=? AND status='CANCELLED_BEFORE_FILL'",
+                (row[0],),
+            )
+        )
+
     async def _protection_and_ttl_loop(self) -> None:
         """Dedicated high-priority loop for SL/TP verification, TTL expiry, and fill sync."""
         last_fill_sync = time.monotonic()
@@ -208,7 +233,12 @@ class ExecutorService:
                 async with self._reconcile_lock:
                     if not await self._oms.process_protection_pending():
                         self._oms.reconciled = False
-                    await self._oms.poll_and_expire_orders()
+                    try:
+                        cancelled = self._cancelled_entry_plans()
+                    except sqlite3.Error as exc:
+                        LOGGER.warning("Signal outcome check failed, retaining TTL checks: %s", exc)
+                        cancelled = frozenset()
+                    await self._oms.poll_and_expire_orders(cancelled)
                     if self._cfg.execution.enable_tp1_breakeven:
                         await self._oms.process_tp1()
                     if not self._oms.reconciled and not self._oms.auth_locked:
@@ -279,12 +309,10 @@ class ExecutorService:
         while not self._stop_evt.is_set():
             try:
                 bal = await self._gw.watch_balance()
-                for code in ("VST", "USDT"):
-                    entry = bal.get(code)
-                    if isinstance(entry, dict) and entry.get("free") is not None:
-                        self._free_balance_usdt = float(entry["free"])
-                        self._balance_updated_ms = int(time.time() * 1000)
-                        break
+                free = self._gw.free_balance(bal)
+                if free is not None:
+                    self._free_balance_usdt = free
+                    self._balance_updated_ms = int(time.time() * 1000)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -300,9 +328,14 @@ class ExecutorService:
         while not self._stop_evt.is_set():
             try:
                 dv = self._market_pool.data_version()
-                if dv != self._last_market_dv:
-                    self._last_market_dv = dv
-                    await self._consume_new_trade_plans()
+                now = time.monotonic()
+                due = [key for key, deadline in self._retry_at.items() if deadline <= now]
+                if dv != self._last_market_dv or due:
+                    for key in due:
+                        del self._retry_at[key]
+                    self._last_market_dv = -1
+                    if await self._consume_new_trade_plans():
+                        self._last_market_dv = dv
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -327,13 +360,13 @@ class ExecutorService:
             return False, "STALE_BALANCE"
         return True, "OK"
 
-    async def _consume_new_trade_plans(self) -> None:
+    async def _consume_new_trade_plans(self) -> bool:
         """Paginate ALL active trade_plans by (created_at_ms, plan_id) to prevent starvation."""
         now_ms = int(time.time() * 1000)
         can_enter, gate_reason = self._can_accept_new_entries(now_ms)
         if not can_enter:
             LOGGER.debug("Skipping plan poll: %s", gate_reason)
-            return
+            return False
 
         cursor_ts = 0
         cursor_id = ""
@@ -361,42 +394,53 @@ class ExecutorService:
                 cursor_id = str(r["plan_id"])
                 async with self._reconcile_lock:
                     if not self._can_accept_new_entries(int(time.time() * 1000))[0]:
-                        return
+                        return False
                     await self._process_single_plan(r)
             if len(rows) < page_size:
                 break
 
+        return True
+
+    def _claim_plan(self, plan_id: str) -> bool:
+        if self._retry_at.get(plan_id, 0) > time.monotonic():
+            return False
+        self._retry_at.pop(plan_id, None)
+        return self._writer.try_consume_plan(
+            plan_id=plan_id, status="CLAIMED", ts_ms=int(time.time() * 1000),
+            account_id=self._gw.account_id, mode=self._gw.mode_label,
+        )
+
+    def _finish_plan(self, plan_id: str, status: str, reason: str) -> None:
+        if status == "REJECTED" and (
+            reason in _TRANSIENT_REJECTIONS or reason.startswith("BELOW_MIN_ORDER_SIZE(")
+        ):
+            released = self._writer.execute(
+                """DELETE FROM consumed_plans WHERE account_id=? AND mode=? AND plan_id=?
+                   AND status='CLAIMED' AND NOT EXISTS (
+                     SELECT 1 FROM orders WHERE account_id=consumed_plans.account_id
+                     AND mode=consumed_plans.mode AND plan_id=consumed_plans.plan_id)""",
+                (self._gw.account_id, self._gw.mode_label, plan_id),
+            )
+            if released.rowcount:
+                self._retry_at[plan_id] = time.monotonic() + 20
+                return
+        update_consumed_plan(
+            self._writer, plan_id=plan_id, status=status, reason=reason,
+            ts_ms=int(time.time() * 1000), account_id=self._gw.account_id, mode=self._gw.mode_label,
+        )
+
     async def _process_single_plan(self, row: sqlite3.Row) -> None:
         plan_id = str(row["plan_id"])
-        now_ms = int(time.time() * 1000)
-        if not self._writer.try_consume_plan(
-            plan_id=plan_id,
-            status="CLAIMED",
-            ts_ms=now_ms,
-            account_id=self._gw.account_id,
-            mode=self._gw.mode_label,
-        ):
+        if not self._claim_plan(plan_id):
             return
-
-        def finish(status: str, reason: str) -> None:
-            update_consumed_plan(
-                self._writer,
-                plan_id=plan_id,
-                status=status,
-                reason=reason,
-                ts_ms=int(time.time() * 1000),
-                account_id=self._gw.account_id,
-                mode=self._gw.mode_label,
-            )
-
         try:
             plan = TradePlan(**dict(row))
             sym = plan.symbol
             if rejection := profile_rejection(plan):
-                finish("REJECTED", rejection)
+                self._finish_plan(plan_id, "REJECTED", rejection)
                 return
             if not self._gw.has_market(sym):
-                finish("REJECTED", "NO_BINGX_MARKET")
+                self._finish_plan(plan_id, "REJECTED", "NO_BINGX_MARKET")
                 return
 
             plan = replace(
@@ -414,6 +458,11 @@ class ExecutorService:
                 allowed, reason = self._can_accept_new_entries(now)
                 if not allowed or (plan.expires_at_ms and plan.expires_at_ms <= now):
                     rejection = reason if not allowed else "EXPIRED_BEFORE_SEND"
+                    return 0.0, rejection
+                if not plan.expires_at_ms and not self._market_pool.fetchone(
+                    "SELECT 1 FROM signal_outcomes WHERE plan_id=? AND status='PENDING'", (plan_id,)
+                ):
+                    rejection = "SIGNAL_NO_LONGER_PENDING"
                     return 0.0, rejection
                 ticker = None
                 if plan.direction == "SHORT":
@@ -447,8 +496,11 @@ class ExecutorService:
                 )
             ):
                 rejection = "INTRADAY_SLOT_OCCUPIED"
-            finish(status.value, rejection)
+            self._finish_plan(plan_id, status.value, rejection)
             LOGGER.info("Plan %s (%s %s) -> %s", plan_id[:10], sym, plan.direction, status.value)
+        except (ccxt.NetworkError, OSError) as exc:
+            self._finish_plan(plan_id, "REJECTED", "NETWORK_ERROR")
+            LOGGER.warning("Plan %s network error: %s", plan_id[:10], exc)
         except Exception as exc:
-            finish("ERROR", str(exc)[:200])
+            self._finish_plan(plan_id, "ERROR", str(exc)[:200])
             LOGGER.warning("Plan %s processing error: %s", plan_id[:10], exc)

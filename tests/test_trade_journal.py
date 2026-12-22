@@ -124,6 +124,7 @@ def test_snapshot_uses_receipt_time_and_skips_zero_or_ambiguous_positions(tmp_pa
                 {"symbol": SYMBOL, "contracts": 0, "side": "long", "markPrice": 90},
                 {"symbol": SYMBOL, "contracts": 1, "markPrice": 101},
                 {"symbol": SYMBOL, "contracts": 1, "side": "long", "markPrice": None},
+                {"symbol": SYMBOL, "contracts": 1, "side": "long", "markPrice": ""},
                 {
                     "symbol": SYMBOL,
                     "info": {"positionAmt": "-2"},

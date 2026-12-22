@@ -104,7 +104,7 @@ def evaluate_pre_trade_risk(
             else meta.get("volume_24h_usdt")
         )
         now = now_ms if now_ms is not None else time.time_ns() // 1_000_000
-        if not isinstance(timestamp, int) or not 0 <= now - timestamp <= 600_000:
+        if not isinstance(timestamp, int) or not -1_000 <= now - timestamp <= 600_000:
             return RiskEvaluation(False, "STALE_MARKET_DATA")
         if (
             not isinstance(volume, (int, float))

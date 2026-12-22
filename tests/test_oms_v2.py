@@ -531,3 +531,102 @@ def test_execution_v1_to_v3_migration_and_host_guard(tmp_path: Path) -> None:
     # 4. Safe HTML truncation never cuts &amp; entity
     res_html = truncate_safe_html("Title", "A & B & C & D & E & F & G", max_len=45)
     assert "&amp" not in res_html.replace("&amp;", "")
+
+
+def test_live_balance_ignores_virtual_funds() -> None:
+    from pt_platform.config import ExecutionConfig
+    from pt_platform.execution.bingx_gateway import BingXGateway
+
+    gateway = BingXGateway(ExecutionConfig(vst_sandbox=False))
+    assert gateway.balance_codes == ("USDT",)
+    assert gateway.free_balance({"VST": {"free": 100000}, "USDT": {"free": 500}}) == 500
+    assert gateway.free_balance({"free": {"VST": 100000}}) is None
+    assert gateway.free_balance({"free": {"VST": 100000, "USDT": 0}}) == 0
+
+
+def test_ws_missing_mark_uses_entry_for_other_symbol(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        oms.handle_ws_positions([{
+            "symbol": "ETH", "contracts": 2, "side": "long", "entryPrice": 2000, "markPrice": "",
+        }])
+        assert tuple(writer.fetchall("SELECT mark_price FROM positions")[0]) == (None,)
+        assert oms.compute_reserved_risk(symbol="SOL", target_pos_side="BOTH", quote_mark=100) == (
+            True, 1, 4000, False,
+        )
+        assert oms.compute_reserved_risk(
+            symbol="ETH", target_pos_side="BOTH", quote_mark=2050
+        ) == (True, 1, 4100, True)
+
+
+def test_tp1_timeout_retry_and_retraced_position_protection(tmp_path: Path) -> None:
+    import pytest
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, enable_tp1_breakeven=True)
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [{
+            "symbol": symbol, "side": "long", "contracts": 1, "markPrice": 3200,
+        }]
+        oms.handle_ws_positions(gateway.positions)
+        writer.execute("UPDATE orders SET tp1_price=3150, avg_price=3000, protection_pending=0")
+        send = gateway.emergency_close_position
+
+        async def timeout(**kwargs: Any) -> dict[str, Any]:
+            raise TimeoutError(kwargs["client_order_id"])
+
+        gateway.emergency_close_position = timeout
+        with pytest.raises(TimeoutError, match="pt_plan_eth_1_tp1"):
+            asyncio.run(oms.process_tp1())
+        assert writer.fetchall("SELECT tp1_sent FROM orders")[0][0] == 0
+        gateway.emergency_close_position = send
+        asyncio.run(oms.process_tp1())
+        assert gateway.emergency_closed == [(symbol, "sell", 0.5)]
+        record_fill(
+            writer, fill_id="tp1", client_order_id="pt_plan_eth_1_tp1", exchange_order_id="emg_1",
+            symbol=symbol, account_id="test_acc", mode="VST", side="SELL", price=3200,
+            amount=0.5, fee=0, fee_currency="USDT", ts_ms=20,
+        )
+        gateway.positions[0].update(contracts=0.5, markPrice=2999)
+        asyncio.run(oms.process_tp1())
+        assert sorted((o["amount"], o["stopPrice"]) for o in gateway.open_orders) == [
+            (0.5, 2900), (0.5, 3300),
+        ]
+        gateway.positions[0]["markPrice"] = 3050
+        asyncio.run(oms.process_tp1())
+        assert len(gateway.emergency_closed) == 1
+        assert sorted(o["stopPrice"] for o in gateway.open_orders) == [3003.6, 3300]
+
+
+def test_tp1_lost_response_resolves_existing_partial_exit(tmp_path: Path) -> None:
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, enable_tp1_breakeven=True)
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [{
+            "symbol": symbol, "side": "long", "contracts": 0.5, "markPrice": 2999,
+        }]
+        oms.handle_ws_positions(gateway.positions)
+        writer.execute("UPDATE orders SET tp1_price=3150, avg_price=3000, protection_pending=0")
+        record_fill(
+            writer, fill_id="tp1", client_order_id="pt_plan_eth_1_tp1", exchange_order_id="close",
+            symbol=symbol, account_id="test_acc", mode="VST", side="SELL", price=3200,
+            amount=0.5, fee=0, fee_currency="USDT", ts_ms=20,
+        )
+        asyncio.run(oms.process_tp1())
+        assert not gateway.emergency_closed
+        assert writer.fetchone(
+            "SELECT 1 FROM orders WHERE role='TP1' AND exchange_order_id='close'"
+        )

@@ -546,6 +546,7 @@ def test_cancel_replace_by_id_and_exact_ownership(tmp_path: Path) -> None:
         assert check()
         for order in gw.open_orders:
             order.pop("clientOrderId", None)
+            order["info"]["positionSide"] = "LONG"
         assert check()
         assert not gw.cancelled
         old = gw.open_orders[0]
@@ -624,3 +625,49 @@ def test_fill_windows_cover_each_millisecond_once() -> None:
         assert left[0] <= left[1] and right[0] <= right[1]
     with pytest.raises(RuntimeError, match="saturated"):
         split_fill_window(100, 100)
+
+
+def test_one_way_position_tag_preserves_bot_and_trigger(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        writer.execute("UPDATE orders SET filled=0, status='WORKING'")
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        triggers = oms.handle_ws_orders([{
+            "id": "oid", "symbol": "ETH/USDT:USDT", "side": "buy", "positionSide": "LONG",
+            "amount": 1, "filled": 1, "status": "closed",
+        }])
+        assert triggers == [("ETH/USDT:USDT", "LONG", 1, 2900, 3300, "plan_eth_1", "entry")]
+        assert [tuple(r) for r in writer.fetchall("SELECT owner,position_side FROM orders")] == [
+            ("BOT", "BOTH")
+        ]
+        assert asyncio.run(oms._fill_direction("ETH/USDT:USDT", "oid", "", "LONG")) == (
+            "BUY", "BOTH",
+        )
+
+
+def test_missing_exchange_id_releases_only_verified_empty_order(tmp_path: Path) -> None:
+    import ccxt
+
+    from pt_platform.execution.entry_policy import intraday_occupied
+
+    async def missing(coid: str, symbol: str) -> dict[str, Any]:
+        raise ccxt.OrderNotFound(coid)
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        writer.execute("DELETE FROM fills")
+        writer.execute("""UPDATE orders SET filled=0, status='IN_FLIGHT',
+                       exchange_order_id=NULL, protection_pending=0""")
+        gateway = _StubGateway()
+        gateway.fetch_order_by_client_id = missing
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        assert intraday_occupied(writer, account_id="test_acc", mode="VST")
+        gateway.positions = [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1}]
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert intraday_occupied(writer, account_id="test_acc", mode="VST")
+        gateway.positions.clear()
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "REJECTED"
+        assert not intraday_occupied(writer, account_id="test_acc", mode="VST")

@@ -136,7 +136,8 @@ def test_warm_uses_only_complete_frames_and_shares_native_result(tmp_path: Path)
         (24999999, 1, "SHORT_LOW_VOLUME", False),
         (25000000, 600000, "OK", False),
         (25000000, 600001, "STALE_MARKET_DATA", False),
-        (25000000, -1, "STALE_MARKET_DATA", False),
+        (25000000, -200, "OK", False),
+        (25000000, -1001, "STALE_MARKET_DATA", False),
     ],
 )
 def test_only_executor_checks_short_turnover(

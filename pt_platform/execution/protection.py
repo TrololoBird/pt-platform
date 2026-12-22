@@ -51,7 +51,7 @@ def inspect_coverage(
         raw_ps = str(
             info.get("positionSide") or info.get("ps") or order.get("positionSide") or ""
         ).upper()
-        if raw_ps and raw_ps != position_side:
+        if position_side != "BOTH" and raw_ps and raw_ps != position_side:
             continue
         _, _, reducing, _ = infer_order_meta(
             order, known_bot_coids=set(), hedged=position_side != "BOTH"
@@ -59,7 +59,7 @@ def inspect_coverage(
         oid, trigger = exchange_ids(order)
         if (
             not oid
-            or not raw_ps
+            or (position_side != "BOTH" and not raw_ps)
             or not (oid in known_ids or trigger in known_ids or trigger in entry_ids)
         ):
             foreign = True

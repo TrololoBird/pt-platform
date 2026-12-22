@@ -8,7 +8,7 @@ from typing import Any
 from pt_platform.execution.bingx_gateway import BingXGateway
 from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.storage.db import DBWriter
-from pt_platform.storage.execution_store import position_direction_and_side
+from pt_platform.storage.execution_store import parse_positive_float, position_direction_and_side
 from pt_platform.storage.trade_journal import record_position_mark
 
 LOGGER = logging.getLogger(__name__)
@@ -28,11 +28,11 @@ def record_snapshot(
         for position in positions:
             direction, ps, amount = position_direction_and_side(position, hedged=hedged)
             symbol = position.get("symbol")
-            mark = position.get("markPrice")
+            mark = parse_positive_float(position.get("markPrice"))
             if not symbol or direction is None or not amount > 0 or mark is None:
                 continue
             record_position_mark(
-                conn, account_id, mode, symbol, ps, direction, observed_at_ms, float(mark)
+                conn, account_id, mode, symbol, ps, direction, observed_at_ms, mark
             )
 
 
@@ -52,7 +52,8 @@ async def sample_open_positions(
             if active is None:
                 continue
             positions = await gateway.fetch_positions()
-            record_snapshot(
+            await asyncio.to_thread(
+                record_snapshot,
                 writer,
                 positions,
                 account_id=gateway.account_id,

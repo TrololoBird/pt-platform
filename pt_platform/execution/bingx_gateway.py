@@ -190,14 +190,22 @@ class BingXGateway:
             return 0.0, 0.0, 0.0, ts_ticker, ts_mark
         return bid, ask, mark, ts_ticker, ts_mark
 
-    async def fetch_free_balance_usdt(self) -> float:
-        bal = await self._ex.fetch_balance()
-        for code in ("VST", "USDT"):
+    @property
+    def balance_codes(self) -> tuple[str, ...]:
+        return ("VST", "USDT") if self._cfg.vst_sandbox else ("USDT",)
+
+    def free_balance(self, bal: dict[str, Any]) -> float | None:
+        free_map = bal.get("free") or {}
+        for code in self.balance_codes:
             entry = bal.get(code)
             if isinstance(entry, dict) and entry.get("free") is not None:
                 return float(entry["free"])
-        free_map = bal.get("free") or {}
-        return float(free_map.get("VST") or free_map.get("USDT") or 0.0)
+            if free_map.get(code) is not None:
+                return float(free_map[code])
+        return None
+
+    async def fetch_free_balance_usdt(self) -> float:
+        return self.free_balance(await self._ex.fetch_balance()) or 0.0
 
     async def create_entry_order(
         self,

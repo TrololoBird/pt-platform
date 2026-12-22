@@ -211,3 +211,49 @@ def test_oms_blocks_legacy_before_quote(tmp_path: Path) -> None:
 
 def test_exact_one_percent_stop_survives_tick_rounding() -> None:
     assert _risk(replace(_plan(), entry_price=50, sl_price=49.5, tp_price=52)).approved
+
+
+def test_retry_released_claim_and_cancel_persistent_entry(tmp_path: Path) -> None:
+    from pt_platform.config import DatabasePaths, PlatformConfig
+    from pt_platform.execution.service import ExecutorService
+    from tests.test_wave4_oms_hardening import _StubGateway
+
+    paths = DatabasePaths(
+        tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db"
+    )
+    with DBWriter(paths.market_db) as market:
+        market.execute("CREATE TABLE signal_outcomes(plan_id TEXT PRIMARY KEY, status TEXT)")
+        market.execute("INSERT INTO signal_outcomes VALUES ('plan', 'PENDING')")
+        service = ExecutorService(PlatformConfig(base_dir=tmp_path, dbs=paths))
+        writer = service._writer
+        account = service._gw.account_id
+        gateway = _StubGateway()
+        gateway.account_id = account
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        plan = replace(_plan(), expires_at_ms=0)
+        try:
+            _reserve(writer, replace(plan, plan_id="busy", symbol="ETH"), account, "WORKING", 0)
+            assert service._claim_plan(plan.plan_id)
+            service._finish_plan(plan.plan_id, "REJECTED", "INTRADAY_SLOT_OCCUPIED")
+            assert writer.fetchone("SELECT 1 FROM consumed_plans") is None
+            assert not service._claim_plan(plan.plan_id)
+            writer.execute("DELETE FROM orders WHERE plan_id='busy'")
+            service._retry_at[plan.plan_id] = 0
+            assert service._claim_plan(plan.plan_id)
+
+            async def recheck() -> tuple[float, str]:
+                return 1.0, "OK"
+
+            asyncio.run(oms.execute_plan(plan=plan, recheck_before_send=recheck))
+            assert writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is not None
+            writer.execute("UPDATE orders SET status='WORKING', exchange_order_id='e'")
+            service._finish_plan(plan.plan_id, "REJECTED", "INTRADAY_SLOT_OCCUPIED")
+            assert not service._claim_plan(plan.plan_id)
+            assert not service._cancelled_entry_plans()
+            market.execute("UPDATE signal_outcomes SET status='CANCELLED_BEFORE_FILL'")
+            asyncio.run(oms.poll_and_expire_orders(service._cancelled_entry_plans()))
+            assert gateway.cancelled == ["e"]
+        finally:
+            writer.close()
+            service._market_pool.close()
+            asyncio.run(service._gw.close())

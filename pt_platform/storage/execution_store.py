@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from typing import Any, Literal
 
@@ -44,6 +45,15 @@ def map_ccxt_status(raw_status: str | None, filled: float, amount: float) -> Ord
     if s in ("open", "new", "working"):
         return OrderStatus.WORKING
     return OrderStatus.SUBMITTED
+
+
+def parse_positive_float(raw: Any) -> float | None:
+    """BingX may omit marks or return an empty string on position updates."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def position_direction_and_side(
@@ -146,7 +156,7 @@ def infer_order_meta(
     pos_side = str(
         info.get("positionSide") or info.get("ps") or ord_obj.get("positionSide") or "BOTH"
     ).upper()
-    if pos_side not in ("LONG", "SHORT", "BOTH"):
+    if not hedged or pos_side not in ("LONG", "SHORT", "BOTH"):
         pos_side = "BOTH"
 
     # In Hedge mode, CCXT strips reduceOnly; closing side pair (LONG+SELL or SHORT+BUY) is closing
@@ -432,21 +442,20 @@ def list_expired_bot_entries(
     *,
     account_id: str = "default",
     mode: str = "VST",
+    cancelled_plans: frozenset[str] = frozenset(),
 ) -> list[tuple[str, str, str, float, str, float | None, float | None, str | None]]:
-    """Return ONLY expired BOT ENTRY orders (never SL/TP/EXTERNAL)."""
+    """Only BOT entries whose TTL expired or whose source signal was cancelled."""
     rows = writer.fetchall(
         """
         SELECT client_order_id, exchange_order_id, symbol, filled, side,
-               sl_price, tp_price, plan_id
+               sl_price, tp_price, plan_id, expires_at_ms
         FROM orders
         WHERE account_id = ? AND mode = ?
           AND owner = 'BOT' AND role = 'ENTRY' AND reduce_only = 0
-          AND status IN ('WORKING', 'PARTIALLY_FILLED')
-          AND exchange_order_id IS NOT NULL
-          AND expires_at_ms IS NOT NULL
-          AND expires_at_ms <= ?;
+          AND status IN ('WORKING', 'PARTIALLY_FILLED', 'SUBMITTED', 'IN_FLIGHT')
+          AND exchange_order_id IS NOT NULL;
         """,
-        (account_id, mode, now_ms),
+        (account_id, mode),
     )
     return [
         (
@@ -460,6 +469,7 @@ def list_expired_bot_entries(
             str(r["plan_id"]) if r["plan_id"] is not None else None,
         )
         for r in rows
+        if r["plan_id"] in cancelled_plans or 0 < (r["expires_at_ms"] or 0) <= now_ms
     ]
 
 

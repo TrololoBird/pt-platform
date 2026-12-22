@@ -29,6 +29,7 @@ from pt_platform.storage.execution_store import (
     list_expired_bot_entries,
     list_non_terminal_orders,
     list_protection_pending_entries,
+    parse_positive_float,
     position_direction_and_side,
     record_fill,
     record_oms_event,
@@ -313,8 +314,7 @@ class OrderManagementSystem:
                             sym,
                         )
                     )
-                raw_mark = pos.get("markPrice")
-                mark_val = float(raw_mark) if raw_mark is not None and float(raw_mark) > 0 else None
+                mark_val = parse_positive_float(pos.get("markPrice"))
                 ev_ts = int(pos.get("lastUpdateTimestamp") or pos.get("timestamp") or now_ms)
                 record_position_mark(
                     conn, self.account_id, self.mode, sym, pos_side, direction,
@@ -405,26 +405,10 @@ class OrderManagementSystem:
                             hedged=self._gw.hedged,
                         )
                 except ccxt.OrderNotFound:
-                    # P0.7: NEVER clear IN_FLIGHT on OrderNotFound without checking positions
-                    age_ms = now_ms - created_ms
-                    if age_ms > 60_000 and ex_id:
-                        pos_list = await self._gw.fetch_positions([sym])
-                        has_pos = any(
-                            position_direction_and_side(p, hedged=self._gw.hedged)[2] > 0.0
-                            for p in pos_list
+                    if now_ms - created_ms > 60_000 and not r["filled"]:
+                        await self._resolve_missing_order(
+                            sym, str(r["position_side"]), coid, ex_id, created_ms, now_ms
                         )
-                        if not has_pos:
-                            update_order_status(
-                                self._writer,
-                                account_id=self.account_id,
-                                mode=self.mode,
-                                symbol=sym,
-                                position_side=str(r["position_side"]),
-                                client_order_id=coid,
-                                status=OrderStatus.REJECTED,
-                                now_ms=now_ms,
-                                raw_error="OrderNotFound verified with zero position",
-                            )
                 except ccxt.AuthenticationError as exc:
                     self.auth_locked = True
                     self._safe_emit_p0(
@@ -435,6 +419,42 @@ class OrderManagementSystem:
                     raise
                 except Exception as exc:
                     LOGGER.debug("Order resolve retry for %s (%s): %s", coid, sym, exc)
+
+    async def _resolve_missing_order(
+        self, sym: str, ps: str, coid: str, ex_id: str | None, created_ms: int, now_ms: int
+    ) -> None:
+        """Retain the reservation on incomplete evidence, including unattributed fills."""
+        if not ex_id:
+            for order in await self._gw.fetch_open_orders(sym):
+                info = order.get("info") or {}
+                if order.get("symbol") not in (None, sym):
+                    continue
+                side = infer_order_meta(order, known_bot_coids=set(), hedged=self._gw.hedged)[3]
+                if side not in ("BOTH", ps):
+                    continue
+                client = (
+                    order.get("clientOrderId") or info.get("clientOrderID")
+                    or info.get("clientOrderId") or info.get("c")
+                )
+                if not client or str(client) == coid:
+                    return
+        for pos in await self._gw.fetch_positions([sym]):
+            _, side, qty = position_direction_and_side(pos, hedged=self._gw.hedged)
+            if pos.get("symbol") in (None, sym) and side in (ps, "BOTH") and qty > 0:
+                return
+        await self.sync_recent_fills(sym)
+        if sym in self.fill_gaps or self._writer.fetchone(
+            """SELECT 1 FROM fills WHERE account_id=? AND mode=? AND symbol=?
+               AND position_side=? AND (client_order_id=? OR exchange_order_id=?
+                 OR (? IS NULL AND ts_ms>=? AND coalesce(client_order_id,'')='')) LIMIT 1""",
+            (self.account_id, self.mode, sym, ps, coid, ex_id, ex_id, created_ms),
+        ):
+            return
+        update_order_status(
+            self._writer, account_id=self.account_id, mode=self.mode, symbol=sym,
+            position_side=ps, client_order_id=coid, status=OrderStatus.REJECTED,
+            now_ms=now_ms, raw_error="OrderNotFound verified with zero position and no fills",
+        )
 
     async def process_protection_pending(self) -> bool:
         """Verify protection for all BOT ENTRY orders with `protection_pending = 1` (P0.6)."""
@@ -722,6 +742,14 @@ class OrderManagementSystem:
                     AND symbol=? AND position_side=? AND client_order_id=?""",
                 (role, trigger or None, plan_id, self.account_id, self.mode, symbol, ps, key),
             )
+
+            if role == "TP1":
+                conn.execute(
+                    """UPDATE orders SET tp1_sent=1 WHERE account_id=? AND mode=? AND symbol=?
+                       AND position_side=? AND plan_id=? AND role='ENTRY' AND owner='BOT'
+                       AND tp1_sent=0""",
+                    (self.account_id, self.mode, symbol, ps, plan_id),
+                )
 
     async def execute_plan(
         self,
@@ -1023,8 +1051,7 @@ class OrderManagementSystem:
                 if direction is None:
                     continue
                 origin = str(existing["origin"]) if existing is not None else "UNKNOWN"
-                raw_mark = pos.get("markPrice")
-                mark_val = float(raw_mark) if raw_mark is not None and float(raw_mark) > 0 else None
+                mark_val = parse_positive_float(pos.get("markPrice"))
                 record_position_mark(
                     conn, self.account_id, self.mode, sym, pos_side, direction, ev_ts, mark_val
                 )
@@ -1063,13 +1090,16 @@ class OrderManagementSystem:
                 )
         return closed_syms
 
-    async def poll_and_expire_orders(self) -> None:
+    async def poll_and_expire_orders(
+        self, cancelled_plans: frozenset[str] = frozenset()
+    ) -> None:
         """Resolve non-terminal orders and cancel strictly expired BOT ENTRY orders (P0.3/P0.7)."""
         now_ms = int(time.time() * 1000)
         await self.resolve_non_terminal_orders()
 
         expired_entries = list_expired_bot_entries(
-            self._writer, now_ms, account_id=self.account_id, mode=self.mode
+            self._writer, now_ms, account_id=self.account_id, mode=self.mode,
+            cancelled_plans=cancelled_plans,
         )
         for coid, ex_id, sym, _prev_filled, side_str, sl_p, tp_p, plan_id in expired_entries:
             async with self.symbol_lock(sym):
@@ -1173,13 +1203,12 @@ class OrderManagementSystem:
             occupied_slots.add(slot_key)
             amt = abs(float(r["amount"]))
             pos_qty_by_key[slot_key] = pos_qty_by_key.get(slot_key, 0.0) + amt
-            raw_m = r["mark_price"]
             px = (
-                float(raw_m)
-                if raw_m is not None and float(raw_m) > 0.0
-                else (quote_mark if s == symbol and quote_mark > 0.0 else 0.0)
+                parse_positive_float(r["mark_price"])
+                or (parse_positive_float(quote_mark) if s == symbol else None)
+                or parse_positive_float(r["entry_price"])
             )
-            if px <= 0.0:
+            if px is None:
                 return False, len(occupied_slots), total_exposure, True
             total_exposure += amt * px
 
@@ -1219,7 +1248,7 @@ class OrderManagementSystem:
         """BingX allFillOrders can omit both side fields. Resolve by exchange ID."""
         if not order_id:
             raise ValueError("Missing exchange order ID")
-        if not ps and not self._gw.hedged:
+        if not self._gw.hedged:
             ps = "BOTH"
         if not side or not ps:
             matches = self._writer.fetchall(
@@ -1241,6 +1270,8 @@ class OrderManagementSystem:
                     or order.get("positionSide")
                     or ("" if self._gw.hedged else "BOTH")
                 ).upper()
+            if not self._gw.hedged:
+                actual_ps = "BOTH"
             if (side and side != actual_side) or (ps and ps != actual_ps):
                 raise ValueError("Fill/order direction mismatch")
             side, ps = actual_side, actual_ps
@@ -1295,9 +1326,7 @@ class OrderManagementSystem:
                     info = tr.get("info") or {}
                     order_id = str(tr.get("order") or info.get("orderId") or "")
                     side = str(tr.get("side") or info.get("side") or "").upper()
-                    ps = str(
-                        info.get("positionSide") or ("" if self._gw.hedged else "BOTH")
-                    ).upper()
+                    ps = str(info.get("positionSide") or tr.get("positionSide") or "").upper()
                     side, ps = await self._fill_direction(sym, order_id, side, ps)
                     ts_ms = int(tr.get("timestamp") or 0)
                     price = float(tr.get("price") or 0)
@@ -1324,7 +1353,10 @@ class OrderManagementSystem:
                     if record_fill(
                         self._writer,
                         fill_id=fid,
-                        client_order_id=tr.get("clientOrderId") or info.get("clientOrderID"),
+                        client_order_id=(
+                            tr.get("clientOrderId") or info.get("clientOrderID")
+                            or info.get("clientOrderId")
+                        ),
                         exchange_order_id=order_id,
                         symbol=sym,
                         side=side,
@@ -1361,7 +1393,8 @@ class OrderManagementSystem:
                             ),
                         )
                 if need_rebuild:
-                    reconstruct_trades_pnl_from_fills(
+                    await asyncio.to_thread(
+                        reconstruct_trades_pnl_from_fills,
                         self._writer, sym, account_id=self.account_id, mode=self.mode
                     )
                     total_inserted += inserted
@@ -1373,6 +1406,35 @@ class OrderManagementSystem:
                     symbol=sym,
                 )
         return total_inserted
+
+    def _recover_tp1_fill(
+        self, symbol: str, ps: str, plan: str, sign: int, initial: float, qty: float
+    ) -> bool:
+        """A timed-out close can already have filled. Relink only an exact, scoped reduction."""
+        attempt = make_client_order_id(plan, "tp1")
+        close_side = "sell" if sign == 1 else "buy"
+        rows = self._writer.fetchall(
+            """SELECT exchange_order_id, amount FROM fills
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+               AND client_order_id=? AND side=? AND exchange_order_id IS NOT NULL""",
+            (self.account_id, self.mode, symbol, ps, attempt, close_side.upper()),
+        )
+        if len({r[0] for r in rows}) != 1:
+            return False
+        filled = sum(Decimal(str(r[1])) for r in rows)
+        half = self._gw.format_amount(symbol, initial / 2)
+        if filled != Decimal(str(initial)) - Decimal(str(qty)) or filled > Decimal(str(half)):
+            return False
+        self._record_exit(
+            {
+                "id": rows[0][0],
+                "filled": float(filled),
+                "type": "market",
+                "status": "closed" if filled == Decimal(str(half)) else "open",
+            },
+            symbol, ps, plan, close_side, half, "TP1", attempt,
+        )
+        return True
 
     async def process_tp1(self) -> None:
         """Submit at most one partial exit. Move SL only after a confirmed reduction."""
@@ -1408,29 +1470,21 @@ class OrderManagementSystem:
                     )
                     if meta is None or meta[3] != coid:
                         continue
-                    mark = float(pos.get("markPrice") or 0)
+                    mark = parse_positive_float(pos.get("markPrice"))
                     with self._writer.transaction() as conn:
                         record_position_mark(
                             conn, self.account_id, self.mode, symbol, ps, direction,
                             int(time.time() * 1000), mark,
                         )
                     args = (self.account_id, self.mode, symbol, ps, coid)
-                    if not row["tp1_sent"]:
-                        if (
-                            not mark
-                            or sign * (mark - float(row["tp1_price"])) < 0
-                            or qty != row["filled"]
-                        ):
+                    initial = Decimal(str(row["filled"]))
+                    remaining = Decimal(str(qty))
+                    if not row["tp1_sent"] and remaining == initial:
+                        if not mark or sign * (mark - float(row["tp1_price"])) < 0:
                             continue
                         half = self._gw.format_amount(symbol, qty / 2)
                         if not 0 < half < qty:
                             continue
-                        self._writer.execute(
-                            """UPDATE orders SET tp1_sent=1 WHERE account_id=?
-                                AND mode=? AND symbol=?
-                            AND position_side=? AND client_order_id=?""",
-                            args,
-                        )
                         close_side: Literal["buy", "sell"] = "sell" if sign == 1 else "buy"
                         attempt = make_client_order_id(plan, "tp1")
                         response = await self._gw.emergency_close_position(
@@ -1442,7 +1496,11 @@ class OrderManagementSystem:
                         self._record_exit(
                             response, symbol, ps, plan, close_side, half, "TP1", attempt
                         )
-                    elif qty < float(row["filled"]):
+                    elif remaining < initial:
+                        if not row["tp1_sent"] and not self._recover_tp1_fill(
+                            symbol, ps, plan, sign, float(initial), qty
+                        ):
+                            continue
                         confirmed = self._writer.fetchone(
                             """SELECT 1 FROM orders o JOIN fills f USING
                             (account_id,mode,symbol,position_side,exchange_order_id)
@@ -1456,13 +1514,14 @@ class OrderManagementSystem:
                         stop = self._gw.format_price(
                             symbol, float(row["avg_price"]) * (1 + sign * 0.0012)
                         )
-                        if not mark or sign * (mark - stop) <= 0:
-                            continue
+                        breakeven = bool(mark and sign * (mark - stop) > 0)
+                        if not breakeven:
+                            stop = float(row["sl_price"])
                         self._writer.execute(
-                            """UPDATE orders SET tp1_sent=2,sl_price=?,protection_pending=1 WHERE
+                            """UPDATE orders SET tp1_sent=?,sl_price=?,protection_pending=1 WHERE
                             account_id=? AND mode=?
                                 AND symbol=? AND position_side=? AND client_order_id=?""",
-                            (stop, *args),
+                            (2 if breakeven else 1, stop, *args),
                         )
                         await self.verify_or_repair_protection(
                             symbol=symbol,
