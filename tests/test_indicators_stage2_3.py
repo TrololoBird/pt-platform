@@ -246,6 +246,14 @@ def test_heatmap_swept_cutoff_and_divergence_ray_cleanliness() -> None:
     assert len(long_bands) >= 1
     assert all(b.state == "SWEPT" and b.swept_idx == 40 for b in long_bands)
 
+    from dataclasses import replace
+
+    starts = open_ts[0] + np.arange(n, dtype=np.int64) * TF_MS["4h"]
+    four = replace(ohlcv, open_ts=starts, close_ts=starts + TF_MS["4h"] - 1)
+    early = (int(starts[24]) + 1_800_000, long_bands[0].price)
+    bands = compute_liq_heatmap(four, force_orders=[early]).bands
+    assert any(b.start_idx == 24 and b.cascade_validated for b in bands)
+
     # Divergence test: confirm causal ray cleanliness and distance [8..60]
     div_ohlcv = _make_synthetic_ohlcv(260, seed=101)
     div_res = compute_divergences(div_ohlcv)

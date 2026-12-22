@@ -96,8 +96,8 @@ def compute_neon_channel(
     sigma = 0.5 * mae + 0.5 * atr
 
     relative = np.divide(sigma, mid, out=np.zeros_like(mid), where=mid > 0)
-    inner = np.exp(inner_mult * relative)
-    outer = np.exp(outer_mult * relative)
+    inner = np.exp(np.minimum(inner_mult * relative, 20.0))
+    outer = np.exp(np.minimum(outer_mult * relative, 20.0))
     upper_inner, lower_inner = mid * inner, mid / inner
     upper_outer, lower_outer = mid * outer, mid / outer
 

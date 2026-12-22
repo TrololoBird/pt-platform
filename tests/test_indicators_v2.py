@@ -261,3 +261,9 @@ def test_divergence_metrics_use_clean_rays_and_explicit_oi_mask() -> None:
         unmasked = compute_divergences(replace(bars, oi_valid=None))
         assert all(s.metric != "OI" for s in unmasked.signals)
     assert len(observed) == 16
+
+
+def test_micro_macd_ray_rejects_intersection() -> None:
+    from pt_platform.indicators.divergences import _is_ray_clean_list
+
+    assert not _is_ray_clean_list([1e-9, 1e-9, 1.9e-9, 1e-9], 0, 3, is_upper=True)

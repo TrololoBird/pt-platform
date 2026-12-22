@@ -277,3 +277,16 @@ def test_rsi_break_uses_confirmed_line_and_price_direction() -> None:
     short = np.interp(np.arange(42), [0, 19, 22, 26, 29, 33, 36, 38, 41],
                       [40, 69, 40, 65.5, 40, 62, 50, 63, 65])
     assert rsi_trendline(short, close, "1h")[38].event == "NONE"
+
+
+def test_daily_support_break_with_intact_resistance() -> None:
+    from pt_platform.indicators.divergences import rsi_trendline
+
+    values = np.full(51, 60.0)
+    values[[15, 23, 31, 41]] = [30, 34, 38, 50]
+    values[[19, 27, 35]] = [85, 81, 77]
+    values[-1] = 44
+    events = rsi_trendline(values, values, "1d")
+    assert events[-2].touches == 3 and events[-2].line_value == 70
+    assert events[-1].event == "RSI_TRENDLINE_BREAK_DOWN"
+    assert events[:-1] == rsi_trendline(values[:-1], values[:-1], "1d")

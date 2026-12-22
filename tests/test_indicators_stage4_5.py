@@ -149,6 +149,12 @@ def test_zero_repainting_reversal_zones_and_macro_floor() -> None:
     assert bool(res.touch_signal[140]) is True
     assert bool(res.accumulation_bar[140]) is True
 
+    low[141:143], high[141:143] = 10, 18
+    open_p[140:143], close[140:143] = [18, 12, 12], [11, 17, 17]
+    rebound = compute_reversal_zones(ohlcv)
+    assert rebound.touch_signal[140:143].tolist() == [True, False, False]
+    assert rebound.accumulation_bar[140:143].tolist() == [False, True, False]
+
 
 def test_benchmark_stage4_5_450_symbols_x_500_bars() -> None:
     sample = _make_synthetic_ohlcv(500, seed=77)
@@ -160,3 +166,13 @@ def test_benchmark_stage4_5_450_symbols_x_500_bars() -> None:
         compute_reversal_zones(sample)
     elapsed = time.perf_counter() - t0
     assert elapsed < 10.0, f"Stage 4 & 5 benchmark too slow: {elapsed:.2f}s for 450x500"
+
+
+def test_extreme_volatility_bounds() -> None:
+    bars = _make_synthetic_ohlcv(120, seed=17)
+    bars.high[-1] = 1e9
+    with np.errstate(over="raise"):
+        neon = compute_neon_channel(bars)
+    assert np.isfinite(neon.upper_outer).all() and np.isfinite(neon.upper_inner).all()
+    levels = compute_peak_dump(bars)
+    assert levels.interest_zone == levels.threshold_star_low == 0

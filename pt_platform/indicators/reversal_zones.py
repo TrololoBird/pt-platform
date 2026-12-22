@@ -137,8 +137,10 @@ def compute_reversal_zones(
 
     # Strict episode deduplication: re-arms only when price exits floor zone without touching
     touch_signal = np.zeros(n, dtype=np.bool_)
-    armed = True
-    last_touch_low = float("inf")
+    touch_armed = accum_armed = True
+    last_touch_low = last_accum_low = float("inf")
+    accumulation_bar = np.zeros(n, dtype=np.bool_)
+    qualifies = (fading_sell & (capitulation_index >= 55.0)).tolist()
     dist_atr_l: list[float] = distance_atr.tolist()
     raw_touch_l: list[bool] = raw_touch.tolist()
     lows_l: list[float] = ohlcv.low.tolist()
@@ -147,16 +149,17 @@ def compute_reversal_zones(
             continue
         if not raw_touch_l[i]:
             if dist_atr_l[i] >= 0.5:
-                armed = True
-                last_touch_low = float("inf")
+                touch_armed = accum_armed = True
             continue
         low_i = lows_l[i]
-        if armed or low_i < last_touch_low * 0.94:
+        if touch_armed or low_i < last_touch_low * 0.94:
             touch_signal[i] = True
-            armed = False
+            touch_armed = False
             last_touch_low = low_i
-
-    accumulation_bar = touch_signal & fading_sell & (capitulation_index >= 55.0)
+        if qualifies[i] and (accum_armed or low_i < last_accum_low * 0.94):
+            accumulation_bar[i] = True
+            accum_armed = False
+            last_accum_low = low_i
 
     # Determine final regime & status using both previous and current dynamic Macro Floor
     last_atr = float(atr14[-1])

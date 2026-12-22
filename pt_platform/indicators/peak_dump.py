@@ -206,8 +206,8 @@ def compute_peak_dump(
         v_spike=v_spike,
         threshold_star_high=last_ema + z_sniper * last_atr,
         overheat_zone=last_ema + z_diamond * last_atr,
-        interest_zone=last_ema - z_diamond * last_atr,
-        threshold_star_low=last_ema - z_sniper * last_atr,
+        interest_zone=max(last_ema - z_diamond * last_atr, 0.0),
+        threshold_star_low=max(last_ema - z_sniper * last_atr, 0.0),
         status=status,
         vol_window_complete=n >= 50,
     )

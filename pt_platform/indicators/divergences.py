@@ -80,6 +80,8 @@ def _is_ray_clean_list(
     if span <= 1:
         return True
     v1 = series[p1]
+    scale = max(abs(v1), abs(series[p2]))
+    tol = min(tol, scale * 1e-6) if scale > 0 else 0.0
     slope = (series[p2] - v1) / float(span)
     if is_upper:
         return all(series[p1 + k] <= v1 + slope * k + tol for k in range(1, span))
@@ -413,7 +415,7 @@ def _trendline_events(
             # A higher low above support (lower high below resistance) does
             # not erase the previous three clean daily touches.
             for bar in range(max(start, int(confirmations[3]) + 1), n):
-                if events[bar - start].touches:
+                if events[bar - start].event != "NONE":
                     continue
                 k = int(np.searchsorted(confirmations, bar, side="left"))
                 first, left, right, last = points[k - 4 : k]
@@ -431,7 +433,7 @@ def _trendline_events(
                 delta = sign * (rsi[bar] - trend_bar)
                 if delta >= 2 and sign * (rsi[bar - 1] - (trend_bar - rate)) <= 0:
                     events[bar - start] = _trend_break(rsi, close, bar, sign, side, 3, trend_bar)
-                elif delta <= 0:
+                elif delta <= 0 and events[bar - start].touches < 3:
                     events[bar - start] = RSITrendline(
                         float(rsi[bar]), touches=3, line_value=trend_bar
                     )

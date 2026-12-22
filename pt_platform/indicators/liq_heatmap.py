@@ -26,6 +26,7 @@ from pt_platform.indicators.common import (
     OHLCVArrays,
     atr_wilder,
     causal_pivot_confirmations,
+    rolling_mean,
 )
 
 HeatmapTier = Literal["HIGH", "MEDIUM"]
@@ -78,18 +79,6 @@ class HeatmapResult:
     max_active_intensity: FloatArr
 
 
-def _rolling_mean(arr: FloatArr, window: int) -> FloatArr:
-    n = arr.shape[0]
-    if n == 0:
-        return np.empty(0, dtype=np.float64)
-    csum = np.cumsum(arr, dtype=np.float64)
-    idx = np.arange(n, dtype=np.int64)
-    starts = np.maximum(0, idx - window + 1)
-    prev = np.where(starts > 0, csum[np.maximum(starts - 1, 0)], 0.0)
-    counts = (idx - starts + 1).astype(np.float64)
-    return (csum - prev) / counts
-
-
 def _causal_tier(score: float, sorted_history: list[float]) -> HeatmapTier | None:
     m = len(sorted_history)
     if m < 4:
@@ -126,7 +115,7 @@ def compute_liq_heatmap(
         )
 
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
-    vol_sma = _rolling_mean(ohlcv.quote_volume, 30)
+    vol_sma = rolling_mean(ohlcv.quote_volume, 30)
     confirm_high, confirm_low = causal_pivot_confirmations(
         ohlcv.high,
         ohlcv.low,
@@ -174,7 +163,7 @@ def compute_liq_heatmap(
         while fo_cursor < len(fo_ts_list) and fo_ts_list[fo_cursor][0] <= end_ts_t:
             recent_fo_prices.append(fo_ts_list[fo_cursor])
             fo_cursor += 1
-        cutoff_fo = end_ts_t - 3_600_000
+        cutoff_fo = end_ts_t - max(end_ts_t - ts_t + 1, 3_600_000)
         if recent_fo_prices and recent_fo_prices[0][0] < cutoff_fo:
             recent_fo_prices = [item for item in recent_fo_prices if item[0] >= cutoff_fo]
 
@@ -219,16 +208,10 @@ def compute_liq_heatmap(
                     if oi_arr_l is not None and p_idx > 0:
                         oi_cur = oi_arr_l[p_idx]
                         oi_prev = oi_arr_l[p_idx - 1]
-                        valid_pair = (
-                            (oi_valid_l[p_idx] and oi_valid_l[p_idx - 1])
-                            if oi_valid_l is not None
-                            else (
-                                np.isfinite(oi_cur)
-                                and np.isfinite(oi_prev)
-                                and oi_prev > 0.0
-                            )
-                        )
-                        if valid_pair and oi_prev > 0.0:
+                        if (
+                            np.isfinite(oi_cur) and np.isfinite(oi_prev) and oi_prev > 0
+                            and (oi_valid_l is None or (oi_valid_l[p_idx] and oi_valid_l[p_idx-1]))
+                        ):
                             delta_oi = (oi_cur - oi_prev) / oi_prev
                             if delta_oi > 0.0:
                                 oi_boost = min(delta_oi * 25.0, 2.0)
@@ -243,7 +226,7 @@ def compute_liq_heatmap(
 
                         if liq_price <= 0.0:
                             continue
-                        p_low = liq_price - half_bin
+                        p_low = max(liq_price - half_bin, 1e-12)
                         p_high = liq_price + half_bin
 
                         already_swept = False
