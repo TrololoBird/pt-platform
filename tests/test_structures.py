@@ -344,4 +344,82 @@ def test_squeeze_consumes_deep_zone_before_independent_reaction() -> None:
     result = compute_liquidity_detector(data)
     deep, near = [z for z in result.zones if z.kind == "BASE"]
     assert near.state == "DOUBLE_TRAP" and deep.state == "MITIGATED"
+    assert not result.first_touch_events and not result.trap_signal[-1]
+    assert not result.wick_poke_signal[-1]
     assert isinstance(deep.swept_ts, int) and deep.swept_ts == data.open_ts[-1]
+
+
+def test_wide_forming_range_suppresses_internal_break() -> None:
+    from pt_platform.indicators.liquidity_detector import current_accumulation
+    from pt_platform.indicators.swing_breaks import confirmed_breaks
+
+    first = [95, 96, 98, 100, 102, 104, 105, 104, 102, 100, 98, 96]
+    second = [95, 97, 99, 101, 103, 105, 104, 102, 100, 98, 97, 99, 101, 104, 106, 102]
+    seq: list[Bar] = [(x, x + 0.5, x - 0.5, x) for x in first + second]
+    seq.extend([(98, 99, 97, 98), (96, 97, 95, 95.5), (96, 97, 95, 95.5)])
+    data = bars(seq)
+    box = current_accumulation(data)
+    assert box and box.start_idx == 0 and box.top - box.bottom == 12
+    assert list(confirmed_breaks(data))
+    assert not compute_liquidity_detector(data).pp_signal.any()
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_point_pp_uses_whole_wave_and_requires_atr_reaction(mirror: bool) -> None:
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 19
+    seq[3] = (96, 100, 90, 94)
+    seq[7] = (102, 105, 100, 104)
+    seq[11] = (96, 100, 96, 98)
+    seq[15] = (102, 108, 100, 104)
+    seq.extend([(95, 112, 93, 94), (94, 95, 92, 93), (94, 96, 93, 95.99)])
+    if mirror:
+        seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
+    data = bars(seq)
+    full = compute_liquidity_detector(data)
+    assert full.pp_signal[20] == (1 if mirror else -1)
+    for end in (21, 22):
+        result = compute_liquidity_detector(data.slice_prefix(end))
+        np.testing.assert_array_equal(result.pp_signal, full.pp_signal[:end])
+        pp = next(z for z in result.zones if z.construct == "PP_TRUE")
+        assert pp.bottom == pp.top == (104 if mirror else 96)
+        assert (pp.structure_low if mirror else pp.structure_high) == (88 if mirror else 112)
+        assert pp.state == "ACTIVE"
+
+
+def test_macro_registered_before_simultaneous_micro_break() -> None:
+    broad = [(x, x + 0.5, x - 0.5, x) for x in [*range(94, 107), *range(105, 94, -1)] * 2]
+    data = bars([*broad, *BASE[:6], (100, 111, 100, 110)])
+    parent, child = compute_liquidity_detector(data, tf="4h").zones
+    assert parent.construct == "RANGE_BOX" and parent.start_idx == 0
+    assert child.construct == "BASE_IN_BASE" and child.start_idx == len(broad)
+    assert (child.structure_low, child.structure_high) == (parent.bottom, parent.top)
+
+
+def test_nested_base_after_thirty_bars() -> None:
+    wait: list[Bar] = [(104, 105, 103, 104)] * 30
+    inner: list[Bar] = [(100, 100.5, 100, 100), (100, 100, 99.5, 100)] * 4
+    data = bars([*BASE, BREAK, *wait, *inner, BREAK])
+    parent, child = compute_liquidity_detector(data, tf="1h").zones
+    assert child.start_idx - parent.confirmed_idx > 30
+    assert child.construct == "BASE_IN_BASE"
+    assert (child.structure_low, child.structure_high) == (99, 101)
+
+
+def test_two_bar_return_can_close_inside_l1_before_reclaim() -> None:
+    upper = [(o + 4, h + 4, low + 4, c + 4) for o, h, low, c in BASE]
+    data = bars(
+        [
+            *BASE,
+            BREAK,
+            *upper,
+            (104, 108, 104, 107),
+            (107, 108, 100, 102),
+            (102, 104, 102, 104),
+            (104, 108, 103, 107),
+        ]
+    )
+    result = compute_liquidity_detector(data)
+    deep, near = [z for z in result.zones if z.kind == "BASE"]
+    assert deep.state == "MITIGATED"
+    assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
+    assert near.first_touch_idx is None and result.double_trap_signal[-1] == 1

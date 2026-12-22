@@ -109,6 +109,7 @@ def find_accumulation(
     min_width: int = 4,
     exit_margin: float = 0.5,
     exit_close: float | None = None,
+    allow_wide: bool = False,
 ) -> Accumulation | None:
     """Find a compressed range ending at end (exclusive), with three visits and a half-range return.
 
@@ -135,7 +136,7 @@ def find_accumulation(
             continue
         # Long distributions can contain several smaller bases. Validate them
         # by complete cross-range swings instead of a single-day ATR ceiling.
-        if (width > 22 and exit_close is not None) or height <= (
+        if (width > 22 and (exit_close is not None or allow_wide)) or height <= (
             3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
         ) * atr:
             windows.append((start, top, bottom))

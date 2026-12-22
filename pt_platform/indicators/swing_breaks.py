@@ -58,7 +58,7 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                 if trend_leg and continuation:
                     failed.clear()
                     protected.clear()
-                    if top > bottom:
+                    if top >= bottom:
                         protected[bull] = SwingBreak(
                             origin, bull, False, bottom, top, extrema[extreme]
                         )
@@ -68,7 +68,7 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                     and len(pivots) == 6
                     and sign * (origins[a] - origins[pivots[0]]) > 0
                     and sign * (extrema[b] - extrema[pivots[1]]) > 0
-                    and top > bottom
+                    and top >= bottom
                 ):
                     failed[bull] = (
                         SwingBreak(origin, bull, True, bottom, top, extrema[b]),

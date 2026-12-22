@@ -100,15 +100,17 @@ def current_accumulation(ohlcv: OHLCVArrays) -> Accumulation | None:
     if len(ohlcv) < 4:
         return None
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close)
-    return find_accumulation(ohlcv.high.tolist(), ohlcv.low.tolist(), len(ohlcv), float(atr[-1]))
+    return find_accumulation(
+        ohlcv.high.tolist(), ohlcv.low.tolist(), len(ohlcv), float(atr[-1]), allow_wide=True
+    )
 
 
 def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> LiquidityZone:
     """Classify adjacent structures and keep the enclosing stop bounds."""
     for i in range(len(zones) - 1, -1, -1):
         old = zones[i]
-        if zone.start_idx - old.confirmed_idx > 24:
-            break
+        if old.swept_idx is not None and old.swept_idx < zone.start_idx:
+            continue
         if old.kind in ("PP", "WICK_REJECTION") or old.state == "INVALIDATED":
             continue
         if old.direction != zone.direction:
@@ -155,18 +157,18 @@ def _squeeze_target(
     c: float,
 ) -> int | None:
     """R-15 requires an actual deeper level on the same excursion."""
-    if zone.kind == "PP" or zone.first_touch_idx is not None:
-        return None
     returning = (
         zone.state == "TRAP"
         and zone.impulsive_break
         and zone.trap_idx is not None
         and t - zone.trap_idx <= 2
     )
+    if zone.kind == "PP" or (zone.first_touch_idx is not None and not returning):
+        return None
     direction = zone.original_direction if returning else zone.direction
     bull = direction == "BULL"
     if returning:
-        crossed = o <= zone.bottom and c > zone.top if bull else o >= zone.top and c < zone.bottom
+        crossed = c > zone.top if bull else c < zone.bottom
     else:
         crossed = (
             min(o, c) >= zone.top and low < zone.bottom
@@ -273,7 +275,8 @@ def _advance(
         depth is not None
         and origin is not None
         and (c > top if bull else c < bottom)
-        and (c - origin if bull else origin - c) >= min(atr, top - bottom)
+        and (c - origin if bull else origin - c)
+        >= (min(atr, top - bottom) if top > bottom else atr)
     )
     event = None
     if contacted and zone.first_touch_idx is None:
@@ -382,16 +385,23 @@ def compute_liquidity_detector(
         o, h, low, c = opens[t], highs[t], lows[t], closes[t]
         remaining: list[int] = []
         consumed: set[int] = set()
+        # Resolve R-15 before an L2 can independently react or flip on this bar.
+        squeezes: set[int] = set()
         for idx in active:
+            deep = _squeeze_target(zones[idx], zones, t, o, h, low, c)
+            if deep is not None:
+                squeezes.add(idx)
+                consumed.add(deep)
+        for idx in active:
+            if idx in consumed:
+                continue
             z = zones[idx]
             if z.first_touch_idx is None and (
                 low > z.top if z.direction == "BULL" else h < z.bottom
             ):
                 remaining.append(idx)
                 continue
-            deep = _squeeze_target(z, zones, t, o, h, low, c)
-            if deep is not None:
-                consumed.add(deep)
+            if idx in squeezes:
                 returning = z.impulsive_break and z.trap_idx is not None and t - z.trap_idx <= 2
                 restored_direction = z.original_direction if returning else z.direction
                 updated = replace(
@@ -401,6 +411,8 @@ def compute_liquidity_detector(
                     flipped_direction=None,
                     impulsive_break=False,
                     trap_idx=None,
+                    first_touch_idx=None,
+                    deepest_contact=None,
                 )
                 event = None
             else:
@@ -424,7 +436,7 @@ def compute_liquidity_detector(
             if zones[idx].state != "MITIGATED":
                 zones[idx] = replace(zones[idx], state="MITIGATED", swept_idx=t, swept_ts=ts[t])
                 mitigated_sig[t] = True
-        active = [i for i in remaining if i not in consumed] if consumed else remaining
+        active = remaining
 
         if abs(c - o) >= 0.45 * atr[t]:
             macro = (
@@ -452,19 +464,19 @@ def compute_liquidity_detector(
                 if body_box:
                     start = body_box.start_idx
                     box = replace(body_box, bottom=min(lows[start:t]), top=max(highs[start:t]))
-            for confirmed in (box, macro):
+            for confirmed in (macro, box):
                 if confirmed is None or (profile := fixed_range_profile(ohlcv, confirmed)) is None:
                     continue
-                box = confirmed
-                start = box.start_idx
+                boundary = body_box if confirmed is box and body_box is not None else confirmed
+                start = confirmed.start_idx
                 kind: ZoneKind = (
                     "RANGE"
-                    if box.top - box.bottom > 2.5 * atr[t]
+                    if confirmed.top - confirmed.bottom > 2.5 * atr[t]
                     else "MICRO_BASE"
                     if t - start < 7
                     else "BASE"
                 )
-                direction: ZoneDirection = "BULL" if c > (body_box or box).top else "BEAR"
+                direction: ZoneDirection = "BULL" if c > boundary.top else "BEAR"
                 zone = LiquidityZone(
                     "",
                     kind,
@@ -477,10 +489,10 @@ def compute_liquidity_detector(
                     ts[start],
                     ts[t - 1],
                     ts[t],
-                    box.top,
-                    box.bottom,
+                    confirmed.top,
+                    confirmed.bottom,
                     profile.poc,
-                    box.touches,
+                    confirmed.touches,
                     val=profile.val,
                     vah=profile.vah,
                     original_direction=direction,
@@ -495,13 +507,16 @@ def compute_liquidity_detector(
             p = turn.pivot
             # A local break inside an unbroken range is not a reversal.
             pending = next(breaks, None)
-            forming = find_accumulation(highs, lows, t + 1, atr[t], floor=floor)
-            if (
-                forming is not None
-                and forming.bottom <= turn.bottom <= turn.top <= forming.top
-                and forming.bottom <= c <= forming.top
-            ):
-                continue
+            forming = find_accumulation(highs, lows, t + 1, atr[t], floor=floor, allow_wide=True)
+            if forming is not None and forming.bottom <= turn.bottom <= turn.top <= forming.top:
+                lower, upper = forming.bottom, forming.top
+                if upper - lower > 3.2 * atr[t]:
+                    # Use the repeated edges (as in find_accumulation) before the two
+                    # confirming bodies. A lone older wick cannot absorb a real break.
+                    lower = sorted(lows[forming.start_idx : t - 1])[1]
+                    upper = sorted(highs[forming.start_idx : t - 1])[-2]
+                if lower <= c <= upper:
+                    continue
             direction = "BULL" if turn.bull else "BEAR"
             base = next(
                 (
@@ -518,12 +533,20 @@ def compute_liquidity_detector(
             stop_low = (
                 (base.structure_low or base.bottom)
                 if base
-                else (turn.extreme if turn.bull else turn.bottom)
+                else (
+                    min(turn.extreme, float(np.min(ohlcv.low[p : t + 1])))
+                    if turn.bull
+                    else turn.bottom
+                )
             )
             stop_high = (
                 (base.structure_high or base.top)
                 if base
-                else (turn.top if turn.bull else turn.extreme)
+                else (
+                    turn.top
+                    if turn.bull
+                    else max(turn.extreme, float(np.max(ohlcv.high[p : t + 1])))
+                )
             )
             add(
                 LiquidityZone(
