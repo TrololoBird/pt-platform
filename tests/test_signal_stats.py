@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from pt_platform.collector.backfill import cached_bingx_catalog
 from pt_platform.config import DatabasePaths, PlatformConfig
 from pt_platform.delivery.decision_trace import build_decision_trace
@@ -10,7 +12,10 @@ from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from tests.test_delivery_api import _seed_market_db
 
 
-def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("floating", [None, 10.0])
+def test_summary_excludes_floating_returns_and_filters_before_limit(
+    tmp_path: Path, floating: float | None,
+) -> None:
     path = tmp_path / "market.db"
     _seed_market_db(path)
     with DBWriter(path) as writer, writer.transaction() as conn:
@@ -21,7 +26,7 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Pa
                 ("HIT_TP", 3),
                 ("HIT_SL", -1),
                 ("EXPIRED_OPEN", -0.5),
-                ("ACTIVE", 10),
+                ("ACTIVE", floating),
             ]
         ):
             tf = "1h" if i < 5 else "4h"
@@ -40,6 +45,10 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Pa
                 100,99,103,?,12,?,?,?,?,2,1,12)""",
                 (str(i), tf, i % 2, i, status, i == 2, i == 3, result),
             )
+        conn.execute(
+            "UPDATE signal_outcomes SET mfe_r=?,mae_r=? WHERE status='ACTIVE'",
+            (floating, floating),
+        )
     with ReadOnlyPool(path) as pool:
         page = load_signal_stats(pool, since_ms=0, tf="all", vst_only=False, limit=1)
         s = page.summary
@@ -49,7 +58,7 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(tmp_path: Pa
         assert (s.avg_mfe_r, s.avg_mae_r) == (2, 1)
         assert [g.filled for g in page.by_tf] == [3, 1]
         assert page.by_direction[0].closed == page.by_structure[0].closed == 3
-        assert len(page.items) == 1 and page.items[0].result_r == 10
+        assert len(page.items) == 1 and page.items[0].result_r == (floating or 0)
         subset = load_signal_stats(pool, since_ms=2, tf="1h", vst_only=True, limit=10)
         assert subset.summary.total_signals == 1 and subset.items[0].status == "HIT_SL"
         assert page.by_stop[0].filled == page.by_liquidity[0].filled == 4

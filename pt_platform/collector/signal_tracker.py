@@ -104,12 +104,13 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     favorable, adverse = (high, low) if sign == 1 else (low, high)
     cost = entry * (policy.maker_fee_rate + policy.spread_cost_rate)
     risk = abs(entry - sl) + cost + sl * policy.taker_fee_rate
-    state["mfe_r"] = max(state["mfe_r"] or 0, sign * (favorable - entry) / risk)
-    state["mae_r"] = max(state["mae_r"] or 0, sign * (entry - adverse) / risk)
+    price_risk = max(abs(entry - sl), 1e-12)
+    confirmed = close if filling else favorable
+    state["mfe_r"] = max(state["mfe_r"] or 0, sign * (confirmed - entry) / price_risk)
+    state["mae_r"] = max(state["mae_r"] or 0, sign * (entry - adverse) / price_risk)
 
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
-    confirmed = close if filling else favorable
     tp1 = state["tp1_price"]
     if not stop and tp1 is not None and not state["tp1_hit"] and sign * (confirmed - tp1) >= 0:
         state.update(tp1_hit=1, tp1_hit_at_ms=end)

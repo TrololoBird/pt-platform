@@ -819,7 +819,7 @@ def registered_zones(
         """SELECT json_extract(p.meta_json,'$.zone_id') AS zone, p.direction,p.plan_id,
                   COALESCE(o.status,'PENDING') AS status,p.entry_price
            FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
-           WHERE p.symbol=? AND p.tf=? ORDER BY p.created_at_ms DESC""",
+           WHERE p.symbol=? AND p.tf=? ORDER BY p.created_at_ms ASC""",
         (symbol, tf),
     )
     return {

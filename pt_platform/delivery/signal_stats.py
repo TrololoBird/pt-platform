@@ -66,10 +66,10 @@ class _Totals:
             self.native += row["native"]
             self.gains += row["gains"]
             self.losses += row["losses"]
+            self.mfe += row["mfe"]
+            self.mae += row["mae"]
         self.tp1 += row["tp1"]
         self.conflicts += row["conflicts"]
-        self.mfe += row["mfe"]
-        self.mae += row["mae"]
 
     def group(self, key: str) -> SignalGroupDto:
         closed = self.tp + self.sl + self.timed_out
@@ -81,7 +81,7 @@ class _Totals:
             closed=closed,
             winrate_pct=_ratio(100 * self.tp, self.tp + self.sl),
             total_net_r=self.gains - self.losses,
-            avg_mfe_r=_ratio(self.mfe, filled),
+            avg_mfe_r=_ratio(self.mfe, closed),
         )
 
     def summary(self) -> SignalSummaryDto:
@@ -108,7 +108,7 @@ class _Totals:
             avg_net_r=_ratio(g.total_net_r, g.closed),
             profit_factor_r=_ratio(self.gains, self.losses),
             avg_mfe_r=g.avg_mfe_r,
-            avg_mae_r=_ratio(self.mae, g.filled),
+            avg_mae_r=_ratio(self.mae, g.closed),
         )
 
 
@@ -134,15 +134,20 @@ def load_signal_stats(
             rows = conn.execute(
                 f"""
                 SELECT tf, direction, structure_type, status, symbol, liquidity_class,
-                       CASE WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<1 THEN '<1%'
-                            WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<2 THEN '1–2%'
-                            WHEN ROUND(100*ABS(entry_price-sl_price)/entry_price,8)<=4 THEN '2–4%'
+                       CASE WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
+                                 <1 THEN '<1%'
+                            WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
+                                 <2 THEN '1–2%'
+                            WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
+                                 <=4 THEN '2–4%'
                             ELSE '>4%' END AS stop_band,
                        COUNT(*) AS n, COUNT(*) FILTER(WHERE resolution_tf='5m') AS five,
                        COUNT(*) FILTER(WHERE resolution_tf!='5m') AS native,
-                       SUM(tp1_hit) AS tp1, SUM(same_bar_conflict) AS conflicts,
-                       SUM(MAX(result_r, 0)) AS gains, SUM(MAX(-result_r, 0)) AS losses,
-                       SUM(mfe_r) AS mfe, SUM(mae_r) AS mae
+                       COALESCE(SUM(tp1_hit),0) AS tp1,
+                       COALESCE(SUM(same_bar_conflict),0) AS conflicts,
+                       COALESCE(SUM(MAX(result_r, 0)),0) AS gains,
+                       COALESCE(SUM(MAX(-result_r, 0)),0) AS losses,
+                       COALESCE(SUM(mfe_r),0) AS mfe, COALESCE(SUM(mae_r),0) AS mae
                 FROM signal_outcomes o WHERE {where}
                 GROUP BY tf, direction, structure_type, status, symbol, liquidity_class,
                          stop_band
@@ -151,7 +156,13 @@ def load_signal_stats(
             ).fetchall()
             items = conn.execute(
                 f"""
-                SELECT o.*, p.strategy_bar_ts FROM signal_outcomes o
+                SELECT o.entry_mode, o.resolution_tf, o.liquidity_class, o.plan_id, o.symbol,
+                       o.tf, o.direction, o.structure_type, o.status, o.entry_price, o.sl_price,
+                       o.tp1_price, o.tp_price, COALESCE(o.result_r,0.0) AS result_r,
+                       COALESCE(o.mfe_r,0.0) AS mfe_r, COALESCE(o.mae_r,0.0) AS mae_r,
+                       o.tp1_hit, o.same_bar_conflict, p.strategy_bar_ts,
+                       o.created_at_ms, o.resolved_at_ms
+                FROM signal_outcomes o
                 JOIN trade_plans p USING(plan_id)
                 WHERE {where} AND o.status IN ('ACTIVE','HIT_TP','HIT_SL','EXPIRED_OPEN')
                 ORDER BY o.created_at_ms DESC, o.plan_id LIMIT ?

@@ -241,3 +241,24 @@ test("active filter reloads signals and immediately refreshes visible zones", ()
     "/api/signals?limit=300&active_only=true&nearest=true",
   ]);
 });
+
+test("stats handle unknown liquidity, unsigned MAE and seven PF columns", async () => {
+  require("../pt_platform/delivery/static/signal-stats.js");
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  global.document = { getElementById: () => root };
+  try {
+    const load = window.PTSignalStats.mount({
+      apiJson: async () => ({
+        summary: { avg_mae_r: 1.25 }, items: [], by_liquidity: [{ key: "—" }],
+        by_tf: [], by_stop: [], by_structure: [], by_direction: [], top_losers: [], top_winners: [],
+      }),
+    });
+    await load();
+    assert.match(root.innerHTML, /<td>—<\/td>/);
+    assert.match(root.innerHTML, /<th>PF<\/th>/);
+    assert.match(root.innerHTML, /colspan="7" class="empty-muted">Нет входов/);
+    assert.match(root.innerHTML, / \/ 1\.25R/);
+  } finally {
+    delete global.document;
+  }
+});

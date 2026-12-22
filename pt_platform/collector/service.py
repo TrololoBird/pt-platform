@@ -541,7 +541,7 @@ class CollectorService:
                         self._writer,
                         self._policy,
                         now_ms=self._ws.last_exchange_event_ms if self._ws else 0,
-                        symbols={sym for sym, tf in series_list if tf == "5m"},
+                        symbols={sym for sym, _ in series_list},
                     )
             if not self._unhealed_series:
                 self._telemetry.clear_degraded("unhealed_series")

@@ -1,5 +1,6 @@
 window.PTSignalStats = (() => {
   const pct = n => Number.isFinite(n) ? n.toFixed(1) + "%" : "—";
+  const adverse = n => Number.isFinite(n) ? n.toFixed(2) + "R" : "—";
   const signed = (n, digits = 2) => Number.isFinite(n)
     ? (n > 0 ? "+" : "") + n.toFixed(digits) + "R" : "—";
   const escape = s => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -25,7 +26,7 @@ window.PTSignalStats = (() => {
       ["Итого R", signed(s.total_net_r)],
       ["Ср. R / сд.", signed(s.avg_net_r)],
       ["Дошли до TP1", s.tp1_hit_count + " · " + pct(s.tp1_rate_pct)],
-      ["Ср. MFE / MAE", signed(s.avg_mfe_r) + " / " + signed(s.avg_mae_r)],
+      ["Ср. MFE / MAE", signed(s.avg_mfe_r) + " / " + adverse(s.avg_mae_r)],
     ];
     return '<div class="stats-kpis">' + kpis.map(([title, value]) =>
       `<div><span>${title}</span><strong>${value}</strong></div>`).join("") + '</div>' +
@@ -36,13 +37,13 @@ window.PTSignalStats = (() => {
       `Спорные свечи ${s.same_bar_conflict_count} · PF ${s.profit_factor_r?.toFixed(2) ?? "—"}</div>`;
   }
 
-  function groups(rows, title, trEnum, pf = false) {
+  function groups(rows, title, trEnum, pf = true) {
     const body = rows.map(r => `<tr><td>${escape(trEnum(r.key))}</td>
       <td>${r.filled}</td><td>${r.closed}</td><td>${pct(r.winrate_pct)}</td>
       <td>${signed(r.total_net_r)}</td>${pf ? `<td>${r.profit_factor_r?.toFixed(2) ?? "—"}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
     return `<table><thead><tr><th>${title}</th><th>Взято</th><th>Закр.</th><th>WR</th>
       <th>Итог R</th>${pf ? "<th>PF</th>" : ""}<th>MFE</th></tr></thead><tbody>${body ||
-      '<tr><td colspan="6" class="empty-muted">Нет входов</td></tr>'}</tbody></table>`;
+      `<tr><td colspan="${pf ? 7 : 6}" class="empty-muted">Нет входов</td></tr>`}</tbody></table>`;
   }
 
   function recent(items, { shortTicker, fmtTs, trEnum, signalPrice }) {
@@ -52,7 +53,7 @@ window.PTSignalStats = (() => {
       <td>${escape(trEnum(s.entry_mode))} · ${escape(trEnum(s.structure_type))}</td>
       <td>${badge(s.status, s.result_r, s.tp1_hit, s.same_bar_conflict)}</td>
       <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => signalPrice(s.symbol, v)).join(" / ")}</td>
-      <td>${signed(s.mfe_r)} / ${signed(s.mae_r)}</td>
+      <td>${signed(s.mfe_r)} / ${adverse(s.mae_r)}</td>
       <td>${fmtTs(s.created_at_ms / 1000)}</td></tr>`).join("");
     return `<table class="stats-items"><caption>Последние сигналы · в работе и закрытые</caption>
       <thead><tr><th>Монета · ТФ</th><th>Сторона</th><th>Вход · Структура</th><th>Отработка</th>
@@ -82,7 +83,7 @@ window.PTSignalStats = (() => {
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
           groups(data.by_tf, "ТФ", k => k === "1d" ? "1D" : k) + groups(data.by_direction, "Сторона", format.trEnum) +
           groups(data.by_stop, "Стоп", k => k) +
-          groups(data.by_liquidity, "Объём · 24ч", k => liquidity[k]) +
+          groups(data.by_liquidity, "Объём · 24ч", k => liquidity[k] || k) +
           groups(data.top_losers, "Топ убытков", format.shortTicker) +
           groups(data.top_winners, "Топ прибыли", format.shortTicker) +
           groups(data.by_structure, "Структура", format.trEnum) + "</div>" + recent(items, format);

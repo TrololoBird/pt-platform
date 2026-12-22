@@ -263,6 +263,9 @@ def test_registry_unique_across_later_bar_and_restart(tmp_path: Path) -> None:
         assert registered_zones(writer, "X", "15m")[("same", "LONG")][0] == "first"
         with pytest.raises(sqlite3.IntegrityError):
             writer.execute(sql, ("later", 900000, 1799999))
+        writer.execute("DROP INDEX idx_profile_zone")  # Historical duplicate before uniqueness
+        writer.execute(sql, ("later", 900000, 1799999))
+        assert registered_zones(writer, "X", "15m")[("same", "LONG")][0] == "later"
 
 
 def test_skew_is_signed_and_measured_at_receipt(monkeypatch) -> None:

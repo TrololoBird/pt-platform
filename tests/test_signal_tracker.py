@@ -72,8 +72,8 @@ def test_five_minute_order_net_r_and_restart(db: DBWriter) -> None:
     assert row["status"] == "ACTIVE" and row["filled_bar_ts"] == 3 * M
     risk = 2 + 100 * 0.0004 + 98 * 0.0005
     assert row["result_r"] == pytest.approx((1 - 100 * 0.0004 - 101 * 0.0005) / risk)
-    assert row["mfe_r"] == pytest.approx(2 / risk)
-    assert row["mae_r"] == pytest.approx(1 / risk)
+    assert row["mfe_r"] == 0.5
+    assert row["mae_r"] == 0.5
     row = check(db, 6 * M, bar(3, 97, 107, 100, "15m"), bar(4, 101, 107, 106), bar(5, 97, 103, 99))
     assert row["status"] == "HIT_TP" and row["same_bar_conflict"] == 0
     assert row["tp1_hit"] and row["tp1_hit_at_ms"] == 5 * M - 1
@@ -95,6 +95,9 @@ def test_short_stop_precedence(db: DBWriter, entry_stop: bool, both: bool) -> No
     assert row["status"] == "HIT_SL" and row["resolved_price"] == 102
     assert row["result_r"] == pytest.approx(-1)
     assert row["same_bar_conflict"] == (entry_stop or both)
+    assert row["mae_r"] >= 1
+    if entry_stop:
+        assert row["mfe_r"] == 0
     assert not row["tp1_hit"]
 
 
@@ -298,3 +301,23 @@ def test_native_check_once_per_boundary_outside_write_transaction(
         assert retired.call_count == 2 and detector.call_count == 1
         check(db, end + M, bar(len(series) * 3, 102, 104, 103))
         assert retired.call_count == 2
+
+
+def test_null_publication_volume_and_native_recovery(db: DBWriter) -> None:
+    from pt_platform.storage.market_store import seed_signal_outcomes
+    from pt_platform.storage.outcome_context import backfill_outcomes
+
+    db.execute("""UPDATE trade_plans SET expires_at_ms=1800000,
+                  meta_json='{"zone_id":"gone","volume_24h_usdt":null}'""")
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM signal_outcomes")
+        seed_signal_outcomes(conn, 1)
+        query = "SELECT liquidity_class FROM signal_outcomes"
+        assert conn.execute(query).fetchone()[0] == "unknown"
+        conn.execute("UPDATE signal_outcomes SET liquidity_class='major'")
+        backfill_outcomes(conn)
+        assert conn.execute(query).fetchone()[0] == "unknown"
+    write_candles(db, [bar(0, 101, 104, 102, "15m")])
+    track_signals(db, POLICY, now_ms=3*M, symbols={"BTC"}, catch_up=True)
+    row = db.fetchone("SELECT status FROM signal_outcomes")
+    assert row and row[0] == "CANCELLED_BEFORE_FILL"
