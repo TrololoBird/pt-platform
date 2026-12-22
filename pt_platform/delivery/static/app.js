@@ -542,7 +542,7 @@
       clearPlanLines();
       return;
     }
-    const suffix = {HIT_SL:" · SL -1.0R", HIT_TP:" · TP", CANCELLED_BEFORE_FILL:" · отменён", ACTIVE:" · в работе", PENDING:" · ждёт"}[planStatus] || "";
+    const suffix = {HIT_SL:" · SL -1.0R", HIT_TP:" · TP" + (Number.isFinite(plan.outcome_r) ? " +" + plan.outcome_r.toFixed(1) + "R" : ""), CANCELLED_BEFORE_FILL:" · отменён", ACTIVE:" · в работе", PENDING:" · ждёт"}[planStatus] || "";
     const specs = [
       { key: "entry", price: plan.entry_price, color: "#38bdf8", title: `Entry ${plan.direction}${suffix}`, style: LightweightCharts.LineStyle.Solid },
       { key: "sl", price: plan.sl_price, color: "#ef4444", title: "SL", style: LightweightCharts.LineStyle.Dashed },
@@ -1095,6 +1095,14 @@
     brief.className = "fact-chip liquidity-brief";
     const liquidity = trace.facts?.find(f => f.module === "Liquidity");
     brief.textContent = "Liquidity · " + (liquidity?.label === "Активные зоны" ? liquidity.detail : translateFact(liquidity?.label || "нет событий"));
+    if (trace.active_plan && trace.mode !== "historical") {
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "ghost-btn-sm plan-link";
+      link.textContent = "К плану · " + distanceText(trace.active_plan);
+      link.addEventListener("click", () => openPublishedSignal(trace.active_plan));
+      brief.append(" ", link);
+    }
     factsEl.prepend(brief);
     if (trace.market === "futures") {
       const map = document.createElement("div");
@@ -1113,7 +1121,7 @@
       const prices = planPrices(p);
       const m = p.meta || {};
       rowsHtml.push(
-        `<div class="reason-row tnum"><span class="${dirCls}">${p.direction}</span> ${trEnum(p.entry_mode)} · ${trEnum(signalSetup(p))} · цель: ${trEnum(m.tp_source)} ${m.target_tf || ""} · ${fmtNum(m.net_rr,2)}R ${planBadge(p)}</div>`,
+        `<div class="reason-row tnum"><span class="${dirCls}">${p.direction}</span> ${trEnum(p.entry_mode)} · ${trEnum(signalSetup(p))} · цель: ${trEnum(m.tp_source)} ${m.target_tf || ""} · ${fmtNum(m.net_rr,2)}R</div>`,
         `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${prices.stopPct}%)</div>`,
         `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · До входа ${distanceText(p)}</div>`
       );

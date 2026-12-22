@@ -189,6 +189,9 @@ def _advance_closed(
     bar = next(bars, None)
     for boundary in native:
         end = boundary["close_ts"]
+        # The publication candle can contain Entry, but predates the order.
+        if end <= state["created_at_ms"]:
+            continue
         while bar is not None and bar["close_ts"] <= end:
             if _advance(state, bar, policy):
                 return

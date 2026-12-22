@@ -226,3 +226,38 @@ def test_source_left_window(db: DBWriter) -> None:
                   meta_json='{"zone_id":"futures:BTC:15m:BASE:0:1"}'""")
     row = check(db, 6 * M, bar(3, 101, 104, 102, "15m"), bar(5, 101, 104, 102), catch_up=True)
     assert row["status"] == "CANCELLED_BEFORE_FILL" and row["cancel_reason"] == "WINDOW_EXPIRED"
+
+
+@pytest.mark.parametrize("reason", ["MITIGATED", "CHOPPED", "INVALIDATED"])
+def test_retirement_on_native_close_and_immediate_api_status(db: DBWriter, reason: str) -> None:
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.delivery.decision_trace import plan_row_to_dto
+    from tests.test_structures import BASE, BREAK, Bar
+
+    step = TF_MS["15m"]
+    series: list[Bar] = [*BASE, BREAK]
+    if reason == "MITIGATED":
+        later: list[Bar] = [(100.5, 104, 100.1, 103.5)]
+    elif reason == "CHOPPED":
+        later = [(100.5, 100.7, 100.1, 100.4)] * 3
+    else:
+        later = [(97, 97.5, 96, 97)]
+    created = len(series) * step - 1
+    zone_id = f"futures:BTC:15m:BASE:0:{20 * step}"
+    db.execute(
+        "UPDATE trade_plans SET created_at_ms=?, expires_at_ms=0,meta_json=?",
+        (created, dumps_str({"zone_id": zone_id, "policy_version": "profile-2026"})),
+    )
+    native = [
+        Candle("BTC", "15m", i * step, (i + 1) * step - 1, o, h, low, c, 1, 1, 1, 1, True)
+        for i, (o, h, low, c) in enumerate(series + later)
+    ]
+    end = native[-1].close_ts
+    row = check(db, end, *native, catch_up=True)
+    assert row["status"] == "CANCELLED_BEFORE_FILL" and row["cancel_reason"] == reason
+    assert row["resolved_at_ms"] == row["updated_at_ms"] == end
+    joined = db.fetchone("""SELECT p.*,o.status outcome_status,o.cancel_reason
+      FROM trade_plans p JOIN signal_outcomes o USING(plan_id)""")
+    assert joined
+    dto, status = plan_row_to_dto(joined, end)
+    assert not dto.is_active and status == "CANCELLED_BEFORE_FILL" and dto.cancel_reason == reason

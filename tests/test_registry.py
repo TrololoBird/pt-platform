@@ -243,3 +243,35 @@ def test_btc_hourly_december_exits() -> None:
     )
     zones = compute_liquidity_detector(data, tf="1h").zones
     assert any(z.confirmed_idx == 23 and 45055 < z.poc < 45141 for z in zones)
+
+
+def test_registry_unique_across_later_bar_and_restart(tmp_path: Path) -> None:
+    import sqlite3
+
+    import pytest
+
+    from pt_platform.storage.market_store import registered_zones
+
+    path = tmp_path / "market.db"
+    sql = """INSERT INTO trade_plans VALUES (
+           ?,'X','15m','profile_strategy',?,'LONG','POST_ONLY',100,98,106,
+           ?,0,1,'base','{"zone_id":"same"}')"""
+    with DBWriter(path) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        writer.execute(sql, ("first", 0, 899999))
+    with DBWriter(path) as writer:
+        assert registered_zones(writer, "X", "15m")[("same", "LONG")][0] == "first"
+        with pytest.raises(sqlite3.IntegrityError):
+            writer.execute(sql, ("later", 900000, 1799999))
+
+
+def test_skew_is_signed_and_measured_at_receipt(monkeypatch) -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+
+    ws = object.__new__(BinanceMarketWS)
+    ws._last_exchange_event_ms = 0
+    monkeypatch.setattr("pt_platform.collector.binance_ws.time.time", lambda: 10)
+    ws._dispatch_event({"E": 10200})
+    assert ws.clock_skew_ms == -200
+    ws._dispatch_event({"E": 9800})
+    assert ws.clock_skew_ms == -200

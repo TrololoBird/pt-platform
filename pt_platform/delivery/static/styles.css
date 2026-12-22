@@ -1383,7 +1383,7 @@ tr.clickable:hover td { background: var(--accent-dim); }
 .decision-bar.compact .reasons-list { overflow: visible; max-height: none; }
 .decision-col-verdict .reason-row { white-space: normal; overflow: visible; }
 @media (max-width: 640px) {
-  .toolbar { padding-top: calc(6px + env(safe-area-inset-top, 0px)); }
+  body { overflow: visible; overflow-x: clip; }
   .decision-bar.compact .decision-col:first-child .decision-col-head,
   .decision-bar.compact .reason-row:not(:first-child) { display: none; }
   .decision-bar.compact .decision-grid { gap: 3px; }
@@ -1401,9 +1401,16 @@ tr.clickable:hover td { background: var(--accent-dim); }
 #decision-verdict[title="Открыть план"] { cursor: pointer; }
 .decision-head-right .verdict-badge { white-space: normal; }
 @media (max-width: 640px) {
-  .toolbar { position: sticky; top: 0; z-index: 40; background: var(--surface); }
+  .toolbar {
+    position: sticky;
+    top: env(safe-area-inset-top, 0px);
+    z-index: 40;
+    background: var(--surface);
+  }
+  .bottom-panel, .tab-pane, .stats-controls { scroll-margin-top: calc(158px + env(safe-area-inset-top, 0px)); }
+  .plan-link { font-size: 11px; }
   body::before { content: ""; position: fixed; inset: 0 0 auto; z-index: 1000;
     height: env(safe-area-inset-top, 0px); background: var(--surface); pointer-events: none; }
-  .status-bar { padding-top: env(safe-area-inset-top, 0px); }
+  .status-bar { padding-top: calc(6px + env(safe-area-inset-top, 0px)); }
   .decision-bar.compact .facts-list { max-height: none; overflow: visible; }
 }
