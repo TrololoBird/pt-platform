@@ -6,25 +6,21 @@ import hashlib
 import math
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import DecisionTraceRecord, Direction, TradePlan
-from pt_platform.indicators.common import atr_wilder
-from pt_platform.indicators.divergences import rsi_trendline_last
+from pt_platform.indicators.common import OHLCVArrays, atr_wilder
+from pt_platform.indicators.disbalance_zones import DisbalanceResult
+from pt_platform.indicators.divergences import DivergenceResult, rsi_trendline_last
+from pt_platform.indicators.liq_heatmap import HeatmapResult
+from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+from pt_platform.indicators.neon_channel import NeonChannelResult
+from pt_platform.indicators.peak_dump import PeakDumpResult
 from pt_platform.indicators.profile_context import course_factors, ma_confluence
+from pt_platform.indicators.reversal_zones import ReversalZonesResult
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import write_trade_plan_and_alert
-
-if TYPE_CHECKING:
-    from pt_platform.indicators.common import OHLCVArrays
-    from pt_platform.indicators.disbalance_zones import DisbalanceResult
-    from pt_platform.indicators.divergences import DivergenceResult
-    from pt_platform.indicators.liq_heatmap import HeatmapResult
-    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
-    from pt_platform.indicators.neon_channel import NeonChannelResult
-    from pt_platform.indicators.peak_dump import PeakDumpResult
-    from pt_platform.indicators.reversal_zones import ReversalZonesResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +121,7 @@ def check_stop_and_net_rr(
     - SL leg: taker fee on SL notional + spread
     Returns `(ok, stop_pct, net_rr)`.
     """
-    if entry_price <= 0.0 or sl_price <= 0.0 or tp_price <= 0.0:
+    if not all(math.isfinite(p) and p > 0.0 for p in (entry_price, sl_price, tp_price)):
         return False, 0.0, 0.0
 
     if direction == "LONG":
@@ -140,6 +136,8 @@ def check_stop_and_net_rr(
         reward = entry_price - tp_price
 
     stop_pct = risk / entry_price
+    if not math.isfinite(stop_pct):
+        return False, 0.0, 0.0
     if stop_pct > policy.max_stop_pct + 1e-12:
         return False, stop_pct, 0.0
 
@@ -150,10 +148,12 @@ def check_stop_and_net_rr(
 
     net_reward = reward - (entry_fee + tp_exit_fee + spread_cost)
     net_risk = risk + (entry_fee + sl_exit_fee + spread_cost)
-    if net_reward <= 0.0 or net_risk <= 0.0:
+    if not all(math.isfinite(v) and v > 0.0 for v in (net_reward, net_risk)):
         return False, stop_pct, 0.0
 
     net_rr = net_reward / net_risk
+    if not math.isfinite(net_rr):
+        return False, stop_pct, 0.0
     return net_rr >= policy.min_net_rr, stop_pct, net_rr
 
 

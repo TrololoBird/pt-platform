@@ -9,7 +9,7 @@ Strict invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -93,6 +93,7 @@ class OHLCVArrays:
         )
 
 
+@runtime_checkable
 class _SnapshotLike(Protocol):
     @property
     def open_ts(self) -> IntArr: ...

@@ -6,6 +6,9 @@ import asyncio
 import time
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
 
 from pt_platform.config import DatabasePaths, PlatformConfig
 from pt_platform.delivery.chart_png import ChartRenderRequest, render_chart_png_sync
@@ -13,13 +16,26 @@ from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.delivery.service import _init_alert_cursor_safe
 from pt_platform.delivery.telegram import (
     PRIORITY_P1,
+    OutboxItem,
+    SendOutcome,
     TelegramConfig,
     TelegramDispatcher,
+    TopicName,
 )
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import write_alert
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from tests.test_indicators_stage2_3 import _make_synthetic_ohlcv
+
+
+async def _dispatch_with_session(
+    tg: TelegramDispatcher,
+    *,
+    items: list[OutboxItem],
+    topic: TopicName,
+) -> SendOutcome:
+    async with aiohttp.ClientSession() as session:
+        return await tg.dispatch_attempt(session, items=items, topic=topic)
 
 
 def test_t1_telegram_initial_cursor_skips_archive_and_expired_outcome(tmp_path: Path) -> None:
@@ -71,13 +87,16 @@ def test_t1_telegram_initial_cursor_skips_archive_and_expired_outcome(tmp_path: 
         item_id = items[0].id
 
         # Simulate expired right before send (no network needed)
-        outcome = asyncio.run(
-            tg.dispatch_attempt(
-                None,  # type: ignore[arg-type]
-                items=[replace(items[0], expires_at_ms=now_ms - 10)],
-                topic="signals",
+        with patch.object(
+            tg, "send_via_bot_api", AsyncMock(side_effect=AssertionError("unexpected send"))
+        ):
+            outcome = asyncio.run(
+                _dispatch_with_session(
+                    tg,
+                    items=[replace(items[0], expires_at_ms=now_ms - 10)],
+                    topic="signals",
+                )
             )
-        )
         assert outcome == "EXPIRED"
         row = rt.delivery_writer.fetchone("SELECT status FROM tg_outbox WHERE id = ?;", (item_id,))
         assert row is not None
@@ -145,13 +164,16 @@ def test_t1_mixed_expiry_and_reserved_capacity(tmp_path: Path) -> None:
             tg.enqueue(topic="divergences", text=text, priority=2)
         first, last = tg.fetch_due_outbox()
         tg.rate_limiter.record_send()
-        outcome = asyncio.run(
-            tg.dispatch_attempt(
-                None,  # type: ignore[arg-type]
-                items=[replace(first, expires_at_ms=1), last],
-                topic="divergences",
+        with patch.object(
+            tg, "send_via_bot_api", AsyncMock(side_effect=AssertionError("unexpected send"))
+        ):
+            outcome = asyncio.run(
+                _dispatch_with_session(
+                    tg,
+                    items=[replace(first, expires_at_ms=1), last],
+                    topic="divergences",
+                )
             )
-        )
         assert outcome == "RETRY"
         assert tg.rate_limiter.wait_time_s(priority=0) == 0
         assert [row[0] for row in db.fetchall("SELECT status FROM tg_outbox ORDER BY id")] == [
@@ -219,8 +241,6 @@ def test_t2_alert_chart_uses_only_event_bar_data(tmp_path: Path) -> None:
 
 
 def test_t1_late_expiry_rebuilds_text_and_terminal_failure_is_distinct(tmp_path: Path) -> None:
-    from unittest.mock import AsyncMock, patch
-
     with DBWriter(tmp_path / "delivery.db") as db:
         tg = TelegramDispatcher(db, TelegramConfig("unused", "test"))
         for text in ("stale", "live", "rejected"):
@@ -230,8 +250,8 @@ def test_t1_late_expiry_rebuilds_text_and_terminal_failure_is_distinct(tmp_path:
         with patch.object(tg, "send_via_bot_api", transport):
             assert (
                 asyncio.run(
-                    tg.dispatch_attempt(
-                        None,  # type: ignore[arg-type]
+                    _dispatch_with_session(
+                        tg,
                         items=[replace(first, expires_at_ms=1), live],
                         topic="divergences",
                     )
@@ -241,8 +261,8 @@ def test_t1_late_expiry_rebuilds_text_and_terminal_failure_is_distinct(tmp_path:
             assert transport.await_args_list[0].kwargs["text"] == "live"
             assert (
                 asyncio.run(
-                    tg.dispatch_attempt(
-                        None,  # type: ignore[arg-type]
+                    _dispatch_with_session(
+                        tg,
                         items=[rejected],
                         topic="divergences",
                     )
@@ -302,17 +322,30 @@ def test_terminal_plan_expires_before_chart(tmp_path: Path) -> None:
             tg = TelegramDispatcher(rt.delivery_writer, TelegramConfig("dummy", "-1"))
             _init_alert_cursor_safe(rt, tg)
             with market.transaction() as conn:
-                conn.execute("""INSERT INTO trade_plans VALUES (
+                conn.execute(
+                    """INSERT INTO trade_plans VALUES (
                     'p','BTC','15m','profile_strategy',1,'LONG','LIMIT',100,98,106,
-                    ?,0,1,'base','{"policy_version":"profile-2026"}')""", (now,))
+                    ?,0,1,'base','{"policy_version":"profile-2026"}')""",
+                    (now,),
+                )
                 seed_signal_outcomes(conn, now)
             write_alert(
-                market, alert_id="card", plan_id="p", symbol="BTC", tf="15m", module="signals",
-                severity="P1", title="new", body="body", payload_json="{}", bar_ts=1,
-                created_at_ms=now, expires_at_ms=0,
+                market,
+                alert_id="card",
+                plan_id="p",
+                symbol="BTC",
+                tf="15m",
+                module="signals",
+                severity="P1",
+                title="new",
+                body="body",
+                payload_json="{}",
+                bar_ts=1,
+                created_at_ms=now,
+                expires_at_ms=0,
             )
             assert _drain_market_alerts(rt, tg) == 1
-            item, = tg.fetch_due_outbox()
+            (item,) = tg.fetch_due_outbox()
             assert item.photo_path and item.expires_at_ms == now + 900_000
             assert not _expire_terminal_signal(rt, tg, item.photo_path, [item.id])
             market.execute("UPDATE signal_outcomes SET status='CANCELLED_BEFORE_FILL'")

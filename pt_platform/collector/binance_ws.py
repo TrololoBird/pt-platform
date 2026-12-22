@@ -20,7 +20,13 @@ from typing import Any
 import picows
 
 from pt_platform.core.json_codec import JSONDecodeError, dumps_bytes, loads
-from pt_platform.core.types import TF_MS, Candle, ForceOrderEvent, TickerSnapshot, Timeframe
+from pt_platform.core.types import (
+    Candle,
+    ForceOrderEvent,
+    TickerSnapshot,
+    Timeframe,
+    is_timeframe,
+)
 
 LOGGER = logging.getLogger("pt_platform.collector.binance_ws")
 
@@ -406,12 +412,12 @@ class BinanceMarketWS:
         ex_id = str(k.get("s") or event.get("s") or "").upper()
         symbol = self._id_to_symbol.get(ex_id)
         tf_raw = str(k.get("i") or "")
-        if symbol is None or tf_raw not in TF_MS:
+        if symbol is None or not is_timeframe(tf_raw):
             return
         ev_ms = int(event.get("E") or k.get("T") or time.time() * 1000)
         if ev_ms > self._last_kline_ms:
             self._last_kline_ms = ev_ms
-        tf: Timeframe = tf_raw  # type: ignore[assignment]
+        tf: Timeframe = tf_raw
         candle = Candle(
             symbol=symbol,
             tf=tf,

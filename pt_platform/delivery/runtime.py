@@ -17,7 +17,7 @@ from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig
 from pt_platform.core.json_codec import dumps_str, loads
-from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
+from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
 from pt_platform.delivery.schemas import (
     CollectorTelemetryDto,
@@ -491,7 +491,7 @@ class DeliveryRuntime:
                     status_code=404, detail=f"No Binance Spot 1D candles for {symbol}"
                 )
         else:
-            tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+            tf_lit: Timeframe = tf if is_timeframe(tf) else "1h"
             snap = load_market_snapshot(
                 self.market_pool,
                 symbol,
@@ -522,7 +522,7 @@ class DeliveryRuntime:
         )
         last_idx = len(ohlcv) - 1
         bar_open_ts = int(ohlcv.open_ts[last_idx])
-        tf_lit: Timeframe = "1d" if market == "spot" else (tf if tf in TF_MS else "1h")  # type: ignore[assignment]
+        tf_lit: Timeframe = "1d" if market == "spot" else (tf if is_timeframe(tf) else "1h")
         bar_close_ts = (
             int(ohlcv.close_ts[last_idx])
             if ohlcv.close_ts is not None
@@ -582,7 +582,7 @@ class DeliveryRuntime:
                     status_code=404, detail=f"No Binance Spot 1D candles for {symbol}"
                 )
         else:
-            tf_lit: Timeframe = tf if tf in TF_MS else "1h"  # type: ignore[assignment]
+            tf_lit: Timeframe = tf if is_timeframe(tf) else "1h"
             snap = load_market_snapshot(
                 self.market_pool,
                 symbol,

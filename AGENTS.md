@@ -1,6 +1,6 @@
 # Prizrak Trade Platform — Engineering & Operations Rules
 
-1. **Flat Architecture, Zero Crutches.** Never add compatibility adapters, silent fallbacks, or mixin God-objects. Group code by cohesion. Aim for roughly 900–1000 lines at most per cohesive subsystem and 50–80 per function. Avoid artificial *_helper.py splits and mixins. Keep new changes within these limits. No production `assert` in `pt_platform/**` (tests only). Catch specific exceptions and log recovery with `LOGGER.warning` or `LOGGER.exception`. Never swallow broad exceptions via pass, continue, empty results or early return.
+1. **Flat Architecture, Zero Crutches.** Never add compatibility adapters, silent fallbacks, or mixin God-objects. Group code by cohesion. Aim for roughly 900–1000 lines at most per cohesive subsystem and 50–80 per function. Avoid artificial *_helper.py splits and mixins. Keep new changes within these limits. No production `assert` in `pt_platform/**` (tests only). Do not suppress diagnostics with type-ignore or noqa comments. Catch specific exceptions and log recovery with `LOGGER.warning` or `LOGGER.exception`. Never swallow broad exceptions via pass, continue, empty results or early return.
 2. **Strict Single-Writer SQLite WAL (3 Processes, 3 DBs).**
    - `pt-collector` is the sole writer to `data/market.db` and reads `ui_focus` from `data/delivery.db` read-only.
    - `pt-executor` is the sole writer to `data/execution.db` (reads `market.db` strictly `mode=ro` + `PRAGMA query_only=ON`, tracks idempotency in `consumed_plans`).
@@ -26,6 +26,6 @@
    - In delivery/static use `escapeHtml` for every API or error value in innerHTML. No external CDN scripts.
    - Before every commit run:
      `PYTHONDEVMODE=1 .venv/bin/python -W error -m compileall -q -x '/\.venv(/|$)' . && .venv/bin/pyright && .venv/bin/ruff check . && .venv/bin/lint-imports && PYTHONDEVMODE=1 PYTHONASYNCIODEBUG=1 .venv/bin/pytest -q --timeout=25 && node --test tests/signal_ui.test.cjs && git diff --check`
-   - `pyright` must pass with **0 errors**.
+   - `pyright` must pass with **0 errors**. Run branch coverage and a dev-only runtime type pass separately from the production performance measurements. Use BeartypeConf(is_pep484_tower=True) to follow PEP 484 numeric types; never suppress string/None violations.
    - Never commit `config.local.toml`, `data/*.db*`, or `/etc/pt-platform.env`. Keep edited files readable (`0644`).
 8. **Server Coexistence Policy.** During `pt-*` runs on this 2-core VM, stop `edgehunter-engine.service` and `edgehunter-delivery.service`; never stop VPN, DNS, or `caddy`.

@@ -274,3 +274,41 @@ test("terminal escapes dynamic HTML and counts down one-minute bars", () => {
   state.tf = "invalid";
   assert.equal(countdownText(), "");
 });
+
+test("statistics render invalid API counts as missing and escape formatter output", async () => {
+  require("../pt_platform/delivery/static/signal-stats.js");
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  const malicious = '<img src=x onerror=alert(1)>';
+  global.document = { getElementById: () => root };
+  try {
+    const load = window.PTSignalStats.mount({
+      apiJson: async () => ({
+        summary: { total_signals: malicious, pending_count: malicious, profit_factor_r: Infinity },
+        items: [{ symbol: "BTC", tf: "1h", direction: "LONG", created_at_ms: 1 }],
+        by_tf: [{ key: "1h", filled: malicious, closed: NaN }],
+        by_liquidity: [], by_stop: [], by_direction: [], by_structure: [],
+        top_losers: [], top_winners: [],
+      }),
+      shortTicker: () => malicious, fmtTs: () => malicious,
+      trEnum: v => v, signalPrice: () => malicious,
+    });
+    await load();
+    assert.equal(typeof root.innerHTML, "string");
+    assert.doesNotMatch(root.innerHTML, /<img|undefined|NaN|Infinity/);
+    assert.match(root.innerHTML, /&lt;img/);
+  } finally {
+    delete global.document;
+  }
+});
+
+test("terminal date and age formatters reject malformed or nonfinite input", () => {
+  const source = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const read = name => source.match(new RegExp("  function " + name + "\\([^]*?\\n  }"))[0];
+  const { fmtTs, fmtAge } = Function(read("fmtTs") + read("fmtAge") + ";return {fmtTs,fmtAge}")();
+  for (const input of [Infinity, -Infinity, NaN, "bad", null, undefined]) {
+    assert.equal(fmtTs(input), "\u2014");
+    assert.equal(fmtAge(input), "\u2014");
+  }
+  assert.match(fmtTs(1797982200), /2026-12-22/);
+  assert.equal(fmtAge(-1000), "0s");
+});

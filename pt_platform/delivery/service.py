@@ -93,7 +93,7 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         for r in rows:
             sid = int(r["seq_id"])
             mod = str(r["module"])
-            topic: TopicName = mod if mod in _VALID_TOPICS else "signals"  # type: ignore[assignment]
+            topic: TopicName = cast(TopicName, mod) if mod in _VALID_TOPICS else "signals"
             prio = _SEVERITY_MAP.get(str(r["severity"]), PRIORITY_P1)
             text = truncate_safe_html(str(r["title"]), str(r["body"]), max_len=1000)
             exp_ms = int(r["expires_at_ms"] or 0)

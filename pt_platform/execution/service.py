@@ -363,7 +363,9 @@ class ExecutorService:
             return False, "FILL_HISTORY_GAP"
         if not self._oms.reconciled:
             return False, "NOT_RECONCILED"
-        if (now_ms - self._balance_updated_ms) > _MAX_BALANCE_AGE_MS:
+        if self._balance_updated_ms <= 0 or not -1_000 <= (
+            now_ms - self._balance_updated_ms
+        ) <= _MAX_BALANCE_AGE_MS:
             return False, "STALE_BALANCE"
         return True, "OK"
 

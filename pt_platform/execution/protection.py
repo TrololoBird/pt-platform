@@ -11,7 +11,8 @@ Kind = Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"]
 
 
 def exchange_ids(order: dict[str, Any]) -> tuple[str, str]:
-    info = order.get("info") or {}
+    raw_info = order.get("info")
+    info = raw_info if isinstance(raw_info, dict) else {}
     oid = str(order.get("id") or info.get("orderId") or "")
     trigger = str(info.get("triggerOrderId") or order.get("triggerOrderId") or "")
     return oid, "" if trigger == "0" else trigger
@@ -40,7 +41,12 @@ def inspect_coverage(
     valid = False
     foreign = False
     for order in orders:
-        info = order.get("info") or {}
+        raw_info = order.get("info")
+        if raw_info is not None and not isinstance(raw_info, dict):
+            if order.get("symbol") == symbol and str(order.get("side")).lower() == close_side:
+                foreign = True
+            continue
+        info = raw_info or {}
         if (
             order.get("symbol") != symbol
             or str(order.get("side") or info.get("side")).lower() != close_side
@@ -51,6 +57,10 @@ def inspect_coverage(
         raw_ps = str(
             info.get("positionSide") or info.get("ps") or order.get("positionSide") or ""
         ).upper()
+        expected_side = "LONG" if close_side == "sell" else "SHORT"
+        if position_side == "BOTH" and raw_ps and raw_ps not in ("BOTH", expected_side):
+            foreign = True
+            continue
         if position_side != "BOTH" and raw_ps and raw_ps != position_side:
             continue
         _, _, reducing, _ = infer_order_meta(

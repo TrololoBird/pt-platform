@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, TypeIs
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,6 +25,11 @@ TF_MS: dict[Timeframe, int] = {
     "4h": 14_400_000,
     "1d": 86_400_000,
 }
+
+def is_timeframe(value: object) -> TypeIs[Timeframe]:
+    """Validate external timeframe values before using the Literal contract."""
+    return isinstance(value, str) and value in TF_MS
+
 
 COLLECTOR_TFS: tuple[Timeframe, ...] = ("5m", "15m", "30m", "1h", "4h", "1d")
 

@@ -19,7 +19,7 @@ from typing import Any, cast
 from fastapi import HTTPException
 
 from pt_platform.core.json_codec import loads
-from pt_platform.core.types import TF_MS, MarketKind, Timeframe
+from pt_platform.core.types import TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
 from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle
 from pt_platform.delivery.schemas import (
@@ -408,19 +408,20 @@ def build_decision_trace(
             (plan_id,),
         )
         trace_row = load_decision_trace_by_plan_id(rt.market_pool, plan_id)
-        if plan_row is None and trace_row is None:
+        source_row = plan_row if plan_row is not None else trace_row
+        if source_row is None:
             raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
 
-        eff_sym = str(plan_row["symbol"]) if plan_row is not None else str(trace_row["symbol"])  # type: ignore[index]
-        eff_tf = str(plan_row["tf"]) if plan_row is not None else str(trace_row["tf"])  # type: ignore[index]
+        eff_sym = str(source_row["symbol"])
+        eff_tf = str(source_row["tf"])
         eff_market: MarketKind = (
             "spot" if (trace_row is not None and str(trace_row["market"]) == "spot") else "futures"
         )
-        tf_lit: Timeframe = eff_tf if eff_tf in TF_MS else "1h"  # type: ignore[assignment]
+        tf_lit: Timeframe = eff_tf if is_timeframe(eff_tf) else "1h"
         bar_open_ms = (
             int(trace_row["bar_open_ts"])
             if trace_row is not None
-            else int(plan_row["strategy_bar_ts"])  # type: ignore[index]
+            else int(source_row["strategy_bar_ts"])
         )
         bar_close_ms = (
             int(trace_row["bar_close_ts"])

@@ -470,7 +470,8 @@
   }
 
   function fmtAge(ms) {
-    if (!ms || ms < 0) return "0s";
+    if (!Number.isFinite(ms)) return "—";
+    if (ms <= 0) return "0s";
     const s = Math.floor(ms / 1000);
     if (s < 60) return `${s}s`;
     const m = Math.floor(s / 60);
@@ -480,8 +481,10 @@
   }
 
   function fmtTs(sec) {
-    if (!sec) return "—";
-    return new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ");
+    if (!Number.isFinite(sec) || sec <= 0) return "—";
+    const date = new Date(sec * 1000);
+    if (!Number.isFinite(date.getTime())) return "—";
+    return date.toISOString().slice(0, 16).replace("T", " ");
   }
 
   function shortTicker(sym) {

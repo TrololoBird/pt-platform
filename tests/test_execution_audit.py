@@ -213,3 +213,80 @@ def test_entry_failure_state(
     assert service._oms.auth_locked is locked
     row = service._writer.fetchone("SELECT status FROM orders WHERE plan_id='plan'")
     assert row is not None and row[0] == expected.value
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_nonfinite_reward_is_rejected_without_nonfinite_metrics(bad: float) -> None:
+    from pt_platform.strategies.common import StrategyPolicy, check_stop_and_net_rr
+
+    ok, stop_pct, rr = check_stop_and_net_rr(
+        direction="LONG", entry_price=100.0, sl_price=98.0, tp_price=bad,
+        is_maker=True, policy=StrategyPolicy(),
+    )
+    assert not ok
+    assert math.isfinite(stop_pct) and math.isfinite(rr)
+
+
+def test_both_rejects_contradictory_position_side() -> None:
+    order = dict(
+        symbol="X", id="owned", type="STOP_MARKET", side="sell", remaining=1,
+        stopPrice=98, reduceOnly=True, info={"positionSide": "SHORT"},
+    )
+    coverage = inspect_coverage(
+        [order], symbol="X", position_side="BOTH", close_side="sell",
+        kind="STOP_MARKET", price=98, qty=1, known_ids={"owned"}, entry_ids=set(),
+    )
+    assert not coverage.valid
+    assert coverage.foreign and not coverage.owned
+
+
+def test_malformed_raw_protection_is_not_accepted() -> None:
+    order = dict(
+        symbol="X", id="owned", type="STOP_MARKET", side="sell", remaining=1,
+        stopPrice=98, reduceOnly=True, info="invalid",
+    )
+    coverage = inspect_coverage(
+        [order], symbol="X", position_side="BOTH", close_side="sell",
+        kind="STOP_MARKET", price=98, qty=1, known_ids={"owned"}, entry_ids=set(),
+    )
+    assert not coverage.valid and coverage.foreign and not coverage.owned
+
+
+@pytest.mark.parametrize(
+    ("age", "allowed"),
+    [(-1001, False), (-1000, True), (0, True), (120000, True), (120001, False)],
+)
+def test_balance_clock_skew_gate(service: ExecutorService, age: int, allowed: bool) -> None:
+    service._gw.position_mode_synced = True
+    service._oms.reconciled = True
+    service._balance_updated_ms = 1_000_000 - age
+    assert service._can_accept_new_entries(1_000_000) == (
+        allowed, "OK" if allowed else "STALE_BALANCE"
+    )
+
+
+@pytest.mark.parametrize(
+    ("condition", "reason"),
+    [
+        ("critical", "CRITICAL_TASK_FAILED"), ("auth", "AUTH_LOCKED"),
+        ("mode", "POS_MODE_UNSYNCED"), ("fill", "FILL_HISTORY_GAP"),
+        ("reconcile", "NOT_RECONCILED"), ("unset_balance", "STALE_BALANCE"),
+    ],
+)
+def test_entry_gate_fails_closed(service: ExecutorService, condition: str, reason: str) -> None:
+    service._gw.position_mode_synced = True
+    service._oms.reconciled = True
+    service._balance_updated_ms = 1_000_000
+    if condition == "critical":
+        service._critical_task_failed = True
+    elif condition == "auth":
+        service._oms.auth_locked = True
+    elif condition == "mode":
+        service._gw.position_mode_synced = False
+    elif condition == "fill":
+        service._oms.fill_gaps.add("BTC/USDT:USDT")
+    elif condition == "reconcile":
+        service._oms.reconciled = False
+    else:
+        service._balance_updated_ms = 0
+    assert service._can_accept_new_entries(1_000_000) == (False, reason)

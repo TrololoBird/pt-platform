@@ -110,3 +110,34 @@ def test_json_codec_dataclass_indent_and_decode_error() -> None:
 
     with pytest.raises(JSONDecodeError):
         loads(b"{malformed_json:")
+
+
+def test_production_code_has_no_type_suppression() -> None:
+    import ast
+    import tokenize
+
+    source = Path(__file__).resolve().parents[1] / "pt_platform"
+    violations = []
+    for path in sorted(source.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        violations.extend(
+            (path.name, node.lineno, "assert")
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assert)
+        )
+        with path.open("rb") as stream:
+            violations.extend(
+                (path.name, token.start[0], token.string)
+                for token in tokenize.tokenize(stream.readline)
+                if token.type == tokenize.COMMENT
+                and token.string.lstrip("# ").startswith(("type: ignore", "noqa"))
+            )
+    assert not violations
+
+
+def test_timeframe_guard_checks_external_values() -> None:
+    from pt_platform.core.types import TF_MS, is_timeframe
+
+    assert all(is_timeframe(tf) for tf in TF_MS)
+    for invalid in ("", "1w", "5M", None, 5, [], {}):
+        assert not is_timeframe(invalid)

@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe
+from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.decision_trace import (
     build_decision_trace,
     indicator_range,
@@ -447,7 +447,7 @@ def create_app(
             ]
             last_idx = len(ohlcv) - 1
             b_open = int(ohlcv.open_ts[last_idx]) if last_idx >= 0 else 0
-            tf_lit: Timeframe = eff_tf if eff_tf in TF_MS else "1h"  # type: ignore[assignment]
+            tf_lit: Timeframe = eff_tf if is_timeframe(eff_tf) else "1h"
             b_close = (
                 int(ohlcv.close_ts[last_idx])
                 if (last_idx >= 0 and ohlcv.close_ts is not None)

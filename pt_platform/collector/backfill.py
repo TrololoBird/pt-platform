@@ -18,6 +18,7 @@ from pt_platform.core.types import (
     SpotInstrument,
     TickerSnapshot,
     Timeframe,
+    is_timeframe,
 )
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
@@ -197,8 +198,8 @@ def parse_reconnected_kline_series(
             continue
         ex_raw, tf_raw = s.split("@kline_", 1)
         inst = ex_id_to_inst.get(ex_raw.upper())
-        if inst is not None and tf_raw in TF_MS:
-            tf: Timeframe = tf_raw  # type: ignore[assignment]
+        if inst is not None and is_timeframe(tf_raw):
+            tf: Timeframe = tf_raw
             out.append((inst.symbol, tf))
     return out
 
