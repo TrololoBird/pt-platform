@@ -261,3 +261,30 @@ def test_traps_in_cached_map(tmp_path: Path) -> None:
         with ReadOnlyPool(db.path, pool_size=1) as pool:
             levels = cached_summary(pool, "X", "15m", 999, 100)["map"]
             assert levels["above"]["price"] == 110 and levels["below"]["price"] == 90
+            assert cached_summary(pool, "X", "15m", 999, 0)["map"] == {}
+            assert cached_summary(pool, "X", "15m", 999, 100)["missing"] == ["1d", "1h"]
+
+
+def test_intermediate_preserves_prepared_native_prefix(tmp_path: Path) -> None:
+    from pt_platform.core.types import Candle
+    from pt_platform.indicators.common import OHLCVArrays
+    from pt_platform.storage.market_store import load_market_snapshot, write_candles
+
+    step = TF_MS["15m"]
+    candles = [
+        Candle("X", "15m", t, t + step - 1, 100, 101, 99, 100, 1, 100, 50, 5)
+        for t in range(step, 41 * step, step)
+    ]
+    with DBWriter(tmp_path / "market.db") as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        higher = HigherTimeframes(writer)
+        write_candles(writer, candles[:-1])
+        higher.prepare_next("X", "15m")
+        prefix = higher._prefix["X", "15m"]
+        write_candles(writer, candles[-1:])
+        higher.intermediate("X", "1h", 41 * step - 1)
+        assert higher._prefix["X", "15m"] is prefix
+        snap = load_market_snapshot(writer, "X", "15m")
+        assert snap is not None
+        higher.native_liquidity("X", "15m", OHLCVArrays.from_snapshot(snap))
+        assert ("X", "15m") not in higher._prefix

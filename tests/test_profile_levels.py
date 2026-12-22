@@ -59,11 +59,14 @@ def test_range_middle_exposes_closed_bar_box() -> None:
 
 
 @pytest.mark.parametrize("nested", [True, False])
-def test_outer_stop_and_wide_daily_target(nested: bool) -> None:
+@pytest.mark.parametrize("micro", [True, False])
+def test_outer_stop_and_wide_daily_target(nested: bool, micro: bool) -> None:
     data = _make_base_breakout_and_retest().slice_prefix(31)
     liq = compute_liquidity_detector(data)
     zone = liq.zones[0]
     guard = replace(zone, zone_id="guard", bottom=98.9, top=100.7 if nested else 99.4, poc=99.3)
+    if micro:
+        guard = replace(guard, kind="MICRO_BASE")
     target = replace(_context().frames[0].zones[0], top=150)
     ctx = Context((Frame("1h", 1, (target,)), Frame("1h", 1, (guard,) if nested else ())))
     zones = (
@@ -83,6 +86,8 @@ def test_outer_stop_and_wide_daily_target(nested: bool) -> None:
     assert result.plan
     assert result.plan.sl_price == pytest.approx(98.9 - (max(zone.top, guard.top) - 98.9) * 0.15)
     assert loads(result.plan.meta_json)["target_tf"] == "1h"
+    if nested:
+        assert loads(result.plan.meta_json)["parent_structure"].startswith("1h POC 99.3")
 
 
 def test_tick_floor_and_daily_policy_in_strategy_and_execution() -> None:
@@ -190,3 +195,18 @@ def test_stop_buffer_capped_at_five_percent_of_extreme() -> None:
     z = replace(_context().frames[0].zones[0], bottom=50, top=100, poc=75)
     assert structural_stop(z) == 105
     assert structural_stop(replace(z, direction="BULL")) == 47.5
+
+
+def test_breakout_wick_invalidates_on_subsequent_bars() -> None:
+    data = _make_base_breakout_and_retest()
+    data.low[30] = 99
+    for end in (31, 32):
+        result = evaluate_profile_strategy_detailed(
+            symbol="X",
+            tf="15m",
+            ohlcv=data.slice_prefix(end),
+            volume_24h_usdt=1e8,
+            now_ms=1,
+            context=_context(),
+        )
+        assert result.reason_code == "INVALIDATED_WICK"

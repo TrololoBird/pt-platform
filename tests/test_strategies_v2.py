@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from pt_platform.core.json_codec import loads
 from pt_platform.core.types import TF_MS, DecisionTraceRecord
@@ -205,3 +207,45 @@ def test_missing_context_cannot_publish() -> None:
     assert result.plan is None
     assert result.setup_class == "WATCH_REACTION"
     assert result.reason_code == "MISSING_HTF"
+
+
+@pytest.mark.parametrize(
+    ("status", "tone"),
+    [
+        ("В верхней зоне перекупленности", "bear"),
+        ("Пробой верхней внешней границы", "bear"),
+        ("В нижней зоне перепроданности", "bull"),
+        ("Пробой нижней внешней границы", "bull"),
+        ("Цена внутри канала", "neutral"),
+    ],
+)
+def test_micro_price_metrics_preserve_precision_and_filter_nan(status: str, tone: str) -> None:
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
+    from pt_platform.indicators.divergences import compute_divergences
+    from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
+    from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+    from pt_platform.indicators.neon_channel import compute_neon_channel
+    from pt_platform.indicators.peak_dump import compute_peak_dump
+    from pt_platform.strategies.common import build_indicator_facts_and_metrics
+    from tests.test_structures import bars
+
+    data = bars([(4.5e-7, 4.5e-7, 4.5e-7, 4.5e-7)] * 200)
+    div = compute_divergences(data)
+    div.macd[-1] = div.macd_signal[-1] = np.nan
+    facts, metrics = build_indicator_facts_and_metrics(
+        ohlcv=data,
+        liq=compute_liquidity_detector(data),
+        hm=compute_liq_heatmap(data),
+        neon=replace(compute_neon_channel(data), status=status),
+        disb=compute_disbalance_zones(data),
+        div=div,
+        pd_res=compute_peak_dump(data),
+        oi_valid_last=False,
+        tf="1h",
+        price_precision=8,
+    )
+    assert next(f["tone"] for f in facts if f["module"] == "Neon") == tone
+    assert metrics["neon_mid"] == 4.5e-7
+    assert metrics["macd"] is None and metrics["macd_signal"] is None
+    assert "NaN" not in dumps_str(metrics)

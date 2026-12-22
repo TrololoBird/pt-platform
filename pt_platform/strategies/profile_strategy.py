@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
+
+import numpy as np
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import TF_MS, Direction, Timeframe, TradePlan
@@ -111,7 +113,7 @@ def _protected_zone(
             for frame in ctx.frames
             for other in frame.zones
             if other.direction == zone.direction
-            and other.kind in ("BASE", "RANGE")
+            and other.kind in ("BASE", "MICRO_BASE", "RANGE")
             and other.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
             and other.bottom <= zone.bottom
             and zone.top <= other.top
@@ -229,7 +231,7 @@ def evaluate_profile_strategy_detailed(
     opened = [
         (pid, status, entry, direction)
         for (_, direction), (pid, status, entry) in (registered or {}).items()
-        if status in ("ACTIVE", "PENDING")
+        if status in ("ACTIVE", "PENDING") and direction in ("LONG", "SHORT")
     ]
     occupied = {item[3] for item in opened}
     linked = min(opened, key=lambda item: (item[1] != "ACTIVE", abs(price - item[2])), default=None)
@@ -239,6 +241,7 @@ def evaluate_profile_strategy_detailed(
             status=linked[1],
             reason_code=linked[1],
             linked_plan_id=linked[0],
+            direction=cast(Direction, linked[3]),
             detail="Позиция в работе" if linked[1] == "ACTIVE" else "План ожидает входа",
         )
         if linked
@@ -344,7 +347,13 @@ def evaluate_profile_strategy_detailed(
                 **fields,
             )
             continue
-        if (sign > 0 and bars.low[t] <= sl) or (sign < 0 and bars.high[t] >= sl):
+        since = max(z.confirmed_idx, z.trap_idx or 0)
+        wick_broken = (
+            bool(np.any(bars.low[since : t + 1] <= sl))
+            if sign > 0
+            else bool(np.any(bars.high[since : t + 1] >= sl))
+        )
+        if wick_broken:
             best = reject("INVALIDATED_WICK", "Свеча пробила уровень стопа", "REJECTED", **fields)
             continue
         target = structural_target(direction, entry, tf, liq.zones, ctx, close=price)

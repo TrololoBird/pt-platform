@@ -1,5 +1,6 @@
 """Same-symbol structural context as of a closed Futures candle."""
 
+import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -44,6 +45,8 @@ def _levels(f: Frame) -> list[tuple[str, float, float]]:
 def _nearest(
     frames: dict[str, list[tuple[str, float, float]]], price: float
 ) -> dict[str, dict[str, Any]]:
+    if not math.isfinite(price) or price <= 0:
+        return {}
     levels: dict[str, dict[str, Any]] = {}
     for tf, items in frames.items():
         for structure, low, high in items:
@@ -77,7 +80,7 @@ def cached_summary(
             frames.append(item)
             if step > TF_MS[tf]:
                 levels[higher] = points
-        elif step > TF_MS[tf]:
+        elif higher != "1w" and step > TF_MS[tf]:
             missing.append(higher)
     return dict(frames=frames, missing=missing, map=_nearest(levels, price))
 
@@ -111,7 +114,8 @@ class Context:
 def frame(
     symbol: str, tf: str, bars: OHLCVArrays, liquidity: LiquidityDetectorResult | None = None
 ) -> Frame:
-    assert bars.close_ts is not None
+    if bars.close_ts is None:
+        raise ValueError("Closed frame requires close timestamps")
     close = bars.close
     result = liquidity or compute_liquidity_detector(bars, symbol=symbol, tf=tf)
     zones = tuple(
@@ -176,7 +180,8 @@ class HTFContextCache:
         if tf == "1d":
             weeks = closed_weeks(bars)
             if len(weeks) >= 4:
-                assert weeks.close_ts is not None
+                if weeks.close_ts is None:
+                    raise ValueError("Closed weeks require close timestamps")
                 week = frame(symbol, "1w", weeks)
         result = _ClosedContext(start, liquidity, native, week)
         if previous is None or start > previous.open_ts:
@@ -267,6 +272,9 @@ class HigherTimeframes:
         if snap is None or int(snap.close_ts[-1]) != close_ms:
             return ()
         bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
+        if native not in ("1h", "4h", "1d"):
+            # TF-1 is not cached here. Reserve the prefix for its native evaluation.
+            return compute_liquidity_detector(bars, symbol=symbol, tf=native).zones
         return self.native_liquidity(symbol, native, bars).zones
 
     def load(self, symbol: str, tf: Timeframe, close_ms: int) -> Context:

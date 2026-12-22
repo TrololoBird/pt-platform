@@ -239,8 +239,10 @@ def test_open_direction_blocks_only_same_side() -> None:
     assert evaluate().direction == "LONG"
     registered[(long.zone_id, "LONG")] = ("other", "PENDING", 90.0)
     assert evaluate().linked_plan_id == "near"
+    assert evaluate().direction == "SHORT"
     registered[(long.zone_id, "LONG")] = ("other", "ACTIVE", 90.0)
     assert evaluate().linked_plan_id == "other"
+    assert evaluate().direction == "LONG"
     for status in ("HIT_SL", "CANCELLED_BEFORE_FILL"):
         registered[("short", "SHORT")] = ("near", status, 103.45)
         result = evaluate()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -301,7 +302,11 @@ def build_indicator_facts_and_metrics(
         )
 
     neon_low = neon.status.lower()
-    neon_tone = "bull" if "ниже" in neon_low else ("bear" if "выше" in neon_low else "neutral")
+    neon_tone = "neutral"
+    if "нижн" in neon_low or "ниже" in neon_low:
+        neon_tone = "bull"
+    elif "верхн" in neon_low or "выше" in neon_low:
+        neon_tone = "bear"
     facts.append(
         {
             "module": "Neon",
@@ -434,7 +439,7 @@ def build_indicator_facts_and_metrics(
         "bb_squeeze": bool(factors.squeeze[-1]) if len(ohlcv) >= 119 else None,
         "ma200": float(factors.ma200[-1]) if len(ohlcv) >= 200 else None,
         "ema200": float(factors.ema200[-1]) if len(ohlcv) >= 200 else None,
-        "neon_mid": round(float(neon.mid[last_idx]), 6),
+        "neon_mid": round(float(neon.mid[last_idx]), max(prec, 6)),
         "neon_status": neon.status,
         "active_zones": len(active_zones),
         "active_heatmap": len(active_hm) if market != "spot" else 0,
@@ -444,4 +449,7 @@ def build_indicator_facts_and_metrics(
     }
     if volume_24h_usdt is not None:
         metrics["volume_24h_usdt"] = round(volume_24h_usdt, 2)
+    for name, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            metrics[name] = None
     return facts, metrics
