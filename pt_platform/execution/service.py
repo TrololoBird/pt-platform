@@ -415,6 +415,15 @@ class ExecutorService:
                 if not allowed or (plan.expires_at_ms and plan.expires_at_ms <= now):
                     rejection = reason if not allowed else "EXPIRED_BEFORE_SEND"
                     return 0.0, rejection
+                ticker = None
+                if plan.direction == "SHORT":
+                    ticker = self._market_pool.fetchone(
+                        "SELECT volume_24h_usdt, ts_ticker_ms FROM latest_quotes WHERE symbol=?",
+                        (sym,),
+                    )
+                    if ticker is None or ticker["volume_24h_usdt"] is None:
+                        rejection = "STALE_MARKET_DATA"
+                        return 0.0, rejection
                 amount, rejection = size_entry(
                     plan,
                     BingXQuote(bid, ask, mark, ts, mark_ts),
@@ -423,6 +432,8 @@ class ExecutorService:
                     self._cfg.execution,
                     self._gw,
                     self._oms,
+                    live_volume_24h_usdt=ticker["volume_24h_usdt"] if ticker else None,
+                    live_ticker_ts_ms=ticker["ts_ticker_ms"] if ticker else None,
                 )
                 return amount, rejection
 

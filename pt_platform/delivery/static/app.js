@@ -968,7 +968,7 @@
   }
 
   function renderBarTime(trace) {
-    const archived = Date.now() > trace.archive_after_ms;
+    const archived = trace.mode === "historical";
     const range = fmtTimeRangeUtc(trace.bar_time, trace.bar_close_time);
     const el = document.getElementById("decision-bar-ts");
     if (trace.tf === "1d" && trace.bar_time) {
@@ -1974,6 +1974,11 @@
   }
 
   // Independent Tab Loaders (each with its own requestSeq + AbortController)
+  function signalsUrl() {
+    return "/api/signals?limit=300" + (state.filters.activeOnly ? "&active_only=true" : "") +
+      (document.getElementById("flt-near").checked ? "&nearest=true" : "");
+  }
+
   async function loadSignalsTab() {
     if (state.tabAbort.signals) state.tabAbort.signals.abort();
     const ac = new AbortController();
@@ -1981,7 +1986,7 @@
     state.tabSeq.signals += 1;
     const seq = state.tabSeq.signals;
     try {
-      const data = await apiJson("/api/signals?limit=300" + (document.getElementById("flt-near").checked ? "&nearest=true" : ""), { signal: ac.signal });
+      const data = await apiJson(signalsUrl(), { signal: ac.signal });
       if (seq !== state.tabSeq.signals) return;
       state.tabData.signals = data.items || [];
       renderSignalsTab();
@@ -2808,7 +2813,7 @@
   fltActiveEl.addEventListener("change", (e) => {
     state.filters.activeOnly = e.target.checked;
     persistState();
-    rerenderActiveTab();
+    loadSignalsTab();
   });
   fltSideEl.addEventListener("change", (e) => {
     state.filters.side = e.target.value;

@@ -2,14 +2,21 @@
 
 import sqlite3
 from collections.abc import Iterator, Set
+from threading import Lock
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from pt_platform.core.types import TF_MS
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import load_market_snapshot, seed_signal_outcomes
 from pt_platform.strategies.common import StrategyPolicy
+
+# Reconnect catch-up and live flushes may overlap on different collector threads.
+_tracking = Lock()
+_checked: WeakKeyDictionary[DBWriter, dict[str, int]] = WeakKeyDictionary()
+type ZoneCache = dict[tuple[str, str, int], tuple[int, dict[str, LiquidityZone]]]
 
 _STEP = TF_MS["5m"]
 _UPDATE = """
@@ -44,7 +51,7 @@ _BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
 
 
 def _closed_bars(
-    conn: sqlite3.Connection,
+    writer: DBWriter,
     plan: sqlite3.Row,
     now_ms: int,
     catch_up: bool,
@@ -55,18 +62,19 @@ def _closed_bars(
         plan["created_at_ms"] if plan["last_checked_ts"] is None else plan["last_checked_ts"] + 1
     )
     if catch_up and plan["tf"] != "5m":
-        first = conn.execute(
+        row = writer.fetchone(
             "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'",
             (symbol,),
-        ).fetchone()[0]
+        )
+        first = row[0] if row else None
         boundary = first if first is not None else now_ms
         if boundary > ((start + _STEP - 1) // _STEP) * _STEP:
             # A native bar straddling the boundary would mask the retained 5m tail.
             until = min(boundary - 1, now_ms) if first is not None else now_ms
-            for bar in conn.execute(_BARS, (symbol, plan["tf"], start, boundary, until)):
+            for bar in writer.fetchall(_BARS, (symbol, plan["tf"], start, boundary, until)):
                 yield bar
                 start = bar["close_ts"] + 1
-    yield from conn.execute(_BARS, (symbol, "5m", start, now_ms, now_ms))
+    yield from writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms))
 
 
 def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
@@ -123,23 +131,25 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     return True
 
 
-def _zone_retired(writer: DBWriter, state: dict[str, Any], end: int) -> bool:
-    """Recheck a native close if its 5m bar arrived first, including after restart."""
-    step = TF_MS[state["tf"]]
-    snap = load_market_snapshot(
-        writer,
-        state["symbol"],
-        state["tf"],
-        as_of_open_ts=end + 1 - step,
-        include_oi=False,
-        include_force_orders=False,
-    )
-    if snap is None or int(snap.close_ts[-1]) != end:
-        return False
-    result = compute_liquidity_detector(
-        OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=state["symbol"], tf=state["tf"]
-    )
-    zone = next((z for z in result.zones if z.zone_id == state["zone_id"]), None)
+def _zone_retired(
+    writer: DBWriter, state: dict[str, Any], end: int, cache: ZoneCache,
+) -> bool | None:
+    """None leaves an unavailable snapshot eligible for retry."""
+    key = (state["symbol"], state["tf"], end)
+    if key not in cache:
+        symbol, tf, _ = key
+        snap = load_market_snapshot(
+            writer, symbol, tf, as_of_open_ts=end + 1 - TF_MS[tf],
+            include_oi=False, include_force_orders=False,
+        )
+        if snap is None or int(snap.close_ts[-1]) != end:
+            return None
+        result = compute_liquidity_detector(
+            OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=symbol, tf=tf,
+        )
+        cache[key] = int(snap.open_ts[0]), {z.zone_id: z for z in result.zones}
+    first, zones = cache[key]
+    zone = zones.get(state["zone_id"])
     if (
         zone
         and zone.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
@@ -147,7 +157,7 @@ def _zone_retired(writer: DBWriter, state: dict[str, Any], end: int) -> bool:
     ):
         return False
     origin = state["zone_id"].rsplit(":", 2)
-    outside = len(origin) == 3 and origin[-2].isdigit() and int(origin[-2]) < snap.open_ts[0]
+    outside = len(origin) == 3 and origin[-2].isdigit() and int(origin[-2]) < first
     reason = (
         "WINDOW_EXPIRED"
         if outside
@@ -159,7 +169,8 @@ def _zone_retired(writer: DBWriter, state: dict[str, Any], end: int) -> bool:
 
 def _advance_closed(
     writer: DBWriter,
-    conn: sqlite3.Connection,
+    checked: dict[str, int],
+    cache: ZoneCache,
     plan: sqlite3.Row,
     state: dict[str, Any],
     policy: StrategyPolicy,
@@ -167,7 +178,7 @@ def _advance_closed(
     catch_up: bool,
 ) -> None:
     """Merge native invalidations with fills. A coincident 5m touch takes precedence."""
-    bars = _closed_bars(conn, plan, now_ms, catch_up)
+    bars = _closed_bars(writer, plan, now_ms, catch_up)
     if state["status"] != "PENDING" or not state["zone_id"]:
         for bar in bars:
             if _advance(state, bar, policy):
@@ -176,7 +187,7 @@ def _advance_closed(
     step = TF_MS[state["tf"]]
     since = state["last_checked_ts"] or state["created_at_ms"]
     # Include the last boundary again when the native shard arrived after 5m.
-    native = conn.execute(
+    native = writer.fetchall(
         _BARS,
         (
             state["symbol"],
@@ -204,7 +215,13 @@ def _advance_closed(
                 return
             if boundary["open_ts"] >= state["created_at_ms"] and _advance(state, boundary, policy):
                 return
-        if _zone_retired(writer, state, end):
+        if checked.get(state["plan_id"], -1) >= end:
+            continue
+        retired = _zone_retired(writer, state, end, cache)
+        if retired is None:
+            return
+        checked[state["plan_id"]] = end
+        if retired:
             return
     while bar is not None:
         if _advance(state, bar, policy):
@@ -220,20 +237,25 @@ def track_signals(
     catch_up: bool = False,
     symbols: Set[str] | None = None,
 ) -> int:
-    """Seed missing outcomes once, then advance only unresolved signals in one transaction."""
+    """Serialize tracker calls without blocking unrelated market writes during computation."""
     if symbols is not None and not symbols:
         return 0
-    with writer.transaction(defer_checkpoint=not catch_up) as conn:
-        seeded = seed_signal_outcomes(conn, now_ms) if catch_up else 0
+    with _tracking:
+        seeded = 0
+        if catch_up:
+            with writer.transaction() as conn:
+                seeded = seed_signal_outcomes(conn, now_ms)
         updates = []
         progress = []
-        cursor = conn.execute(_OPEN, (now_ms,))
-        columns = tuple(desc[0] for desc in cursor.description)
-        for plan in cursor:
+        cache: ZoneCache = {}
+        checked = _checked.get(writer, {}).copy()
+        for plan in writer.fetchall(_OPEN, (now_ms,)):
             if symbols is not None and plan["symbol"] not in symbols:
                 continue
-            state = dict(zip(columns, plan, strict=True))
-            _advance_closed(writer, conn, plan, state, policy, now_ms, catch_up)
+            state = dict(plan)
+            _advance_closed(writer, checked, cache, plan, state, policy, now_ms, catch_up)
+            if state["status"] != "PENDING":
+                checked.pop(state["plan_id"], None)
             if (
                 state["last_checked_ts"] != plan["last_checked_ts"]
                 or state["status"] != plan["status"]
@@ -243,6 +265,9 @@ def track_signals(
                     progress.append(state)
                 else:
                     updates.append(state)
-        conn.executemany(_PROGRESS, progress)
-        conn.executemany(_UPDATE, updates)
-    return seeded
+        if progress or updates:
+            with writer.transaction(defer_checkpoint=not catch_up) as conn:
+                conn.executemany(_PROGRESS, progress)
+                conn.executemany(_UPDATE, updates)
+        _checked[writer] = checked
+        return seeded

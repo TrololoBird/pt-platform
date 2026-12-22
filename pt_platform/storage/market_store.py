@@ -814,14 +814,18 @@ def write_collector_health(
 
 def registered_zones(
     writer: DBWriter, symbol: str, tf: str
-) -> dict[tuple[str, str], tuple[str, str]]:
+) -> dict[tuple[str, str], tuple[str, str, float]]:
     rows = writer.fetchall(
-        """SELECT json_extract(p.meta_json,'$.zone_id') AS zone, p.direction,p.plan_id,o.status
+        """SELECT json_extract(p.meta_json,'$.zone_id') AS zone, p.direction,p.plan_id,
+                  COALESCE(o.status,'PENDING') AS status,p.entry_price
            FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
            WHERE p.symbol=? AND p.tf=? ORDER BY p.created_at_ms DESC""",
         (symbol, tf),
     )
-    return {(r["zone"], r["direction"]): (r["plan_id"], r["status"]) for r in rows if r["zone"]}
+    return {
+        (r["zone"], r["direction"]): (r["plan_id"], r["status"], r["entry_price"])
+        for r in rows if r["zone"]
+    }
 
 
 def prune_auxiliary_tables(

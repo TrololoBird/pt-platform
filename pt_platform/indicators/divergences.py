@@ -348,6 +348,19 @@ class RSITrendline:
     is_flat_cooling: bool = False
 
 
+def _trend_break(
+    rsi: FloatArr, close: FloatArr, bar: int, sign: int, side: str, touches: int, line: float,
+) -> RSITrendline:
+    flat = bool(
+        sign * (close[bar] - close[bar - 1]) <= 0
+        or np.ptp(close[bar - 4:bar + 1]) <= abs(close[bar]) * 0.001
+    )
+    return RSITrendline(
+        float(rsi[bar]), "SIDEWAYS" if flat else f"RSI_TRENDLINE_BREAK_{side}",
+        touches, line, side, flat,
+    )
+
+
 def _trendline_events(
     rsi: FloatArr, close: FloatArr, tf: str, start: int,
 ) -> tuple[RSITrendline, ...]:
@@ -395,14 +408,7 @@ def _trendline_events(
                         float(rsi[bar]), touches=touches, line_value=float(line[i])
                     )
                 continue
-            flat = bool(
-                sign * (close[bar] - close[bar - 1]) <= 0
-                or np.ptp(close[bar - 4:bar + 1]) <= abs(close[bar]) * 0.001
-            )
-            events[bar - start] = RSITrendline(
-                float(rsi[bar]), "SIDEWAYS" if flat else f"RSI_TRENDLINE_BREAK_{side}",
-                touches, float(line[i]), side, flat,
-            )
+            events[bar - start] = _trend_break(rsi, close, bar, sign, side, touches, float(line[i]))
         if tf == "1d" and len(points) >= 4:
             # A higher low above support (lower high below resistance) does
             # not erase the previous three clean daily touches.
@@ -416,12 +422,18 @@ def _trendline_events(
                 ):
                     continue
                 rate = (rsi[right] - rsi[left]) / (right - left)
-                span = np.arange(first, bar + 1)
+                span = np.arange(first, bar)
                 trend = rsi[right] + (span - right) * rate
                 error = sign * (rsi[span] - trend)
-                if abs(error[0]) <= 2 and np.all(error <= np.where(span > right, 0.0, 2.0) + 1e-9):
+                if abs(error[0]) > 2 or np.any(error > np.where(span > right, 0.0, 2.0) + 1e-9):
+                    continue
+                trend_bar = float(rsi[right] + (bar - right) * rate)
+                delta = sign * (rsi[bar] - trend_bar)
+                if delta >= 2 and sign * (rsi[bar - 1] - (trend_bar - rate)) <= 0:
+                    events[bar - start] = _trend_break(rsi, close, bar, sign, side, 3, trend_bar)
+                elif delta <= 0:
                     events[bar - start] = RSITrendline(
-                        float(rsi[bar]), touches=3, line_value=float(trend[-1])
+                        float(rsi[bar]), touches=3, line_value=trend_bar
                     )
     return tuple(events)
 

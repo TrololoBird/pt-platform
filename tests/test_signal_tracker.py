@@ -261,3 +261,40 @@ def test_retirement_on_native_close_and_immediate_api_status(db: DBWriter, reaso
     assert joined
     dto, status = plan_row_to_dto(joined, end)
     assert not dto.is_active and status == "CANCELLED_BEFORE_FILL" and dto.cancel_reason == reason
+
+
+def test_native_check_once_per_boundary_outside_write_transaction(
+    db: DBWriter,
+) -> None:
+    from unittest.mock import patch
+
+    from pt_platform.collector import signal_tracker as tracker
+    from tests.test_structures import BASE, BREAK
+
+    step = TF_MS["15m"]
+    series = [*BASE, BREAK, (103, 104, 102, 103)]
+    created = (len(series) - 1) * step - 1
+    zone_id = f"futures:BTC:15m:BASE:0:{20 * step}"
+    db.execute("""UPDATE trade_plans SET created_at_ms=?, expires_at_ms=0,
+               meta_json=json_object('zone_id',?)""",
+               (created, zone_id))
+    db.execute("""INSERT INTO trade_plans SELECT 'second',symbol,tf,strategy,1,direction,
+        entry_mode,entry_price,sl_price,tp_price,created_at_ms,0,1,reason,'{"zone_id":"gone"}'
+        FROM trade_plans""")
+    native = [
+        Candle("BTC", "15m", i * step, (i + 1) * step - 1, o, h, low, c, 1, 1, 1, 1, True)
+        for i, (o, h, low, c) in enumerate(series)
+    ]
+    end = native[-1].close_ts
+    compute = tracker.compute_liquidity_detector
+
+    def unlocked(*args, **kwargs):
+        assert not db.execute("SELECT 1").connection.in_transaction
+        return compute(*args, **kwargs)
+
+    with patch.object(tracker, "_zone_retired", wraps=tracker._zone_retired) as retired, \
+         patch.object(tracker, "compute_liquidity_detector", side_effect=unlocked) as detector:
+        assert check(db, end, *native, catch_up=True)["status"] == "PENDING"
+        assert retired.call_count == 2 and detector.call_count == 1
+        check(db, end + M, bar(len(series) * 3, 102, 104, 103))
+        assert retired.call_count == 2

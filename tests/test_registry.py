@@ -84,9 +84,9 @@ def test_registry_and_all_rejections_even_after_success() -> None:
             context=_context(),
             precomputed_liq=replace(liq, zones=zones),
             funnel=funnel,
-            registered={(zone.zone_id, "LONG"): ("existing", "PENDING")} if used else {},
+            registered={(zone.zone_id, "LONG"): ("existing", "PENDING", 100.0)} if used else {},
         )
-        assert funnel.counts == {"STOP_TOO_WIDE": 2}
+        assert funnel.counts == ({} if used else {"STOP_TOO_WIDE": 2})
         if used:
             assert not result.plan and result.linked_plan_id == "existing"
         else:
@@ -275,3 +275,20 @@ def test_skew_is_signed_and_measured_at_receipt(monkeypatch) -> None:
     assert ws.clock_skew_ms == -200
     ws._dispatch_event({"E": 9800})
     assert ws.clock_skew_ms == -200
+
+
+def test_daily_retained_trendline_breaks_on_close() -> None:
+    import numpy as np
+
+    from pt_platform.indicators.divergences import rsi_trendline_last
+
+    support = np.full(51, 60.0)
+    support[[15, 23, 31, 41]] = [30, 34, 38, 50]
+    support[-1] = 44
+    for values, side in ((support, "DOWN"), (100 - support, "UP")):
+        previous = rsi_trendline_last(values[:-1], values[:-1], "1d")
+        assert previous.touches == 3 and previous.event == "NONE"
+        event = rsi_trendline_last(values, values, "1d")
+        assert event.event == f"RSI_TRENDLINE_BREAK_{side}" and event.touches == 3
+        assert event.line_value == (47.5 if side == "DOWN" else 52.5)
+        assert rsi_trendline_last(values, np.ones_like(values), "1d").event == "SIDEWAYS"

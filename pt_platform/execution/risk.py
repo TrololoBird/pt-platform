@@ -53,6 +53,8 @@ def evaluate_pre_trade_risk(
     cfg: ExecutionConfig,
     tradable_on_bingx: bool,
     now_ms: int | None = None,
+    live_volume_24h_usdt: float | None = None,
+    live_ticker_ts_ms: int | None = None,
     max_quote_age_ms: int = 15_000,
     step_size: float = 0.0,
     tick_size: float = 0.0,
@@ -95,8 +97,12 @@ def evaluate_pre_trade_risk(
 
     if plan.direction == "SHORT":
         meta = loads(plan.meta_json)
-        timestamp = meta.get("ticker_ts_ms")
-        volume = meta.get("volume_24h_usdt")
+        timestamp = live_ticker_ts_ms if live_ticker_ts_ms is not None else meta.get("ticker_ts_ms")
+        volume = (
+            live_volume_24h_usdt
+            if live_volume_24h_usdt is not None
+            else meta.get("volume_24h_usdt")
+        )
         now = now_ms if now_ms is not None else time.time_ns() // 1_000_000
         if not isinstance(timestamp, int) or not 0 <= now - timestamp <= 600_000:
             return RiskEvaluation(False, "STALE_MARKET_DATA")
@@ -130,6 +136,9 @@ def evaluate_pre_trade_risk(
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
     policy = StrategyPolicy(max_stop_pct=min(0.10, cfg.max_stop_pct))
+    floor = 2.0 * (policy.maker_fee_rate + policy.taker_fee_rate + policy.spread_cost_rate)
+    if stop_pct < floor and not math.isclose(stop_pct, floor, rel_tol=1e-12):
+        return RiskEvaluation(False, "STOP_BELOW_FEE_FLOOR")
     if stop_pct > policy.max_stop_pct + 1e-12:
         return RiskEvaluation(False, "STOP_TOO_WIDE")
     if (

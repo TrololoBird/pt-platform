@@ -274,6 +274,21 @@ def test_delivery_api_read_only_and_endpoints(
 
                 async with session.get(f"{base_url}/api/health") as r:
                     assert (await r.json())["ui_focus"]["symbol"] == "BTC/USDT:USDT"
+                from pt_platform.storage.market_store import seed_signal_outcomes
+
+                with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+                    for idx, status in enumerate(("PENDING", "HIT_SL", "CANCELLED_BEFORE_FILL"), 1):
+                        conn.execute("""INSERT INTO trade_plans
+                            SELECT ?,symbol,'15m','profile_strategy',
+                            ?,'LONG','POST_ONLY',last_price-?,1,100000,?,0,1,'test','{}'
+                            FROM latest_quotes""", (status, idx, 4 - idx, idx))
+                        seed_signal_outcomes(conn, 10, status)
+                        conn.execute("UPDATE signal_outcomes SET status=? WHERE plan_id=?",
+                                     (status, status))
+                for flag in ("active_only", "nearest"):
+                    async with session.get(f"{base_url}/api/signals?limit=1&{flag}=true") as r:
+                        assert r.status == 200
+                        assert (await r.json())["items"][0]["plan_id"] == "PENDING"
         finally:
             server.should_exit = True
             await task

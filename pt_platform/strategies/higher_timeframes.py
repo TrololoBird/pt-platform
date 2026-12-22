@@ -34,7 +34,7 @@ def _levels(f: Frame) -> list[tuple[str, float, float]]:
     return [
         (z.construct, z.bottom if z.kind == "PP" else z.poc, z.top if z.kind == "PP" else z.poc)
         for z in f.zones
-        if z.state == "ACTIVE"
+        if z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
         and z.first_touch_idx is None
         and z.construct != "PP_EARLY"
         and z.kind != "WICK_REJECTION"

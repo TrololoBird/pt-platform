@@ -185,7 +185,7 @@ def evaluate_profile_strategy_detailed(
     policy: StrategyPolicy | None = None,
     tick_size: float = 0.0,
     price_precision: int = 8,
-    registered: dict[tuple[str, str], tuple[str, str]] | None = None,
+    registered: dict[tuple[str, str], tuple[str, str, float]] | None = None,
     funnel: RejectionFunnel | None = None,
     context: Context | None = None,
     precomputed_liq: LiquidityDetectorResult | None = None,
@@ -226,14 +226,13 @@ def evaluate_profile_strategy_detailed(
         and z.construct != "PP_EARLY"
     ]
     box = current_accumulation(bars)
-    linked = next(
-        (
-            (pid, status)
-            for pid, status in (registered or {}).values()
-            if status in ("ACTIVE", "PENDING")
-        ),
-        None,
-    )
+    opened = [
+        (pid, status, entry, direction)
+        for (_, direction), (pid, status, entry) in (registered or {}).items()
+        if status in ("ACTIVE", "PENDING")
+    ]
+    occupied = {item[3] for item in opened}
+    linked = min(opened, key=lambda item: (item[1] != "ACTIVE", abs(price - item[2])), default=None)
     existing = (
         StrategyEvaluation(
             strategy=STRATEGY_NAME,
@@ -286,7 +285,7 @@ def evaluate_profile_strategy_detailed(
         entry = round_tick(_entry(z), tick_size)
         trigger = "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
-        if registered and (z.zone_id, direction) in registered:
+        if direction in occupied or (registered and (z.zone_id, direction) in registered):
             continue
         candidate = dict(
             structure=z.state if "TRAP" in z.state else z.construct,

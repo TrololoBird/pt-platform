@@ -422,7 +422,7 @@ def compute_liquidity_detector(
             remaining.append(idx)
         for idx in consumed:
             if zones[idx].state != "MITIGATED":
-                zones[idx] = replace(zones[idx], state="MITIGATED", swept_idx=t, swept_ts=ts)
+                zones[idx] = replace(zones[idx], state="MITIGATED", swept_idx=t, swept_ts=ts[t])
                 mitigated_sig[t] = True
         active = [i for i in remaining if i not in consumed] if consumed else remaining
 

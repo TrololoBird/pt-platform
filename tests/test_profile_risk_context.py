@@ -20,6 +20,8 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
     ("tf", "stop", "reason"),
     [
         ("15m", 99.96, "STOP_TOO_FEW_TICKS"),
+        ("15m", 99.95, "STOP_BELOW_FEE_FLOOR"),
+        ("15m", 99.82, "MAX_EXPOSURE_EXCEEDED"),
         ("15m", 99.0, "OK"),
         ("15m", 99.4, "OK"),
         ("15m", 99.45, "OK"),
@@ -128,15 +130,18 @@ def test_warm_uses_only_complete_frames_and_shares_native_result(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("volume", "age", "reason"),
+    ("volume", "age", "reason", "live"),
     [
-        (24999999, 1, "SHORT_LOW_VOLUME"),
-        (25000000, 600000, "OK"),
-        (25000000, 600001, "STALE_MARKET_DATA"),
-        (25000000, -1, "STALE_MARKET_DATA"),
+        (1, 600001, "OK", True),
+        (24999999, 1, "SHORT_LOW_VOLUME", False),
+        (25000000, 600000, "OK", False),
+        (25000000, 600001, "STALE_MARKET_DATA", False),
+        (25000000, -1, "STALE_MARKET_DATA", False),
     ],
 )
-def test_only_executor_checks_short_turnover(volume: int, age: int, reason: str) -> None:
+def test_only_executor_checks_short_turnover(
+    volume: int, age: int, reason: str, live: bool,
+) -> None:
     from pt_platform.core.json_codec import dumps_str, loads
 
     now = 1_000_000
@@ -146,6 +151,8 @@ def test_only_executor_checks_short_turnover(volume: int, age: int, reason: str)
     result = evaluate_pre_trade_risk(
         plan=plan,
         quote=BingXQuote(99, 99.1, 99, now, now),
+        live_volume_24h_usdt=3e7 if live else None,
+        live_ticker_ts_ms=now if live else None,
         now_ms=now,
         free_balance_usdt=1000,
         open_positions_count=0,
@@ -235,3 +242,22 @@ def test_daily_tick_geometry_published_to_stats(tmp_path: Path) -> None:
         assert stats.by_tf[0].key == "1d"
         assert stats.summary.cancelled_before_fill_count == 1
         assert stats.summary.expired_no_fill_count == stats.summary.filled_count == 0
+
+
+def test_traps_in_cached_map(tmp_path: Path) -> None:
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.storage.db import ReadOnlyPool
+    from pt_platform.strategies.higher_timeframes import Frame, _levels, cached_summary
+
+    zone = _context().frames[0].zones[0]
+    points = _levels(Frame("4h", 999, (
+        replace(zone, state="TRAP", poc=90), replace(zone, state="DOUBLE_TRAP", poc=110),
+    )))
+    assert len(points) == 2
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        db.execute("INSERT INTO htf_cache VALUES ('X','4h',999,?)",
+                   (dumps_str({"points": points}),))
+        with ReadOnlyPool(db.path, pool_size=1) as pool:
+            levels = cached_summary(pool, "X", "15m", 999, 100)["map"]
+            assert levels["above"]["price"] == 110 and levels["below"]["price"] == 90

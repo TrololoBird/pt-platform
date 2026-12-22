@@ -333,5 +333,15 @@ def test_squeeze_consumes_deeper_base_and_preserves_intermediate(single: bool) -
     result = compute_liquidity_detector(data)
     deep, near = [z for z in result.zones if z.kind == "BASE"]
     assert deep.state == "MITIGATED"
+    assert isinstance(deep.swept_ts, int) and deep.swept_ts == data.open_ts[-1]
     assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
     assert near.first_touch_idx is None and result.double_trap_signal[-1] == 1
+
+
+def test_squeeze_consumes_deep_zone_before_independent_reaction() -> None:
+    narrow = [(101.2, 101.3, 101.19, 101.2), (101.2, 101.21, 101.1, 101.2)] * 10
+    data = bars([*BASE, BREAK, *narrow, (101.2, 110, 101.2, 107), (107, 108, 100, 101.31)])
+    result = compute_liquidity_detector(data)
+    deep, near = [z for z in result.zones if z.kind == "BASE"]
+    assert near.state == "DOUBLE_TRAP" and deep.state == "MITIGATED"
+    assert isinstance(deep.swept_ts, int) and deep.swept_ts == data.open_ts[-1]

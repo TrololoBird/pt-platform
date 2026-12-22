@@ -157,7 +157,7 @@ def test_registry_skips_only_the_used_zone() -> None:
         volume_24h_usdt=1e8,
         now_ms=10 * 3600000,
         context=_context(),
-        registered={(z.zone_id, "LONG"): ("pid", "PENDING")},
+        registered={(z.zone_id, "LONG"): ("pid", "HIT_SL", 100.0)},
         precomputed_liq=replace(liq, zones=(z, other)),
     )
     assert result.plan and result.best_candidate_zone_id == "other"
@@ -218,3 +218,31 @@ def test_home_weekly_only_available_to_daily() -> None:
     ctx = replace(ctx, frames=(week,))
     assert structural_target("LONG", 100, "4h", (), ctx) is None
     assert structural_target("LONG", 100, "1d", (), ctx) is not None
+
+
+def test_open_direction_blocks_only_same_side() -> None:
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    bars.low[9] = 99.15
+    liq = compute_liquidity_detector(bars)
+    long = liq.zones[0]
+    short = replace(long, direction="BEAR", zone_id="short", bottom=102, top=104, poc=103.45)
+    far = replace(short, zone_id="far", bottom=104, top=105, poc=104.8)
+    registered = {("short", "SHORT"): ("near", "PENDING", 103.45)}
+
+    def evaluate():
+        return evaluate_profile_strategy_detailed(
+            symbol="X", tf="15m", ohlcv=bars, volume_24h_usdt=1e8, now_ms=1,
+            context=_context(), registered=registered,
+            precomputed_liq=replace(liq, zones=(short, far, long)),
+        )
+
+    assert evaluate().direction == "LONG"
+    registered[(long.zone_id, "LONG")] = ("other", "PENDING", 90.0)
+    assert evaluate().linked_plan_id == "near"
+    registered[(long.zone_id, "LONG")] = ("other", "ACTIVE", 90.0)
+    assert evaluate().linked_plan_id == "other"
+    for status in ("HIT_SL", "CANCELLED_BEFORE_FILL"):
+        registered[("short", "SHORT")] = ("near", status, 103.45)
+        result = evaluate()
+        assert result.plan and result.direction == "SHORT"
+        assert result.best_candidate_zone_id == "far"

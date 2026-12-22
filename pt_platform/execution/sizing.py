@@ -15,6 +15,9 @@ def size_entry(
     cfg: ExecutionConfig,
     gateway: BingXGateway,
     oms: OrderManagementSystem,
+    *,
+    live_volume_24h_usdt: float | None,
+    live_ticker_ts_ms: int | None,
 ) -> tuple[float, str]:
     symbol = plan.symbol
     min_qty, step_size, tick_size, min_notional = gateway.market_rules(symbol)
@@ -36,6 +39,8 @@ def size_entry(
         min_notional=min_notional,
         cfg=cfg,
         now_ms=now_ms,
+        live_volume_24h_usdt=live_volume_24h_usdt,
+        live_ticker_ts_ms=live_ticker_ts_ms,
         step_size=step_size,
         tick_size=tick_size,
         tradable_on_bingx=gateway.has_market(symbol),

@@ -197,3 +197,28 @@ test("closed outcomes and HTF map have no timer or cooldown", () => {
   trace.active_plan={outcome_status:"HIT_SL"};
   assert.doesNotMatch(render(),/Peak & Dump/);
 });
+
+test("only historical traces carry the archive label", () => {
+  const el = {};
+  const {renderBarTime} = terminalFunctions(["renderBarTime"], {
+    document: {getElementById: () => el}, fmtTimeRangeUtc: () => "2026-12-21 11:00",
+  });
+  for (const tf of ["15m", "1d"]) {
+    renderBarTime({mode:"historical", tf, bar_time:1});
+    assert.match(el.textContent, /^Архив · /);
+    renderBarTime({mode:"latest", tf, bar_time:1});
+    assert.doesNotMatch(el.textContent, /Архив/);
+  }
+});
+
+test("active signals toggle reloads the filtered URL", () => {
+  const state = {filters:{activeOnly:true}};
+  const {signalsUrl} = terminalFunctions(["signalsUrl"], {
+    state, document:{getElementById: () => ({checked:false})},
+  });
+  assert.equal(signalsUrl(), "/api/signals?limit=300&active_only=true");
+  state.filters.activeOnly = false;
+  assert.equal(signalsUrl(), "/api/signals?limit=300");
+  const app = require("node:fs").readFileSync("pt_platform/delivery/static/app.js","utf8");
+  assert.match(app, /fltActiveEl.addEventListener\("change",[^}]*loadSignalsTab\(\)/);
+});
