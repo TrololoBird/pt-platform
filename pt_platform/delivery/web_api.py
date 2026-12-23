@@ -350,14 +350,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        rt = runtime if runtime is not None else DeliveryRuntime(config)
+        rt = runtime if runtime is not None else await asyncio.to_thread(DeliveryRuntime, config)
         state["rt"] = rt
         try:
             yield
         finally:
             await rt.close_http()
             if owns_runtime:
-                rt.close()
+                await asyncio.to_thread(rt.close)
             state.clear()
 
     app = FastAPI(title="Prizrak Trade Platform", version="0.2.0", lifespan=lifespan)

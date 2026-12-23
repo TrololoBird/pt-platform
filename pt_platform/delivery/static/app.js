@@ -128,13 +128,17 @@
     FALLBACK: "расчётная 2.2R",
   };
 
+  function safeFixed(val, digits = 2) {
+    return Number.isFinite(val) ? val.toFixed(digits) : "—";
+  }
+
   function trEnum(code) {
     if (!code) return "—";
-    return ENUM_RU[code] || String(code);
+    return Object.hasOwn(ENUM_RU, code) ? ENUM_RU[code] : String(code);
   }
 
   function translateFact(text) {
-    return String(text).replace("WICK_REJECTION (WICK_REJECTION, ", "WICK_REJECTION (").split(/([A-Z][A-Z_]+)/).map(token => ENUM_RU[token] || token).join("");
+    return String(text).replace("WICK_REJECTION (WICK_REJECTION, ", "WICK_REJECTION (").split(/([A-Z][A-Z_]+)/).map(token => Object.hasOwn(ENUM_RU, token) ? ENUM_RU[token] : token).join("");
   }
 
   function distanceText(p) {
@@ -321,12 +325,15 @@
   tpEdgeButton.className = "plan-target-edge";
   tpEdgeButton.hidden = true;
   chartEl.parentElement.appendChild(tpEdgeButton);
+  let lastTpEdgeSide = "top";
   function setTargetEdgeBadge(badge, paneHeight) {
     const expanded = state.expandPlanTarget && state.planLines.planId;
     tpEdgeButton.hidden = !badge && !expanded;
     if (tpEdgeButton.hidden) return;
+    if (badge?.side) lastTpEdgeSide = badge.side;
+    const side = badge?.side || lastTpEdgeSide;
     tpEdgeButton.textContent = expanded ? "Скрыть дальний TP" : badge.label + " · Показать TP";
-    tpEdgeButton.style.top = (badge?.side === "bottom" ? Math.max(4,paneHeight-34) : 4) + "px";
+    tpEdgeButton.style.top = (side === "bottom" ? Math.max(4,paneHeight-34) : 4) + "px";
   }
   const planOverlay = new window.PTPrimitives.PlanOverlayPrimitive(setTargetEdgeBadge);
   candleSeries.attachPrimitive(planOverlay);
@@ -341,7 +348,8 @@
     const trace = state.lastDecisionTrace;
     const plan = state.planLines.planId && trace?.active_plan;
     const step = {"1m":60,"5m":300,"15m":900,"30m":1800,"1h":3600,"4h":14400,"1d":86400}[state.tf] || 3600;
-    const events = window.PTPrimitives.planEvents(plan,state.lastBars,step);
+    const bars = state.formingBar ? [...state.lastBars, state.formingBar] : state.lastBars;
+    const events = window.PTPrimitives.planEvents(plan,bars,step);
     planOverlay.setData(plan || null,events,trace?.target_zone || plan?.target_zone || null);
   }
 
@@ -350,22 +358,23 @@
     if (!state.committed || !state.historicalPlanId || p?.plan_id !== state.historicalPlanId ||
         state.planTimelineId === p.plan_id || !state.lastBars.length) return;
     const step = {"15m":900,"1h":3600,"4h":14400,"1d":86400}[state.tf] || 3600;
-    const events = window.PTPrimitives.planEvents(p,state.lastBars,step);
+    const bars = state.formingBar ? [...state.lastBars, state.formingBar] : state.lastBars;
+    const events = window.PTPrimitives.planEvents(p,bars,step);
     const start = Math.floor((p.strategy_bar_ts || p.created_at_ms)/1000);
     const timeline = [start,...events.map(e=>e.time)];
-    const indices = timeline.map(t=>state.lastBars.findIndex(b=>b.time===t)).filter(i=>i>=0);
+    const indices = timeline.map(t=>bars.findIndex(b=>b.time===t)).filter(i=>i>=0);
     if (!indices.length) return;
     state.planTimelineId=p.plan_id;
     const a=Math.min(...indices), b=Math.max(...indices);
     const margin=Math.max(10,Math.ceil((90-(b-a))/2));
     // Shared scale may contain earlier timestamps from overlay/pane series.
     // Use actual candle time, not the index in the candles array.
-    const from=state.lastBars[Math.max(0,a-margin)].time;
-    const to=state.lastBars[Math.min(state.lastBars.length-1,b+margin)].time;
+    const from=bars[Math.max(0,a-margin)].time;
+    const to=bars[Math.min(bars.length-1,b+margin)].time;
     if (from < to) chart.timeScale().setVisibleRange({from,to});
     else chart.timeScale().fitContent();
     chart.priceScale("right").setAutoScale(true);
-    const missing = !state.barByTime.has(start) ||
+    const missing = (!state.barByTime.has(start) && state.formingBar?.time !== start) ||
       ((p.filled_bar_ts != null || p.filled_at_ms != null) && !events.some(e=>e.label==="IN")) ||
       (p.tp1_hit_at_ms != null && !events.some(e=>e.label==="TP1")) ||
       (p.resolved_at_ms != null && ["HIT_SL","HIT_TP"].includes(p.outcome_status) && !events.some(e=>e.label.startsWith("SL")||e.label.startsWith("TP ✓")));
@@ -651,11 +660,11 @@
   }
 
   function fmtTimeRangeUtc(openSec, closeSec) {
-    if (!openSec) return "—";
+    if (!Number.isFinite(openSec) || openSec <= 0) return "—";
     const oIso = new Date(openSec * 1000).toISOString();
     const datePart = oIso.slice(0, 10);
     const oHm = oIso.slice(11, 16);
-    if (!closeSec || closeSec <= openSec) return `${datePart} ${oHm} UTC`;
+    if (!Number.isFinite(closeSec) || closeSec <= openSec) return `${datePart} ${oHm} UTC`;
     const cHm = new Date((closeSec + 1) * 1000).toISOString().slice(11, 16);
     return `${datePart} ${oHm}–${cHm} UTC`;
   }
@@ -778,7 +787,7 @@
       const row = document.createElement("div");
       row.className = "symbol-item" + (idx === state.kbIdx ? " kb-active" : "");
       row.dataset.symbol = item.symbol;
-      const pct = item.price_change_pct_24h;
+      const pct = Number.isFinite(item.price_change_pct_24h) ? item.price_change_pct_24h : null;
       const pctTxt = pct !== null ? `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%` : "";
       const pctCls = pct !== null && pct >= 0 ? "tag-bull" : "tag-bear";
       row.innerHTML = `
@@ -1230,12 +1239,12 @@
     const body = document.getElementById("market-state-body");
     const age = mc.ts_ticker_ms ? Date.now() - mc.ts_ticker_ms : Infinity;
     const volAge = Number.isFinite(age) ? ` <span class="ms-sub">${fmtAge(Math.max(0, age))}</span>` : "";
-    const oiTxt = mc.oi_delta_pct !== null && mc.oi_delta_pct !== undefined
+    const oiTxt = Number.isFinite(mc.oi_delta_pct)
       ? `<span class="${mc.oi_delta_pct >= 0 ? "tag-bull" : "tag-bear"}">${mc.oi_delta_pct >= 0 ? "+" : ""}${mc.oi_delta_pct.toFixed(2)}%</span>`
       : '<span class="ms-sub">Нет данных</span>';
 
     let fundTxt = '<span class="ms-sub">—</span>';
-    if (mc.funding_rate !== null && mc.funding_rate !== undefined) {
+    if (Number.isFinite(mc.funding_rate)) {
       const fPct = mc.funding_rate * 100;
       const fCls = fPct > 0.03 ? "tag-bear" : fPct < -0.01 ? "tag-bull" : "";
       const nextRem = mc.next_funding_ts_ms && mc.next_funding_ts_ms > Date.now()
@@ -1258,7 +1267,7 @@
     const metrics = state.lastDecisionTrace?.metrics;
     body.innerHTML = `
       <div class="ms-row"><strong>Контекст BTC · RSI(14)</strong></div>
-      ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] ? mc.btc[tf].rsi.toFixed(1) + " · " + escapeHtml(trEnum(mc.btc[tf].trend)) : "Нет данных"}</span></div>`).join("")}
+      ${["4h", "1d"].map(tf => `<div class="ms-row"><span class="ms-k">${tf === "1d" ? "1D" : tf}</span><span class="ms-v">${mc.btc?.[tf] && Number.isFinite(mc.btc[tf].rsi) ? mc.btc[tf].rsi.toFixed(1) + " · " + escapeHtml(trEnum(mc.btc[tf].trend)) : "Нет данных"}</span></div>`).join("")}
       <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">${fmtCompactUsd(mc.volume_24h_usdt)}${volAge}</span></div>
       <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">${oiTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">${fundTxt}</span></div>
@@ -1515,6 +1524,7 @@
     document.getElementById("history-missing").hidden = !missing;
     if (focusTimeSec && !missing) centerOnTime(focusTimeSec);
     else resetAutoScale(150);
+    if (state.historicalPlanId) state.planTimelineId = null;
     syncPlanOverlay();
     fitPlanTimeline();
     syncLiveWs();
@@ -1759,7 +1769,7 @@
         <td class="${cls}">${escapeHtml(trEnum(d.kind))}</td>
         <td>${escapeHtml(d.metric)}</td>
         <td>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</td>
-        <td>${d.strength.toFixed(1)}</td>
+        <td>${safeFixed(d.strength, 1)}</td>
         <td>${fmtTs(d.confirmed_time)}</td>
       `;
       tr.addEventListener("click", () => selectView({ symbol: d.symbol, tf: d.tf, market: "futures", focusTimeSec: d.confirmed_time }));
@@ -1771,7 +1781,7 @@
         card.innerHTML = `
           <div class="m-card-top">
             <div class="m-card-title">${tickerHtml(d.symbol)} <span>${escapeHtml(d.tf)}</span> <span class="${cls}">${escapeHtml(trEnum(d.kind))}</span></div>
-            <span>${escapeHtml(d.metric)} · ${d.strength.toFixed(1)}</span>
+            <span>${escapeHtml(d.metric)} · ${safeFixed(d.strength, 1)}</span>
           </div>
           <div class="m-card-foot"><span>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</span><span>${fmtTs(d.confirmed_time)}</span></div>
         `;
@@ -1816,9 +1826,9 @@
         <td>${escapeHtml(item.tf)}</td>
         <td class="${cls}">${escapeHtml(trEnum(item.side))}</td>
         <td><strong>${escapeHtml(trEnum(item.grade))}</strong></td>
-        <td>${item.z_dev.toFixed(2)}</td>
-        <td>${item.rsi7.toFixed(1)}</td>
-        <td>${item.v_spike.toFixed(2)}x</td>
+        <td>${safeFixed(item.z_dev, 2)}</td>
+        <td>${safeFixed(item.rsi7, 1)}</td>
+        <td>${Number.isFinite(item.v_spike) ? item.v_spike.toFixed(2) + "x" : "—"}</td>
         <td>${fmtTs(item.time)}</td>
       `;
       tr.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf, market: "futures", focusTimeSec: item.time }));
@@ -1833,9 +1843,9 @@
             <strong>${escapeHtml(trEnum(item.grade))}</strong>
           </div>
           <div class="m-card-grid">
-            <div class="m-card-kv"><span>Z-dev</span>${item.z_dev.toFixed(2)}</div>
-            <div class="m-card-kv"><span>RSI(7)</span>${item.rsi7.toFixed(1)}</div>
-            <div class="m-card-kv"><span>V-spike</span>${item.v_spike.toFixed(2)}x</div>
+            <div class="m-card-kv"><span>Z-dev</span>${safeFixed(item.z_dev, 2)}</div>
+            <div class="m-card-kv"><span>RSI(7)</span>${safeFixed(item.rsi7, 1)}</div>
+            <div class="m-card-kv"><span>V-spike</span>${Number.isFinite(item.v_spike) ? item.v_spike.toFixed(2) + "x" : "—"}</div>
           </div>
           <div class="m-card-foot"><span>${signalPrice(item.symbol, item.price)}</span><span>${fmtTs(item.time)}</span></div>
         `;
@@ -1875,8 +1885,8 @@
         <td>${tickerHtml(targetSym)} <span class="ms-sub">Spot</span></td>
         <td>${fmtNum(item.close)}</td>
         <td>${fmtNum(item.macro_floor)}</td>
-        <td>-${item.drawdown_pct.toFixed(1)}%</td>
-        <td>${item.capitulation.toFixed(1)}</td>
+        <td>${Number.isFinite(item.drawdown_pct) ? "-" + item.drawdown_pct.toFixed(1) + "%" : "—"}</td>
+        <td>${safeFixed(item.capitulation, 1)}</td>
         <td class="${cls}">${escapeHtml(item.status)}</td>
       `;
       tr.addEventListener("click", openSpot);
@@ -1893,7 +1903,7 @@
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Цена</span>${fmtNum(item.close)}</div>
             <div class="m-card-kv"><span>Floor</span>${fmtNum(item.macro_floor)}</div>
-            <div class="m-card-kv"><span>Капит.</span>${item.capitulation.toFixed(1)} (-${item.drawdown_pct.toFixed(0)}%)</div>
+            <div class="m-card-kv"><span>Капит.</span>${safeFixed(item.capitulation, 1)} (${Number.isFinite(item.drawdown_pct) ? "-" + item.drawdown_pct.toFixed(0) + "%" : "—"})</div>
           </div>
         `;
         card.addEventListener("click", openSpot);
@@ -1974,16 +1984,16 @@
     const tbody = document.getElementById("trades-tbody");
     const cards = document.getElementById("trades-cards");
 
-    const pnlCls = tr.net_pnl_usdt >= 0 ? "tag-bull" : "tag-bear";
-    const pfTxt = tr.profit_factor === null || tr.profit_factor === undefined ? "—" : tr.profit_factor.toFixed(2);
-    const wrTxt = tr.total_trades > 0 ? `${tr.winrate_pct.toFixed(2)}%` : "—";
+    const pnlCls = Number.isFinite(tr.net_pnl_usdt) && tr.net_pnl_usdt >= 0 ? "tag-bull" : "tag-bear";
+    const pfTxt = Number.isFinite(tr.profit_factor) ? tr.profit_factor.toFixed(2) : "—";
+    const wrTxt = tr.total_trades > 0 && Number.isFinite(tr.winrate_pct) ? `${tr.winrate_pct.toFixed(2)}%` : "—";
 
     kpiEl.innerHTML = `
       <div class="kpi-card"><div class="kpi-label">Закрытых сделок</div><div class="kpi-value">${escapeHtml(tr.total_trades)}</div></div>
       <div class="kpi-card"><div class="kpi-label">Winrate</div><div class="kpi-value">${wrTxt}</div></div>
       <div class="kpi-card"><div class="kpi-label">Profit Factor</div><div class="kpi-value">${pfTxt}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Max Drawdown</div><div class="kpi-value tag-bear">${tr.max_drawdown_usdt.toFixed(2)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Net PnL</div><div class="kpi-value ${pnlCls}">${tr.net_pnl_usdt >= 0 ? "+" : ""}${tr.net_pnl_usdt.toFixed(2)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Max Drawdown</div><div class="kpi-value tag-bear">${safeFixed(tr.max_drawdown_usdt, 2)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Net PnL</div><div class="kpi-value ${pnlCls}">${Number.isFinite(tr.net_pnl_usdt) ? (tr.net_pnl_usdt >= 0 ? "+" : "") + tr.net_pnl_usdt.toFixed(2) : "—"}</div></div>
     `;
     const recTxt = tr.last_reconcile_ms ? fmtTs(Math.floor(tr.last_reconcile_ms / 1000)) + " UTC" : "нет";
     const schemaTxt = tr.schema_version > 0 ? `схема v${tr.schema_version}` : "нет БД";
@@ -2030,7 +2040,7 @@
         <td>${fmtNum(item.entry_price)}</td>
         <td>${fmtNum(item.exit_price)}</td>
         <td>${fmtNum(item.amount, 4)}</td>
-        <td class="${netCls}">${item.net_pnl >= 0 ? "+" : ""}${item.net_pnl.toFixed(2)}</td>
+        <td class="${netCls}">${Number.isFinite(item.net_pnl) ? (item.net_pnl >= 0 ? "+" : "") + item.net_pnl.toFixed(2) : "—"}</td>
         <td>${escapeHtml(setup)}</td>
         <td>${escapeHtml(excursion)}</td>
         <td>${fmtTs(closedSec)}</td>
@@ -2043,7 +2053,7 @@
       card.innerHTML = `
         <div class="m-card-top">
           <div class="m-card-title">${tickerHtml(item.symbol)} <span class="${sideCls}">${escapeHtml(item.side)}</span></div>
-          <strong class="${netCls}">${item.net_pnl >= 0 ? "+" : ""}${item.net_pnl.toFixed(2)} VST</strong>
+          <strong class="${netCls}">${Number.isFinite(item.net_pnl) ? (item.net_pnl >= 0 ? "+" : "") + item.net_pnl.toFixed(2) + " VST" : "—"}</strong>
         </div>
         <div class="m-card-grid">
           <div class="m-card-kv"><span>Вход</span>${fmtNum(item.entry_price)}</div>
@@ -2321,6 +2331,7 @@
       volSeries?.update(volumePoint(bar));
     }
     refreshHud();
+    syncPlanOverlay();
     loadChart(state.chartSeq, state.symbol, state.tf, null, {
       preserveRange: true, resync: gap,
     }).catch(console.error);
@@ -2358,6 +2369,7 @@
       candleSeries.update(bar);
       volSeries?.update(volumePoint(bar));
       if (!state.barByTime.has(state.hoverTime)) refreshHud();
+      syncPlanOverlay();
     }
     updateLivePriceLine();
   }
@@ -2365,11 +2377,14 @@
   function countdownText() {
     const last = state.lastBars.at(-1);
     if (!last) return "";
-    const now = Date.now() + state.serverOffsetMs;
+    const offset = Number.isFinite(state.serverOffsetMs) ? state.serverOffsetMs : 0;
+    const now = Date.now() + offset;
     const step = ({ "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440 })[state.tf] * 60000;
-    if (!step) return "";
-    const target = state.formingBar ? state.formingBar.close_ts_ms + 1 : (Math.floor(now / step) + 1) * step;
+    if (!Number.isFinite(step) || step <= 0) return "";
+    const closeMs = Number(state.formingBar?.close_ts_ms);
+    const target = Number.isFinite(closeMs) && closeMs > 0 ? closeMs + 1 : (Math.floor(now / step) + 1) * step;
     const remaining = target - now;
+    if (!Number.isFinite(remaining)) return "";
     if (remaining <= 0) return "00:00 · закрытие…";
     const seconds = Math.ceil(remaining / 1000);
     const hours = state.tf === "4h" || state.tf === "1d";

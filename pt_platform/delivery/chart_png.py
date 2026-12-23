@@ -16,6 +16,7 @@ import io
 import logging
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 
 import matplotlib
@@ -169,9 +170,13 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
         for spine in ax.spines.values():
             spine.set_color("#475569" if is_dark else "#64748b")
 
-        p_min = float(np.min(view.low))
-        p_max = float(np.max(view.high))
-        p_span = max(p_max - p_min, p_max * 0.01, 1e-9)
+        lows_ok = view.low[np.isfinite(view.low)]
+        highs_ok = view.high[np.isfinite(view.high)]
+        if lows_ok.size == 0 or highs_ok.size == 0:
+            raise ValueError("No finite OHLCV values to render")
+        p_min = float(np.min(lows_ok))
+        p_max = float(np.max(highs_ok))
+        p_span = max(p_max - p_min, max(abs(p_max), abs(p_min)) * 0.01, 1e-30)
         y_lo = p_min - 0.12 * p_span
         y_hi = p_max + 0.12 * p_span
 
@@ -181,6 +186,8 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
             h_i = float(view.high[i])
             l_i = float(view.low[i])
             c_i = float(view.close[i])
+            if not all(np.isfinite(v) for v in (o_i, h_i, l_i, c_i)):
+                continue
             col = up_col if c_i >= o_i else dn_col
             ax.plot([i, i], [l_i, h_i], color=col, linewidth=0.9, zorder=3)
             body_bot = min(o_i, c_i)
@@ -296,32 +303,49 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     mcol = "#16a34a" if is_dump else "#dc2626"
                 ax.scatter([vi], [ev.price], marker=marker, color=mcol, s=55, zorder=5)
 
-        # 6. TradePlan levels (Entry / SL / TP)
+        # 6. TradePlan levels (Entry / SL / TP); clip very distant TP so candles stay legible
+        base_lo, base_hi = y_lo, y_hi
         for lvl, label, col, ls in (
             (req.entry_price, "ENTRY", "#0ea5e9", "-"),
             (req.sl_price, "SL", "#ef4444", "--"),
             (req.tp_price, "TP", "#16a34a", "--"),
         ):
-            if lvl is not None and lvl > 0:
-                y_lo = min(y_lo, lvl - 0.04 * p_span)
-                y_hi = max(y_hi, lvl + 0.04 * p_span)
-                ax.axhline(lvl, color=col, linestyle=ls, linewidth=1.1, alpha=0.85, zorder=6)
+            if lvl is None or not np.isfinite(lvl) or lvl <= 0.0:
+                continue
+            if label == "TP" and (lvl > base_hi + 2.2 * p_span or lvl < base_lo - 2.2 * p_span):
+                edge_y = y_hi - 0.04 * p_span if lvl > base_hi else y_lo + 0.04 * p_span
                 ax.text(
                     n - 0.5,
-                    lvl,
-                    f" {label} {lvl:.6g}",
+                    edge_y,
+                    f" TP -> {lvl:.6g}",
                     color=col,
                     fontsize=7.5,
                     fontweight="bold",
                     va="center",
                     zorder=7,
                 )
+                continue
+            y_lo = min(y_lo, lvl - 0.04 * p_span)
+            y_hi = max(y_hi, lvl + 0.04 * p_span)
+            ax.axhline(lvl, color=col, linestyle=ls, linewidth=1.1, alpha=0.85, zorder=6)
+            ax.text(
+                n - 0.5,
+                lvl,
+                f" {label} {lvl:.6g}",
+                color=col,
+                fontsize=7.5,
+                fontweight="bold",
+                va="center",
+                zorder=7,
+            )
 
         # 6b. Spot 1D Macro Floor overlay
         if rv_res is not None:
             fl = rv_res.macro_floor[start_off:]
             ax.plot(x, fl, color="#f59e0b", linewidth=1.4, linestyle="-", alpha=0.9, zorder=5)
-            y_lo = min(y_lo, float(np.min(fl)) - 0.04 * p_span)
+            fl_ok = fl[np.isfinite(fl)]
+            if fl_ok.size > 0:
+                y_lo = min(y_lo, float(np.min(fl_ok)) - 0.04 * p_span)
 
         # 7. PT Disbalance Zones or Spot Capitulation lower subplot
         if has_subpane and ax_sub is not None and dz_res is not None:
@@ -395,12 +419,20 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
 
 
 class AsyncChartRenderer:
-    """Async wrapper over ProcessPoolExecutor(max_workers=1) with strict timeout guard."""
+    """Async wrapper over ProcessPoolExecutor(max_workers=1) with timeout & respawn guard."""
 
     def __init__(self) -> None:
+        self._lock = asyncio.Lock()
         self._pool = ProcessPoolExecutor(
             max_workers=1, mp_context=multiprocessing.get_context("spawn")
         )
+
+    def _respawn_pool(self) -> None:
+        old = self._pool
+        self._pool = ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn")
+        )
+        old.shutdown(wait=False, cancel_futures=True)
 
     async def render_png(
         self,
@@ -408,17 +440,31 @@ class AsyncChartRenderer:
         *,
         timeout_s: float = 2.5,
     ) -> bytes | None:
-        loop = asyncio.get_running_loop()
-        try:
-            return await asyncio.wait_for(
-                loop.run_in_executor(self._pool, render_chart_png_sync, request),
-                timeout=timeout_s,
-            )
-        except TimeoutError:
-            LOGGER.warning(
-                "PNG render timed out (>%.1fs) for %s %s", timeout_s, request.symbol, request.tf
-            )
-            return None
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            try:
+                return await asyncio.wait_for(
+                    loop.run_in_executor(self._pool, render_chart_png_sync, request),
+                    timeout=timeout_s,
+                )
+            except TimeoutError:
+                LOGGER.warning(
+                    "PNG render timed out (>%.1fs) for %s %s; respawning worker",
+                    timeout_s,
+                    request.symbol,
+                    request.tf,
+                )
+                self._respawn_pool()
+                return None
+            except BrokenProcessPool as exc:
+                LOGGER.warning(
+                    "PNG render worker crashed (%s) for %s %s; respawning worker",
+                    exc,
+                    request.symbol,
+                    request.tf,
+                )
+                self._respawn_pool()
+                return None
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)

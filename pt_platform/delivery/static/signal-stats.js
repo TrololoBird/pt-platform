@@ -22,9 +22,9 @@ window.PTSignalStats = (() => {
 
   function summary(s) {
     const kpis = [
-      ["Всего сигналов", s.total_signals],
+      ["Всего сигналов", count(s.total_signals)],
       ["Взято в работу (Fill %)", count(s.filled_count) + " · " + pct(s.fill_rate_pct)],
-      ["В работе", s.active_count],
+      ["В работе", count(s.active_count)],
       ["Winrate (TP/SL)", pct(s.winrate_pct)],
       ["Итого R", signed(s.total_net_r)],
       ["Ср. R / сд.", signed(s.avg_net_r)],
@@ -94,7 +94,7 @@ window.PTSignalStats = (() => {
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
           groups(data.by_tf, "ТФ", k => k === "1d" ? "1D" : k) + groups(data.by_direction, "Сторона", format.trEnum) +
           groups(data.by_stop, "Стоп", k => k) +
-          groups(data.by_liquidity, "Объём · 24ч", k => liquidity[k] || k) +
+          groups(data.by_liquidity, "Объём · 24ч", k => Object.hasOwn(liquidity, k) ? liquidity[k] : k) +
           groups(data.top_losers, "Топ убытков", format.shortTicker) +
           groups(data.top_winners, "Топ прибыли", format.shortTicker) +
           groups(data.by_structure, "Структура", format.trEnum) + "</div>" + recent(items, format);

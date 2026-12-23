@@ -424,6 +424,31 @@ test("stats disclose excluded legacy excursions and old-server unknown units", a
   }
 });
 
+test("toX interpolates interior gaps, target badge stays bottom for SHORT, countdown and stats guard bad values", () => {
+  const { toX } = window.PTPrimitives;
+  const chart = { timeScale: () => ({ timeToCoordinate: t => ({ 100: 10, 200: 50 }[t] ?? null) }) };
+  const series = { data: () => [{ time: 100 }, { time: 200 }] };
+  assert.equal(toX(chart, series, 150, 400), 30);
+
+  const btn = { style: {}, hidden: true };
+  const state = { expandPlanTarget: true, planLines: { planId: "p1" } };
+  const src = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const fnMatch = src.match(/  let lastTpEdgeSide = "top";[\s\S]*?\n  }/)[0];
+  const setBadge = require("node:vm").runInNewContext(fnMatch + "\nsetTargetEdgeBadge", { state, tpEdgeButton: btn });
+  setBadge({ side: "bottom", label: "TP" }, 200);
+  assert.equal(btn.style.top, "166px");
+  setBadge(null, 200);
+  assert.equal(btn.style.top, "166px");
+
+  const api = terminalFunctions(["countdownText", "fmtTimeRangeUtc", "trEnum"], {
+    state: { lastBars: [{ time: 100 }], tf: "1h", serverOffsetMs: NaN, formingBar: { close_ts_ms: NaN } },
+    ENUM_RU: { LONG: "Лонг" },
+  });
+  assert.doesNotMatch(api.countdownText(), /NaN/);
+  assert.equal(api.fmtTimeRangeUtc(Infinity, 10), "—");
+  assert.equal(api.trEnum("toString"), "toString");
+});
+
 test("index cache keys match current bytes of all first-party frontend assets", () => {
   const fs = require("node:fs");
   const path = require("node:path");

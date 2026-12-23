@@ -378,7 +378,15 @@ class TelegramDispatcher:
 
         async with req_ctx as resp:
             if resp.status in (400, 401, 403, 404):
-                LOGGER.error("Telegram terminal HTTP %d", resp.status)
+                desc = ""
+                try:
+                    err_body = await resp.read()
+                    parsed_err = loads(err_body)
+                    if isinstance(parsed_err, dict):
+                        desc = str(parsed_err.get("description") or "")[:200]
+                except (aiohttp.ClientError, ValueError, TypeError):
+                    desc = ""
+                LOGGER.error("Telegram terminal HTTP %d: %s", resp.status, desc)
                 return None, "FAILED"
             data = loads(await resp.read())
             if resp.status == 429:

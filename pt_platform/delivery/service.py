@@ -62,13 +62,21 @@ def _load_telegram_config() -> TelegramConfig | None:
 
 
 def _init_alert_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> None:
-    """On first enable, anchor cursor at current MAX(seq_id) so old archive never floods TG."""
-    if tg.get_state("last_alert_seq_id") is not None:
-        return
+    """Anchor missing cursor at MAX(seq_id); reset to 0 if market.db was recreated."""
     row = runtime.market_pool.fetchone("SELECT COALESCE(MAX(seq_id), 0) AS mx FROM alerts;")
     mx = int(row["mx"]) if row is not None else 0
-    if tg.init_cursor_if_missing("last_alert_seq_id", str(mx)):
-        LOGGER.info("Initialized Telegram last_alert_seq_id cursor to %d (skipped archive)", mx)
+    raw = tg.get_state("last_alert_seq_id")
+    if raw is None:
+        if tg.init_cursor_if_missing("last_alert_seq_id", str(mx)):
+            LOGGER.info("Initialized Telegram last_alert_seq_id cursor to %d (skipped archive)", mx)
+        return
+    try:
+        cur = int(raw)
+    except ValueError:
+        cur = mx + 1
+    if cur > mx:
+        LOGGER.warning("Alert cursor %s ahead of max seq_id %d; resetting to 0", raw, mx)
+        tg.set_state("last_alert_seq_id", "0")
 
 
 def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
@@ -133,11 +141,27 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
 
 def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> None:
     pool = runtime.execution_pool
-    if pool is None or tg.get_state("last_oms_event_id") is not None:
+    if pool is None:
         return
-    row = pool.fetchone("SELECT COALESCE(MAX(id), 0) FROM oms_events")
-    if row is not None:
-        tg.init_cursor_if_missing("last_oms_event_id", str(row[0]))
+    raw = tg.get_state("last_oms_event_id")
+    if raw is None:
+        cutoff_ms = int(time.time() * 1000) - 120_000
+        row = pool.fetchone(
+            "SELECT COALESCE(MAX(id), 0) FROM oms_events WHERE created_at_ms < ?;",
+            (cutoff_ms,),
+        )
+        if row is not None:
+            tg.init_cursor_if_missing("last_oms_event_id", str(row[0]))
+        return
+    mx_row = pool.fetchone("SELECT COALESCE(MAX(id), 0) FROM oms_events;")
+    mx = int(mx_row[0]) if mx_row is not None else 0
+    try:
+        cur = int(raw)
+    except ValueError:
+        cur = mx + 1
+    if cur > mx:
+        LOGGER.warning("OMS event cursor %s ahead of max id %d; resetting to 0", raw, mx)
+        tg.set_state("last_oms_event_id", "0")
 
 
 def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
@@ -149,6 +173,7 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
     try:
         _init_oms_cursor_safe(runtime, tg)
     except sqlite3.Error as exc:
+        LOGGER.warning("OMS cursor init failed: %s", exc)
         runtime.tg_worker_status["oms_events_error"] = str(exc)
         return 0
     cursor = int(tg.get_state("last_oms_event_id") or "0")
@@ -157,7 +182,7 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         try:
             rows = runtime.execution_pool.fetchall(
                 """
-                SELECT id, severity, event_type, symbol, message
+                SELECT id, severity, event_type, symbol, message, created_at_ms
                 FROM oms_events
                 WHERE id > ?
                 ORDER BY id ASC
@@ -167,31 +192,39 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
             )
             runtime.tg_worker_status["oms_events_error"] = ""
         except sqlite3.Error as exc:
+            LOGGER.warning("OMS event poll failed: %s", exc)
             runtime.tg_worker_status["oms_events_error"] = str(exc)
             break
         if not rows:
             break
+        pending_skip_eid: int | None = None
         for r in rows:
             eid = int(r["id"])
             sev = str(r["severity"])
             if sev not in ("P0", "P1"):
-                tg.set_state("last_oms_event_id", str(eid))
+                pending_skip_eid = eid
                 cursor = eid
                 continue
+            if pending_skip_eid is not None:
+                tg.set_state("last_oms_event_id", str(pending_skip_eid))
+                pending_skip_eid = None
             prio = _SEVERITY_MAP[sev]
             sym = str(r["symbol"] or "")
             header = f"{sev} {r['event_type']}" + (f" | {sym}" if sym else "")
             text = truncate_safe_html(header, str(r["message"]), max_len=3500)
+            created_ms = int(r["created_at_ms"] or 0)
             if tg.enqueue(
                 topic="system",
                 text=text,
                 priority=prio,
-                dedup_key=f"oms_event_{eid}",
+                dedup_key=f"oms_event_{eid}_{created_ms}",
                 state_key="last_oms_event_id",
                 state_value=str(eid),
             ):
                 enqueued += 1
             cursor = eid
+        if pending_skip_eid is not None:
+            tg.set_state("last_oms_event_id", str(pending_skip_eid))
         if len(rows) < 100:
             break
     return enqueued
@@ -245,13 +278,32 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
 def _expire_terminal_signal(
     runtime: DeliveryRuntime, tg: TelegramDispatcher, photo: str, ids: list[int],
 ) -> bool:
-    plan_id = loads(photo).get("plan_id")
+    try:
+        parsed = loads(photo)
+    except (ValueError, TypeError) as exc:
+        LOGGER.warning("Expiring outbox %s with invalid photo JSON: %s", ids, exc)
+        tg.mark_expired(ids)
+        return True
+    if not isinstance(parsed, dict):
+        LOGGER.warning("Expiring outbox %s with non-dict photo payload", ids)
+        tg.mark_expired(ids)
+        return True
+    plan_id = parsed.get("plan_id")
     if not plan_id:
         return False
     row = runtime.market_pool.fetchone(
         "SELECT status FROM signal_outcomes WHERE plan_id=?", (plan_id,),
     )
-    if row is None or row["status"] in ("PENDING", "ACTIVE"):
+    if row is None:
+        exists = runtime.market_pool.fetchone(
+            "SELECT 1 FROM trade_plans WHERE plan_id=?", (plan_id,),
+        )
+        if exists is None:
+            LOGGER.warning("Expiring outbox %s for deleted plan %s", ids, plan_id)
+            tg.mark_expired(ids)
+            return True
+        return False
+    if row["status"] in ("PENDING", "ACTIVE"):
         return False
     tg.mark_expired(ids)
     return True
@@ -292,6 +344,10 @@ async def _dispatch_lane(
                 photo = items[0].photo_path
                 png = None
                 if renderer is not None and photo and prio == PRIORITY_P1:
+                    now_ms = int(time.time() * 1000)
+                    if all(0 < it.expires_at_ms <= now_ms for it in items):
+                        await asyncio.to_thread(tg.mark_expired, ids)
+                        continue
                     if topic == "signals" and await asyncio.to_thread(
                         _expire_terminal_signal, runtime, tg, photo, ids,
                     ):
@@ -305,6 +361,7 @@ async def _dispatch_lane(
                     except (
                         HTTPException,
                         sqlite3.Error,
+                        AttributeError,
                         ValueError,
                         KeyError,
                         TypeError,
@@ -333,7 +390,7 @@ async def _telegram_alert_loop(
     tg_cfg: TelegramConfig,
     stop_evt: asyncio.Event,
 ) -> None:
-    tg = TelegramDispatcher(runtime.delivery_writer, tg_cfg)
+    tg = await asyncio.to_thread(TelegramDispatcher, runtime.delivery_writer, tg_cfg)
     renderer = AsyncChartRenderer()
     runtime.tg_worker_status.update(enabled=True, state="running")
     try:

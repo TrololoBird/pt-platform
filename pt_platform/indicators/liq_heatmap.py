@@ -16,6 +16,7 @@ from __future__ import annotations
 from bisect import insort
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from math import isfinite
 from typing import Literal
 
 import numpy as np
@@ -114,8 +115,9 @@ def compute_liq_heatmap(
             max_active_intensity=max_intensity,
         )
 
+    q_vol_arr = np.nan_to_num(ohlcv.quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
-    vol_sma = rolling_mean(ohlcv.quote_volume, 30)
+    vol_sma = rolling_mean(q_vol_arr, 30)
     confirm_high, confirm_low = causal_pivot_confirmations(
         ohlcv.high,
         ohlcv.low,
@@ -146,7 +148,7 @@ def compute_liq_heatmap(
     open_ts_l: list[int] = ohlcv.open_ts.tolist()
     lows_l: list[float] = ohlcv.low.tolist()
     highs_l: list[float] = ohlcv.high.tolist()
-    q_vol_l: list[float] = ohlcv.quote_volume.tolist()
+    q_vol_l: list[float] = q_vol_arr.tolist()
     atr_l: list[float] = atr.tolist()
     vol_sma_l: list[float] = vol_sma.tolist()
     confirm_high_l: list[int] = confirm_high.tolist()
@@ -170,36 +172,42 @@ def compute_liq_heatmap(
         # 1. Hard SWEPT cut-off on active bands intersecting [l_t, h_t]
         swept_here = 0
         still_active: list[int] = []
-        for idx in active_band_indices:
-            b = bands[idx]
-            if l_t <= b.price_high and h_t >= b.price_low:
-                dec = b.intensity * decay_lut_l[t - band_last_upd[idx]]
-                bands[idx] = replace(
-                    b, state="SWEPT", swept_idx=t, swept_ts=ts_t, decayed_intensity=dec
-                )
-                swept_here += 1
-            else:
-                still_active.append(idx)
-        active_band_indices = still_active
+        if isfinite(h_t) and isfinite(l_t):
+            for idx in active_band_indices:
+                b = bands[idx]
+                if l_t <= b.price_high and h_t >= b.price_low:
+                    dec = b.intensity * decay_lut_l[t - band_last_upd[idx]]
+                    bands[idx] = replace(
+                        b, state="SWEPT", swept_idx=t, swept_ts=ts_t, decayed_intensity=dec
+                    )
+                    swept_here += 1
+                else:
+                    still_active.append(idx)
+            active_band_indices = still_active
         swept_at_bar[t] = swept_here
 
         # 2. Swing confirmation at bar t (pivot p = t - swing_right)
-        if atr_t > 1e-12:
+        p_ref = max(abs(h_t), abs(l_t), 0.0) if (isfinite(h_t) and isfinite(l_t)) else 0.0
+        eps_p = max(p_ref * 1e-8, 1e-30)
+        if isfinite(atr_t) and atr_t > eps_p:
             half_bin = 0.125 * atr_t  # 0.25 * ATR_14 total height
             p_hi = confirm_high_l[t]
             p_lo = confirm_low_l[t]
             if p_hi >= 0 or p_lo >= 0:
                 candidates: list[tuple[int, HeatmapSide, float]] = []
-                if p_hi >= 0:
+                if p_hi >= 0 and isfinite(highs_l[p_hi]):
                     candidates.append((p_hi, "SHORT_LIQ", highs_l[p_hi]))
-                if p_lo >= 0:
+                if p_lo >= 0 and isfinite(lows_l[p_lo]):
                     candidates.append((p_lo, "LONG_LIQ", lows_l[p_lo]))
 
                 for p_idx, side, pivot_price in candidates:
                     vol_base = vol_sma_l[p_idx]
-                    if vol_base < 1e-9:
-                        vol_base = 1e-9
-                    vol_ratio = q_vol_l[p_idx] / vol_base
+                    qv_p = q_vol_l[p_idx]
+                    if not (isfinite(vol_base) and isfinite(qv_p)) or vol_base <= 0.0:
+                        continue
+                    vol_ratio = qv_p / vol_base
+                    if not isfinite(vol_ratio):
+                        continue
                     if vol_ratio > 5.0:
                         vol_ratio = 5.0
                     if vol_ratio < 0.95:
@@ -209,11 +217,11 @@ def compute_liq_heatmap(
                         oi_cur = oi_arr_l[p_idx]
                         oi_prev = oi_arr_l[p_idx - 1]
                         if (
-                            np.isfinite(oi_cur) and np.isfinite(oi_prev) and oi_prev > 0
+                            isfinite(oi_cur) and isfinite(oi_prev) and oi_prev > 0
                             and (oi_valid_l is None or (oi_valid_l[p_idx] and oi_valid_l[p_idx-1]))
                         ):
                             delta_oi = (oi_cur - oi_prev) / oi_prev
-                            if delta_oi > 0.0:
+                            if isfinite(delta_oi) and delta_oi > 0.0:
                                 oi_boost = min(delta_oi * 25.0, 2.0)
 
                     merge_dist = 0.6 * atr_t
@@ -224,9 +232,9 @@ def compute_liq_heatmap(
                         else:
                             liq_price = pivot_price * (1.0 + (1.0 / float(lev)) - mmr)
 
-                        if liq_price <= 0.0:
+                        if not isfinite(liq_price) or liq_price <= 0.0:
                             continue
-                        p_low = max(liq_price - half_bin, 1e-12)
+                        p_low = max(liq_price - half_bin, abs(liq_price) * 1e-8, 1e-30)
                         p_high = liq_price + half_bin
 
                         already_swept = False
@@ -240,12 +248,14 @@ def compute_liq_heatmap(
                         # Proximity-aware forceOrder validation within 2 ATR
                         cascade_ok = False
                         for _, fo_p in recent_fo_prices:
-                            if abs(fo_p - liq_price) <= fo_rad:
+                            if isfinite(fo_p) and abs(fo_p - liq_price) <= fo_rad:
                                 cascade_ok = True
                                 break
                         fo_boost = 0.25 if cascade_ok else 0.0
 
                         raw_score = vol_ratio * _LEV_WEIGHT[lev] * (1.0 + oi_boost + fo_boost)
+                        if not isfinite(raw_score) or raw_score <= 0.0:
+                            continue
                         tier = _causal_tier(raw_score, score_history)
                         insort(score_history, raw_score)
                         if tier is None:

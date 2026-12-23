@@ -145,7 +145,7 @@ def _check_osc_and_emit(
 
     if metric == "CVD" and abs_delta_csum is not None:
         seg_abs = abs_delta_csum[p2 + 1] - abs_delta_csum[p1 + 1]
-        if seg_abs <= 1e-12:
+        if not isfinite(seg_abs) or seg_abs <= 1e-12:
             return None
         osc_pct = min(abs(diff_osc) / seg_abs, 1.0)
         if osc_pct < 0.08:
@@ -155,7 +155,7 @@ def _check_osc_and_emit(
         osc_pct = abs(diff_osc) / osc_scale
 
     strength = round(min((price_pct * 100.0) + (osc_pct * 50.0), 100.0), 2)
-    if strength < 5.0:
+    if not isfinite(strength) or strength < 5.0:
         return None
 
     return DivergenceSignal(
@@ -188,8 +188,10 @@ def compute_divergences(
     n = len(ohlcv)
     bull_sig = np.zeros(n, dtype=np.int64)
     bear_sig = np.zeros(n, dtype=np.int64)
+    q_vol = np.nan_to_num(ohlcv.quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
+    tb_vol = np.nan_to_num(ohlcv.taker_buy_quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
     rsi = rsi_wilder(ohlcv.close, period=14)
-    cvd = cumulative_delta(ohlcv.quote_volume, ohlcv.taker_buy_quote_volume)
+    cvd = cumulative_delta(q_vol, tb_vol)
 
     if n == 0:
         return DivergenceResult(
@@ -201,7 +203,7 @@ def compute_divergences(
             macd=np.empty(0), macd_signal=np.empty(0),
         )
 
-    bar_delta = 2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume
+    bar_delta = 2.0 * tb_vol - q_vol
     abs_delta_csum = np.zeros(n + 1, dtype=np.float64)
     abs_delta_csum[1:] = np.cumsum(np.abs(bar_delta), dtype=np.float64)
 
@@ -259,8 +261,10 @@ def compute_divergences(
                 if dist > max_dist:
                     break
                 p_val1 = highs_l[p1]
-                price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-12)
-                if price_pct < 0.004:
+                if not (isfinite(p_val1) and isfinite(p_val2) and p_val1 > 0.0):
+                    continue
+                price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-30)
+                if not isfinite(price_pct) or price_pct < 0.004:
                     continue
                 if not _is_ray_clean_list(highs_l, p1, p_hi, is_upper=True):
                     continue
@@ -300,8 +304,10 @@ def compute_divergences(
                 if dist > max_dist:
                     break
                 p_val1 = lows_l[p1]
-                price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-12)
-                if price_pct < 0.004:
+                if not (isfinite(p_val1) and isfinite(p_val2) and p_val1 > 0.0):
+                    continue
+                price_pct = abs(p_val2 - p_val1) / max(abs(p_val1), 1e-30)
+                if not isfinite(price_pct) or price_pct < 0.004:
                     continue
                 if not _is_ray_clean_list(lows_l, p1, p_lo, is_upper=False):
                     continue
@@ -353,9 +359,12 @@ class RSITrendline:
 def _trend_break(
     rsi: FloatArr, close: FloatArr, bar: int, sign: int, side: str, touches: int, line: float,
 ) -> RSITrendline:
+    window = close[max(bar - 4, 0) : bar + 1]
+    if bar < 1 or not bool(np.all(np.isfinite(window))) or not isfinite(line):
+        return RSITrendline(float(rsi[bar]), "SIDEWAYS", touches, line, side, True)
     flat = bool(
         sign * (close[bar] - close[bar - 1]) <= 0
-        or np.ptp(close[bar - 4:bar + 1]) <= abs(close[bar]) * 0.001
+        or np.ptp(window) <= abs(close[bar]) * 0.001
     )
     return RSITrendline(
         float(rsi[bar]), "SIDEWAYS" if flat else f"RSI_TRENDLINE_BREAK_{side}",

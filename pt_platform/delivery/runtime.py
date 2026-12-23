@@ -191,7 +191,8 @@ class DeliveryRuntime:
                 SELECT
                     SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS p_cnt,
                     SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS f_cnt
-                FROM tg_outbox;
+                FROM tg_outbox
+                WHERE status IN ('PENDING', 'FAILED');
                 """
             )
             if row is None:
@@ -226,6 +227,7 @@ class DeliveryRuntime:
             info["alert_cursor_seq"] = cursor_seq
             info["alert_max_seq"] = max_seq
             info["alert_cursor_lag"] = max(max_seq - cursor_seq, 0)
+            info["alert_cursor_ahead"] = max(cursor_seq - max_seq, 0)
         except (sqlite3.Error, ValueError, TypeError) as exc:
             info["cursor_error"] = str(exc)
         return info

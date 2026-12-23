@@ -15,7 +15,21 @@ function toX(chart, series, timeSec, fallbackWidth) {
   if (timeSec >= data[data.length - 1].time) {
     return fallbackWidth;
   }
-  return null;
+  let lo = 0;
+  let hi = data.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (data[mid].time <= timeSec) lo = mid;
+    else hi = mid;
+  }
+  const t0 = Number(data[lo].time);
+  const t1 = Number(data[hi].time);
+  const x0 = ts.timeToCoordinate(t0);
+  const x1 = ts.timeToCoordinate(t1);
+  if (x0 !== null && x1 !== null && Number.isFinite(x0) && Number.isFinite(x1) && t1 > t0) {
+    return x0 + ((timeSec - t0) / (t1 - t0)) * (x1 - x0);
+  }
+  return x0 !== null && Number.isFinite(x0) ? x0 : null;
 }
 
 function estimateBarStepSec(series) {
@@ -1040,7 +1054,7 @@ class PlanOverlayPrimitive {
 }
 
 window.PTPrimitives = {
-  spreadLabels, mapText, planAutoscale, planEvents, offscreenTarget, PlanOverlayPrimitive,
+  toX, spreadLabels, mapText, planAutoscale, planEvents, offscreenTarget, PlanOverlayPrimitive,
   zoneDistancePct,
   VisibleVolumeProfile,
   LiquidityDetectorPrimitive,

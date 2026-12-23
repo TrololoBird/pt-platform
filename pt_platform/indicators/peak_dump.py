@@ -13,6 +13,7 @@ Methodology:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Literal
 
 import numpy as np
@@ -91,21 +92,41 @@ def compute_peak_dump(
             vol_window_complete=False,
         )
 
+    safe_close = np.nan_to_num(ohlcv.close, nan=0.0, posinf=0.0, neginf=0.0)
+    eps_p = np.maximum(np.abs(safe_close) * 1e-8, 1e-30)
     ema20 = ema(ohlcv.close, period=20)
-    atr14 = np.maximum(atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14), 1e-12)
+    raw_atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
+    atr_ok = np.isfinite(raw_atr) & (raw_atr > eps_p)
+    atr14 = np.where(atr_ok, raw_atr, eps_p)
     rsi7 = rsi_wilder(ohlcv.close, period=7)
-    vol_sma50 = np.maximum(rolling_mean(ohlcv.volume, window=50), 1e-12)
+    vol_clean = np.nan_to_num(ohlcv.volume, nan=0.0, posinf=0.0, neginf=0.0)
+    vol_sma_raw = rolling_mean(vol_clean, window=50)
+    vol_ok = np.isfinite(vol_sma_raw) & (vol_sma_raw > 0.0)
+    vol_sma50 = np.where(vol_ok, vol_sma_raw, 1.0)
 
-    z_dev = (ohlcv.close - ema20) / atr14
-    v_spike = ohlcv.volume / vol_sma50
+    z_dev = np.divide(
+        ohlcv.close - ema20,
+        atr14,
+        out=np.zeros(n, dtype=np.float64),
+        where=atr_ok & np.isfinite(ohlcv.close) & np.isfinite(ema20),
+    )
+    v_spike = np.divide(vol_clean, vol_sma50, out=np.zeros(n, dtype=np.float64), where=vol_ok)
 
-    bar_range = np.maximum(ohlcv.high - ohlcv.low, 1e-12)
+    raw_range = ohlcv.high - ohlcv.low
+    range_ok = np.isfinite(raw_range) & (raw_range > eps_p)
+    bar_range = np.where(range_ok, raw_range, eps_p)
     body_top = np.maximum(ohlcv.open, ohlcv.close)
     body_bot = np.minimum(ohlcv.open, ohlcv.close)
-    upper_wick_ratio = (ohlcv.high - body_top) / bar_range
-    lower_wick_ratio = (body_bot - ohlcv.low) / bar_range
+    upper_wick_ratio = np.divide(
+        ohlcv.high - body_top, bar_range, out=np.zeros(n, dtype=np.float64), where=range_ok
+    )
+    lower_wick_ratio = np.divide(
+        body_bot - ohlcv.low, bar_range, out=np.zeros(n, dtype=np.float64), where=range_ok
+    )
 
-    bar_delta = 2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume
+    q_vol_clean = np.nan_to_num(ohlcv.quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
+    tb_clean = np.nan_to_num(ohlcv.taker_buy_quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
+    bar_delta = 2.0 * tb_clean - q_vol_clean
 
     # Strictly causal per-bar OI drop: two distinct valid positive OI points & age <= 600s at bar t
     oi_drop = np.zeros(n, dtype=np.bool_)
@@ -185,9 +206,9 @@ def compute_peak_dump(
             )
         )
 
-    last_ema = float(ema20[-1])
-    last_atr = float(atr14[-1])
-    last_z = float(z_dev[-1])
+    last_ema = float(ema20[-1]) if isfinite(ema20[-1]) else 0.0
+    last_atr = float(atr14[-1]) if isfinite(atr14[-1]) else 0.0
+    last_z = float(z_dev[-1]) if isfinite(z_dev[-1]) else 0.0
     if last_z > z_sniper:
         status = "Порог ★ (Перегрев)"
     elif last_z > z_diamond:
@@ -199,15 +220,18 @@ def compute_peak_dump(
     else:
         status = "Нейтрально"
 
+    def _safe_lvl(val: float) -> float:
+        return max(val, 0.0) if isfinite(val) else 0.0
+
     return PeakDumpResult(
         events=tuple(events),
         grade_code=grade_code,
         z_dev=z_dev,
         v_spike=v_spike,
-        threshold_star_high=last_ema + z_sniper * last_atr,
-        overheat_zone=last_ema + z_diamond * last_atr,
-        interest_zone=max(last_ema - z_diamond * last_atr, 0.0),
-        threshold_star_low=max(last_ema - z_sniper * last_atr, 0.0),
+        threshold_star_high=_safe_lvl(last_ema + z_sniper * last_atr),
+        overheat_zone=_safe_lvl(last_ema + z_diamond * last_atr),
+        interest_zone=_safe_lvl(last_ema - z_diamond * last_atr),
+        threshold_star_low=_safe_lvl(last_ema - z_sniper * last_atr),
         status=status,
         vol_window_complete=n >= 50,
     )

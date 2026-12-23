@@ -11,6 +11,7 @@ Methodology:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
 import numpy as np
 
@@ -54,7 +55,9 @@ def _channel_status(
     lower_in: float,
     lower_out: float,
 ) -> str:
-    eps = max(1e-12, abs(close_last) * 1e-8)
+    if not (isfinite(close_last) and isfinite(sigma_last)):
+        return "Цена внутри канала"
+    eps = max(1e-30, abs(close_last) * 1e-8)
     if sigma_last <= eps:
         return "Цена внутри канала"
     if close_last >= upper_out:
@@ -95,11 +98,16 @@ def compute_neon_channel(
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
     sigma = 0.5 * mae + 0.5 * atr
 
-    relative = np.divide(sigma, mid, out=np.zeros_like(mid), where=mid > 0)
-    inner = np.exp(np.minimum(inner_mult * relative, 20.0))
-    outer = np.exp(np.minimum(outer_mult * relative, 20.0))
-    upper_inner, lower_inner = mid * inner, mid / inner
-    upper_outer, lower_outer = mid * outer, mid / outer
+    valid_mid = np.isfinite(mid) & np.isfinite(sigma) & (mid > 0.0)
+    relative = np.divide(sigma, mid, out=np.zeros_like(mid), where=valid_mid)
+    safe_mid = np.where(valid_mid, mid, 1.0)
+    max_mult = (np.finfo(np.float64).max * 0.5) / np.maximum(safe_mid, 1.0)
+    inner = np.minimum(np.exp(np.clip(inner_mult * relative, 0.0, 20.0)), max_mult)
+    outer = np.minimum(np.exp(np.clip(outer_mult * relative, 0.0, 20.0)), max_mult)
+    upper_inner = np.where(valid_mid, safe_mid * inner, mid)
+    lower_inner = np.where(valid_mid, safe_mid / inner, mid)
+    upper_outer = np.where(valid_mid, safe_mid * outer, mid)
+    lower_outer = np.where(valid_mid, safe_mid / outer, mid)
 
     status = _channel_status(
         float(ohlcv.close[-1]),

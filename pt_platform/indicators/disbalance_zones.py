@@ -58,16 +58,35 @@ def compute_disbalance_zones(
             status="Вне зон внимания",
         )
 
+    safe_close = np.nan_to_num(ohlcv.close, nan=0.0, posinf=0.0, neginf=0.0)
+    eps_p = np.maximum(np.abs(safe_close) * 1e-8, 1e-30)
     ema50 = ema(ohlcv.close, period=50)
-    atr14 = np.maximum(atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14), 1e-12)
+    raw_atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close, period=14)
+    atr_ok = np.isfinite(raw_atr) & (raw_atr > eps_p)
+    atr14 = np.where(atr_ok, raw_atr, eps_p)
     rsi14 = rsi_wilder(ohlcv.close, period=14)
 
-    z_price = np.clip((ohlcv.close - ema50) / atr14, -6.0, 6.0)
-    z_rsi = (rsi14 - 50.0) / 15.0
+    z_price = np.clip(
+        np.divide(
+            ohlcv.close - ema50,
+            atr14,
+            out=np.zeros(n, dtype=np.float64),
+            where=atr_ok & np.isfinite(ohlcv.close) & np.isfinite(ema50),
+        ),
+        -6.0,
+        6.0,
+    )
+    z_rsi = np.where(np.isfinite(rsi14), (rsi14 - 50.0) / 15.0, 0.0)
 
-    q_vol = np.maximum(ohlcv.quote_volume, 1e-12)
+    q_vol_raw = np.nan_to_num(ohlcv.quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
+    tb_raw = np.nan_to_num(ohlcv.taker_buy_quote_volume, nan=0.0, posinf=0.0, neginf=0.0)
     raw_delta_ratio = np.clip(
-        (2.0 * ohlcv.taker_buy_quote_volume - ohlcv.quote_volume) / q_vol,
+        np.divide(
+            2.0 * tb_raw - q_vol_raw,
+            q_vol_raw,
+            out=np.zeros(n, dtype=np.float64),
+            where=q_vol_raw > 0.0,
+        ),
         -1.0,
         1.0,
     )
@@ -101,7 +120,9 @@ def compute_disbalance_zones(
             bear_armed = True
 
     last_val = float(score[-1])
-    if last_val <= -attention_level:
+    if not np.isfinite(last_val):
+        status = "Вне зон внимания"
+    elif last_val <= -attention_level:
         status = "Зона внимания (Лонг)"
     elif last_val >= attention_level:
         status = "Зона внимания (Шорт)"
