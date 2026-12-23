@@ -80,17 +80,24 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                 _, limit = failed[bull]
                 if lows[t] < limit if bull else highs[t] > limit:
                     del failed[bull]
-            if t == 0 or lower[t] == upper[t] or lower[t - 1] == upper[t - 1]:
-                continue
-            edge = min(lower[t], lower[t - 1]) if bull else max(upper[t], upper[t - 1])
-            if bull in failed:
-                candidate, _ = failed[bull]
-                if edge > candidate.top if bull else edge < candidate.bottom:
-                    del failed[bull]
-                    yield t, candidate
-            armed = protected.get(bull)
-            if armed and (edge > armed.top if bull else edge < armed.bottom):
+        if t == 0 or lower[t] == upper[t] or lower[t - 1] == upper[t - 1]:
+            continue
+        # A confirmed break consumes all early candidates before any are emitted,
+        # even when they were armed in the opposite direction.
+        edges = {True: min(lower[t], lower[t - 1]), False: max(upper[t], upper[t - 1])}
+        for bull, armed in tuple(protected.items()):
+            edge = edges[bull]
+            if edge > armed.top if bull else edge < armed.bottom:
                 del protected[bull]
                 failed.clear()
                 pivots.clear()
                 yield t, armed
+                break
+        else:
+            for bull in (False, True):
+                if bull in failed:
+                    candidate, _ = failed[bull]
+                    edge = edges[bull]
+                    if edge > candidate.top if bull else edge < candidate.bottom:
+                        del failed[bull]
+                        yield t, candidate

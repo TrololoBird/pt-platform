@@ -219,7 +219,9 @@
     filters: savedFilters,
     livePriceLine: null,
     focusPriceLine: null,
-    planLines: { planId: null, entry: null, sl: null, tp: null },
+    planLines: { planId: null, entry: null, sl: null, tp: null, tp1: null },
+    expandPlanTarget: false,
+    planTimelineId: null,
     lastPrice: null,
     lastPricePct24h: null,
     lastPriceTsMs: 0,
@@ -277,22 +279,18 @@
     },
   });
 
+  function candleAutoscale(original) {
+    const extras = [];
+    const neon = state.layers.neon && state.lastIndicators?.neon_channel?.points.at(-1);
+    if (neon) extras.push(neon.lower_outer, neon.upper_outer);
+    const peak = state.layers.peak_dump && state.lastIndicators?.peak_dump;
+    if (peak) extras.push(peak.interest_zone, peak.threshold_star_high);
+    const plan = state.planLines.planId ? state.lastDecisionTrace?.active_plan : null;
+    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras);
+  }
+
   const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
-    autoscaleInfoProvider(original) {
-      const info = original();
-      if (!info?.priceRange) return info;
-      const levels = ["entry", "sl", "tp", "tp1"]
-        .map(key => state.planLines[key]?.options().price).filter(Number.isFinite);
-      const neon = state.layers.neon && state.lastIndicators?.neon_channel?.points.at(-1);
-      if (neon) levels.push(neon.lower_outer, neon.upper_outer);
-      const peak = state.layers.peak_dump && state.lastIndicators?.peak_dump;
-      if (peak) levels.push(peak.interest_zone, peak.threshold_star_high);
-      if (!levels.length) return info;
-      const { minValue, maxValue } = info.priceRange;
-      return { ...info, priceRange: {
-        minValue: Math.min(minValue, ...levels), maxValue: Math.max(maxValue, ...levels),
-      } };
-    },
+    autoscaleInfoProvider: candleAutoscale,
     upColor: t0.upColor,
     downColor: t0.downColor,
     wickUpColor: t0.wickUpColor,
@@ -317,6 +315,62 @@
   candleSeries.attachPrimitive(revPrim);
   candleSeries.attachPrimitive(disbMarkerPrim);
   candleSeries.attachPrimitive(liqPrim);
+
+  const tpEdgeButton = document.createElement("button");
+  tpEdgeButton.type = "button";
+  tpEdgeButton.className = "plan-target-edge";
+  tpEdgeButton.hidden = true;
+  chartEl.parentElement.appendChild(tpEdgeButton);
+  function setTargetEdgeBadge(badge, paneHeight) {
+    const expanded = state.expandPlanTarget && state.planLines.planId;
+    tpEdgeButton.hidden = !badge && !expanded;
+    if (tpEdgeButton.hidden) return;
+    tpEdgeButton.textContent = expanded ? "Скрыть дальний TP" : badge.label + " · Показать TP";
+    tpEdgeButton.style.top = (badge?.side === "bottom" ? Math.max(4,paneHeight-34) : 4) + "px";
+  }
+  const planOverlay = new window.PTPrimitives.PlanOverlayPrimitive(setTargetEdgeBadge);
+  candleSeries.attachPrimitive(planOverlay);
+  tpEdgeButton.addEventListener("click", () => {
+    state.expandPlanTarget = !state.expandPlanTarget;
+    candleSeries.applyOptions({autoscaleInfoProvider: candleAutoscale});
+    chart.priceScale("right").setAutoScale(true);
+    syncPlanOverlay();
+  });
+
+  function syncPlanOverlay() {
+    const trace = state.lastDecisionTrace;
+    const plan = state.planLines.planId && trace?.active_plan;
+    const step = {"1m":60,"5m":300,"15m":900,"30m":1800,"1h":3600,"4h":14400,"1d":86400}[state.tf] || 3600;
+    const events = window.PTPrimitives.planEvents(plan,state.lastBars,step);
+    planOverlay.setData(plan || null,events,trace?.target_zone || plan?.target_zone || null);
+  }
+
+  function fitPlanTimeline() {
+    const p = state.lastDecisionTrace?.active_plan;
+    if (!state.committed || !state.historicalPlanId || p?.plan_id !== state.historicalPlanId ||
+        state.planTimelineId === p.plan_id || !state.lastBars.length) return;
+    const step = {"15m":900,"1h":3600,"4h":14400,"1d":86400}[state.tf] || 3600;
+    const events = window.PTPrimitives.planEvents(p,state.lastBars,step);
+    const start = Math.floor((p.strategy_bar_ts || p.created_at_ms)/1000);
+    const timeline = [start,...events.map(e=>e.time)];
+    const indices = timeline.map(t=>state.lastBars.findIndex(b=>b.time===t)).filter(i=>i>=0);
+    if (!indices.length) return;
+    state.planTimelineId=p.plan_id;
+    const a=Math.min(...indices), b=Math.max(...indices);
+    const margin=Math.max(10,Math.ceil((90-(b-a))/2));
+    // Shared scale may contain earlier timestamps from overlay/pane series.
+    // Use actual candle time, not the index in the candles array.
+    const from=state.lastBars[Math.max(0,a-margin)].time;
+    const to=state.lastBars[Math.min(state.lastBars.length-1,b+margin)].time;
+    if (from < to) chart.timeScale().setVisibleRange({from,to});
+    else chart.timeScale().fitContent();
+    chart.priceScale("right").setAutoScale(true);
+    const missing = !state.barByTime.has(start) ||
+      ((p.filled_bar_ts != null || p.filled_at_ms != null) && !events.some(e=>e.label==="IN")) ||
+      (p.tp1_hit_at_ms != null && !events.some(e=>e.label==="TP1")) ||
+      (p.resolved_at_ms != null && ["HIT_SL","HIT_TP"].includes(p.outcome_status) && !events.some(e=>e.label.startsWith("SL")||e.label.startsWith("TP ✓")));
+    document.getElementById("history-missing").hidden = !missing;
+  }
 
   const neonLabels = [];
   function setNeonLabels(point) {
@@ -537,6 +591,8 @@
       }
     }
     state.planLines.planId = null;
+    state.expandPlanTarget = false;
+    planOverlay.setData(null, [], null);
     updateReservedLabelPrices();
   }
 
@@ -575,6 +631,8 @@
         });
       }
     }
+    candleSeries.applyOptions({autoscaleInfoProvider: candleAutoscale});
+    syncPlanOverlay();
     updateReservedLabelPrices();
   }
 
@@ -1134,6 +1192,23 @@
         `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · До входа ${distanceText(p)}</div>`
       );
       syncPlanPriceLines(p, trace.plan_status);
+      fitPlanTimeline();
+      if (trace.mode === "historical" && (
+          (["HIT_SL","HIT_TP"].includes(p.outcome_status) && p.resolved_at_ms == null) ||
+          (["ACTIVE","HIT_SL","HIT_TP"].includes(p.outcome_status) && p.filled_bar_ts == null && p.filled_at_ms == null))) {
+        rowsHtml.push('<div class="reason-row">Точные метки исполнения недоступны в полученной версии API.</div>');
+      }
+      const target = trace.target_zone || p.target_zone;
+      if (target) {
+        rowsHtml.push('<div class="reason-row tnum">Источник цели: ' +
+          escapeHtml(target.tf) + ' ' + escapeHtml(trEnum(target.source)) + ' · ' +
+          signalPrice(p.symbol,target.bottom) + ' – ' + signalPrice(p.symbol,target.top) +
+          ' · POC ' + signalPrice(p.symbol,target.poc) + ' · ' +
+          escapeHtml(fmtTs(target.confirmed_time)) + ' UTC' +
+          (target.reconstructed ? ' (восстановлено по ID и цене)' : '') + '</div>');
+      } else if (m.target_zone_id) {
+        rowsHtml.push('<div class="reason-row">Историческая геометрия TP недоступна; уровень сохранён из плана.</div>');
+      }
     } else {
       clearPlanLines();
     }
@@ -1440,6 +1515,8 @@
     document.getElementById("history-missing").hidden = !missing;
     if (focusTimeSec && !missing) centerOnTime(focusTimeSec);
     else resetAutoScale(150);
+    syncPlanOverlay();
+    fitPlanTimeline();
     syncLiveWs();
     if (market === "futures") {
       fetch("/api/focus", {
@@ -2181,8 +2258,13 @@
       state.prevFuturesTf = effTf;
     }
     document.getElementById("history-missing").hidden = true;
+    if (state.historicalPlanId !== planId) {
+      state.lastDecisionTrace = null;
+      clearPlanLines();
+    }
     state.historicalPlanId = planId;
     state.historicalBarTs = barTs;
+    state.planTimelineId = null;
 
     if (symChanged || marketChanged || tfChanged) {
       clearChartScene();

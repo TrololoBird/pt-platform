@@ -297,6 +297,18 @@ class TradesSummaryResponse(BaseModel):
     trades: list[TradeRowDto]
 
 
+class TargetZoneDto(BaseModel):
+    tf: str
+    source: str
+    zone_id: str
+    bottom: float
+    top: float
+    poc: float
+    start_time: int
+    confirmed_time: int
+    reconstructed: bool = False
+
+
 class LiveSignalDto(BaseModel):
     distance_pct: float | None = None
     distance_atr: float | None = None
@@ -304,6 +316,12 @@ class LiveSignalDto(BaseModel):
     outcome_status: str | None = None
     outcome_r: float | None = None
     outcome_tp1_hit: bool = False
+    filled_bar_ts: int | None = None
+    filled_at_ms: int | None = None
+    resolved_at_ms: int | None = None
+    resolved_price: float | None = None
+    tp1_hit_at_ms: int | None = None
+    target_zone: TargetZoneDto | None = None
     plan_id: str
     symbol: str
     tf: str
@@ -474,6 +492,12 @@ class DecisionTraceResponse(BaseModel):
     facts: list[DecisionFactDto]
     strategies: list[StrategyDecisionDto]
     active_plan: LiveSignalDto | None = None
+
+    @computed_field
+    @property
+    def target_zone(self) -> TargetZoneDto | None:
+        return self.active_plan.target_zone if self.active_plan else None
+
     metrics: dict[str, Any] = {}
     market_context: MarketContextDto
 
@@ -498,8 +522,13 @@ class SignalOutcomeDto(BaseModel):
     tp1_price: float | None
     tp_price: float
     result_r: float
-    mfe_r: float
-    mae_r: float
+    mfe_r: float | None
+    mae_r: float | None
+    excursion_formula: str = "price_risk_v2"
+    filled_bar_ts: int | None = None
+    filled_at_ms: int | None = None
+    resolved_price: float | None = None
+    tp1_hit_at_ms: int | None = None
     tp1_hit: bool
     same_bar_conflict: bool
     strategy_bar_ts: int
@@ -540,6 +569,8 @@ class SignalSummaryDto(BaseModel):
     profit_factor_r: float | None
     avg_mfe_r: float | None
     avg_mae_r: float | None
+    excursion_count: int = 0
+    legacy_excursion_count: int = 0
 
 
 class SignalStatsResponse(BaseModel):

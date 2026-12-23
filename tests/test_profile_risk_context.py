@@ -60,7 +60,7 @@ def test_wide_base_uses_real_poc_without_artificial_rr_ceiling() -> None:
     bars.low[9] = 99.15
     ctx = _context()
     higher = ctx.frames[0]
-    zone = replace(higher.zones[0], bottom=102.7, top=121, poc=120)
+    zone = replace(higher.zones[0], bottom=102.7, top=121, poc=114)
     result = evaluate_profile_strategy_detailed(
         symbol="X",
         tf="1h",
@@ -69,8 +69,9 @@ def test_wide_base_uses_real_poc_without_artificial_rr_ceiling() -> None:
         now_ms=1,
         context=replace(ctx, frames=(replace(higher, zones=(zone,)),)),
     )
-    assert result.plan and result.plan.tp_price == 120
-    assert result.nearest_obstacle_price == 120
+    assert result.plan and result.plan.tp_price == 114
+    assert result.nearest_obstacle_price == 114
+    assert result.observed["net_rr"] > 8
 
 
 def test_native_liquidity_shared_with_htf_until_next_closed_bar(tmp_path: Path) -> None:
@@ -141,7 +142,10 @@ def test_warm_uses_only_complete_frames_and_shares_native_result(tmp_path: Path)
     ],
 )
 def test_only_executor_checks_short_turnover(
-    volume: int, age: int, reason: str, live: bool,
+    volume: int,
+    age: int,
+    reason: str,
+    live: bool,
 ) -> None:
     from pt_platform.core.json_codec import dumps_str, loads
 
@@ -185,7 +189,13 @@ def test_daily_tick_geometry_published_to_stats(tmp_path: Path) -> None:
     bars.close_ts[:] = bars.open_ts + TF_MS["1d"] - 1
     now = int(bars.close_ts[-1]) + 1
     liq = compute_liquidity_detector(bars, symbol="BTC", tf="1d")
-    target = replace(_context().frames[0].zones[0], bottom=105.037, poc=118.017, top=120)
+    target = replace(
+        _context().frames[0].zones[0],
+        bottom=105.037,
+        poc=118.017,
+        top=120,
+        confirmed_ts=now - 7 * TF_MS["1d"],
+    )
     result = evaluate_profile_strategy_detailed(
         symbol="BTC",
         tf="1d",
@@ -251,14 +261,22 @@ def test_traps_in_cached_map(tmp_path: Path) -> None:
     from pt_platform.strategies.higher_timeframes import Frame, _levels, cached_summary
 
     zone = _context().frames[0].zones[0]
-    points = _levels(Frame("4h", 999, (
-        replace(zone, state="TRAP", poc=90), replace(zone, state="DOUBLE_TRAP", poc=110),
-    )))
+    points = _levels(
+        Frame(
+            "4h",
+            999,
+            (
+                replace(zone, state="TRAP", poc=90),
+                replace(zone, state="DOUBLE_TRAP", poc=110),
+            ),
+        )
+    )
     assert len(points) == 2
     with DBWriter(tmp_path / "market.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL)
-        db.execute("INSERT INTO htf_cache VALUES ('X','4h',999,?)",
-                   (dumps_str({"points": points}),))
+        db.execute(
+            "INSERT INTO htf_cache VALUES ('X','4h',999,?)", (dumps_str({"points": points}),)
+        )
         with ReadOnlyPool(db.path, pool_size=1) as pool:
             levels = cached_summary(pool, "X", "15m", 999, 100)["map"]
             assert levels["above"]["price"] == 110 and levels["below"]["price"] == 90

@@ -11,6 +11,7 @@ Hard invariant:
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -27,14 +28,21 @@ from pt_platform.delivery.schemas import (
     DecisionTraceResponse,
     LiveSignalDto,
     StrategyDecisionDto,
+    TargetZoneDto,
 )
-from pt_platform.indicators.liquidity_detector import current_accumulation
+from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.liquidity_detector import (
+    compute_liquidity_detector,
+    current_accumulation,
+)
+from pt_platform.indicators.profile_context import closed_weeks
 from pt_platform.storage.db import ReadOnlyPool
 from pt_platform.storage.market_store import (
     CANONICAL_CALC_WINDOW,
     load_decision_trace_by_bar,
     load_decision_trace_by_plan_id,
     load_latest_decision_trace,
+    load_market_snapshot,
 )
 from pt_platform.strategies.btc_context import btc_context
 from pt_platform.strategies.common import (
@@ -94,6 +102,100 @@ def decision_label(verdict: str, plan: LiveSignalDto | None, metrics: dict[str, 
     return _VERDICT_LABELS.get(verdict, verdict)
 
 
+def _persisted_target(meta: dict[str, Any], created_ms: int) -> TargetZoneDto | None:
+    tf, source, zone_id = (
+        meta.get("target_tf"),
+        meta.get("target_source") or meta.get("tp_source"),
+        meta.get("target_zone_id"),
+    )
+    if not all(isinstance(v, str) and v for v in (tf, source, zone_id)):
+        return None
+    try:
+        bottom, top, poc = (float(meta[k]) for k in ("target_bottom", "target_top", "target_poc"))
+        start, confirmed = (int(meta[k]) for k in ("target_start_ts", "target_confirmed_ts"))
+    except KeyError, TypeError, ValueError, OverflowError:
+        return None
+    if not (
+        all(math.isfinite(v) for v in (bottom, top, poc))
+        and 0 < bottom <= poc <= top
+        and 0 <= start <= confirmed <= created_ms
+    ):
+        return None
+    return TargetZoneDto(
+        tf=str(tf),
+        source=str(source),
+        zone_id=str(zone_id),
+        bottom=bottom,
+        top=top,
+        poc=poc,
+        start_time=start // 1000,
+        confirmed_time=confirmed // 1000,
+    )
+
+
+def _recover_target(pool: ReadOnlyPool, plan: LiveSignalDto) -> TargetZoneDto | None:
+    """For legacy plans, resolve the exact ID and price only using closed bars at publication."""
+    if plan.target_zone is not None:
+        return plan.target_zone
+    tf, source, zone_id = (
+        plan.meta.get("target_tf"),
+        plan.meta.get("target_source") or plan.meta.get("tp_source"),
+        plan.meta.get("target_zone_id"),
+    )
+    if not all(isinstance(v, str) and v for v in (tf, source, zone_id)):
+        return None
+    native = "1d" if tf == "1w" else tf
+    if not is_timeframe(native):
+        return None
+    step = TF_MS[native]
+    cutoff = (plan.created_at_ms + 1) // step * step - step
+    snap = load_market_snapshot(
+        pool,
+        plan.symbol,
+        native,
+        as_of_open_ts=cutoff,
+        limit=CANONICAL_CALC_WINDOW,
+        include_oi=False,
+        include_force_orders=False,
+    )
+    if snap is None:
+        return None
+    bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
+    if tf == "1w":
+        bars = closed_weeks(bars)
+    if len(bars) == 0 or bars.close_ts is None or bars.close_ts[-1] > plan.created_at_ms:
+        return None
+    if tf != "1w" and int(bars.open_ts[-1]) != cutoff:
+        return None
+    zones = compute_liquidity_detector(bars, symbol=plan.symbol, tf=str(tf)).zones
+    z = next((z for z in zones if z.zone_id == zone_id), None)
+    if z is None:
+        return None
+    if source == "PP":
+        if z.kind != "PP":
+            return None
+        price = z.bottom if plan.direction == "LONG" else z.top
+    elif source in ("SAME_TF_POC", "HTF_POC") and z.kind != "PP":
+        price = z.poc
+    else:
+        return None
+    inst = pool.fetchone("SELECT tick_size FROM instruments WHERE symbol=?", (plan.symbol,))
+    tolerance = float(inst["tick_size"]) / 2 + 1e-12 if inst else 1e-12
+    if abs(price - plan.tp_price) > tolerance:
+        return None
+    return TargetZoneDto(
+        tf=str(tf),
+        source=str(source),
+        zone_id=z.zone_id,
+        bottom=z.bottom,
+        top=z.top,
+        poc=z.poc,
+        start_time=z.start_ts // 1000,
+        confirmed_time=z.confirmed_ts // 1000,
+        reconstructed=True,
+    )
+
+
 def plan_row_to_dto(
     row: sqlite3.Row,
     execution: tuple[str, float] | None = None,
@@ -139,6 +241,12 @@ def plan_row_to_dto(
         outcome_status=row["outcome_status"] if "outcome_status" in keys else None,
         outcome_r=row["outcome_r"] if "outcome_r" in keys else None,
         outcome_tp1_hit="outcome_tp1_hit" in keys and bool(row["outcome_tp1_hit"]),
+        filled_bar_ts=row["filled_bar_ts"] if "filled_bar_ts" in keys else None,
+        filled_at_ms=row["filled_at_ms"] if "filled_at_ms" in keys else None,
+        resolved_at_ms=row["resolved_at_ms"] if "resolved_at_ms" in keys else None,
+        resolved_price=row["resolved_price"] if "resolved_price" in keys else None,
+        tp1_hit_at_ms=row["tp1_hit_at_ms"] if "tp1_hit_at_ms" in keys else None,
+        target_zone=_persisted_target(meta_dict, int(row["created_at_ms"])),
         filled_amount=filled,
         reason=str(row["reason"]),
         meta=meta_dict,
@@ -403,6 +511,8 @@ def build_decision_trace(
     if plan_id:
         plan_row = rt.market_pool.fetchone(
             "SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,"
+            "o.tp1_hit AS outcome_tp1_hit,o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,"
+            "o.resolved_price,o.tp1_hit_at_ms,"
             " q.last_price FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol) "
             "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
             (plan_id,),
@@ -436,6 +546,7 @@ def build_decision_trace(
         plan_status: str | None = None
         if plan_row is not None:
             active_plan, plan_status = plan_row_to_dto(plan_row, exec_status)
+            active_plan.target_zone = _recover_target(rt.market_pool, active_plan)
 
         if trace_row is not None:
             facts = _parse_facts(str(trace_row["observations_json"]), mctx.price_precision)
@@ -453,8 +564,10 @@ def build_decision_trace(
                     eff_sym, eff_tf, market=eff_market, as_of_open_ts=bar_open_ms
                 )
                 facts, metrics = _facts_from_bundle(bundle, mctx.price_precision)
-            except HTTPException:
-                pass
+            except HTTPException as exc:
+                LOGGER.warning(
+                    "Historical candle context unavailable for %s: %s", plan_id, exc.detail
+                )
             reasons = []
             verdict = "PLAN_FORMED"
             evaluated_at_ms = int(plan_row["created_at_ms"]) if plan_row is not None else 0
@@ -557,6 +670,8 @@ def build_decision_trace(
         if tr_plan_id:
             plan_row = rt.market_pool.fetchone(
                 "SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,"
+                "o.tp1_hit AS outcome_tp1_hit,o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,"
+                "o.resolved_price,o.tp1_hit_at_ms,"
                 " q.last_price FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol) "
                 "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
                 (tr_plan_id,),
@@ -564,6 +679,7 @@ def build_decision_trace(
             if plan_row is not None:
                 exec_status = rt.get_plan_execution_status(tr_plan_id)
                 active_plan, plan_status = plan_row_to_dto(plan_row, exec_status)
+                active_plan.target_zone = _recover_target(rt.market_pool, active_plan)
             else:
                 # Hard invariant: never show PLAN_FORMED if the plan row doesn't exist in market.db
                 verdict = "NO_DATA"
@@ -618,7 +734,9 @@ def build_decision_trace(
     # Check if a real persisted trade_plan exists for this exact bar (pre-upgrade plan)
     plan_row = rt.market_pool.fetchone(
         """
-        SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,q.last_price
+        SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,
+               o.tp1_hit AS outcome_tp1_hit,o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,
+               o.resolved_price,o.tp1_hit_at_ms,q.last_price
         FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol)
         LEFT JOIN signal_outcomes o USING(plan_id)
         WHERE p.symbol = ? AND p.tf = ? AND p.strategy_bar_ts = ?
@@ -631,6 +749,7 @@ def build_decision_trace(
         pid = str(plan_row["plan_id"])
         exec_status = rt.get_plan_execution_status(pid)
         active_plan, plan_status = plan_row_to_dto(plan_row, exec_status)
+        active_plan.target_zone = _recover_target(rt.market_pool, active_plan)
         return DecisionTraceResponse(
             symbol=symbol,
             market="futures",

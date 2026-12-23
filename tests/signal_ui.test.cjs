@@ -312,3 +312,114 @@ test("terminal date and age formatters reject malformed or nonfinite input", () 
   assert.match(fmtTs(1797982200), /2026-12-22/);
   assert.equal(fmtAge(-1000), "0s");
 });
+
+test("plan autoscale retains Entry and SL while deferring a distant TP", () => {
+  const {planAutoscale} = window.PTPrimitives;
+  const info = {priceRange:{minValue:98,maxValue:102}, margins:{above:2,below:2}};
+  const plan = {entry_price:100,sl_price:96,tp_price:180,meta:{tp1_price:120}};
+  assert.deepEqual(planAutoscale(info, plan).priceRange, {minValue:96,maxValue:102});
+  assert.deepEqual(planAutoscale(info, plan, true).priceRange, {minValue:96,maxValue:180});
+  assert.deepEqual(planAutoscale(info, {...plan,tp_price:105,meta:{}}).priceRange,{minValue:96,maxValue:105});
+});
+
+test("plan marker timestamps use containing candle and reject missing history", () => {
+  const {planEvents} = window.PTPrimitives;
+  const bars = [1000,1900,2800].map(time=>({time,close_ts_ms:(time+900)*1000-1}));
+  const plan={entry_price:100,sl_price:96,tp_price:110,filled_bar_ts:1050000,
+    filled_at_ms:1099999,tp1_hit_at_ms:1999999,resolved_at_ms:2899999,resolved_price:96,
+    outcome_status:"HIT_SL",outcome_r:-1,meta:{tp1_price:105}};
+  const events=planEvents(plan,bars,900);
+  assert.deepEqual(events.map(e=>[e.time,e.label,e.price]),[[1000,"IN",100],[1900,"TP1",105],[2800,"SL ✗ -1.0R",96]]);
+  assert.deepEqual(planEvents({...plan,filled_bar_ts:1000,filled_at_ms:1999},bars,900).map(e=>e.label),["TP1","SL ✗ -1.0R"]);
+});
+
+test("offscreen TP badge gives direction and honest price distance", () => {
+  const {offscreenTarget}=window.PTPrimitives;
+  const plan={entry_price:100,tp_price:180};
+  assert.deepEqual(offscreenTarget(plan,-120,300),{side:"top",label:"TP ↗ 180 (+80.00%)"});
+  assert.deepEqual(offscreenTarget({...plan,tp_price:40},370,300),{side:"bottom",label:"TP ↘ 40 (-60.00%)"});
+  assert.equal(offscreenTarget(plan,120,300),null);
+});
+
+test("source zone label and range are drawn from persisted geometry",()=>{
+  const p=new window.PTPrimitives.PlanOverlayPrimitive();
+  const calls=[];
+  const context=new Proxy({measureText:()=>({width:90})},{get:(o,k)=>o[k]||((...args)=>calls.push([k,...args]))});
+  p.attached({series:{priceToCoordinate:v=>150-v,priceFormatter:()=>({format:String})},chart:{timeScale:()=>({timeToCoordinate:v=>v})}});
+  p.setData({entry_price:90,tp_price:100,created_at_ms:3700000},[],{tf:"1h",source:"HTF_POC",bottom:95,top:105,poc:100,start_time:60,confirmed_time:100});
+  for (const view of p.paneViews()) view.renderer().draw({useBitmapCoordinateSpace:fn=>fn({context,horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400,height:200},bitmapSize:{width:400,height:200}})});
+  assert.ok(calls.some(([fn,x,y,w,h])=>fn==="strokeRect"&&x===60&&y===45&&w===340&&h===10));
+  assert.ok(calls.some(([fn,label])=>fn==="fillText"&&label.includes("Цель · 1h POC")));
+});
+
+test("historical view fits signal, actual fill and exit beyond old publication window",()=>{
+  const bars=Array.from({length:140},(_,i)=>({time:900*(i+1),close_ts_ms:900*(i+2)*1000-1}));
+  const plan={plan_id:"p",strategy_bar_ts:900000,entry_price:100,sl_price:96,tp_price:180,
+    filled_at_ms:bars[45].close_ts_ms, filled_bar_ts:bars[45].time*1000,
+    resolved_at_ms:bars[110].close_ts_ms,resolved_price:96,outcome_status:"HIT_SL"};
+  const state={tf:"15m",committed:true,historicalPlanId:"p",planTimelineId:null,
+    lastDecisionTrace:{active_plan:plan},lastBars:bars,barByTime:new Map(bars.map(b=>[b.time,b]))};
+  const ranges=[], missing={};
+  const {fitPlanTimeline}=terminalFunctions(["fitPlanTimeline"],{state,window,
+    chart:{timeScale:()=>({setVisibleRange:r=>ranges.push(r)}),priceScale:()=>({setAutoScale(){}})},
+    document:{getElementById:()=>missing}});
+  fitPlanTimeline();
+  assert.equal(ranges.length,1);
+  assert.ok(ranges[0].from<=bars[0].time && ranges[0].to>=bars[110].time);
+  assert.equal(missing.hidden,true);
+  fitPlanTimeline();
+  assert.equal(ranges.length,1);
+  state.planTimelineId=null;
+  plan.resolved_at_ms=bars.at(-1).close_ts_ms+900000;
+  fitPlanTimeline();
+  assert.equal(missing.hidden,false);
+});
+
+test("chart overlay paints actual IN, TP1 and stop marker text at event candles",()=>{
+  const labels=[];
+  const context=new Proxy({measureText:()=>({width:54}),fillText:(t,x,y)=>labels.push([t,x,y])},
+    {get:(o,k)=>o[k]||(()=>{})});
+  const p=new window.PTPrimitives.PlanOverlayPrimitive();
+  p.attached({series:{priceToCoordinate:v=>140-v,priceFormatter:()=>({format:String})},
+    chart:{timeScale:()=>({timeToCoordinate:v=>v})}});
+  p.setData({entry_price:100,tp_price:120},
+    [{time:30,price:100,label:"IN",color:"blue"},
+     {time:110,price:110,label:"TP1",color:"teal"},
+     {time:190,price:96,label:"SL ✗ -1.0R",color:"red"}],null);
+  p.paneViews()[1].renderer().draw({useBitmapCoordinateSpace:fn=>fn({context,
+    horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400,height:200},
+    bitmapSize:{width:400,height:200}})});
+  assert.deepEqual(labels.map(([t])=>t),["IN · 100","TP1 · 110","SL ✗ -1.0R · 96"]);
+});
+
+test("stats disclose excluded legacy excursions and old-server unknown units", async () => {
+  require("../pt_platform/delivery/static/signal-stats.js");
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  global.document = { getElementById: () => root };
+  try {
+    const item = { symbol: "BTC", tf: "15m", direction: "LONG", created_at_ms: 1,
+      mfe_r: 5, mae_r: 0.96, status: "HIT_SL" };
+    const base = { summary: { closed_count: 2, excursion_count: 1, legacy_excursion_count: 1 },
+      items: [{ ...item, excursion_formula: "legacy_fee_denom" },
+        { ...item, excursion_formula: "price_risk_v2", mfe_r: 2, mae_r: 1 }],
+      by_liquidity: [], by_tf: [], by_stop: [], by_structure: [], by_direction: [],
+      top_losers: [], top_winners: [] };
+    let payload = base;
+    const load = window.PTSignalStats.mount({
+      apiJson: async () => payload, shortTicker: v => v, fmtTs: v => v,
+      trEnum: v => v, signalPrice: (_, v) => v,
+    });
+    await load();
+    assert.match(root.innerHTML, /1 неподтверждённых исключено из среднего/);
+    assert.match(root.innerHTML, /Старые единицы/);
+    assert.doesNotMatch(root.innerHTML, /0\.96R/);
+    assert.match(root.innerHTML, /\+2\.00R \/ 1\.00R/);
+    payload = { ...base, summary: { closed_count: 1 }, items: [item] };
+    await load();
+    assert.match(root.innerHTML, /Старый API: единицы MFE\/MAE могут быть смешаны/);
+    assert.match(root.innerHTML, /Формула не подтверждена/);
+    assert.doesNotMatch(root.innerHTML, /0\.96R/);
+  } finally {
+    delete global.document;
+  }
+});

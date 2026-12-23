@@ -19,9 +19,12 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
 from tests.test_structures import BASE, BREAK, bars
 
 
-def test_hourly_confirmed_poc_survives_unrelated_range_edge() -> None:
+@pytest.mark.parametrize(
+    ("last_close", "expected"), [(100.5, "PLAN_FORMED"), (100.4, "NEAR_OBSTACLE")]
+)
+def test_hourly_range_edge_has_to_clear_actual_reward(last_close: float, expected: str) -> None:
     data = _make_base_breakout_and_retest().slice_prefix(30)
-    data.close[-1] = data.high[-1] = 100.4
+    data.close[-1] = data.high[-1] = last_close
     box = current_accumulation(data)
     assert box and data.close[-1] > box.top - 0.2 * (box.top - box.bottom)
     liq = compute_liquidity_detector(data)
@@ -42,7 +45,12 @@ def test_hourly_confirmed_poc_survives_unrelated_range_edge() -> None:
         context=_context(),
         precomputed_liq=replace(liq, zones=(zone,)),
     )
-    assert evaluation.plan and evaluation.trigger_type == "BREAKOUT_LIMIT"
+    assert evaluation.reason_code == expected
+    assert evaluation.trigger_type == "BREAKOUT_LIMIT"
+    if expected == "PLAN_FORMED":
+        assert evaluation.plan
+    else:
+        assert evaluation.plan is None and evaluation.nearest_obstacle_price == 100.5
 
 
 def test_range_middle_exposes_closed_bar_box() -> None:
@@ -151,7 +159,13 @@ def test_daily_stop_contract_reaches_execution(low: float, code: str) -> None:
     data = _make_base_breakout_and_retest().slice_prefix(31)
     liq = compute_liquidity_detector(data)
     zone = replace(liq.zones[0], structure_low=low)
-    target = replace(_context().frames[0].zones[0], bottom=128, poc=129, top=137)
+    target = replace(
+        _context().frames[0].zones[0],
+        bottom=128,
+        poc=129,
+        top=137,
+        confirmed_ts=int(data.open_ts[-1]) - 7 * 86_400_000,
+    )
     result = evaluate_profile_strategy_detailed(
         symbol="X",
         tf="1d",

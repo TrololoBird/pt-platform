@@ -68,6 +68,7 @@ class LiquidityZone:
     vah: float | None = None
     wick_poke_idx: int | None = None
     deepest_contact: float | None = None
+    double_trap_idx: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,12 +106,28 @@ def current_accumulation(ohlcv: OHLCVArrays) -> Accumulation | None:
     )
 
 
+def _forming_bounds(
+    forming: Accumulation,
+    highs: list[float],
+    lows: list[float],
+    t: int,
+    atr: float,
+) -> tuple[float, float]:
+    lower, upper = forming.bottom, forming.top
+    # Only use repeated edges before both confirming bodies when enough
+    # history exists. A short window cannot define repeated boundaries.
+    if upper - lower > 3.2 * atr and t - 1 - forming.start_idx >= 3:
+        repeated_low = sorted(lows[forming.start_idx : t - 1])[1]
+        repeated_high = sorted(highs[forming.start_idx : t - 1])[-2]
+        if repeated_low <= repeated_high:
+            return repeated_low, repeated_high
+    return lower, upper
+
+
 def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> LiquidityZone:
     """Classify adjacent structures and keep the enclosing stop bounds."""
     for i in range(len(zones) - 1, -1, -1):
         old = zones[i]
-        if old.swept_idx is not None and old.swept_idx < zone.start_idx:
-            continue
         if old.kind in ("PP", "WICK_REJECTION") or old.state == "INVALIDATED":
             continue
         if old.direction != zone.direction:
@@ -120,7 +137,11 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
         far = zone.top if bull else zone.bottom
         inner = zone.bottom >= old.bottom and zone.top <= old.top
         construct: ZoneConstruct
-        if inner and zone.top - zone.bottom < 0.8 * (old.top - old.bottom):
+        inner_base = inner and zone.top - zone.bottom < 0.8 * (old.top - old.bottom)
+        spent_before_start = old.swept_idx is not None and old.swept_idx < zone.start_idx
+        if spent_before_start and not (inner_base and old.state == "CHOPPED"):
+            continue
+        if inner_base:
             construct = "BASE_IN_BASE"
         elif old.state == "CHOPPED" or not (far > old.top if bull else far < old.bottom):
             continue
@@ -141,8 +162,12 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
         return replace(
             zone,
             construct=construct,
-            structure_low=min(old.structure_low or old.bottom, zone.bottom),
-            structure_high=max(old.structure_high or old.top, zone.top),
+            structure_low=min(
+                old.structure_low if old.structure_low is not None else old.bottom, zone.bottom
+            ),
+            structure_high=max(
+                old.structure_high if old.structure_high is not None else old.top, zone.top
+            ),
         )
     return zone
 
@@ -178,20 +203,29 @@ def _squeeze_target(
     if not crossed:
         return None
     start = zone.trap_idx if returning and zone.trap_idx is not None else t
+    candidates: list[int] = []
     for idx, deep in enumerate(levels):
-        if deep.direction != direction or deep.kind == "PP" or deep.confirmed_idx >= start:
+        crossed_during_squeeze = (
+            deep.state == "TRAP" and deep.trap_idx is not None and deep.trap_idx >= start
+        )
+        deep_direction = deep.original_direction if crossed_during_squeeze else deep.direction
+        if deep_direction != direction or deep.kind == "PP" or deep.confirmed_idx >= start:
             continue
         if not (deep.top < zone.bottom if bull else deep.bottom > zone.top):
             continue
         if deep.first_touch_idx is not None and deep.first_touch_idx < start:
             continue
-        if deep.state == "MITIGATED" and deep.swept_idx is not None and deep.swept_idx >= start:
-            return idx
-        if deep.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and (
-            (deep.first_touch_idx is not None) or (low <= deep.top and h >= deep.bottom)
-        ):
-            return idx
-    return None
+        reacted = (
+            deep.state == "MITIGATED" and deep.swept_idx is not None and deep.swept_idx >= start
+        )
+        contacted = deep.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and (
+            crossed_during_squeeze
+            or deep.first_touch_idx is not None
+            or (low <= deep.top and h >= deep.bottom)
+        )
+        if reacted or contacted:
+            candidates.append(idx)
+    return min(candidates, key=lambda i: levels[i].top if bull else -levels[i].bottom, default=None)
 
 
 def _advance(
@@ -230,6 +264,7 @@ def _advance(
             state="TRAP",
             direction=flipped,
             trap_idx=t,
+            double_trap_idx=None,
             flipped_direction=flipped,
             first_touch_idx=None,
             deepest_contact=None,
@@ -237,7 +272,7 @@ def _advance(
             impulsive_break=impulsive,
         ), None
 
-    if t >= max(zone.confirmed_idx, zone.trap_idx or 0) + 3:
+    if t >= max(zone.confirmed_idx, zone.trap_idx or 0, zone.double_trap_idx or 0) + 3:
         a, b = closes[t - 2], closes[t - 1]
         inside = bottom < a < top and bottom < b < top and bottom < c < top
         alternating = (a < bottom and b > top and c < bottom) or (
@@ -392,15 +427,13 @@ def compute_liquidity_detector(
             if deep is not None:
                 squeezes.add(idx)
                 consumed.add(deep)
+        # An intermediate level can itself be squeezed on the way to a
+        # deeper level; only terminal targets are consumed.
+        consumed.difference_update(squeezes)
         for idx in active:
             if idx in consumed:
                 continue
             z = zones[idx]
-            if z.first_touch_idx is None and (
-                low > z.top if z.direction == "BULL" else h < z.bottom
-            ):
-                remaining.append(idx)
-                continue
             if idx in squeezes:
                 returning = z.impulsive_break and z.trap_idx is not None and t - z.trap_idx <= 2
                 restored_direction = z.original_direction if returning else z.direction
@@ -411,10 +444,16 @@ def compute_liquidity_detector(
                     flipped_direction=None,
                     impulsive_break=False,
                     trap_idx=None,
+                    double_trap_idx=t,
                     first_touch_idx=None,
                     deepest_contact=None,
                 )
                 event = None
+            elif z.first_touch_idx is None and (
+                low > z.top if z.direction == "BULL" else h < z.bottom
+            ):
+                remaining.append(idx)
+                continue
             else:
                 updated, event = _advance(z, t, ts[t], o, h, low, c, closes, atr[t])
             zones[idx] = updated
@@ -429,7 +468,7 @@ def compute_liquidity_detector(
                 continue
             if updated.trap_idx == t:
                 trap_sig[t] = 1 if updated.direction == "BULL" else -1
-            if updated.state == "DOUBLE_TRAP" and z.state != "DOUBLE_TRAP":
+            if updated.double_trap_idx == t:
                 double_trap_sig[t] = 1 if updated.direction == "BULL" else -1
             remaining.append(idx)
         for idx in consumed:
@@ -509,12 +548,7 @@ def compute_liquidity_detector(
             pending = next(breaks, None)
             forming = find_accumulation(highs, lows, t + 1, atr[t], floor=floor, allow_wide=True)
             if forming is not None and forming.bottom <= turn.bottom <= turn.top <= forming.top:
-                lower, upper = forming.bottom, forming.top
-                if upper - lower > 3.2 * atr[t]:
-                    # Use the repeated edges (as in find_accumulation) before the two
-                    # confirming bodies. A lone older wick cannot absorb a real break.
-                    lower = sorted(lows[forming.start_idx : t - 1])[1]
-                    upper = sorted(highs[forming.start_idx : t - 1])[-2]
+                lower, upper = _forming_bounds(forming, highs, lows, t, atr[t])
                 if lower <= c <= upper:
                     continue
             direction = "BULL" if turn.bull else "BEAR"
@@ -531,7 +565,10 @@ def compute_liquidity_detector(
                 None,
             )
             stop_low = (
-                (base.structure_low or base.bottom)
+                min(
+                    base.structure_low if base.structure_low is not None else base.bottom,
+                    turn.bottom,
+                )
                 if base
                 else (
                     min(turn.extreme, float(np.min(ohlcv.low[p : t + 1])))
@@ -540,7 +577,7 @@ def compute_liquidity_detector(
                 )
             )
             stop_high = (
-                (base.structure_high or base.top)
+                max(base.structure_high if base.structure_high is not None else base.top, turn.top)
                 if base
                 else (
                     turn.top

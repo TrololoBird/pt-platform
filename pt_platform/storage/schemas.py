@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from pt_platform.storage.outcome_context import backfill_outcomes
+from pt_platform.storage.outcome_context import backfill_excursions, backfill_outcomes
 from pt_platform.storage.trade_journal import JOURNAL_SCHEMA_SQL
 
 MARKET_SCHEMA_SQL = """
@@ -269,6 +269,7 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     result_r REAL,
     mfe_r REAL,
     mae_r REAL,
+    excursion_formula TEXT NOT NULL DEFAULT 'price_risk_v2',
     last_checked_ts INTEGER,
     updated_at_ms INTEGER NOT NULL
 );
@@ -566,7 +567,7 @@ def _copy_rows(
 def migrate_market_schema(conn: sqlite3.Connection) -> None:
     """Upgrade market tables in the collector transaction."""
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    if version > 7:
+    if version > 8:
         raise RuntimeError(f"Unsupported market schema v{version}")
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
@@ -583,6 +584,12 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         ):
             _add_column_if_missing(conn, "signal_outcomes", name, definition)
         backfill_outcomes(conn)
+    migrate_excursions = "excursion_formula" not in _table_columns(conn, "signal_outcomes")
+    if migrate_excursions:
+        _add_column_if_missing(
+            conn, "signal_outcomes", "excursion_formula",
+            "TEXT NOT NULL DEFAULT 'price_risk_v2'",
+        )
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='signal_outcomes'").fetchone()[0]
     if "CANCELLED_BEFORE_FILL" not in ddl:
         conn.execute("ALTER TABLE signal_outcomes RENAME TO old_outcomes")
@@ -595,6 +602,8 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         conn.execute("DROP TABLE old_outcomes")
         for index in indexes:
             conn.execute(index)
+    if migrate_excursions:
+        backfill_excursions(conn)
     _add_column_if_missing(
         conn, "instruments", "tradable_on_bingx_live", "INTEGER NOT NULL DEFAULT 0"
     )
@@ -785,7 +794,8 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
               AND module = 'signals';
             """
         )
-        conn.execute("PRAGMA user_version = 7;")
+    if version < 8:
+        conn.execute("PRAGMA user_version = 8;")
 
 
 def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:

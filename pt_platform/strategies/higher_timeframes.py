@@ -1,5 +1,6 @@
 """Same-symbol structural context as of a closed Futures candle."""
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -7,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from pt_platform.core.json_codec import dumps_str, loads
+from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import TF_MS, Timeframe
 from pt_platform.indicators.common import OHLCVArrays, rsi_wilder
 from pt_platform.indicators.divergences import RSITrendline, rsi_trendline_last
@@ -21,6 +22,8 @@ from pt_platform.indicators.liquidity_detector import (
 from pt_platform.indicators.profile_context import closed_weeks
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW, load_market_snapshot
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,12 +79,27 @@ def cached_summary(
             (symbol, higher, end, end - step),
         )
         if row:
-            item = loads(row[0])
-            points = item.pop("points")
-            frames.append(item)
-            if step > TF_MS[tf]:
-                levels[higher] = points
-        elif higher != "1w" and step > TF_MS[tf]:
+            try:
+                item = loads(row[0])
+            except JSONDecodeError:
+                LOGGER.warning("Invalid cached HTF JSON for %s %s", symbol, higher)
+                item = None
+            if isinstance(item, dict):
+                points = item.get("points")
+                if isinstance(points, list) and all(
+                    isinstance(point, (list, tuple))
+                    and len(point) == 3
+                    and isinstance(point[0], str)
+                    and all(isinstance(v, (int, float)) and math.isfinite(v) for v in point[1:])
+                    for point in points
+                ):
+                    item.pop("points")
+                    frames.append(item)
+                    if step > TF_MS[tf]:
+                        levels[higher] = points
+                    continue
+            LOGGER.warning("Invalid cached HTF projection for %s %s", symbol, higher)
+        if higher != "1w" and step > TF_MS[tf]:
             missing.append(higher)
     return dict(frames=frames, missing=missing, map=_nearest(levels, price))
 
@@ -115,6 +133,8 @@ class Context:
 def frame(
     symbol: str, tf: str, bars: OHLCVArrays, liquidity: LiquidityDetectorResult | None = None
 ) -> Frame:
+    if not len(bars):
+        raise ValueError("Closed frame requires bars")
     if bars.close_ts is None:
         raise ValueError("Closed frame requires close timestamps")
     close = bars.close
@@ -171,6 +191,8 @@ class HTFContextCache:
     def compute(
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays, prefix: LiquidityPrefix | None = None
     ) -> _ClosedContext:
+        if not len(bars):
+            raise ValueError("Closed context requires bars")
         start = int(bars.open_ts[-1])
         previous = self._latest.get((symbol, tf))
         if previous and previous.open_ts == start:
@@ -201,26 +223,52 @@ class HigherTimeframes:
     def _compute(
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays, prefix: LiquidityPrefix | None = None
     ) -> _ClosedContext:
+        if not len(bars):
+            raise ValueError("Closed context requires bars")
         previous = self.cache.get(symbol, tf, int(bars.open_ts[-1]))
         if previous:
             return previous
+        prefix = self._matching_prefix(symbol, tf, bars, prefix)
         result = self.cache.compute(symbol, tf, bars, prefix)
         if isinstance(self.db, DBWriter):
-            for f in (result.native, result.week):
-                if f is not None:
-                    payload = dict(
-                        tf=f.tf,
-                        close_ms=f.close_ms,
-                        levels=len(f.zones),
-                        points=_levels(f),
-                        reactions=f.reactions,
-                        rsi=asdict(f.rsi) if f.rsi else None,
-                    )
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO htf_cache VALUES (?,?,?,?)",
-                        (symbol, f.tf, f.close_ms, dumps_str(payload)),
-                    )
+            with self.db.transaction() as conn:
+                for f in (result.native, result.week):
+                    if f is not None:
+                        payload = dict(
+                            tf=f.tf,
+                            close_ms=f.close_ms,
+                            levels=len(f.zones),
+                            points=_levels(f),
+                            reactions=f.reactions,
+                            rsi=asdict(f.rsi) if f.rsi else None,
+                        )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO htf_cache VALUES (?,?,?,?)",
+                            (symbol, f.tf, f.close_ms, dumps_str(payload)),
+                        )
+        if prefix is not None and self._prefix.get((symbol, tf)) is prefix:
+            self._prefix.pop((symbol, tf))
         return result
+
+    @staticmethod
+    def _matching_prefix(
+        symbol: str, tf: Timeframe, bars: OHLCVArrays, prefix: LiquidityPrefix | None
+    ) -> LiquidityPrefix | None:
+        """Only consume the prepared prefix on a matching closed extension."""
+        if (
+            prefix is None
+            or len(bars) <= 1
+            or prefix.identity != ("futures", symbol, tf)
+            or bars.close_ts is None
+            or bars.close_ts[-1] != bars.open_ts[-1] + TF_MS[tf] - 1
+            or np.any(np.diff(bars.open_ts[-20:]) != TF_MS[tf])
+        ):
+            return None
+        inputs = tuple(
+            a[:-1].tobytes()
+            for a in (bars.open_ts, bars.open, bars.high, bars.low, bars.close, bars.volume)
+        )
+        return prefix if inputs == prefix.inputs else None
 
     def prepare_next(self, symbol: str, tf: Timeframe) -> None:
         snap = load_market_snapshot(
@@ -244,7 +292,7 @@ class HigherTimeframes:
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays
     ) -> LiquidityDetectorResult:
         """Share canonical closed native calculations with lower-TF evaluations in either order."""
-        prefix = self._prefix.pop((symbol, tf), None)
+        prefix = self._prefix.get((symbol, tf))
         if (
             tf not in ("1h", "4h", "1d")
             or len(bars) < 20
@@ -252,13 +300,19 @@ class HigherTimeframes:
             or bars.close_ts[-1] != bars.open_ts[-1] + TF_MS[tf] - 1
             or np.any(np.diff(bars.open_ts[-20:]) != TF_MS[tf])
         ):
-            return compute_liquidity_detector(bars, symbol=symbol, tf=tf, prefix=prefix)
+            matching = self._matching_prefix(symbol, tf, bars, prefix)
+            result = compute_liquidity_detector(bars, symbol=symbol, tf=tf, prefix=matching)
+            if matching is not None and self._prefix.get((symbol, tf)) is matching:
+                self._prefix.pop((symbol, tf))
+            return result
         return self._compute(symbol, tf, bars, prefix).liquidity
 
     def intermediate(self, symbol: str, tf: Timeframe, close_ms: int) -> tuple[LiquidityZone, ...]:
         """Load TF-1 only after an entry and the primary target pass risk checks."""
         lower: dict[str, Timeframe] = {"1d": "4h", "4h": "1h", "1h": "15m", "15m": "5m"}
-        native = lower[tf]
+        native = lower.get(tf)
+        if native is None:
+            return ()
         cached = self.cache.get(symbol, native, close_ms + 1 - TF_MS[native])
         if cached:
             return cached.liquidity.zones
@@ -270,7 +324,10 @@ class HigherTimeframes:
             include_force_orders=False,
             as_of_open_ts=close_ms + 1 - TF_MS[native],
         )
-        if snap is None or int(snap.close_ts[-1]) != close_ms:
+        if snap is None or not snap.n_bars:
+            return ()
+        last_close = int(snap.close_ts[-1])
+        if last_close not in (close_ms, close_ms - TF_MS[native]):
             return ()
         bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
         if native not in ("1h", "4h", "1d"):
@@ -308,7 +365,7 @@ class HigherTimeframes:
                         missing.append(higher)
                     continue
                 bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
-                cached = self._compute(symbol, higher, bars)
+                cached = self._compute(symbol, higher, bars, self._prefix.get((symbol, higher)))
             f = cached.native
             if higher == "1d":
                 week = cached.week

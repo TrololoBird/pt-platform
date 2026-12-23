@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import asdict, dataclass, field
-from decimal import Decimal
-from typing import Any
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from typing import Any, Literal
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import DecisionTraceRecord, Direction, TradePlan
@@ -34,15 +34,24 @@ class StrategyPolicy:
     spread_cost_rate: float = 0.0002
 
 
-def round_tick(price: float, tick_size: float) -> float:
+def round_tick(
+    price: float, tick_size: float, *, mode: Literal["floor", "ceil", "nearest"] = "nearest"
+) -> float:
+    """Round on the exact decimal exchange grid; do not erase a positive price."""
+    if not math.isfinite(price) or not math.isfinite(tick_size):
+        raise ValueError("price and tick_size must be finite")
     if tick_size <= 0:
         return price
     tick = Decimal(str(tick_size))
-    return float((Decimal(str(price)) / tick).to_integral_value() * tick)
+    rounding = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING, "nearest": ROUND_HALF_EVEN}[mode]
+    rounded = float((Decimal(str(price)) / tick).to_integral_value(rounding=rounding) * tick)
+    return max(rounded, tick_size) if price > 0 else rounded
 
 
 def stop_too_few_ticks(distance: float, tick_size: float) -> bool:
     """Allow equality despite floating-point subtraction of nearby prices."""
+    if not math.isfinite(distance) or not math.isfinite(tick_size) or distance <= 0:
+        return True
     return tick_size > 0 and distance / tick_size < 5 - 1e-9
 
 
@@ -198,6 +207,22 @@ def zone_count(count: int) -> str:
     return f"{count} нерасторгованн{ending}"
 
 
+def _fact_number(value: float, spec: str) -> str:
+    return format(value, spec) if math.isfinite(value) else "—"
+
+
+def _finite_metrics(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _finite_metrics(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_metrics(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_finite_metrics(item) for item in value)
+    return value
+
+
 def build_indicator_facts_and_metrics(
     *,
     ohlcv: OHLCVArrays,
@@ -217,6 +242,8 @@ def build_indicator_facts_and_metrics(
     volume_24h_usdt: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Single canonical projection of indicator facts & metrics shared by collector and delivery."""
+    if not len(ohlcv):
+        return [], {}
     prec = price_precision
     last_idx = len(ohlcv) - 1
     active_zones = [z for z in liq.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")]
@@ -318,7 +345,7 @@ def build_indicator_facts_and_metrics(
     facts.append(
         {
             "module": "Disbalance",
-            "label": f"Дисбаланс {disb_val:+.1f}",
+            "label": f"Дисбаланс {_fact_number(disb_val, '+.1f')}",
             "detail": disb.status + (" (сигнал)" if disb_sig != 0 else ""),
             "tone": "bull" if disb_val <= -55.0 else ("bear" if disb_val >= 55.0 else "neutral"),
         }
@@ -331,7 +358,10 @@ def build_indicator_facts_and_metrics(
                 module="BB(20,2)",
                 label="Сжатие" if factors.squeeze[-1] else "Без сжатия",
                 tone="neutral",
-                detail=f"{factors.lower[-1]:.{prec}f} – {factors.upper[-1]:.{prec}f}",
+                detail=(
+                    f"{_fact_number(float(factors.lower[-1]), f'.{prec}f')} – "
+                    f"{_fact_number(float(factors.upper[-1]), f'.{prec}f')}"
+                ),
             )
         )
     if len(ohlcv) >= 200:
@@ -340,7 +370,10 @@ def build_indicator_facts_and_metrics(
                 module="MA / EMA 200",
                 label="Скользящие средние",
                 tone="neutral",
-                detail=f"{factors.ma200[-1]:.{prec}f} / {factors.ema200[-1]:.{prec}f}",
+                detail=(
+                    f"{_fact_number(float(factors.ma200[-1]), f'.{prec}f')} / "
+                    f"{_fact_number(float(factors.ema200[-1]), f'.{prec}f')}"
+                ),
             )
         )
     line = rsi_trendline_last(div.rsi, ohlcv.close, tf) if tf in ("1h", "4h", "1d") else None
@@ -377,7 +410,7 @@ def build_indicator_facts_and_metrics(
             {
                 "module": "Дивергенции",
                 "label": f"{d0.kind} ({d0.metric})",
-                "detail": f"Сила {d0.strength:.1f}",
+                "detail": f"Сила {_fact_number(d0.strength, '.1f')}",
                 "tone": "bull" if "BULL" in d0.kind else "bear",
             }
         )
@@ -390,7 +423,7 @@ def build_indicator_facts_and_metrics(
             {
                 "module": "Peak & Dump",
                 "label": f"{grade_lbl} {'LONG' if pd_code > 0 else 'SHORT'}",
-                "detail": f"Z={z_v:+.2f}, V={v_sp:.1f}x",
+                "detail": f"Z={_fact_number(z_v, '+.2f')}, V={_fact_number(v_sp, '.1f')}x",
                 "tone": "bull" if pd_code > 0 else "bear",
             }
         )
@@ -398,14 +431,17 @@ def build_indicator_facts_and_metrics(
     if rev is not None and market == "spot":
         cap = float(rev.capitulation_index[last_idx])
         dist = float(rev.distance_atr[last_idx])
+        floor_text = _fact_number(float(rev.macro_floor[last_idx]), f".{prec}f")
+        drawdown_text = _fact_number(float(rev.drawdown_pct[last_idx]), ".2f")
         extra = "" if len(ohlcv) >= 180 else f" (мало истории: {len(ohlcv)}/180 дн.)"
         facts.append(
             {
                 "module": "PT Зоны разворота",
-                "label": f"Macro Floor {rev.macro_floor[last_idx]:.{prec}f}",
+                "label": f"Macro Floor {floor_text}",
                 "detail": (
-                    f"Просадка от хая {rev.drawdown_pct[last_idx]:.2f}% · Капитуляция {cap:.2f} · "
-                    f"{rev.regime} ({dist:+.2f} ATR) · {rev.status}{extra}"
+                    f"Просадка от хая {drawdown_text}% · "
+                    f"Капитуляция {_fact_number(cap, '.2f')} · "
+                    f"{rev.regime} ({_fact_number(dist, '+.2f')} ATR) · {rev.status}{extra}"
                 ),
                 "tone": "bull" if bool(rev.accumulation_bar[last_idx]) else "neutral",
             }
@@ -448,7 +484,4 @@ def build_indicator_facts_and_metrics(
     }
     if volume_24h_usdt is not None:
         metrics["volume_24h_usdt"] = round(volume_24h_usdt, 2)
-    for name, value in metrics.items():
-        if isinstance(value, float) and not math.isfinite(value):
-            metrics[name] = None
-    return facts, metrics
+    return facts, _finite_metrics(metrics)

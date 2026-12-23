@@ -81,9 +81,23 @@ def test_p0_3_profile_strategy_first_touch_vs_mitigated() -> None:
 
 def _context() -> Context:
     zone = LiquidityZone(
-        "4h-base", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 1, 6, 7, 1, 6, 7, 106, 105, 105.5, 4
+        "4h-base",
+        "BASE",
+        "PURE_BASE",
+        "BEAR",
+        "ACTIVE",
+        1,
+        6,
+        7,
+        1_699_971_200_000,
+        1_699_985_600_000,
+        1_700_000_000_000,
+        106,
+        105,
+        105.5,
+        4,
     )
-    return Context((Frame("4h", 8, (zone,)),))
+    return Context((Frame("4h", 1_700_014_399_999, (zone,)),))
 
 
 def test_per_leg_fee_model_and_post_commit_registry(tmp_path: Path) -> None:
@@ -145,13 +159,12 @@ def test_per_leg_fee_model_and_post_commit_registry(tmp_path: Path) -> None:
             reasons_json="[]",
             metrics_json="{}",
         )
-        p_ok, a_ok = publish_trade_plan_and_alert(
-            writer, plan, title="Profile LONG", trace=trace
-        )
+        p_ok, a_ok = publish_trade_plan_and_alert(writer, plan, title="Profile LONG", trace=trace)
         assert p_ok is True and a_ok is True
-        assert publish_trade_plan_and_alert(
-            writer, plan, title="duplicate", trace=trace
-        ) == (False, False)
+        assert publish_trade_plan_and_alert(writer, plan, title="duplicate", trace=trace) == (
+            False,
+            False,
+        )
 
 
 def test_chop_after_first_touch_and_namespace() -> None:

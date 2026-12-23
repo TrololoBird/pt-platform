@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -10,7 +11,8 @@ import numpy as np
 
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import TF_MS, Direction, Timeframe, TradePlan
-from pt_platform.indicators.common import OHLCVArrays, atr_wilder
+from pt_platform.indicators.accumulation import Accumulation
+from pt_platform.indicators.common import OHLCVArrays, atr_wilder, causal_pivot_confirmations
 from pt_platform.indicators.liquidity_detector import (
     LiquidityDetectorResult,
     LiquidityZone,
@@ -30,6 +32,8 @@ from pt_platform.strategies.higher_timeframes import Context
 
 STRATEGY_NAME = "profile_strategy"
 ALLOWED_TFS: tuple[Timeframe, ...] = ("15m", "1h", "4h", "1d")
+_TARGET_MAX_AGE_MS = {"15m": 120 * TF_MS["1h"], "1h": 120 * TF_MS["4h"], "4h": 90 * TF_MS["1d"]}
+_TARGET_MAX_ATR = {"15m": 18.0, "1h": 20.0, "4h": 25.0}
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,17 @@ class Target:
     source: str
     tf: str
     zone_id: str
+    bottom: float
+    top: float
+    poc: float
+    start_ts: int
+    confirmed_ts: int
+
+
+def _untouched_target(z: LiquidityZone, sign: int) -> bool:
+    return z.first_touch_idx is None or (
+        z.kind != "PP" and z.deepest_contact is not None and sign * (z.poc - z.deepest_contact) > 0
+    )
 
 
 def structural_target(
@@ -49,9 +64,14 @@ def structural_target(
     context: Context,
     *,
     close: float | None = None,
+    bar_close_ts: int | None = None,
+    atr: float | None = None,
 ) -> Target | None:
     """Select by executable structural price alone, before computing reward."""
     sign = 1 if direction == "LONG" else -1
+    market = entry if close is None else close
+    if not math.isfinite(entry) or not math.isfinite(market) or entry <= 0 or market <= 0:
+        return None
     targets: list[Target] = []
     higher = {"15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}[tf]
     for src, levels in [(tf, zones), *((f.tf, f.zones) for f in context.frames if f.tf == higher)]:
@@ -71,30 +91,91 @@ def structural_target(
                 continue
             # A shallow edge test blocks a second entry, but an active base
             # can still offer an untouched POC. A PP targets its edge itself.
-            if z.first_touch_idx is not None and (
-                z.kind == "PP"
-                or z.deepest_contact is None
-                or sign * (z.poc - z.deepest_contact) <= 0
-            ):
+            if not _untouched_target(z, sign):
                 continue
+            if bar_close_ts is not None:
+                age_limit = _TARGET_MAX_AGE_MS.get(tf) if src != tf else None
+                step = 7 * TF_MS["1d"] if src == "1w" else TF_MS[cast(Timeframe, src)]
+                age = bar_close_ts - (z.confirmed_ts + step - 1)
+                if age < 0 or (age_limit is not None and age > age_limit):
+                    continue
             edge = z.bottom if sign == 1 else z.top
             source = "SAME_TF_POC" if src == tf else "HTF_POC"
             price = z.poc
             if z.kind == "PP":
                 source, price = "PP", edge
-            if sign * (price - (entry if close is None else close)) <= 0:
+            if not math.isfinite(price) or price <= 0 or sign * (price - market) <= 0:
                 continue
-            targets.append(Target(price, edge, source, src, z.zone_id))
-    return min(targets, key=lambda t: (abs(t.price - entry), abs(t.edge - entry)), default=None)
+            targets.append(
+                Target(
+                    price,
+                    edge,
+                    source,
+                    src,
+                    z.zone_id,
+                    z.bottom,
+                    z.top,
+                    z.poc,
+                    z.start_ts,
+                    z.confirmed_ts,
+                )
+            )
+    nearest = min(targets, key=lambda t: (abs(t.price - entry), abs(t.edge - entry)), default=None)
+    limit = _TARGET_MAX_ATR.get(tf)
+    if (
+        nearest is not None
+        and atr is not None
+        and limit is not None
+        and (not math.isfinite(atr) or atr <= 0 or abs(nearest.price - market) > limit * atr)
+    ):
+        return None
+    return nearest
+
+
+def _local_obstacles(
+    bars: OHLCVArrays,
+    zones: tuple[LiquidityZone, ...],
+    box: Accumulation | None,
+    sign: int,
+) -> tuple[tuple[float, str], ...]:
+    """Confirmed local swings and still-unbroken nearby structural edges."""
+    t = len(bars) - 1
+    floor = max(0, t - 99)
+    highs, lows = causal_pivot_confirmations(bars.high, bars.low)
+    pivots = highs if sign > 0 else lows
+    obstacles: list[tuple[float, str]] = []
+    for pivot in pivots[floor:]:
+        if pivot < floor:
+            continue
+        index = int(pivot)
+        level = float(bars.high[index] if sign > 0 else bars.low[index])
+        if not np.any(sign * (bars.close[index + 1 :] - level) > 0):
+            obstacles.append((level, "SWING"))
+    for zone in zones:
+        if (
+            (zone.direction == "BEAR") != (sign > 0)
+            or zone.kind == "WICK_REJECTION"
+            or zone.construct == "PP_EARLY"
+            or zone.state not in ("CHOPPED", "MITIGATED")
+        ):
+            continue
+        index = zone.swept_idx if zone.swept_idx is not None else zone.confirmed_idx
+        if index < floor:
+            continue
+        edge = zone.bottom if sign > 0 else zone.top
+        if not np.any(sign * (bars.close[index:] - edge) > 0):
+            obstacles.append((edge, zone.state))
+    if box is not None:
+        edge = box.top if sign > 0 else box.bottom
+        obstacles.append((edge, "FORMING_RANGE"))
+    return tuple(obstacles)
 
 
 def structural_stop(z: LiquidityZone) -> float:
     bottom = min(z.bottom, z.structure_low if z.structure_low is not None else z.bottom)
     top = max(z.top, z.structure_high if z.structure_high is not None else z.top)
-    if z.kind == "PP":
-        if z.structure_low is None or z.structure_high is None:
-            raise ValueError("PP requires the confirmed wave or breakout base")
-        bottom, top = z.structure_low, z.structure_high
+    if z.kind == "PP" and (z.structure_low is None or z.structure_high is None):
+        raise ValueError("PP requires the confirmed wave or breakout base")
     buffer = min(0.15 * (top - bottom), 0.05 * (bottom if z.direction == "BULL" else top))
     return bottom - buffer if z.direction == "BULL" else top + buffer
 
@@ -103,38 +184,39 @@ def _protected_zone(
     zone: LiquidityZone,
     ctx: Context,
     price_precision: int,
+    tick_size: float = 0.0,
 ) -> tuple[LiquidityZone, str | None]:
-    """Keep the native POC and the enclosing structure's stop bounds."""
+    """Keep the native POC and the external bounds of every enclosing structure."""
     if zone.kind == "PP":
         return zone, None
-    parent = min(
-        (
-            (frame.tf, other)
-            for frame in ctx.frames
-            for other in frame.zones
-            if other.direction == zone.direction
-            and other.kind in ("BASE", "MICRO_BASE", "RANGE")
-            and other.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
-            and other.bottom <= zone.bottom
-            and zone.top <= other.top
+    parents = [
+        (frame.tf, other)
+        for frame in ctx.frames
+        for other in frame.zones
+        if other.direction == zone.direction
+        and other.kind in ("BASE", "MICRO_BASE", "RANGE")
+        and other.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
+        and other.bottom - max(2 * tick_size, 0.05 * (other.top - other.bottom)) <= zone.bottom
+        and zone.top <= other.top + max(2 * tick_size, 0.05 * (other.top - other.bottom))
+    ]
+    if not parents:
+        return zone, None
+    tf, nearest = min(parents, key=lambda pair: pair[1].top - pair[1].bottom)
+    levels = [zone, *(level for _, level in parents)]
+    return replace(
+        zone,
+        structure_low=min(
+            min(
+                level.bottom,
+                level.structure_low if level.structure_low is not None else level.bottom,
+            )
+            for level in levels
         ),
-        key=lambda pair: pair[1].top - pair[1].bottom,
-        default=None,
-    )
-    outer = zone
-    label = None
-    if parent:
-        tf, level = parent
-        label = f"{tf} POC {level.poc:.{price_precision}f}"
-        outer = replace(
-            zone,
-            structure_low=min(
-                zone.structure_low or zone.bottom, level.structure_low or level.bottom
-            ),
-            structure_high=max(zone.structure_high or zone.top, level.structure_high or level.top),
-        )
-    # _combine already carries both bounds of adjacent structures.
-    return outer, label
+        structure_high=max(
+            max(level.top, level.structure_high if level.structure_high is not None else level.top)
+            for level in levels
+        ),
+    ), f"{tf} POC {nearest.poc:.{price_precision}f}"
 
 
 def _entry(z: LiquidityZone) -> float:
@@ -154,13 +236,18 @@ def intermediate_target(
     tick_size: float = 0,
 ) -> tuple[float | None, str | None]:
     """Only structural prices strictly between the market and the final objective."""
-    levels = [(target.edge, target.zone_id)]
+    rounded_edge = round_tick(target.edge, tick_size)
+    levels = (
+        [(rounded_edge, target.zone_id)]
+        if abs(rounded_edge - target.price) >= 0.15 * abs(target.price - entry)
+        else []
+    )
     levels.extend(
         ((z.bottom if sign > 0 else z.top) if z.kind == "PP" else z.poc, z.zone_id)
         for z in lower
         if z.kind != "WICK_REJECTION"
         and z.construct != "PP_EARLY"
-        and z.first_touch_idx is None
+        and _untouched_target(z, sign)
         and z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
         and (z.direction == "BEAR") == (sign > 0)
     )
@@ -218,6 +305,7 @@ def evaluate_profile_strategy_detailed(
     ts = int(bars.open_ts[t])
     close_ts = int(bars.close_ts[t]) if bars.close_ts is not None else None
     price = float(bars.close[t])
+    bar_close_ts = close_ts if close_ts is not None else ts + TF_MS[tf] - 1
     atr = atr_wilder(bars.high, bars.low, bars.close)
     candidates = [
         z
@@ -282,10 +370,13 @@ def evaluate_profile_strategy_detailed(
         return best or current
 
     candidates.sort(key=lambda z: abs(price - _entry(z)))
+    obstacles: dict[int, tuple[tuple[float, str], ...]] = {}
     for z in candidates:
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
         sign = 1 if direction == "LONG" else -1
         entry = round_tick(_entry(z), tick_size)
+        if not math.isfinite(entry) or not math.isfinite(price) or entry <= 0 or price <= 0:
+            continue
         trigger = "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
         if direction in occupied or (registered and (z.zone_id, direction) in registered):
@@ -317,21 +408,22 @@ def evaluate_profile_strategy_detailed(
         if (sign > 0 and price <= z.top) or (sign < 0 and price >= z.bottom):
             best = reject("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
             continue
-        outer, parent = _protected_zone(z, ctx, price_precision)
+        outer, parent = _protected_zone(z, ctx, price_precision, tick_size)
         if parent:
             fields["parent"] = parent
         if ctx.missing:
             best = reject("MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing), **fields)
             continue
-        sl = round_tick(structural_stop(outer), tick_size)
+        sl = round_tick(structural_stop(outer), tick_size, mode="floor" if sign > 0 else "ceil")
         risk = abs(entry - sl)
         candidate.update(sl=sl, stop_pct=risk / entry * 100)
         if stop_too_few_ticks(risk, tick_size):
+            ticks = risk / tick_size if tick_size > 0 else 0.0
             best = reject(
                 "STOP_TOO_FEW_TICKS",
-                f"До SL {sl:.{price_precision}f} · {risk / tick_size:.2f} < 5 тиков",
+                f"До SL {sl:.{price_precision}f} · {ticks:.2f} < 5 тиков",
                 "REJECTED",
-                observed={"ticks": risk / tick_size, "entry": entry, "sl": sl},
+                observed={"ticks": ticks, "entry": entry, "sl": sl},
                 threshold={"min_ticks": 5},
                 **fields,
             )
@@ -347,7 +439,11 @@ def evaluate_profile_strategy_detailed(
                 **fields,
             )
             continue
-        since = max(z.confirmed_idx, z.trap_idx or 0)
+        since = z.confirmed_idx
+        if z.state == "TRAP" and z.trap_idx is not None:
+            since = z.trap_idx + 1
+        elif z.state == "DOUBLE_TRAP" and z.double_trap_idx is not None:
+            since = z.double_trap_idx + 1
         wick_broken = (
             bool(np.any(bars.low[since : t + 1] <= sl))
             if sign > 0
@@ -356,7 +452,16 @@ def evaluate_profile_strategy_detailed(
         if wick_broken:
             best = reject("INVALIDATED_WICK", "Свеча пробила уровень стопа", "REJECTED", **fields)
             continue
-        target = structural_target(direction, entry, tf, liq.zones, ctx, close=price)
+        target = structural_target(
+            direction,
+            entry,
+            tf,
+            liq.zones,
+            ctx,
+            close=price,
+            bar_close_ts=bar_close_ts,
+            atr=float(atr[t]),
+        )
         if not target:
             best = reject("NO_TARGET", "Нет встречного структурного уровня", **fields)
             continue
@@ -369,7 +474,28 @@ def evaluate_profile_strategy_detailed(
             is_maker=True,
             policy=pol,
         )
-        fields.update(nearest_obstacle_price=target.price, nearest_obstacle_r=rr)
+        if sign not in obstacles:
+            obstacles[sign] = _local_obstacles(bars, liq.zones, box, sign)
+        obstacle_price, obstacle_source = min(
+            (
+                (rounded, source)
+                for p, source in obstacles[sign]
+                if math.isfinite(p) and p > 0
+                for rounded in (round_tick(p, tick_size),)
+                if sign * (rounded - price) > 0 and sign * (target.price - rounded) > 0
+            ),
+            key=lambda item: abs(item[0] - price),
+            default=(target.price, target.source),
+        )
+        obstacle_ok, _, obstacle_rr = check_stop_and_net_rr(
+            direction=direction,
+            entry_price=entry,
+            sl_price=sl,
+            tp_price=obstacle_price,
+            is_maker=True,
+            policy=pol,
+        )
+        fields.update(nearest_obstacle_price=obstacle_price, nearest_obstacle_r=obstacle_rr)
         candidate.update(
             sl=sl,
             stop_pct=stop * 100,
@@ -378,14 +504,18 @@ def evaluate_profile_strategy_detailed(
             target_tf=target.tf,
             target_source=target.source,
             target_zone_id=target.zone_id,
+            nearest_obstacle_price=obstacle_price,
+            nearest_obstacle_source=obstacle_source,
+            nearest_obstacle_r=obstacle_rr,
         )
-        if not ok:
-            source = "ПП" if target.source == "PP" else "POC"
+        if not ok or not obstacle_ok:
+            source = "ПП" if obstacle_source == "PP" else obstacle_source
+            obstacle_tf = tf if obstacle_price != target.price else target.tf
             best = reject(
                 "NEAR_OBSTACLE",
                 f"Ближайший встречный уровень "
-                f"{target.price:.{price_precision}f} ({source} {target.tf}) "
-                f"даёт {rr:.2f}R < {pol.min_net_rr:.2f}R",
+                f"{obstacle_price:.{price_precision}f} ({source} {obstacle_tf}) "
+                f"даёт {obstacle_rr:.2f}R < {pol.min_net_rr:.2f}R",
                 "REJECTED",
                 threshold={"min_net_rr": pol.min_net_rr},
                 **fields,
@@ -424,8 +554,14 @@ def evaluate_profile_strategy_detailed(
             target_source=target.source,
             target_tf=target.tf,
             target_zone_id=target.zone_id,
-            nearest_obstacle_price=target.price,
-            nearest_obstacle_r=rr,
+            target_bottom=target.bottom,
+            target_top=target.top,
+            target_poc=target.poc,
+            target_start_ts=target.start_ts,
+            target_confirmed_ts=target.confirmed_ts,
+            nearest_obstacle_price=obstacle_price,
+            nearest_obstacle_r=obstacle_rr,
+            nearest_obstacle_source=obstacle_source,
             tp1_price=tp1,
             tp1_zone_id=tp1_id,
             decision_close=price,
@@ -437,7 +573,7 @@ def evaluate_profile_strategy_detailed(
             volume_24h_usdt=volume_24h_usdt,
             ticker_ts_ms=now_ms - ticker_age_ms if ticker_age_ms is not None else None,
             stop_pct=stop * 100,
-            bb_squeeze=bool(ma.squeeze[t]),
+            bb_squeeze=bool(ma.squeeze[t]) if len(bars) >= 119 else None,
             ma_confluence=list(ma_confluence(ma, t, z.bottom, z.top, target.price, float(atr[t]))),
         )
         reason = f"{origin} · {setup} · цель {target.tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"
@@ -455,7 +591,7 @@ def evaluate_profile_strategy_detailed(
             entry_price=entry,
             sl_price=sl,
             tp_price=target.price,
-            created_at_ms=close_ts if close_ts is not None else ts + TF_MS[tf] - 1,
+            created_at_ms=bar_close_ts,
             expires_at_ms=0,
             risk_scale=scale,
             reason=reason,

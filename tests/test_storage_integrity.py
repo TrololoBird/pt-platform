@@ -43,7 +43,7 @@ def _plan(db: DBWriter, meta: str) -> None:
     )
 
 
-def test_market_v4_to_v7(tmp_path: Path) -> None:
+def test_market_v4_to_v8(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "market.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL.replace("'CANCELLED_BEFORE_FILL',", ""))
         _plan(db, '{"policy_version":"profile-2026","volume_24h_usdt":25000000}')
@@ -61,7 +61,7 @@ def test_market_v4_to_v7(tmp_path: Path) -> None:
         db.execute("PRAGMA user_version=4")
         for _ in range(2):
             db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
-            _check_integrity(db, 7)
+            _check_integrity(db, 8)
             row = db.execute(
                 "SELECT plan_id,engine_cohort,liquidity_class,resolution_tf FROM signal_outcomes"
             ).fetchone()
@@ -176,7 +176,8 @@ def test_empty_and_null_aggregates(tmp_path: Path) -> None:
             )
             assert stats.summary.closed_count == 1
             assert stats.summary.total_net_r == stats.summary.avg_net_r == 0
-            assert stats.summary.avg_mfe_r == stats.summary.avg_mae_r == 0
+            assert stats.summary.avg_mfe_r is stats.summary.avg_mae_r is None
+            assert stats.items[0].mfe_r is stats.items[0].mae_r is None
             assert stats.items[0].liquidity_class == "unknown"
             assert stats.items[0].result_r == 0
         finally:

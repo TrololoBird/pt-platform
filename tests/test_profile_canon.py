@@ -41,7 +41,7 @@ def test_no_synthetic_tp1_or_stop_floor() -> None:
 def test_tp1_needs_a_level_beyond_price_and_one_r() -> None:
     from pt_platform.strategies.profile_strategy import Target, intermediate_target
 
-    target = Target(110, 110, "PP", "1h", "final")
+    target = Target(110, 110, "PP", "1h", "final", 110, 111, 110.5, 0, 1)
     zone = _context().frames[0].zones[0]
     for price in (100.9, 101.5, 102, 110, 111):
         assert intermediate_target(target, 100, 102, 1, 1, (replace(zone, poc=price),)) == (
@@ -49,7 +49,7 @@ def test_tp1_needs_a_level_beyond_price_and_one_r() -> None:
             None,
         )
     assert intermediate_target(target, 100, 102, 1, 1, (zone,)) == (105.5, zone.zone_id)
-    short = Target(90, 90, "PP", "4h", "short")
+    short = Target(90, 90, "PP", "4h", "short", 89, 90, 89.5, 0, 1)
     level = replace(zone, direction="BULL", poc=96)
     assert intermediate_target(short, 100, 99, 2, -1, (level,)) == (96, level.zone_id)
 

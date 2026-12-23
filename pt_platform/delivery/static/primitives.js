@@ -886,8 +886,161 @@ function mapText(trace, translate, price) {
   return peak + "Карта СТФ · " + level(htf.map.above, "↑") + " · " + level(htf.map.below, "↓");
 }
 
+// Keep trade levels detached from other indicators' scale. TP may be intentionally offscreen.
+function planAutoscale(info, plan, expand = false, extras = []) {
+  if (!info?.priceRange) return info;
+  let {minValue, maxValue} = info.priceRange;
+  const include = (price) => {
+    if (Number.isFinite(price) && price > 0) {
+      minValue = Math.min(minValue, price);
+      maxValue = Math.max(maxValue, price);
+    }
+  };
+  if (!plan) extras.forEach(include);
+  else {
+    include(plan.entry_price);
+    include(plan.sl_price);
+    const min = minValue, max = maxValue;
+    const span = Math.max(max - min, Math.abs(max) * 1e-8);
+    const near = price => Number.isFinite(price) &&
+      Math.max(max,price) - Math.min(min,price) <= 1.8 * span;
+    for (const price of [...extras, plan.tp_price, plan.meta?.tp1_price]) {
+      if (near(price) || (expand && price === plan.tp_price)) include(price);
+    }
+  }
+  return {...info, priceRange:{minValue,maxValue}};
+}
+
+function planEvents(plan, bars, stepSec) {
+  if (!plan || !bars.length) return [];
+  const eventBar = ms => {
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    const sec = Math.floor(ms / 1000);
+    // Never snap an unknown historical event to a different candle.
+    let low = 0, high = bars.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (bars[mid].time <= sec) low = mid + 1;
+      else high = mid;
+    }
+    const bar = bars[low-1];
+    if (!bar) return null;
+    const end = Number.isFinite(bar.close_ts_ms) ? bar.close_ts_ms : (bar.time + stepSec) * 1000 - 1;
+    return ms <= end ? bar : null;
+  };
+  const markers = [];
+  const add = (ms, price, label, color) => {
+    const bar = eventBar(ms);
+    if (bar && Number.isFinite(price) && price > 0) markers.push({time:bar.time,price,label,color});
+  };
+  add(plan.filled_bar_ts ?? plan.filled_at_ms, plan.entry_price, "IN", "#38bdf8");
+  add(plan.tp1_hit_at_ms, plan.meta?.tp1_price, "TP1", "#14b8a6");
+  if (["HIT_SL","HIT_TP"].includes(plan.outcome_status)) {
+    const sl = plan.outcome_status === "HIT_SL";
+    const r = Number.isFinite(plan.outcome_r) ? (plan.outcome_r>=0 ? " +" : " ") + plan.outcome_r.toFixed(1) + "R" : "";
+    add(plan.resolved_at_ms, plan.resolved_price, (sl ? "SL ✗" : "TP ✓") + r, sl ? "#ef4444" : "#14b8a6");
+  }
+  return markers;
+}
+
+function offscreenTarget(plan, y, height, format = String) {
+  if (!plan || !Number.isFinite(plan.tp_price) || !Number.isFinite(y) || !(height>0)
+      || !(plan.entry_price>0) || (y>=0 && y<=height)) return null;
+  const side = y<0 ? "top" : "bottom";
+  const distance = 100*(plan.tp_price-plan.entry_price)/plan.entry_price;
+  const pct = (distance>=0?"+":"") + distance.toFixed(2) + "%";
+  return {side,label:"TP " + (side==="top"?"↗":"↘") + " " + format(plan.tp_price) + " (" + pct + ")"};
+}
+
+class PlanOverlayPrimitive {
+  constructor(onTargetVisibility = () => {}) {
+    this.onTargetVisibility = onTargetVisibility;
+    this.views = [
+      {zOrder:()=> "bottom",renderer:()=>({draw:target=>this.drawZone(target)})},
+      {zOrder:()=> "top",renderer:()=>({draw:target=>this.drawEvents(target)})},
+    ];
+    this.plan = null;
+    this.events = [];
+    this.zone = null;
+  }
+  attached(p) { this.chart=p.chart; this.series=p.series; this.update=p.requestUpdate; }
+  detached() { this.chart=this.series=this.update=null; }
+  paneViews() { return this.plan ? this.views : []; }
+  setData(plan,events,zone) {
+    this.plan=plan; this.events=events; this.zone=zone;
+    if (!plan) this.onTargetVisibility(null,0);
+    this.update?.();
+  }
+  drawZone(target) {
+    if (!this.zone || !this.plan || !this.series || !this.chart) return;
+    const z=this.zone;
+    target.useBitmapCoordinateSpace(scope=>{
+      const {context:ctx,horizontalPixelRatio:hp,verticalPixelRatio:vp,bitmapSize:bm,mediaSize}=scope;
+      const x=toX(this.chart,this.series,z.start_time,mediaSize.width);
+      const y1=this.series.priceToCoordinate(z.top), y2=this.series.priceToCoordinate(z.bottom);
+      if (x===null || !Number.isFinite(y1) || !Number.isFinite(y2)) return;
+      const left=Math.max(0,x*hp), top=Math.min(y1,y2)*vp, bottom=Math.max(y1,y2)*vp;
+      if (left>=bm.width || bottom<0 || top>bm.height) return;
+      ctx.save();
+      ctx.fillStyle="rgba(20,184,166,.12)"; ctx.strokeStyle="#14b8a6";
+      ctx.setLineDash([4*hp,3*hp]); ctx.lineWidth=hp;
+      ctx.fillRect(left,top,bm.width-left,bottom-top);
+      ctx.strokeRect(left,top,bm.width-left,bottom-top);
+      const yPoc=this.series.priceToCoordinate(z.poc);
+      if(Number.isFinite(yPoc)) {
+        ctx.beginPath();ctx.moveTo(left,yPoc*vp);ctx.lineTo(bm.width,yPoc*vp);ctx.stroke();
+      }
+      ctx.restore();
+    });
+  }
+  drawEvents(target) {
+    if (!this.plan || !this.series || !this.chart) return;
+    target.useBitmapCoordinateSpace(scope=>{
+      const {context:ctx,horizontalPixelRatio:hp,verticalPixelRatio:vp,bitmapSize:bm,mediaSize}=scope;
+      const format=v=>this.series.priceFormatter?.().format(v) ?? String(v);
+      const targetY=this.series.priceToCoordinate(this.plan.tp_price);
+      this.onTargetVisibility(offscreenTarget(this.plan,targetY,mediaSize.height??bm.height/vp,format),mediaSize.height??bm.height/vp);
+      ctx.save();ctx.font="600 "+Math.round(11*vp)+"px sans-serif";
+      ctx.textAlign="left";ctx.textBaseline="middle";
+      const occupied=[];
+      const label=(text,x,y,color)=>{
+        const w=ctx.measureText(text).width+12*hp, h=19*vp;
+        const lx=Math.max(2*hp,Math.min(bm.width-w-2*hp,x));
+        const desired=Math.max(h/2+3*vp,Math.min(bm.height-h/2-3*vp,y));
+        const slots=[desired,...[1,-1,2,-2,3,-3].map(i=>desired+i*(h+3*vp))];
+        const ly=slots.find(v=>v>=h/2+3*vp&&v<=bm.height-h/2-3*vp&&
+          occupied.every(b=>lx>=b.x+b.w+2*hp||lx+w+2*hp<=b.x||Math.abs(v-b.y)>=h+2*vp));
+        if(ly===undefined)return;
+        occupied.push({x:lx,y:ly,w});
+        ctx.fillStyle="#172334";ctx.strokeStyle=color;ctx.lineWidth=hp;
+        drawRoundedPill(ctx,lx,ly-h/2,w,h,3*vp);ctx.fill();ctx.stroke();
+        ctx.fillStyle="#f8fafc";ctx.fillText(text,lx+6*hp,ly);
+      };
+      for(const e of this.events) {
+        const x=this.chart.timeScale().timeToCoordinate(e.time),y=this.series.priceToCoordinate(e.price);
+        if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||x>mediaSize.width||y<0||y*vp>bm.height)continue;
+        ctx.fillStyle=e.color;ctx.beginPath();ctx.arc(x*hp,y*vp,3.5*vp,0,2*Math.PI);ctx.fill();
+        label(e.label+" · "+format(e.price),x*hp+6*hp,y*vp-13*vp,e.color);
+      }
+      if(this.zone) {
+        const z=this.zone,y1=this.series.priceToCoordinate(z.top),y2=this.series.priceToCoordinate(z.bottom);
+        const start=toX(this.chart,this.series,z.start_time,mediaSize.width);
+        if(Number.isFinite(y1)&&Number.isFinite(y2)&&Number.isFinite(start)&&start<mediaSize.width&&
+           Math.max(y1,y2)>=0&&Math.min(y1,y2)*vp<=bm.height) {
+          const h=Math.max(0,Math.floor((this.plan.created_at_ms/1000-z.confirmed_time)/3600));
+          const age=h>=24?Math.floor(h/24)+"д":h+"ч";
+          label("Цель · "+z.tf+" "+(z.source==="PP"?"ПП":"POC")+" · "+age+" назад"+
+            (z.reconstructed?" (архив)":""),
+            Math.max(start*hp+4*hp,4*hp),Math.min(y1,y2)*vp+12*vp,"#14b8a6");
+        }
+      }
+      ctx.restore();
+    });
+  }
+}
+
 window.PTPrimitives = {
-  spreadLabels, mapText,
+  spreadLabels, mapText, planAutoscale, planEvents, offscreenTarget, PlanOverlayPrimitive,
   zoneDistancePct,
   VisibleVolumeProfile,
   LiquidityDetectorPrimitive,

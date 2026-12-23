@@ -86,10 +86,9 @@ class OHLCVArrays:
             close_ts=snap.close_ts,
             oi_ts_ms=oi_ts,
             oi_valid=oi_val,
-            oi_prev_value=snap.oi_prev_value if include_oi else None,
-            oi_prev_ts_ms=snap.oi_prev_ts_ms if include_oi else None,
-            oi_prev_valid=snap.oi_prev_valid if include_oi else None,
-
+            oi_prev_value=snap.oi_prev_value if oi_arr is not None else None,
+            oi_prev_ts_ms=snap.oi_prev_ts_ms if oi_arr is not None else None,
+            oi_prev_valid=snap.oi_prev_valid if oi_arr is not None else None,
         )
 
 
@@ -129,6 +128,8 @@ class _SnapshotLike(Protocol):
 
 def ema(series: FloatArr, period: int) -> FloatArr:
     """Compute causal Exponential Moving Average."""
+    if period <= 0:
+        raise ValueError("period must be positive")
     n = series.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
@@ -145,6 +146,8 @@ def ema(series: FloatArr, period: int) -> FloatArr:
 
 def rolling_mean(arr: FloatArr, window: int) -> FloatArr:
     """Compute causal simple moving average over up to *window* past bars."""
+    if window <= 0:
+        raise ValueError("window must be positive")
     n = arr.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
@@ -173,6 +176,8 @@ def true_range(high: FloatArr, low: FloatArr, close: FloatArr) -> FloatArr:
 
 def atr_wilder(high: FloatArr, low: FloatArr, close: FloatArr, period: int = 14) -> FloatArr:
     """Compute causal Wilder ATR with period *period*."""
+    if period <= 0:
+        raise ValueError("period must be positive")
     n = close.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
@@ -195,6 +200,8 @@ def atr_wilder(high: FloatArr, low: FloatArr, close: FloatArr, period: int = 14)
 
 def rsi_wilder(close: FloatArr, period: int = 14) -> FloatArr:
     """Compute causal Wilder RSI in [0, 100]."""
+    if period <= 0:
+        raise ValueError("period must be positive")
     n = close.shape[0]
     if n == 0:
         return np.empty(0, dtype=np.float64)
@@ -221,10 +228,8 @@ def rsi_wilder(close: FloatArr, period: int = 14) -> FloatArr:
         else:
             avg_g = (avg_g * pm1 + g) * inv_p
             avg_l = (avg_l * pm1 + lo) * inv_p
-        if avg_l <= 1e-12:
-            out_l[i] = 100.0 if avg_g > 1e-12 else 50.0
-        else:
-            out_l[i] = 100.0 - (100.0 / (1.0 + (avg_g / avg_l)))
+        denom = avg_g + avg_l
+        out_l[i] = 50.0 if denom <= 0.0 else 100.0 * (avg_g / denom)
     return np.array(out_l, dtype=np.float64)
 
 
@@ -232,7 +237,9 @@ def cumulative_delta(quote_volume: FloatArr, taker_buy_quote_volume: FloatArr) -
     """Compute causal CVD from native candle taker_buy_quote_volume."""
     if quote_volume.shape[0] == 0:
         return np.empty(0, dtype=np.float64)
-    bar_delta = 2.0 * taker_buy_quote_volume - quote_volume
+    qv = np.maximum(np.nan_to_num(quote_volume, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+    taker_buy = np.clip(np.nan_to_num(taker_buy_quote_volume, nan=0.0), 0.0, qv)
+    bar_delta = 2.0 * taker_buy - qv
     return np.cumsum(bar_delta, dtype=np.float64)
 
 

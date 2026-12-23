@@ -1,5 +1,6 @@
 """Boundary visits and fixed-range volume for closed OHLCV bars."""
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -55,8 +56,14 @@ def fixed_range_profile(
     left = right = int(row)
     covered = profile[row]
     target = 0.7 * profile.sum()
-    while covered < target:
-        if right == rows - 1 or (left and profile[left - 1] >= profile[right + 1]):
+    while covered < target and (left > 0 or right < rows - 1):
+        # TradingView VA tie: nearer POC first, then the higher row.
+        choose_left = left > 0 and (
+            right == rows - 1
+            or profile[left - 1] > profile[right + 1]
+            or (profile[left - 1] == profile[right + 1] and row - (left - 1) < (right + 1) - row)
+        )
+        if choose_left:
             left -= 1
             covered += profile[left]
         else:
@@ -74,11 +81,7 @@ def compact_body_range(
     exit_price = closes[end]
     for start in range(max(floor, end - 22), end - 6):
         values = closes[start:end]
-        if (
-            min(*values, *opens[start:end])
-            <= exit_price
-            <= max(*values, *opens[start:end])
-        ):
+        if min(*values, *opens[start:end]) <= exit_price <= max(*values, *opens[start:end]):
             continue
         ordered = sorted(values)
         lo, hi = ordered[1], ordered[-2]
@@ -116,7 +119,7 @@ def find_accumulation(
     Probe common scales first. Extend a match to include the entire contiguous run
     within its boundaries. A single candle can establish at most one visit.
     """
-    if end - floor < min_width or atr <= 0:
+    if end - floor < min_width or not math.isfinite(atr) or atr <= 0:
         return None
     # An exit must clear all prior extremes. Scan backwards once and stop at
     # the first bar that makes every larger interval impossible.
@@ -136,9 +139,11 @@ def find_accumulation(
             continue
         # Long distributions can contain several smaller bases. Validate them
         # by complete cross-range swings instead of a single-day ATR ceiling.
-        if (width > 22 and (exit_close is not None or allow_wide)) or height <= (
-            3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
-        ) * atr:
+        confirmed_macro = width > 22 and exit_close is not None
+        ceiling = (
+            6.0 if width > 22 and allow_wide else 3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
+        )
+        if confirmed_macro or height <= ceiling * atr:
             windows.append((start, top, bottom))
     for win_start, top, bottom in reversed(windows):
         start = win_start

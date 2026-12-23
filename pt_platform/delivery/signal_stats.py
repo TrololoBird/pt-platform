@@ -37,6 +37,8 @@ class _Totals:
     losses: float = 0
     mfe: float = 0
     mae: float = 0
+    excursion_count: int = 0
+    legacy_excursion_count: int = 0
 
     def add(self, row: sqlite3.Row) -> None:
         count = row["n"]
@@ -68,6 +70,8 @@ class _Totals:
             self.losses += row["losses"]
             self.mfe += row["mfe"]
             self.mae += row["mae"]
+            self.excursion_count += row["excursion_count"]
+            self.legacy_excursion_count += row["legacy_excursion_count"]
         self.tp1 += row["tp1"]
         self.conflicts += row["conflicts"]
 
@@ -81,7 +85,7 @@ class _Totals:
             closed=closed,
             winrate_pct=_ratio(100 * self.tp, self.tp + self.sl),
             total_net_r=self.gains - self.losses,
-            avg_mfe_r=_ratio(self.mfe, closed),
+            avg_mfe_r=_ratio(self.mfe, self.excursion_count),
         )
 
     def summary(self) -> SignalSummaryDto:
@@ -108,7 +112,9 @@ class _Totals:
             avg_net_r=_ratio(g.total_net_r, g.closed),
             profit_factor_r=_ratio(self.gains, self.losses),
             avg_mfe_r=g.avg_mfe_r,
-            avg_mae_r=_ratio(self.mae, g.closed),
+            avg_mae_r=_ratio(self.mae, self.excursion_count),
+            excursion_count=self.excursion_count,
+            legacy_excursion_count=self.legacy_excursion_count,
         )
 
 
@@ -141,7 +147,14 @@ def load_signal_stats(
                        COALESCE(SUM(same_bar_conflict),0) AS conflicts,
                        COALESCE(SUM(MAX(result_r, 0)),0) AS gains,
                        COALESCE(SUM(MAX(-result_r, 0)),0) AS losses,
-                       COALESCE(SUM(mfe_r),0) AS mfe, COALESCE(SUM(mae_r),0) AS mae
+                       COUNT(*) FILTER(WHERE excursion_formula='price_risk_v2'
+                           AND mfe_r IS NOT NULL AND mae_r IS NOT NULL) AS excursion_count,
+                       COUNT(*) FILTER(WHERE excursion_formula!='price_risk_v2')
+                           AS legacy_excursion_count,
+                       COALESCE(SUM(mfe_r) FILTER(WHERE excursion_formula='price_risk_v2'
+                           AND mfe_r IS NOT NULL AND mae_r IS NOT NULL),0) AS mfe,
+                       COALESCE(SUM(mae_r) FILTER(WHERE excursion_formula='price_risk_v2'
+                           AND mfe_r IS NOT NULL AND mae_r IS NOT NULL),0) AS mae
                 FROM signal_outcomes o WHERE o.created_at_ms >= ?
                   AND (? = 'all' OR o.tf = ?)
                   AND (NOT ? OR o.tradable_on_bingx_vst = 1)
@@ -155,9 +168,10 @@ def load_signal_stats(
                 SELECT o.entry_mode, o.resolution_tf, o.liquidity_class, o.plan_id, o.symbol,
                        o.tf, o.direction, o.structure_type, o.status, o.entry_price, o.sl_price,
                        o.tp1_price, o.tp_price, COALESCE(o.result_r,0.0) AS result_r,
-                       COALESCE(o.mfe_r,0.0) AS mfe_r, COALESCE(o.mae_r,0.0) AS mae_r,
+                       o.mfe_r, o.mae_r, o.excursion_formula,
                        o.tp1_hit, o.same_bar_conflict, p.strategy_bar_ts,
-                       o.created_at_ms, o.resolved_at_ms
+                       o.created_at_ms, o.resolved_at_ms, o.filled_bar_ts, o.filled_at_ms,
+                       o.resolved_price, o.tp1_hit_at_ms
                 FROM signal_outcomes o
                 JOIN trade_plans p USING(plan_id)
                 WHERE o.created_at_ms >= ?

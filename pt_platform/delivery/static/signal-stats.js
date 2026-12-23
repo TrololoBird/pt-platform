@@ -3,7 +3,7 @@ window.PTSignalStats = (() => {
   const adverse = n => Number.isFinite(n) ? n.toFixed(2) + "R" : "—";
   const signed = (n, digits = 2) => Number.isFinite(n)
     ? (n > 0 ? "+" : "") + n.toFixed(digits) + "R" : "—";
-  const escape = s => String(s ?? "—").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+  const escapeHtml = s => String(s ?? "—").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
   const count = n => Number.isSafeInteger(n) && n >= 0 ? String(n) : "—";
   const decimal = n => Number.isFinite(n) ? n.toFixed(2) : "—";
@@ -32,32 +32,40 @@ window.PTSignalStats = (() => {
       ["Ср. MFE / MAE", signed(s.avg_mfe_r) + " / " + adverse(s.avg_mae_r)],
     ];
     return '<div class="stats-kpis">' + kpis.map(([title, value]) =>
-      `<div><span>${title}</span><strong>${escape(value)}</strong></div>`).join("") + '</div>' +
+      `<div><span>${title}</span><strong>${escapeHtml(value)}</strong></div>`).join("") + '</div>' +
       `<div class="stats-detail">Ожидают ${count(s.pending_count)} · Отменены до входа ${count(s.cancelled_before_fill_count)} · ` +
       `Закрыты ${count(s.closed_count)} (TP ${count(s.tp_count)} / SL ${count(s.sl_count)}) · ` +
       `Проверка закрытых · 5m ${count(s.five_minute_count)} / родной ТФ ${count(s.native_count)} · ` +
       (Number.isSafeInteger(s.closed_count) && s.closed_count < 30 ? '<span class="tag-warn">Малая выборка · менее 30 закрытых</span> · ' : "") +
+      (!Number.isSafeInteger(s.excursion_count)
+        ? '<span class="tag-warn">Старый API: единицы MFE/MAE могут быть смешаны; значения не подтверждены</span> · '
+        : s.closed_count > s.excursion_count
+          ? `<span class="tag-warn">MFE/MAE: ${count(s.excursion_count)} закрытых в ценовых единицах; ${count(s.closed_count - s.excursion_count)} неподтверждённых исключено из среднего</span> · ` : "") +
       `Спорные свечи ${count(s.same_bar_conflict_count)} · PF ${decimal(s.profit_factor_r)}</div>`;
   }
 
   function groups(rows, title, trEnum, pf = true) {
-    const body = rows.map(r => `<tr><td>${escape(trEnum(r.key))}</td>
+    const body = rows.map(r => `<tr><td>${escapeHtml(trEnum(r.key))}</td>
       <td>${count(r.filled)}</td><td>${count(r.closed)}</td><td>${pct(r.winrate_pct)}</td>
       <td>${signed(r.total_net_r)}</td>${pf ? `<td>${decimal(r.profit_factor_r)}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
-    return `<table><thead><tr><th>${escape(title)}</th><th>Взято</th><th>Закр.</th><th>WR</th>
+    return `<table><thead><tr><th>${escapeHtml(title)}</th><th>Взято</th><th>Закр.</th><th>WR</th>
       <th>Итог R</th>${pf ? "<th>PF</th>" : ""}<th>MFE</th></tr></thead><tbody>${body ||
       `<tr><td colspan="${pf ? 7 : 6}" class="empty-muted">Нет входов</td></tr>`}</tbody></table>`;
   }
 
   function recent(items, { shortTicker, fmtTs, trEnum, signalPrice }) {
     const body = items.map((s, i) => `<tr class="clickable" tabindex="0" data-item="${i}">
-      <td><strong>${escape(shortTicker(s.symbol))}</strong> · ${escape(s.tf)}</td>
-      <td class="${s.direction === "LONG" ? "tag-bull" : "tag-bear"}">${escape(s.direction)}</td>
-      <td>${escape(trEnum(s.entry_mode))} · ${escape(trEnum(s.structure_type))}</td>
+      <td><strong>${escapeHtml(shortTicker(s.symbol))}</strong> · ${escapeHtml(s.tf)}</td>
+      <td class="${s.direction === "LONG" ? "tag-bull" : "tag-bear"}">${escapeHtml(s.direction)}</td>
+      <td>${escapeHtml(trEnum(s.entry_mode))} · ${escapeHtml(trEnum(s.structure_type))}</td>
       <td>${badge(s.status, s.result_r, s.tp1_hit, s.same_bar_conflict)}</td>
-      <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => escape(signalPrice(s.symbol, v))).join(" / ")}</td>
-      <td>${signed(s.mfe_r)} / ${adverse(s.mae_r)}</td>
-      <td>${escape(fmtTs(s.created_at_ms / 1000))}</td></tr>`).join("");
+      <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => escapeHtml(signalPrice(s.symbol, v))).join(" / ")}</td>
+      <td>${s.excursion_formula === "legacy_fee_denom"
+        ? '<span class="tag-warn" title="История свечей неполна: пересчёт в ценовые единицы не подтверждён">Старые единицы</span>'
+        : s.excursion_formula === "price_risk_v2"
+          ? signed(s.mfe_r) + " / " + adverse(s.mae_r)
+          : '<span class="tag-warn">Формула не подтверждена</span>'}</td>
+      <td>${escapeHtml(fmtTs(s.created_at_ms / 1000))}</td></tr>`).join("");
     return `<table class="stats-items"><caption>Последние сигналы · в работе и закрытые</caption>
       <thead><tr><th>Монета · ТФ</th><th>Сторона</th><th>Вход · Структура</th><th>Отработка</th>
       <th>Вход / SL / TP</th><th>MFE / MAE</th><th>Публикация (UTC)</th></tr></thead>

@@ -11,6 +11,11 @@ from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import load_market_snapshot, seed_signal_outcomes
+from pt_platform.storage.outcome_context import (
+    LEGACY_EXCURSION_FORMULA,
+    PRICE_RISK_FORMULA,
+    price_excursions,
+)
 from pt_platform.strategies.common import StrategyPolicy
 
 # Reconnect catch-up and live flushes may overlap on different collector threads.
@@ -26,6 +31,7 @@ _UPDATE = """
         same_bar_conflict=:same_bar_conflict, filled_at_ms=:filled_at_ms,
         filled_bar_ts=:filled_bar_ts, resolved_at_ms=:resolved_at_ms,
         resolved_price=:resolved_price, result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
+        excursion_formula=:excursion_formula,
         resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
 """
@@ -33,6 +39,7 @@ _UPDATE = """
 _PROGRESS = """
     UPDATE signal_outcomes SET tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
         result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
+        excursion_formula=:excursion_formula,
         resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
 """
@@ -40,7 +47,7 @@ _OPEN = """
     SELECT plan_id, symbol, tf, direction, status, created_at_ms, cancel_reason,
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
-        resolved_at_ms, resolved_price, resolution_tf,
+        resolved_at_ms, resolved_price, resolution_tf, excursion_formula,
         (SELECT json_extract(meta_json,'$.zone_id') FROM trade_plans p
           WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id
     FROM signal_outcomes WHERE status IN ('PENDING','ACTIVE') AND created_at_ms <= ?
@@ -104,10 +111,16 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     favorable, adverse = (high, low) if sign == 1 else (low, high)
     cost = entry * (policy.maker_fee_rate + policy.spread_cost_rate)
     risk = abs(entry - sl) + cost + sl * policy.taker_fee_rate
-    price_risk = max(abs(entry - sl), 1e-12)
     confirmed = close if filling else favorable
-    state["mfe_r"] = max(state["mfe_r"] or 0, sign * (confirmed - entry) / price_risk)
-    state["mae_r"] = max(state["mae_r"] or 0, sign * (entry - adverse) / price_risk)
+    # Incomplete legacy active histories cannot be mixed with new gross excursions.
+    # Preserve their last recorded values and finish tracking the outcome normally.
+    if state["excursion_formula"] == PRICE_RISK_FORMULA:
+        excursion = price_excursions(entry, sl, state["direction"], confirmed, adverse)
+        if excursion is None:
+            state["excursion_formula"] = LEGACY_EXCURSION_FORMULA
+        else:
+            state["mfe_r"] = max(state["mfe_r"] or 0, excursion[0])
+            state["mae_r"] = max(state["mae_r"] or 0, excursion[1])
 
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
