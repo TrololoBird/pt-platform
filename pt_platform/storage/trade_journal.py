@@ -89,12 +89,12 @@ def enrich_closed_trade(conn: sqlite3.Connection, rowid: int) -> None:
                        WHEN 'LONG' THEN max(0, max(m.mark_price)-t.entry_price,
                                                t.exit_price-t.entry_price)
                        ELSE max(0, t.entry_price-min(m.mark_price), t.entry_price-t.exit_price)
-                     END / t.entry_price,
+                     END / NULLIF(t.entry_price, 0),
                      100.0 * CASE t.side
                        WHEN 'LONG' THEN min(0, min(m.mark_price)-t.entry_price,
                                                t.exit_price-t.entry_price)
                        ELSE min(0, t.entry_price-max(m.mark_price), t.entry_price-t.exit_price)
-                     END / t.entry_price,
+                     END / NULLIF(t.entry_price, 0),
                      count(*)
               FROM position_marks m
               WHERE m.account_id=t.account_id AND m.mode=t.mode AND m.symbol=t.symbol

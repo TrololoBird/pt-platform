@@ -1,10 +1,14 @@
 """FIFO lot accounting and transactional realized PnL reconstruction."""
 
+import logging
+import math
 from collections import deque
 from dataclasses import dataclass
 
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import record_closed_trade_conn
+
+LOGGER = logging.getLogger("pt_platform.execution.fifo")
 
 
 @dataclass
@@ -32,24 +36,42 @@ def reconstruct_trades_pnl_from_fills(
         """
         SELECT f.fill_id, f.position_side, f.side, f.price, f.amount,
                f.fee, f.fee_currency, f.ts_ms,
-               COALESCE(o1.plan_id, o2.plan_id) AS plan_id,
-               COALESCE(o1.owner, o2.owner, 'EXTERNAL') AS owner,
-               COALESCE(o1.role, o2.role) AS role
+               COALESCE(o2.plan_id, o1.plan_id) AS plan_id,
+               COALESCE(o2.owner, o1.owner, 'EXTERNAL') AS owner,
+               COALESCE(o2.role, o1.role) AS role
         FROM fills f
-        LEFT JOIN orders o1
-               ON o1.account_id = f.account_id AND o1.mode = f.mode AND o1.symbol = f.symbol
-              AND o1.position_side=f.position_side
-                  AND f.exchange_order_id IS NULL AND o1.client_order_id = f.client_order_id
         LEFT JOIN orders o2
                ON o2.account_id = f.account_id AND o2.mode = f.mode AND o2.symbol = f.symbol
-              AND o2.position_side=f.position_side AND o2.exchange_order_id = f.exchange_order_id
+              AND o2.position_side = f.position_side
+              AND o2.exchange_order_id IS NOT NULL AND o2.exchange_order_id <> ''
+              AND o2.exchange_order_id = f.exchange_order_id
+        LEFT JOIN orders o1
+               ON o1.account_id = f.account_id AND o1.mode = f.mode AND o1.symbol = f.symbol
+              AND o1.position_side = f.position_side
+              AND o2.client_order_id IS NULL
+              AND (f.exchange_order_id IS NULL OR o1.exchange_order_id IS NULL)
+              AND f.client_order_id IS NOT NULL
+              AND o1.client_order_id = f.client_order_id
         WHERE f.account_id = ? AND f.mode = ? AND f.symbol = ?
-        ORDER BY f.ts_ms, length(f.fill_id), f.fill_id;
+        ORDER BY f.ts_ms,
+                 CASE WHEN COALESCE(o2.role, o1.role) = 'ENTRY' THEN 0 ELSE 1 END,
+                 length(COALESCE(f.exchange_order_id, '')),
+                 COALESCE(f.exchange_order_id, ''),
+                 length(f.fill_id),
+                 f.fill_id;
         """,
         (account_id, mode, symbol),
     )
 
-    quote_ccy = symbol.split(":")[-1] if ":" in symbol else "USDT"
+    if ":" in symbol:
+        quote_ccy = symbol.split(":")[-1].upper()
+    elif "/" in symbol:
+        quote_ccy = symbol.split("/")[-1].upper()
+    else:
+        quote_ccy = "USDT"
+    valid_fee_ccys = (
+        {quote_ccy, "VST"} if (mode.upper() == "VST" and quote_ccy == "USDT") else {quote_ccy}
+    )
     lots_by_ps: dict[str, deque[_OpenLot]] = {}
     closed_records: list[
         tuple[str, str | None, str, str, float, float, float, float, str, bool, str, int, int]
@@ -58,18 +80,36 @@ def reconstruct_trades_pnl_from_fills(
     for r in rows:
         fill_id = str(r["fill_id"])
         ps = str(r["position_side"] or "BOTH")
-        side_raw = str(r["side"]).upper()
+        side_raw = str(r["side"] or "").upper()
+        if side_raw not in ("BUY", "SELL"):
+            LOGGER.warning("Skipping fill %s on %s with invalid side %r", fill_id, symbol, side_raw)
+            continue
         fill_dir = "LONG" if side_raw == "BUY" else "SHORT"
         qty = float(r["amount"])
         price = float(r["price"])
         fee = float(r["fee"])
-        fee_ccy = str(r["fee_currency"] or "UNKNOWN").upper()
+        raw_ccy = str(r["fee_currency"] or "").strip().upper()
+        fee_ccy = raw_ccy if raw_ccy else "UNKNOWN"
         ts_ms = int(r["ts_ms"])
         plan_id = str(r["plan_id"]) if r["plan_id"] is not None else None
         is_bot = str(r["owner"]) == "BOT"
-        if qty <= 0.0 or price <= 0.0:
+        if (
+            not math.isfinite(qty)
+            or not math.isfinite(price)
+            or not math.isfinite(fee)
+            or qty <= 0.0
+            or price <= 0.0
+        ):
+            LOGGER.warning(
+                "Skipping fill %s on %s with non-finite/invalid qty=%r price=%r fee=%r",
+                fill_id,
+                symbol,
+                qty,
+                price,
+                fee,
+            )
             continue
-        fee_in_quote = fee_ccy == quote_ccy
+        fee_in_quote = fee_ccy in valid_fee_ccys
         fee_per_unit = (fee / qty) if fee_in_quote else 0.0
         fee_incomplete = (fee != 0.0) and (not fee_in_quote)
         lots = lots_by_ps.setdefault(ps, deque())
@@ -83,6 +123,14 @@ def reconstruct_trades_pnl_from_fills(
             total_fee = closed_qty * (lot.fee_per_unit + fee_per_unit)
             trade_id = f"{account_id}_{mode}_{symbol}_{ps}_{fill_id}_{match_idx}"
             close_origin = "BOT" if is_bot else "EXTERNAL"
+            if lot.fee_incomplete:
+                trade_fee_ccy = lot.fee_currency
+            elif fee_incomplete or (fee != 0.0 and fee_ccy != "UNKNOWN"):
+                trade_fee_ccy = fee_ccy
+            elif lot.fee_currency != "UNKNOWN":
+                trade_fee_ccy = lot.fee_currency
+            else:
+                trade_fee_ccy = quote_ccy
             if lot.bot_entry:
                 closed_records.append(
                     (
@@ -94,7 +142,7 @@ def reconstruct_trades_pnl_from_fills(
                         price,
                         closed_qty,
                         total_fee,
-                        lot.fee_currency if lot.fee_incomplete else fee_ccy,
+                        trade_fee_ccy,
                         lot.fee_incomplete or fee_incomplete,
                         close_origin,
                         lot.opened_at_ms,

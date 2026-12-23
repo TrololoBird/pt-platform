@@ -15,8 +15,16 @@ def load_market_context(
     """Load live market context with separate ticker/mark/OI clocks and strict SHORT freshness."""
     now_ms = int(time.time() * 1000)
 
-    # Resolve futures symbol if a spot symbol like BTC/USDT was passed
-    lookup_sym = symbol if ":" in symbol else f"{symbol}:USDT"
+    # Resolve futures symbol if a spot symbol like BTC/USDT or PEPE/USDT was passed
+    if ":" in symbol:
+        lookup_sym = symbol
+    else:
+        sp = market_pool.fetchone(
+            "SELECT futures_symbol FROM spot_instruments "
+            "WHERE symbol = ? AND is_active = 1 AND futures_symbol IS NOT NULL LIMIT 1;",
+            (symbol,),
+        )
+        lookup_sym = str(sp["futures_symbol"]) if sp is not None else f"{symbol}:USDT"
     inst = market_pool.fetchone(
         """
         SELECT tradable_on_bingx, tradable_on_bingx_live,

@@ -146,6 +146,9 @@ CREATE TABLE IF NOT EXISTS force_orders (
 CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts
     ON force_orders (symbol, ts_ms DESC);
 
+CREATE INDEX IF NOT EXISTS idx_force_orders_ts
+    ON force_orders (ts_ms);
+
 CREATE TABLE IF NOT EXISTS htf_cache (
     symbol TEXT NOT NULL,
     tf TEXT NOT NULL,
@@ -153,6 +156,9 @@ CREATE TABLE IF NOT EXISTS htf_cache (
     payload_json TEXT NOT NULL,
     PRIMARY KEY(symbol,tf,close_ms)
 ) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_htf_cache_close
+    ON htf_cache (close_ms);
 
 CREATE TABLE IF NOT EXISTS collector_health (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -301,6 +307,9 @@ CREATE INDEX IF NOT EXISTS idx_decision_traces_sym_tf_bar
 
 CREATE INDEX IF NOT EXISTS idx_decision_traces_plan
     ON decision_traces (plan_id);
+
+CREATE INDEX IF NOT EXISTS idx_decision_traces_eval
+    ON decision_traces (evaluated_at_ms);
 
 CREATE TABLE IF NOT EXISTS spot_instruments (
     symbol TEXT PRIMARY KEY,
@@ -498,6 +507,9 @@ CREATE TABLE IF NOT EXISTS oms_events (
 
 CREATE INDEX IF NOT EXISTS idx_oms_events_id
     ON oms_events (id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_orders_plan
+    ON orders (account_id, mode, plan_id);
 """
 )
 
@@ -554,12 +566,25 @@ def _add_column_if_missing(
 def _copy_rows(
     conn: sqlite3.Connection, source: str, target: str, columns: set[str],
 ) -> None:
-    """Copy only canonical columns between migration tables, without interpolating values."""
+    """Copy only canonical columns between migration tables, preserving NOT NULL defaults."""
     if not columns or not all(name.isidentifier() for name in (source, target, *columns)):
         raise ValueError("Invalid migration identifier")
-    names = ", ".join(f'"{name}"' for name in sorted(columns))
+    target_info = {
+        str(r[1]): (int(r[3]), r[4])
+        for r in conn.execute(f'PRAGMA table_info("{target}");').fetchall()
+    }
+    ordered = sorted(columns)
+    dest_names = ", ".join(f'"{name}"' for name in ordered)
+    select_exprs: list[str] = []
+    for name in ordered:
+        notnull, dflt = target_info.get(name, (0, None))
+        if notnull and dflt is not None:
+            select_exprs.append(f'COALESCE("{name}", {dflt})')
+        else:
+            select_exprs.append(f'"{name}"')
     statement = " ".join((
-        "INSERT INTO", f'"{target}"', f"({names})", "SELECT", names, "FROM", f'"{source}"',
+        "INSERT INTO", f'"{target}"', f"({dest_names})", "SELECT", ", ".join(select_exprs),
+        "FROM", f'"{source}"',
     ))
     conn.execute(statement)
 
@@ -569,6 +594,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version > 8:
         raise RuntimeError(f"Unsupported market schema v{version}")
+    _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
@@ -597,7 +623,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         end = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS decision_traces", start)
         table, *indexes = MARKET_SCHEMA_SQL[start:end].strip().rstrip(";").split(";")
         conn.execute(table)
-        columns = _table_columns(conn, "signal_outcomes")
+        columns = _table_columns(conn, "signal_outcomes") & _table_columns(conn, "old_outcomes")
         _copy_rows(conn, "old_outcomes", "signal_outcomes", columns)
         conn.execute("DROP TABLE old_outcomes")
         for index in indexes:
@@ -691,6 +717,12 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_decision_traces_plan ON decision_traces (plan_id);"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decision_traces_eval "
+        "ON decision_traces (evaluated_at_ms);"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_force_orders_ts ON force_orders (ts_ms);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_htf_cache_close ON htf_cache (close_ms);")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS spot_instruments (
@@ -825,16 +857,23 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         ddl = EXECUTION_SCHEMA_SQL[start : EXECUTION_SCHEMA_SQL.index(";", start)]
         current = conn.execute(f"PRAGMA table_info({table})").fetchall()
         replacement = ddl.replace("IF NOT EXISTS ", "", 1)
-        conn.execute(replacement.replace(f" {table} (", f" {table}_new (", 1))
-        desired = conn.execute(f"PRAGMA table_info({table}_new)").fetchall()
+        temp_name = f"temp_{table}_check"
+        conn.execute(
+            replacement.replace(f"CREATE TABLE {table} (", f"CREATE TEMP TABLE {temp_name} (", 1)
+        )
+        desired = conn.execute(f"PRAGMA temp.table_info({temp_name})").fetchall()
+        conn.execute(f"DROP TABLE temp.{temp_name}")
         if [tuple(r) for r in desired] == [tuple(r) for r in current]:
-            conn.execute(f"DROP TABLE {table}_new")
             continue
+        conn.execute(replacement.replace(f" {table} (", f" {table}_new (", 1))
         common = {r[1] for r in current} & {r[1] for r in desired}
         _copy_rows(conn, table, f"{table}_new", common)
         conn.execute(f"DROP TABLE {table}")
         conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_oms_events_id ON oms_events(id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_plan ON orders (account_id, mode, plan_id)"
+    )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_exchange_scope "
         "ON orders(account_id,mode,symbol,position_side,exchange_order_id) "

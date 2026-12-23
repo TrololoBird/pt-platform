@@ -223,6 +223,12 @@ class CollectorService:
         self._force_orders: list[ForceOrderEvent] = []
         self._latest_tickers: dict[str, TickerSnapshot] = {}
         self._unhealed_series: set[tuple[str, Timeframe]] = set()
+        self._last_closed_open_ts: dict[tuple[str, Timeframe], int] = {}
+        self._disconnect_watermark: dict[tuple[str, Timeframe], int] = {}
+        self._heal_attempts: dict[tuple[str, Timeframe], int] = {}
+        self._heal_next_retry: dict[tuple[str, Timeframe], float] = {}
+        self._blocked_evals: dict[tuple[str, Timeframe], list[QueueItem]] = {}
+        self._next_blocked_retry_s = 0.0
         self._heal_queue: asyncio.Queue[list[tuple[str, Timeframe]]] = asyncio.Queue(
             maxsize=_MAX_HEAL_QUEUE
         )
@@ -284,6 +290,10 @@ class CollectorService:
     def _on_closed_candle(self, candle: Candle) -> None:
         if not candle.is_closed:
             return
+        pair = (candle.symbol, candle.tf)
+        prev_open = self._last_closed_open_ts.get(pair, -1)
+        if candle.open_ts > prev_open:
+            self._last_closed_open_ts[pair] = candle.open_ts
         self._close_timing.received(candle, int(time.time() * 1000))
         if not self._backfill_ready.is_set():
             self._ws_candle_buffer.append(candle)
@@ -319,11 +329,18 @@ class CollectorService:
         affected = parse_reconnected_kline_series(streams, self._ex_id_to_inst)
         for pair in affected:
             self._unhealed_series.add(pair)
+            wm = self._last_closed_open_ts.get(pair)
+            if wm is not None:
+                self._disconnect_watermark.setdefault(pair, wm)
         if affected:
             self._telemetry.add_degraded("ws_shard_disconnected")
             LOGGER.info(
                 "WS shard %d disconnected; marked %d series unhealed", shard_id, len(affected)
             )
+
+    def _on_all_shards_connected(self) -> None:
+        self._telemetry.clear_degraded("ws_shard_disconnected")
+        self._telemetry.clear_degraded("ws_initial_ack_timeout")
 
     def _on_shard_reconnected(self, shard_id: int, streams: list[str]) -> None:
         affected = parse_reconnected_kline_series(streams, self._ex_id_to_inst)
@@ -331,12 +348,13 @@ class CollectorService:
             LOGGER.info("WS shard %d reconnected; healing %d series", shard_id, len(affected))
             self._enqueue_heal(affected)
         if self._ws is not None and self._ws.shards_connected >= self._ws.shards_total:
-            self._telemetry.clear_degraded("ws_shard_disconnected")
-            self._telemetry.clear_degraded("ws_initial_ack_timeout")
+            self._on_all_shards_connected()
 
     async def run(self, *, duration_s: float | None = None) -> None:
         """Start collector, supervise background tasks from launch, and run zero-gap backfill."""
-        self._writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        await asyncio.to_thread(
+            self._writer.init_schema, MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema
+        )
         self._telemetry.install_gc_hook()
         bg_tasks: list[asyncio.Task[None]] = []
         try:
@@ -365,6 +383,7 @@ class CollectorService:
                 on_shard_reconnected=self._on_shard_reconnected,
                 on_shard_disconnected=self._on_shard_disconnected,
                 on_subscribe_error=self._on_subscribe_error,
+                on_all_shards_connected=self._on_all_shards_connected,
             )
 
             await self._ws.start()
@@ -522,12 +541,40 @@ class CollectorService:
 
     async def _reconnect_heal_loop(self) -> None:
         while not self._stop_evt.is_set():
-            try:
-                series_list = await asyncio.wait_for(self._heal_queue.get(), timeout=_HEAL_RETRY_S)
-            except TimeoutError:
-                series_list = list(self._unhealed_series)
+            now_s = time.monotonic()
+            due_retries = [
+                pair
+                for pair in self._unhealed_series
+                if self._heal_next_retry.get(pair, 0.0) <= now_s
+            ]
+            timeout_s = _HEAL_RETRY_S
+            if self._unhealed_series and not due_retries:
+                next_due = min(
+                    self._heal_next_retry.get(p, now_s + _HEAL_RETRY_S)
+                    for p in self._unhealed_series
+                )
+                timeout_s = max(0.005, min(next_due - now_s, _HEAL_RETRY_S))
+            queued: list[tuple[str, Timeframe]] = []
+            with contextlib.suppress(TimeoutError):
+                queued = await asyncio.wait_for(self._heal_queue.get(), timeout=timeout_s)
+            now_s = time.monotonic()
+            due_retries = [
+                pair
+                for pair in self._unhealed_series
+                if self._heal_next_retry.get(pair, 0.0) <= now_s
+            ]
+            series_list = list(dict.fromkeys([*queued, *due_retries]))
             if not series_list:
                 continue
+            healed_max_close = 0
+
+            def _on_healed_closes(candles: Sequence[Candle]) -> None:
+                nonlocal healed_max_close
+                for c in candles:
+                    if c.close_ts > healed_max_close:
+                        healed_max_close = c.close_ts
+                self._enqueue_evaluations(candles)
+
             try:
                 healed = await heal_reconnected_series(
                     rest=self._rest,
@@ -537,27 +584,72 @@ class CollectorService:
                     series_list=series_list,
                     unhealed_series=self._unhealed_series,
                     queue_new_closes=self._backfill_ready.is_set(),
-                    on_new_closes=self._enqueue_evaluations,
+                    on_new_closes=_on_healed_closes,
                     concurrency=max(self._cfg.collector.backfill_concurrency // 2, 2),
                     on_error=self._telemetry.record_error,
+                    queue_after_ts=self._disconnect_watermark,
                 )
             except Exception:
                 self._telemetry.record_error("reconnect_heal")
                 LOGGER.exception("Reconnect batch failed, retaining series for retry")
+                for pair in series_list:
+                    attempts = self._heal_attempts.get(pair, 0) + 1
+                    self._heal_attempts[pair] = attempts
+                    self._heal_next_retry[pair] = time.monotonic() + min(
+                        _HEAL_RETRY_S * (2 ** (attempts - 1)), max(300.0, _HEAL_RETRY_S)
+                    )
                 continue
+            cleared_syms: set[str] = set()
+            for pair in series_list:
+                if pair not in self._unhealed_series:
+                    self._disconnect_watermark.pop(pair, None)
+                    self._heal_attempts.pop(pair, None)
+                    self._heal_next_retry.pop(pair, None)
+                    cleared_syms.add(pair[0])
+                else:
+                    attempts = self._heal_attempts.get(pair, 0) + 1
+                    self._heal_attempts[pair] = attempts
+                    self._heal_next_retry[pair] = time.monotonic() + min(
+                        _HEAL_RETRY_S * (2 ** (attempts - 1)), max(300.0, _HEAL_RETRY_S)
+                    )
+            if cleared_syms:
+                self._release_blocked_evals(symbols=cleared_syms)
             self._candles_written += healed
             if healed > 0:
                 self._scanner_refresh.update(series_list)
                 if self._backfill_ready.is_set():
-                    await asyncio.to_thread(
-                        track_signals,
-                        self._writer,
-                        self._policy,
-                        now_ms=self._ws.last_exchange_event_ms if self._ws else 0,
-                        symbols={sym for sym, _ in series_list},
+                    track_syms = {sym for sym, _ in series_list} - {
+                        sym for sym, _ in self._unhealed_series
+                    }
+                    track_now = max(
+                        self._ws.last_exchange_event_ms if self._ws else 0, healed_max_close
                     )
+                    if track_syms and track_now > 0:
+                        await asyncio.to_thread(
+                            track_signals,
+                            self._writer,
+                            self._policy,
+                            now_ms=track_now,
+                            symbols=track_syms,
+                        )
             if not self._unhealed_series:
                 self._telemetry.clear_degraded("unhealed_series")
+
+    def _release_blocked_evals(self, *, symbols: set[str] | None = None) -> None:
+        keys = (
+            [k for k in self._blocked_evals if k[0] in symbols]
+            if symbols is not None
+            else list(self._blocked_evals)
+        )
+        for key in keys:
+            if key in self._unhealed_series:
+                continue
+            sym, tf = key
+            if any(s == sym and TF_MS[h] > TF_MS[tf] for s, h in self._unhealed_series):
+                continue
+            for item in self._blocked_evals.pop(key, ()):
+                if item[-1] in self._incomplete_eval_bars:
+                    self._eval_queue.put_nowait(item)
 
     async def _scanner_refresh_loop(self) -> None:
         """Compute startup and healed snapshots, leaving live closes to the signal loop."""
@@ -642,7 +734,9 @@ class CollectorService:
         self._telemetry.clear_degraded("candle_write")
         self._enqueue_evaluations(batch)
         self._close_timing.written(batch, committed, len(self._incomplete_eval_bars))
-        symbols = {c.symbol for c in batch if c.is_closed}
+        symbols = {c.symbol for c in batch if c.is_closed} - {
+            sym for sym, _ in self._unhealed_series
+        }
         if symbols:
             await asyncio.to_thread(
                 track_signals,
@@ -691,6 +785,9 @@ class CollectorService:
             if tf in ("15m", "1h", "4h")
         )
         while not self._stop_evt.is_set():
+            if self._blocked_evals and time.monotonic() >= self._next_blocked_retry_s:
+                self._next_blocked_retry_s = time.monotonic() + _HEAL_RETRY_S
+                self._release_blocked_evals()
             if self._eval_queue.empty() and (symbol := next(warmup, None)) is not None:
                 if self._ws is None:
                     raise RuntimeError("Higher timeframe warmup requires market WS")
@@ -709,6 +806,7 @@ class CollectorService:
                 await asyncio.sleep(1)
 
     async def _drain_evaluations(self) -> None:
+        self._release_blocked_evals()
         blocked = set(self._unhealed_series)
         retry: list[QueueItem] = []
         next_health = 0.0
@@ -732,7 +830,17 @@ class CollectorService:
                 self._incomplete_eval_bars.pop((c.symbol, c.tf, c.open_ts), None)
                 if c.tf in ("15m", "1h", "4h"):
                     self._prepare_next.add((c.symbol, c.tf))
-            retry.extend(it for it in items if it[-1] in self._incomplete_eval_bars)
+            retry_items = [it for it in items if it[-1] in self._incomplete_eval_bars]
+            for it in retry_items:
+                bar = self._incomplete_eval_bars[it[-1]]
+                sym, tf = bar.symbol, bar.tf
+                is_blocked = (sym, tf) in blocked or any(
+                    s == sym and TF_MS[h] > TF_MS[tf] for s, h in blocked
+                )
+                if is_blocked:
+                    self._blocked_evals.setdefault((sym, tf), []).append(it)
+                else:
+                    retry.append(it)
             self._close_timing.evaluated(completed, int(time.time() * 1000))
             self._record_tf_batch_progress(completed)
             if plans or alerts:
@@ -763,18 +871,22 @@ class CollectorService:
         alerts_written = 0
         ok_bars: list[Candle] = []
         failed_bars: list[Candle] = []
+        effective_blocked = set(blocked)
+        for c in chunk:
+            if any(s == c.symbol and TF_MS[h] > TF_MS[c.tf] for s, h in blocked):
+                effective_blocked.add((c.symbol, c.tf))
         self._batch = CloseBatch()
         for c in chunk:
-            if (c.symbol, c.tf) not in blocked:
+            if (c.symbol, c.tf) not in effective_blocked:
                 try:
                     self._batch.prepare(self._writer, self._analysis, c)
                 except (sqlite3.Error, ValueError, RuntimeError) as exc:
                     self._telemetry.record_error("snapshot_load")
                     LOGGER.warning("Cannot prepare %s %s: %s", c.symbol, c.tf, exc)
-                    blocked.add((c.symbol, c.tf))
+                    effective_blocked.add((c.symbol, c.tf))
                     failed_bars.append(c)
         for c in chunk:
-            if (c.symbol, c.tf) in blocked:
+            if (c.symbol, c.tf) in effective_blocked:
                 continue
             before = len(self._batch.traces)
             try:
@@ -784,7 +896,7 @@ class CollectorService:
                 ok_bars.append(c)
             except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
                 del self._batch.traces[before:]
-                blocked.add((c.symbol, c.tf))
+                effective_blocked.add((c.symbol, c.tf))
                 failed_bars.append(c)
                 self._telemetry.record_error("signal_eval_bar")
                 LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)

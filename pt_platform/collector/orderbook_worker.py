@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
@@ -483,6 +484,7 @@ class OrderBookWorker:
         self._latest_radar: dict[str, OrderBookRadarResult] = {}
         self._stop_evt = asyncio.Event()
         self._resync_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        self._resync_pending: set[tuple[int, str]] = set()
         self._last_eval_ms = 0
         self._last_depth_ms = 0
         self._last_book_ticker_ms = 0
@@ -560,12 +562,19 @@ class OrderBookWorker:
         asks = [(float(p), float(q)) for p, q in data.get("asks", [])]
         return last_id, bids, asks
 
+    def _enqueue_resync(self, gen: int, ex: str) -> None:
+        key = (gen, ex)
+        if key in self._resync_pending:
+            return
+        self._resync_pending.add(key)
+        self._resync_queue.put_nowait(key)
+
     def _on_public_ack_ready(self, gen: int) -> None:
         if gen != self._generation:
             return
         self._public_acked = True
         for ex in self._books:
-            self._resync_queue.put_nowait((gen, ex))
+            self._enqueue_resync(gen, ex)
 
     def _on_market_ack_ready(self, gen: int) -> None:
         if gen != self._generation:
@@ -596,7 +605,8 @@ class OrderBookWorker:
         etype = msg.get("e")
         ex_id = str(msg.get("s") or msg.get("ps") or "").upper()
         # st=1 USD-M, st=2 COIN-M. Pair must never override contract symbol.
-        if msg.get("st", 1) not in (1, "1") or ex_id not in self._books:
+        st = msg.get("st", 1)
+        if isinstance(st, bool) or st not in (1, "1") or ex_id not in self._books:
             return
         now_ms = int(time.time() * 1000)
 
@@ -621,7 +631,7 @@ class OrderBookWorker:
                 tracker = self._trackers.get(ex_id)
                 if tracker is not None:
                     tracker.reset()
-                self._resync_queue.put_nowait((gen, ex_id))
+                self._enqueue_resync(gen, ex_id)
         elif etype == "aggTrade":
             self._last_agg_trade_ms = now_ms
             price = float(msg.get("p") or 0.0)
@@ -657,6 +667,7 @@ class OrderBookWorker:
         self._last_eval_ms = 0
         self._stop_evt.clear()
         self._resync_queue = asyncio.Queue()
+        self._resync_pending.clear()
         self._books = {ex: LocalOrderBook(ex) for ex in targets}
         ticks = tick_size_map or {}
         self._trackers = {
@@ -702,15 +713,18 @@ class OrderBookWorker:
                         LOGGER.warning("Layer B child task %s failed: %s", task.get_name(), exc)
             finally:
                 self._stop_evt.set()
-                await self._disconnect_active_transports()
                 all_tasks: list[asyncio.Task[Any]] = [*children, stop_task]
                 for t in all_tasks:
                     t.cancel()
-                await asyncio.gather(*all_tasks, return_exceptions=True)
-                self._generation += 1
-                self._books.clear()
-                self._latest_radar.clear()
-                self._last_depth_ms = self._last_book_ticker_ms = self._last_agg_trade_ms = 0
+                try:
+                    await self._disconnect_active_transports()
+                finally:
+                    await asyncio.gather(*all_tasks, return_exceptions=True)
+                    self._generation += 1
+                    self._books.clear()
+                    self._latest_radar.clear()
+                    self._resync_pending.clear()
+                    self._last_depth_ms = self._last_book_ticker_ms = self._last_agg_trade_ms = 0
 
     def close(self) -> None:
         """Release the long-lived focus reader only on service shutdown."""
@@ -727,17 +741,19 @@ class OrderBookWorker:
             self._market_transport.disconnect()
 
     async def _disconnect_active_transports(self) -> None:
-        transports = [self._public_transport, self._market_transport]
+        transports = [t for t in (self._public_transport, self._market_transport) if t is not None]
         self._public_transport = None
         self._market_transport = None
-        for transport in transports:
-            if transport is None:
-                continue
+
+        async def _close_one(transport: picows.WSTransport) -> None:
             transport.disconnect()
             try:
                 await asyncio.wait_for(transport.wait_disconnected(), timeout=3.0)
             except (TimeoutError, OSError, picows.WSError):
                 LOGGER.warning("Layer B disconnect failed", exc_info=True)
+
+        if transports:
+            await asyncio.gather(*(_close_one(t) for t in transports), return_exceptions=True)
 
     def _reset_all_books_unsynced(self, gen: int) -> None:
         if gen != self._generation:
@@ -764,8 +780,10 @@ class OrderBookWorker:
                 on_disconnected=on_disc,
             )
 
+        backoff = 1.0
         while not self._stop_evt.is_set() and gen == self._generation:
             transport: picows.WSTransport | None = None
+            conn_start_s = time.monotonic()
             try:
                 transport, _ = await picows.ws_connect(
                     _factory,
@@ -794,13 +812,17 @@ class OrderBookWorker:
                 else:
                     if self._market_transport is transport:
                         self._market_transport = None
-                    self._market_acked = False
+                    self._on_market_disconnected(gen)
             if not self._stop_evt.is_set() and gen == self._generation:
-                await asyncio.sleep(2.0)
+                if (time.monotonic() - conn_start_s) >= 30.0:
+                    backoff = 1.0
+                await asyncio.sleep((0.5 + secrets.randbelow(501) / 1000.0) * backoff)
+                backoff = min(backoff * 2.0, 30.0)
 
     async def _resync_loop(self, gen: int, session: aiohttp.ClientSession) -> None:
         while not self._stop_evt.is_set() and gen == self._generation:
             item_gen, ex = await self._resync_queue.get()
+            self._resync_pending.discard((item_gen, ex))
             if item_gen != gen or not self._public_acked:
                 continue
             book = self._books.get(ex)
@@ -816,7 +838,7 @@ class OrderBookWorker:
                 if not book.apply_snapshot(last_update_id=last_id, bids=bids, asks=asks):
                     LOGGER.info("L2 sequence gap on %s during snapshot; retrying resync", ex)
                     await asyncio.sleep(1.0)
-                    self._resync_queue.put_nowait((gen, ex))
+                    self._enqueue_resync(gen, ex)
             except asyncio.CancelledError:
                 raise
             except (
@@ -826,7 +848,7 @@ class OrderBookWorker:
                 LOGGER.warning("L2 snapshot failed for %s: %s", ex, exc)
                 await asyncio.sleep(2.0)
                 if gen == self._generation and self._public_acked:
-                    self._resync_queue.put_nowait((gen, ex))
+                    self._enqueue_resync(gen, ex)
 
     async def _eval_loop(self, gen: int, interval_s: float) -> None:
         while not self._stop_evt.is_set() and gen == self._generation:

@@ -24,6 +24,7 @@ from pt_platform.core.types import (
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     get_candle_series_state,
+    get_series_max_open_ts,
     get_spot_1d_series_state,
     write_candles,
     write_oi_funding,
@@ -171,6 +172,8 @@ async def _fetch_bingx_swap_symbols(*, sandbox: bool) -> set[str]:
             sym = market.get("symbol")
             if isinstance(sym, str):
                 tradable.add(sym)
+    if not tradable:
+        raise RuntimeError(f"Empty BingX swap catalog (sandbox={sandbox})")
     return tradable
 
 
@@ -182,12 +185,12 @@ async def fetch_bingx_catalogs() -> tuple[set[str] | None, set[str] | None, int]
     try:
         live_syms = await _fetch_bingx_swap_symbols(sandbox=False)
         LOGGER.info("Loaded %d active BingX LIVE USDT-M swap symbols", len(live_syms))
-    except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
+    except (ccxt_async.BaseError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         LOGGER.warning("Failed to load BingX LIVE catalog: %s", exc)
     try:
         vst_syms = await _fetch_bingx_swap_symbols(sandbox=True)
         LOGGER.info("Loaded %d active BingX VST USDT-M swap symbols", len(vst_syms))
-    except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
+    except (ccxt_async.BaseError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         LOGGER.warning("Failed to load BingX VST catalog: %s", exc)
     return live_syms, vst_syms, checked_ms
 
@@ -212,11 +215,19 @@ def parse_reconnected_kline_series(
 def cached_bingx_catalog(writer: DBWriter) -> dict[str, tuple[bool, bool, int]]:
     """Use stored eligibility without claiming a new exchange check."""
     rows = writer.fetchall(
-        "SELECT symbol, tradable_on_bingx_live, tradable_on_bingx_vst, bingx_checked_ms "
-        "FROM instruments"
+        "SELECT symbol, tradable_on_bingx_live, tradable_on_bingx_vst, bingx_checked_ms, "
+        "tradable_on_bingx FROM instruments"
     )
     LOGGER.info("Read %d stored BingX instrument records", len(rows))
-    return {r[0]: (bool(r[1]), bool(r[2]), int(r[3])) for r in rows}
+    out: dict[str, tuple[bool, bool, int]] = {}
+    for r in rows:
+        checked = int(r[3])
+        live = bool(r[1])
+        vst = bool(r[2])
+        if checked == 0 and not live and not vst and bool(r[4]):
+            live = vst = True
+        out[r[0]] = (live, vst, checked)
+    return out
 
 
 def _catalog_flags(
@@ -692,15 +703,42 @@ async def run_initial_backfill(
 
 
 def _write_healed_candles(
-    writer: DBWriter, candles: Sequence[Candle], *, prev_max_ts: int | None, queue_new_closes: bool,
+    writer: DBWriter,
+    candles: Sequence[Candle],
+    *,
+    prev_max_ts: int | None,
+    queue_after_ts: int | None = None,
+    queue_new_closes: bool,
 ) -> tuple[int, list[Candle]]:
     # A series without a prior watermark is a historical seed, never a live replay.
-    if not queue_new_closes or prev_max_ts is None:
+    wm = (
+        min(prev_max_ts, queue_after_ts)
+        if prev_max_ts is not None and queue_after_ts is not None
+        else (queue_after_ts if queue_after_ts is not None else prev_max_ts)
+    )
+    if not queue_new_closes or wm is None:
         return write_candles(writer, candles), []
-    history = [c for c in candles if c.open_ts <= prev_max_ts]
-    fresh = [c for c in candles if c.is_closed and c.open_ts > prev_max_ts]
+    history = [c for c in candles if c.open_ts <= wm]
+    candidates = [c for c in candles if c.is_closed and c.open_ts > wm]
+    fresh: list[Candle] = []
+    already: list[Candle] = []
+    if candidates:
+        sym, tf = candidates[0].symbol, candidates[0].tf
+        existing_rows = writer.fetchall(
+            "SELECT open_ts FROM candles WHERE symbol = ? AND tf = ? AND open_ts >= ?;",
+            (sym, tf, candidates[0].open_ts),
+        )
+        existing_ts = {int(r[0]) for r in existing_rows}
+        for c in candidates:
+            if c.open_ts in existing_ts:
+                already.append(c)
+            else:
+                fresh.append(c)
     count = write_candles(writer, history)
-    count += write_candles(writer, fresh, queue_evaluation=True)
+    if already:
+        count += write_candles(writer, already)
+    if fresh:
+        count += write_candles(writer, fresh, queue_evaluation=True)
     return count, fresh
 
 
@@ -716,11 +754,13 @@ async def heal_reconnected_series(
     on_new_closes: Callable[[Sequence[Candle]], None],
     concurrency: int = 4,
     on_error: Any | None = None,
+    queue_after_ts: Mapping[tuple[str, Timeframe], int] | None = None,
 ) -> int:
-    """Backfill missed closed candles and release from *unhealed_series* only when continuous."""
+    """Backfill missed closed candles and release from *unhealed_series* HTF-first."""
     if not series_list:
         return 0
-    existing = await asyncio.to_thread(get_candle_series_state, writer)
+    unique_series = list(dict.fromkeys(series_list))
+    existing = await asyncio.to_thread(get_series_max_open_ts, writer, unique_series)
     now_ms = await rest.exchange_time()
     sem = asyncio.Semaphore(max(concurrency, 1))
     written_total = 0
@@ -733,14 +773,14 @@ async def heal_reconnected_series(
             return
         tf_ms = TF_MS[tf]
         expected_open = last_closed_open_ts(now_ms, tf_ms)
-        prev = existing.get((symbol, tf))
+        prev_ts = existing.get((symbol, tf))
         limit = bar_limits[tf]
         async with sem:
             try:
-                if prev is not None and await asyncio.to_thread(
-                    _series_contiguous_through, writer, symbol, tf, prev[1], limit,
+                if prev_ts is not None and await asyncio.to_thread(
+                    _series_contiguous_through, writer, symbol, tf, prev_ts, limit,
                 ):
-                    missing = max(int((expected_open - prev[1]) // tf_ms), 0)
+                    missing = max(int((expected_open - prev_ts) // tf_ms), 0)
                     limit = min(max(missing + 4, 5), limit)
                 candles, gaps = await rest.fetch_klines_window(
                     symbol=symbol,
@@ -752,7 +792,8 @@ async def heal_reconnected_series(
                 if candles:
                     written, fresh = await asyncio.to_thread(
                         _write_healed_candles, writer, candles,
-                        prev_max_ts=prev[1] if prev is not None else None,
+                        prev_max_ts=prev_ts,
+                        queue_after_ts=queue_after_ts.get((symbol, tf)) if queue_after_ts else None,
                         queue_new_closes=queue_new_closes,
                     )
                     if fresh:
@@ -767,7 +808,11 @@ async def heal_reconnected_series(
                 if on_error is not None:
                     on_error("reconnect_heal")
 
-    await asyncio.gather(*(_heal_one(sym, tf) for sym, tf in series_list))
+    tiers: dict[int, list[tuple[str, Timeframe]]] = {}
+    for sym, tf in unique_series:
+        tiers.setdefault(TF_MS[tf], []).append((sym, tf))
+    for tf_ms_key in sorted(tiers, reverse=True):
+        await asyncio.gather(*(_heal_one(sym, tf) for sym, tf in tiers[tf_ms_key]))
     return written_total
 
 
@@ -848,7 +893,7 @@ async def run_oi_funding_cycle(
 def _futures_by_base(instruments: Sequence[Instrument]) -> dict[str, str]:
     mapping = {inst.base.upper(): inst.symbol for inst in instruments if inst.is_active}
     for base, symbol in list(mapping.items()):
-        for multiplier in ("1000000", "1000"):
+        for multiplier in ("1000000", "1000", "1M"):
             if base.startswith(multiplier) and len(base) > len(multiplier):
                 mapping.setdefault(base[len(multiplier):], symbol)
                 break

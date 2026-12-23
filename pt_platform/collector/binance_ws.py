@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -21,6 +23,7 @@ import picows
 
 from pt_platform.core.json_codec import JSONDecodeError, dumps_bytes, loads
 from pt_platform.core.types import (
+    TF_MS,
     Candle,
     ForceOrderEvent,
     TickerSnapshot,
@@ -50,15 +53,44 @@ def build_market_streams(
 
 
 def shard_streams(streams: Sequence[str], max_per_shard: int = 180) -> list[list[str]]:
-    """Split *streams* into shards with at most *max_per_shard* streams per WS connection."""
+    """Split *streams* into shards <= *max_per_shard*, keeping each symbol's TFs together."""
     if not (1 <= max_per_shard <= 200):
         raise ValueError(f"max_per_shard must be in [1, 200], got {max_per_shard}")
+    globals_list: list[str] = []
+    by_symbol: dict[str, list[str]] = {}
     for stream in streams:
         low = stream.lower()
         for forbidden in _FORBIDDEN_LAYER_A_TOKENS:
             if forbidden in low:
                 raise ValueError(f"Forbidden Layer A stream detected: {stream}")
-    return [list(streams[i : i + max_per_shard]) for i in range(0, len(streams), max_per_shard)]
+        if "@kline_" in low:
+            sym_key = low.split("@kline_", 1)[0]
+            by_symbol.setdefault(sym_key, []).append(stream)
+        else:
+            globals_list.append(stream)
+
+    groups: list[list[str]] = []
+    if globals_list:
+        groups.append(globals_list)
+    groups.extend(by_symbol.values())
+
+    shards: list[list[str]] = []
+    current: list[str] = []
+    for group in groups:
+        if len(group) > max_per_shard:
+            if current:
+                shards.append(current)
+                current = []
+            for idx in range(0, len(group), max_per_shard):
+                shards.append(group[idx : idx + max_per_shard])
+            continue
+        if current and len(current) + len(group) > max_per_shard:
+            shards.append(current)
+            current = []
+        current.extend(group)
+    if current:
+        shards.append(current)
+    return shards
 
 
 class _BinanceShardListener(picows.WSListener):
@@ -73,6 +105,7 @@ class _BinanceShardListener(picows.WSListener):
         on_ack_ready: Callable[[int], None],
         on_subscribe_error: Callable[[int, Any], None],
         on_disconnected: Callable[[int], None],
+        ack_timeout_s: float = 25.0,
     ) -> None:
         super().__init__()
         self._shard_id = shard_id
@@ -81,8 +114,10 @@ class _BinanceShardListener(picows.WSListener):
         self._on_ack_ready = on_ack_ready
         self._on_subscribe_error = on_subscribe_error
         self._on_disconnected = on_disconnected
+        self._ack_timeout_s = ack_timeout_s
         self._frag_buf = bytearray()
         self._sub_task: asyncio.Task[None] | None = None
+        self._ack_timeout_task: asyncio.Task[None] | None = None
         self._expected_req_ids: set[int] = set(
             range(1, (len(streams) + _SUBSCRIBE_BATCH_SIZE - 1) // _SUBSCRIBE_BATCH_SIZE + 1)
         )
@@ -97,6 +132,17 @@ class _BinanceShardListener(picows.WSListener):
             self._on_ack_ready(self._shard_id)
             return
         self._sub_task = asyncio.create_task(self._send_subscriptions(transport))
+        self._ack_timeout_task = asyncio.create_task(self._watch_ack_timeout(transport))
+
+    async def _watch_ack_timeout(self, transport: picows.WSTransport) -> None:
+        await asyncio.sleep(self._ack_timeout_s)
+        if not self._ready_fired:
+            LOGGER.warning(
+                "Shard %d SUBSCRIBE ACK timeout after %.1fs; disconnecting",
+                self._shard_id,
+                self._ack_timeout_s,
+            )
+            transport.disconnect()
 
     async def _send_subscriptions(self, transport: picows.WSTransport) -> None:
         try:
@@ -128,6 +174,8 @@ class _BinanceShardListener(picows.WSListener):
             self._acked_req_ids.add(req_id)
             if not self._ready_fired and self._acked_req_ids >= self._expected_req_ids:
                 self._ready_fired = True
+                if self._ack_timeout_task is not None and not self._ack_timeout_task.done():
+                    self._ack_timeout_task.cancel()
                 self._on_ack_ready(self._shard_id)
         return True
 
@@ -163,6 +211,8 @@ class _BinanceShardListener(picows.WSListener):
         del transport
         if self._sub_task is not None and not self._sub_task.done():
             self._sub_task.cancel()
+        if self._ack_timeout_task is not None and not self._ack_timeout_task.done():
+            self._ack_timeout_task.cancel()
         self._on_disconnected(self._shard_id)
 
 
@@ -187,6 +237,7 @@ class BinanceMarketWS:
         on_shard_reconnected: Callable[[int, list[str]], None] | None = None,
         on_shard_disconnected: Callable[[int, list[str]], None] | None = None,
         on_subscribe_error: Callable[[int, Any], None] | None = None,
+        on_all_shards_connected: Callable[[], None] | None = None,
     ) -> None:
         self._ws_url = ws_url
         self._id_to_symbol = {k.upper(): v for k, v in exchange_id_to_symbol.items()}
@@ -202,6 +253,7 @@ class BinanceMarketWS:
         self._on_shard_reconnected = on_shard_reconnected
         self._on_shard_disconnected = on_shard_disconnected
         self._on_subscribe_error_cb = on_subscribe_error
+        self._on_all_shards_connected = on_all_shards_connected
 
         streams = build_market_streams(list(self._id_to_symbol.keys()), self._timeframes)
         self._shards = shard_streams(streams, max_per_shard=max_streams_per_shard)
@@ -306,6 +358,8 @@ class BinanceMarketWS:
         self._connected_shards.add(shard_id)
         if len(self._connected_shards) >= len(self._shards):
             self._all_connected_evt.set()
+            if self._on_all_shards_connected is not None:
+                self._on_all_shards_connected()
         if is_reconnect:
             self._reconnect_count += 1
         if is_reconnect and self._on_shard_reconnected is not None:
@@ -330,10 +384,11 @@ class BinanceMarketWS:
 
     async def _run_shard(self, shard_id: int, streams: list[str]) -> None:
         backoff = self._reconnect_min_s
+        acked_this_conn = False
 
         def _on_ack(ready_id: int) -> None:
-            nonlocal backoff
-            backoff = self._reconnect_min_s
+            nonlocal acked_this_conn
+            acked_this_conn = True
             self._mark_ack_ready(ready_id)
 
         def _make_listener() -> picows.WSListener:
@@ -347,6 +402,8 @@ class BinanceMarketWS:
             )
 
         while not self._stop_evt.is_set():
+            acked_this_conn = False
+            conn_start_s = time.monotonic()
             try:
                 transport, _listener = await picows.ws_connect(
                     _make_listener,
@@ -369,7 +426,10 @@ class BinanceMarketWS:
 
             if self._stop_evt.is_set():
                 break
-            await asyncio.sleep(backoff)
+            if acked_this_conn and (time.monotonic() - conn_start_s) >= 30.0:
+                backoff = self._reconnect_min_s
+            delay = (0.5 + secrets.randbelow(501) / 1000.0) * backoff
+            await asyncio.sleep(delay)
             backoff = min(backoff * 2.0, self._reconnect_max_s)
 
     def _handle_payload(self, msg: Any) -> None:
@@ -393,7 +453,8 @@ class BinanceMarketWS:
         # CM/UM unified streams carry st=1 (USD-M), st=2 (COIN-M).
         # Older messages without st remain valid on the USD-M route.
         nested = event.get("o") if etype == "forceOrder" else None
-        for payload in (event, nested):
+        kline = event.get("k") if etype == "kline" else None
+        for payload in (event, nested, kline):
             if isinstance(payload, dict) and "st" in payload:
                 st = payload["st"]
                 if not isinstance(st, int) or isinstance(st, bool) or st != 1:
@@ -423,23 +484,59 @@ class BinanceMarketWS:
         tf_raw = str(k.get("i") or "")
         if symbol is None or not is_timeframe(tf_raw):
             return
+        tf: Timeframe = tf_raw
+        step = TF_MS[tf]
+        try:
+            raw_t, raw_close_t, raw_n = k["t"], k["T"], k["n"]
+            if any(isinstance(v, bool) for v in (raw_t, raw_close_t, raw_n)):
+                raise ValueError("boolean kline timestamp/count")
+            open_ts = int(raw_t)
+            close_ts = int(raw_close_t)
+            trades_count = int(raw_n)
+            open_p = float(k["o"])
+            high_p = float(k["h"])
+            low_p = float(k["l"])
+            close_p = float(k["c"])
+            volume = float(k["v"])
+            quote_vol = float(k["q"])
+            taker_buy_q = float(k["Q"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            LOGGER.warning("Ignoring malformed kline payload for %s %s: %s", symbol, tf, exc)
+            return
+        if (
+            open_ts < 0
+            or open_ts % step != 0
+            or close_ts != open_ts + step - 1
+            or trades_count < 0
+            or not all(
+                math.isfinite(x)
+                for x in (open_p, high_p, low_p, close_p, volume, quote_vol, taker_buy_q)
+            )
+            or not all(x > 0.0 for x in (open_p, high_p, low_p, close_p))
+            or volume < 0.0
+            or quote_vol < 0.0
+            or taker_buy_q < 0.0
+        ):
+            LOGGER.warning(
+                "Ignoring invalid kline values for %s %s open_ts=%d", symbol, tf, open_ts
+            )
+            return
         ev_ms = int(event["E"])
         if ev_ms > self._last_kline_ms:
             self._last_kline_ms = ev_ms
-        tf: Timeframe = tf_raw
         candle = Candle(
             symbol=symbol,
             tf=tf,
-            open_ts=int(k["t"]),
-            close_ts=int(k["T"]),
-            open=float(k["o"]),
-            high=float(k["h"]),
-            low=float(k["l"]),
-            close=float(k["c"]),
-            volume=float(k["v"]),
-            quote_volume=float(k["q"]),
-            taker_buy_quote_volume=float(k["Q"]),
-            trades_count=int(k["n"]),
+            open_ts=open_ts,
+            close_ts=close_ts,
+            open=open_p,
+            high=high_p,
+            low=low_p,
+            close=close_p,
+            volume=volume,
+            quote_volume=quote_vol,
+            taker_buy_quote_volume=taker_buy_q,
+            trades_count=trades_count,
             is_closed=True,
         )
         self._on_closed_candle(candle)

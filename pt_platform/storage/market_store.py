@@ -471,6 +471,22 @@ def get_candle_series_state(writer: DBWriter) -> dict[tuple[str, str], tuple[int
     }
 
 
+def get_series_max_open_ts(
+    writer: DBWriter,
+    series_list: Sequence[tuple[str, Timeframe]],
+) -> dict[tuple[str, Timeframe], int]:
+    """Lookup latest `open_ts` per requested `(symbol, tf)` via PK seeks."""
+    out: dict[tuple[str, Timeframe], int] = {}
+    for sym, tf in dict.fromkeys(series_list):
+        row = writer.fetchone(
+            "SELECT MAX(open_ts) AS mx FROM candles WHERE symbol = ? AND tf = ?;",
+            (sym, tf),
+        )
+        if row is not None and row["mx"] is not None:
+            out[(sym, tf)] = int(row["mx"])
+    return out
+
+
 def insert_decision_trace_conn(
     conn: sqlite3.Connection,
     trace: DecisionTraceRecord,
@@ -976,19 +992,30 @@ def resolve_spot_symbol(
         """
         SELECT symbol FROM spot_instruments
         WHERE is_active = 1 AND (symbol = ? OR futures_symbol = ?)
+        ORDER BY (symbol = ?) DESC, symbol ASC
         LIMIT 1;
         """,
-        (symbol, symbol),
+        (symbol, symbol, symbol),
     )
     if row is not None:
         return str(row["symbol"])
-    # Fallback: check if candles already exist directly under spot symbol
+    # Fallback: check if candles already exist directly under spot symbol (or multiplier-stripped)
     candidate = symbol.split(":", 1)[0] if ":" in symbol else symbol
-    c_row = db.fetchone(
-        "SELECT symbol FROM spot_candles_1d WHERE symbol = ? LIMIT 1;",
-        (candidate,),
-    )
-    return str(c_row["symbol"]) if c_row is not None else None
+    candidates = [candidate]
+    if "/" in candidate:
+        base, quote = candidate.split("/", 1)
+        for prefix in ("1000000", "1000", "1M"):
+            if base.startswith(prefix) and len(base) > len(prefix):
+                candidates.append(f"{base[len(prefix):]}/{quote}")
+                break
+    for cand in candidates:
+        c_row = db.fetchone(
+            "SELECT symbol FROM spot_candles_1d WHERE symbol = ? LIMIT 1;",
+            (cand,),
+        )
+        if c_row is not None:
+            return str(c_row["symbol"])
+    return None
 
 
 def load_spot_market_snapshot(

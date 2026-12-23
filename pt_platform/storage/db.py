@@ -46,11 +46,25 @@ class DBWriter:
         migrate_fn: Callable[[sqlite3.Connection], None] | None = None,
     ) -> None:
         """Apply idempotent DDL statements and optional migrations inside a transaction."""
+        stmts = _split_sql(schema_sql)
         with self.transaction() as conn:
-            for stmt in _split_sql(schema_sql):
+            if migrate_fn is None:
+                for stmt in stmts:
+                    conn.execute(stmt)
+                return
+            table_stmts: list[str] = []
+            index_stmts: list[str] = []
+            for stmt in stmts:
+                head = " ".join(stmt.upper().split()[:3])
+                if head.startswith(("CREATE INDEX ", "CREATE UNIQUE INDEX")):
+                    index_stmts.append(stmt)
+                else:
+                    table_stmts.append(stmt)
+            for stmt in table_stmts:
                 conn.execute(stmt)
-            if migrate_fn is not None:
-                migrate_fn(conn)
+            migrate_fn(conn)
+            for stmt in index_stmts:
+                conn.execute(stmt)
 
     @contextmanager
     def _checkpoint_policy(self, defer: bool) -> Iterator[None]:

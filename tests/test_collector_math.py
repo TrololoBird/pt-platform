@@ -379,8 +379,8 @@ def test_ws_only_boolean_true_closes_candle() -> None:
         timeframes=("5m",), on_closed_candle=candles.append, on_ticker_update=lambda _: None,
         on_force_order=lambda _: None,
     )
-    event = {"e": "kline", "E": 1_700_000_299_999, "k": {
-        "s": "BTCUSDT", "i": "5m", "t": 1_700_000_000_000, "T": 1_700_000_299_999,
+    event = {"e": "kline", "E": 1_700_000_399_999, "k": {
+        "s": "BTCUSDT", "i": "5m", "t": 1_700_000_100_000, "T": 1_700_000_399_999,
         "o": "10", "h": "12", "l": "9", "c": "11", "v": "100", "q": "1000",
         "Q": "500", "n": 10,
     }}
