@@ -329,3 +329,63 @@ def test_invalid_force_order_does_not_refresh_channel() -> None:
     assert not events and ws._last_force_order_ms == 0
     ws._handle_force_order({"o": {"s": "X", "p": "4", "q": "5", "T": 1}})
     assert events[0].quote_qty == 20
+
+
+def test_ws_rejects_non_usdm_unstamped_and_out_of_order_quotes() -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+    from pt_platform.core.types import Candle, ForceOrderEvent, TickerSnapshot
+
+    candles: list[Candle] = []
+    ticks: list[TickerSnapshot] = []
+    orders: list[ForceOrderEvent] = []
+    client = BinanceMarketWS(
+        ws_url="wss://example.invalid", exchange_id_to_symbol={"BTCUSDT": "BTC/USDT:USDT"},
+        timeframes=("5m",), on_closed_candle=candles.append, on_ticker_update=ticks.append,
+        on_force_order=orders.append,
+    )
+    event = {"e": "24hrTicker", "E": 1_700_000_000_000, "s": "BTCUSDT",
+             "c": "10", "q": "1000", "P": "0.1", "st": 1}
+    client._handle_payload(event)
+    for invalid in (
+        event | {"st": 2, "c": "20"},
+        event | {"st": None, "c": "21"},
+        event | {"E": None, "c": "22"},
+        event | {"E": 1_699_999_999_999, "c": "23"},
+    ):
+        client._handle_payload(invalid)
+    assert len(ticks) == 1 and ticks[0].last_price == 10
+    mark = {"e": "markPriceUpdate", "E": 1_700_000_000_002, "s": "BTCUSDT",
+            "p": "11", "i": "10.5", "r": "0.001", "T": 1_700_000_100_000, "st": 1}
+    client._handle_payload(mark)
+    client._handle_payload(mark | {"st": 2, "p": "200"})
+    client._handle_payload(mark | {"E": 1_700_000_000_001, "p": "201"})
+    assert len(ticks) == 2 and ticks[-1].mark_price == 11
+    assert ticks[-1].ts_ticker_ms == event["E"]
+    assert client.last_exchange_event_ms == mark["E"]
+    liq = {"e": "forceOrder", "E": mark["E"], "o": {
+        "s": "BTCUSDT", "T": mark["E"], "S": "BUY", "ap": "11", "z": "2", "st": 2,
+    }}
+    client._handle_payload(liq)
+    assert not orders
+
+
+def test_ws_only_boolean_true_closes_candle() -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+    from pt_platform.core.types import Candle
+
+    candles: list[Candle] = []
+    client = BinanceMarketWS(
+        ws_url="wss://example.invalid", exchange_id_to_symbol={"BTCUSDT": "BTC/USDT:USDT"},
+        timeframes=("5m",), on_closed_candle=candles.append, on_ticker_update=lambda _: None,
+        on_force_order=lambda _: None,
+    )
+    event = {"e": "kline", "E": 1_700_000_299_999, "k": {
+        "s": "BTCUSDT", "i": "5m", "t": 1_700_000_000_000, "T": 1_700_000_299_999,
+        "o": "10", "h": "12", "l": "9", "c": "11", "v": "100", "q": "1000",
+        "Q": "500", "n": 10,
+    }}
+    for invalid in ("false", 1, False, None):
+        client._handle_payload(event | {"k": event["k"] | {"x": invalid}})
+    assert not candles
+    client._handle_payload(event | {"k": event["k"] | {"x": True}})
+    assert len(candles) == 1 and candles[0].is_closed

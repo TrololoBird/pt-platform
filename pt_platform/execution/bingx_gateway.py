@@ -174,13 +174,26 @@ class BingXGateway:
         Never substitutes local wall-clock time when the exchange omits a timestamp.
         """
         t = await self._ex.fetch_ticker(symbol)
-        bid = float(t.get("bid") or 0.0)
-        ask = float(t.get("ask") or 0.0)
-        ts_ticker = int(t.get("timestamp") or 0)
         mp = await self._ex.fetch_mark_price(symbol)
-        info = mp.get("info") or {}
-        mark = float(mp.get("markPrice") or info.get("markPrice") or 0.0)
-        ts_mark = int(mp.get("timestamp") or info.get("time") or 0)
+        raw_info = mp.get("info")
+        if raw_info is not None and not isinstance(raw_info, dict):
+            LOGGER.warning("Invalid raw BingX mark payload for %s", symbol)
+            return 0.0, 0.0, 0.0, 0, 0
+        info = raw_info or {}
+        mark_raw = mp.get("markPrice")
+        mark_raw = info.get("markPrice") if mark_raw is None else mark_raw
+        ts_mark_raw = mp.get("timestamp")
+        ts_mark_raw = info.get("time") if ts_mark_raw is None else ts_mark_raw
+        try:
+            values = (t.get("bid"), t.get("ask"), mark_raw)
+            timestamps = (t.get("timestamp"), ts_mark_raw)
+            if any(isinstance(v, bool) for v in (*values, *timestamps)):
+                raise ValueError("Boolean quote field")
+            bid, ask, mark = (float(v or 0.0) for v in values)
+            ts_ticker, ts_mark = (int(v or 0) for v in timestamps)
+        except (ValueError, TypeError, OverflowError):
+            LOGGER.warning("Invalid numeric BingX quote fields for %s", symbol)
+            return 0.0, 0.0, 0.0, 0, 0
 
         if not (
             math.isfinite(bid)

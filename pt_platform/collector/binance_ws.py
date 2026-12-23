@@ -389,13 +389,22 @@ class BinanceMarketWS:
             self._dispatch_event(msg)
 
     def _dispatch_event(self, event: dict[str, Any]) -> None:
-        ev_ts = event.get("E")
-        if ev_ts is not None:
-            ev_ms = int(ev_ts)
-            if ev_ms > self._last_exchange_event_ms:
-                self._last_exchange_event_ms = ev_ms
-                self.clock_skew_ms = int(time.time() * 1000) - ev_ms
         etype = event.get("e")
+        # CM/UM unified streams carry st=1 (USD-M), st=2 (COIN-M).
+        # Older messages without st remain valid on the USD-M route.
+        nested = event.get("o") if etype == "forceOrder" else None
+        for payload in (event, nested):
+            if isinstance(payload, dict) and "st" in payload:
+                st = payload["st"]
+                if not isinstance(st, int) or isinstance(st, bool) or st != 1:
+                    return
+        ev_ms = event.get("E")
+        if not isinstance(ev_ms, int) or isinstance(ev_ms, bool) or ev_ms <= 0:
+            LOGGER.warning("Ignoring %s event without a valid exchange timestamp", etype)
+            return
+        if ev_ms > self._last_exchange_event_ms:
+            self._last_exchange_event_ms = ev_ms
+            self.clock_skew_ms = int(time.time() * 1000) - ev_ms
         if etype == "kline":
             self._handle_kline(event)
         elif etype == "24hrTicker":
@@ -407,14 +416,14 @@ class BinanceMarketWS:
 
     def _handle_kline(self, event: dict[str, Any]) -> None:
         k = event.get("k")
-        if not isinstance(k, dict) or not k.get("x"):
+        if not isinstance(k, dict) or k.get("x") is not True:
             return
         ex_id = str(k.get("s") or event.get("s") or "").upper()
         symbol = self._id_to_symbol.get(ex_id)
         tf_raw = str(k.get("i") or "")
         if symbol is None or not is_timeframe(tf_raw):
             return
-        ev_ms = int(event.get("E") or k.get("T") or time.time() * 1000)
+        ev_ms = int(event["E"])
         if ev_ms > self._last_kline_ms:
             self._last_kline_ms = ev_ms
         tf: Timeframe = tf_raw
@@ -440,10 +449,12 @@ class BinanceMarketWS:
         symbol = self._id_to_symbol.get(ex_id)
         if symbol is None:
             return
-        ev_ms = int(event.get("E") or time.time() * 1000)
+        ev_ms = int(event["E"])
+        prev = self._ticker_cache.get(symbol)
+        if prev is not None and ev_ms < prev.ts_ticker_ms:
+            return
         if ev_ms > self._last_ticker_ms:
             self._last_ticker_ms = ev_ms
-        prev = self._ticker_cache.get(symbol)
         snap = TickerSnapshot(
             symbol=symbol,
             ts_ms=ev_ms,
@@ -465,10 +476,12 @@ class BinanceMarketWS:
         symbol = self._id_to_symbol.get(ex_id)
         if symbol is None:
             return
-        ev_ms = int(event.get("E") or time.time() * 1000)
+        ev_ms = int(event["E"])
+        prev = self._ticker_cache.get(symbol)
+        if prev is not None and ev_ms < prev.ts_mark_ms:
+            return
         if ev_ms > self._last_mark_ms:
             self._last_mark_ms = ev_ms
-        prev = self._ticker_cache.get(symbol)
         snap = TickerSnapshot(
             symbol=symbol,
             ts_ms=ev_ms,
@@ -493,7 +506,7 @@ class BinanceMarketWS:
         symbol = self._id_to_symbol.get(ex_id)
         if symbol is None:
             return
-        ev_ms = int(order.get("T") or event.get("E") or time.time() * 1000)
+        ev_ms = int(order.get("T") or event["E"])
         side_raw = str(order.get("S") or "SELL").upper()
         side = "BUY" if side_raw == "BUY" else "SELL"
         price = float(order.get("ap") or order.get("p") or 0.0)

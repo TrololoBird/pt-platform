@@ -290,3 +290,27 @@ def test_entry_gate_fails_closed(service: ExecutorService, condition: str, reaso
     else:
         service._balance_updated_ms = 0
     assert service._can_accept_new_entries(1_000_000) == (False, reason)
+
+
+@pytest.mark.parametrize("bad_mark", [
+    {"markPrice": None, "info": "bad"},
+    {"markPrice": "bad", "timestamp": 1000000},
+    {"markPrice": True, "timestamp": 1000000},
+])
+def test_gateway_invalid_mark_payload_fails_closed(
+    service: ExecutorService, bad_mark: dict[str, Any],
+) -> None:
+    gw = service._gw
+    gw._ex.fetch_ticker = AsyncMock(return_value={"bid": 101, "ask": 102, "timestamp": 1000000})
+    gw._ex.fetch_mark_price = AsyncMock(return_value=bad_mark)
+    bid, ask, mark, _, _ = asyncio.run(gw.fetch_quote("BTC/USDT:USDT"))
+    assert (bid, ask, mark) == (0.0, 0.0, 0.0)
+
+
+def test_gateway_never_borrows_bbo_timestamp_for_mark(service: ExecutorService) -> None:
+    gw = service._gw
+    gw._ex.fetch_ticker = AsyncMock(return_value={"bid": 101, "ask": 102, "timestamp": 1000000})
+    gw._ex.fetch_mark_price = AsyncMock(return_value={"markPrice": 101.5, "info": {}})
+    bid, ask, mark, ts, mark_ts = asyncio.run(gw.fetch_quote("BTC/USDT:USDT"))
+    assert (bid, ask, mark, ts, mark_ts) == (101.0, 102.0, 101.5, 1000000, 0)
+    assert not _risk(quote=BingXQuote(bid, ask, mark, ts, mark_ts)).approved
