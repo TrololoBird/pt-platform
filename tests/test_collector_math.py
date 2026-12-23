@@ -389,3 +389,174 @@ def test_ws_only_boolean_true_closes_candle() -> None:
     assert not candles
     client._handle_payload(event | {"k": event["k"] | {"x": True}})
     assert len(candles) == 1 and candles[0].is_closed
+
+
+def test_futures_klines_retry_heal_and_exclude_open_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ccxt.async_support import NetworkError, RateLimitExceeded
+
+    from pt_platform.collector.backfill import BinanceRestBackfill
+
+    step = TF_MS["5m"]
+
+    def row(i: int) -> list[int | str]:
+        return [i * step, "10", "12", "9", "11", "100", (i + 1) * step - 1,
+                "1000", 15, "50", "500"]
+
+    async def run() -> None:
+        rest = BinanceRestBackfill()
+        try:
+            malformed = row(2)
+            malformed[6] = 3 * step - 2
+            reply = AsyncMock(side_effect=[
+                RateLimitExceeded("rate limited"),
+                NetworkError("interrupted"),
+                [row(1), malformed, row(3), row(4), row(5), [1]],
+                [row(2)],
+            ])
+            monkeypatch.setattr(rest._exchange, "fapiPublicGetKlines", reply)
+            monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+            candles, gaps = await rest.fetch_klines_window(
+                symbol="X", exchange_id="XUSDT", tf="5m", limit=4,
+                end_ms=5 * step + 100,
+            )
+            assert gaps == 0
+            assert [c.open_ts for c in candles] == [i * step for i in range(1, 5)]
+            assert all(c.is_closed and c.close_ts == c.open_ts + step - 1 for c in candles)
+            assert all(c.quote_volume == 1000 and c.taker_buy_quote_volume == 500
+                       for c in candles)
+            requests = [call.args[0] for call in reply.call_args_list]
+            assert all(p["endTime"] == 5 * step - 1 for p in requests[:3])
+            assert requests[3]["startTime"] == 2 * step
+            assert requests[3]["endTime"] == 3 * step - 1
+        finally:
+            await rest.close()
+
+    asyncio.run(run())
+
+
+def test_futures_klines_network_failure_and_rate_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ccxt.async_support import NetworkError, RateLimitExceeded
+
+    from pt_platform.collector.backfill import BinanceRestBackfill
+
+    async def run() -> None:
+        rest = BinanceRestBackfill()
+        try:
+            monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+            reply = AsyncMock(side_effect=NetworkError("offline"))
+            monkeypatch.setattr(rest._exchange, "fapiPublicGetKlines", reply)
+            with pytest.raises(NetworkError):
+                await rest._request_klines(exchange_id="X", tf="1h", limit=100)
+            assert reply.await_count == 3
+            limited = AsyncMock(side_effect=RateLimitExceeded("rate"))
+            monkeypatch.setattr(rest._exchange, "fapiPublicGetKlines", limited)
+            assert await rest._request_klines(exchange_id="X", tf="1h", limit=500) == []
+            assert limited.await_count == 3
+            monkeypatch.setattr(rest._exchange, "fapiPublicGetKlines", AsyncMock(return_value={}))
+            assert await rest._request_klines(exchange_id="X", tf="1h", limit=10) == []
+        finally:
+            await rest.close()
+
+    asyncio.run(run())
+
+
+def test_oi_poll_keeps_exchange_time_and_handles_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ccxt.async_support import NetworkError, RateLimitExceeded
+
+    from pt_platform.collector.backfill import BinanceRestBackfill
+
+    async def run() -> None:
+        rest = BinanceRestBackfill()
+        try:
+            monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+            monkeypatch.setattr(rest._exchange, "fetch_open_interest", AsyncMock(side_effect=[
+                RateLimitExceeded("rate"),
+                NetworkError("offline"),
+                {"openInterestAmount": 7, "timestamp": 1234},
+                {"openInterestAmount": 8, "openInterestValue": 900, "timestamp": 2345},
+            ]))
+            assert await rest.fetch_open_interest_symbol("X") is None
+            assert await rest.fetch_open_interest_symbol("X") is None
+            point = await rest.fetch_open_interest_symbol(
+                "X", mark_price=10, funding_rate=0.01, index_price=9, next_funding_ts=3456,
+            )
+            assert point and point.ts_ms == 1234 and point.open_interest == 7
+            assert point.open_interest_usdt == 70 and point.funding_rate == 0.01
+            assert point.index_price == 9 and point.next_funding_ts == 3456
+            source_value = await rest.fetch_open_interest_symbol("X", mark_price=10)
+            assert source_value and source_value.open_interest_usdt == 900
+        finally:
+            await rest.close()
+
+    asyncio.run(run())
+
+
+def test_funding_bulk_preserves_exchange_fields_and_active_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from pt_platform.collector.backfill import BinanceRestBackfill
+
+    async def run() -> None:
+        rest = BinanceRestBackfill()
+        try:
+            monkeypatch.setattr(rest._exchange, "fetch_funding_rates", AsyncMock(return_value={
+                "A": {"timestamp": 100, "fundingTimestamp": 800, "nextFundingTimestamp": 900,
+                      "fundingRate": 0.001, "markPrice": 10, "indexPrice": 11},
+                "B": {"timestamp": 200, "nextFundingTimestamp": 700},
+                "OLD": {},
+            }))
+            points = await rest.fetch_funding_rates_bulk(active_symbols={"A", "B"})
+            assert set(points) == {"A", "B"}
+            assert points["A"].ts_ms == 100 and points["A"].next_funding_ts == 800
+            assert points["A"].open_interest == 0 and points["A"].funding_rate == 0.001
+            assert points["B"].next_funding_ts == 700
+            assert set(await rest.fetch_funding_rates_bulk()) == {"A", "B", "OLD"}
+        finally:
+            await rest.close()
+
+    asyncio.run(run())
+
+
+def test_oi_rejects_missing_timestamp_and_nonfinite_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from pt_platform.collector.backfill import BinanceRestBackfill
+
+    async def run() -> None:
+        rest = BinanceRestBackfill()
+        try:
+            monkeypatch.setattr(rest._exchange, "fetch_open_interest", AsyncMock(side_effect=[
+                {"openInterestAmount": 7},
+                {"openInterestAmount": 7, "timestamp": 0},
+                {"openInterestAmount": "nan", "timestamp": 1234},
+                {"openInterestAmount": "broken", "timestamp": 1234},
+                {"openInterestAmount": 7, "openInterestValue": "inf", "timestamp": 1234},
+                {"openInterestAmount": True, "timestamp": 1234},
+            ]))
+            for _ in range(6):
+                assert await rest.fetch_open_interest_symbol("X", mark_price=10) is None
+        finally:
+            await rest.close()
+
+    asyncio.run(run())

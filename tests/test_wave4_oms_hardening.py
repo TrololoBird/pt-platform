@@ -671,3 +671,170 @@ def test_missing_exchange_id_releases_only_verified_empty_order(tmp_path: Path) 
         asyncio.run(oms.resolve_non_terminal_orders())
         assert writer.fetchall("SELECT status FROM orders")[0][0] == "REJECTED"
         assert not intraday_occupied(writer, account_id="test_acc", mode="VST")
+
+
+def test_startup_reconciliation_internal_and_mixed_positions(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = _StubGateway()
+        gateway.positions = [
+            {"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1, "markPrice": 3100},
+            {"symbol": "EMPTY", "side": "long", "contracts": 0},
+        ]
+        gateway.open_orders = [
+            {"symbol": "ETH/USDT:USDT", "side": "buy", "id": "oid",
+             "amount": 1, "filled": 1, "status": "closed"},
+        ]
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        assert asyncio.run(oms.startup_reconciliation())
+        assert oms.reconciled and oms.last_reconcile_ms > 0
+        assert [tuple(row) for row in writer.fetchall("SELECT symbol, origin FROM positions")] == [
+            ("ETH/USDT:USDT", "INTERNAL"),
+        ]
+        assert len(gateway.open_orders) == 3
+        gateway.positions.append(
+            {"symbol": "BTC/USDT:USDT", "side": "short", "contracts": 2, "markPrice": 100}
+        )
+        assert not asyncio.run(oms.startup_reconciliation())
+        assert not oms.reconciled
+        assert [tuple(row) for row in writer.fetchall(
+            "SELECT symbol, origin FROM positions ORDER BY symbol"
+        )] == [("BTC/USDT:USDT", "UNKNOWN"), ("ETH/USDT:USDT", "INTERNAL")]
+        assert not gateway.emergency_closed
+        assert not gateway.cancelled
+        assert writer.fetchone(
+            "SELECT 1 FROM oms_events WHERE event_type='MIXED_OWNERSHIP'"
+        )
+
+
+def test_reconciliation_blocks_when_internal_stop_failed(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = _StubGateway()
+        gateway.positions = [
+            {"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1, "markPrice": 3100}
+        ]
+        gateway.fail_sl = True
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        assert not asyncio.run(oms.startup_reconciliation())
+        assert not oms.reconciled
+        assert gateway.emergency_closed
+        assert writer.fetchone(
+            "SELECT 1 FROM orders WHERE owner='BOT' AND role='EMERGENCY'"
+        )
+
+
+def test_fill_sync_normalizes_one_way_and_rebuilds_after_gap(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = _StubGateway()
+        symbol = "ETH/USDT:USDT"
+        trades: list[dict[str, Any]] = [{
+            "id": "new", "symbol": symbol, "order": "oid", "side": "buy",
+            "timestamp": 11, "price": 3000, "amount": 0.5,
+            "fee": {"currency": "USDT", "cost": 0.02}, "info": {"positionSide": "LONG"},
+        }]
+
+        async def fetch_trades(
+            symbol: str, *, since: int | None = None, limit: int = 100
+        ) -> list[dict[str, Any]]:
+            return trades
+
+        gateway.fetch_my_trades = fetch_trades
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        assert asyncio.run(oms.sync_recent_fills()) == 1
+        assert [tuple(row) for row in writer.fetchall(
+            "SELECT fill_id,position_side FROM fills ORDER BY ts_ms"
+        )] == [("f", "BOTH"), ("new", "BOTH")]
+        assert asyncio.run(oms.sync_recent_fills(symbol)) == 0
+        assert not oms.fill_gaps
+        trades.append({
+            "id": "bad", "symbol": symbol, "order": "oid", "side": "buy",
+            "timestamp": 12, "price": 3000, "amount": -1,
+            "fee": {"currency": "USDT", "cost": 0.02}, "info": {"positionSide": "LONG"},
+        })
+        assert asyncio.run(oms.sync_recent_fills(symbol)) == 0
+        assert symbol in oms.fill_gaps
+        assert not writer.fetchone("SELECT 1 FROM fills WHERE fill_id='bad'")
+        trades[-1]["amount"] = 0.25
+        assert asyncio.run(oms.sync_recent_fills(symbol)) == 1
+        assert not oms.fill_gaps
+        assert writer.fetchone("SELECT 1 FROM fills WHERE fill_id='bad' AND position_side='BOTH'")
+
+
+def test_missing_order_preserves_reservation_on_open_order_and_hedge_side(tmp_path: Path) -> None:
+    import ccxt
+
+    async def missing(order_id: str, symbol: str) -> dict[str, Any]:
+        raise ccxt.OrderNotFound(order_id)
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        writer.execute("DELETE FROM fills")
+        writer.execute("""UPDATE orders SET filled=0, status='IN_FLIGHT',
+                       exchange_order_id=NULL, protection_pending=0,position_side='LONG'""")
+        gateway = _StubGateway(hedged=True)
+        async def missing_client(coid: str, symbol: str) -> dict[str, Any]:
+            return await missing(coid, symbol)
+
+        gateway.fetch_order_by_client_id = missing_client
+        gateway.fetch_order = missing
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [{"symbol": symbol, "side": "short", "contracts": 1}]
+        gateway.open_orders = [
+            {"symbol": symbol, "side": "buy", "id": "oid", "positionSide": "LONG"},
+        ]
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"
+        gateway.open_orders[0]["clientOrderId"] = "entry"
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"
+        writer.execute("UPDATE orders SET exchange_order_id='oid'")
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"
+        gateway.open_orders.clear()
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "REJECTED"
+
+
+def test_missing_order_keeps_reservation_with_fill_or_history_gap(tmp_path: Path) -> None:
+    import ccxt
+
+    async def missing(coid: str, symbol: str) -> dict[str, Any]:
+        raise ccxt.OrderNotFound(coid)
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        writer.execute("DELETE FROM fills")
+        writer.execute("""UPDATE orders SET filled=0,status='IN_FLIGHT',
+                       exchange_order_id=NULL,protection_pending=0""")
+        gateway = _StubGateway()
+        gateway.fetch_order_by_client_id = missing
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        symbol = "ETH/USDT:USDT"
+
+        async def unavailable(
+            symbol: str, *, since: int | None = None, limit: int = 100
+        ) -> list[dict[str, Any]]:
+            raise ccxt.NetworkError("history unavailable")
+
+        fetch_trades = gateway.fetch_my_trades
+        gateway.fetch_my_trades = unavailable
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert symbol in oms.fill_gaps
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"
+        gateway.fetch_my_trades = fetch_trades
+        record_fill(
+            writer, fill_id="unattributed", client_order_id=None, exchange_order_id="unknown",
+            symbol=symbol, account_id="test_acc", mode="VST", side="BUY", price=3000,
+            amount=0.5, fee=0, fee_currency="USDT", ts_ms=20,
+        )
+        asyncio.run(oms.resolve_non_terminal_orders())
+        assert symbol not in oms.fill_gaps
+        assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"

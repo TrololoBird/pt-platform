@@ -45,7 +45,7 @@ _TRANSIENT_REJECTIONS = frozenset({
     "UNKNOWN_OPEN_EXPOSURE", "MAX_EXPOSURE_EXCEEDED", "ZERO_FREE_BALANCE", "STALE_BALANCE",
     "STALE_MARKET_DATA", "STALE_BINGX_QUOTE", "STALE_BINGX_MARK_QUOTE", "INVALID_BINGX_QUOTE",
     "BINGX_QUOTE_CLOCK_SKEW", "NOT_RECONCILED", "FILL_HISTORY_GAP", "POS_MODE_UNSYNCED",
-    "AUTH_LOCKED", "CRITICAL_TASK_FAILED", "SHORT_LOW_VOLUME", "NETWORK_ERROR",
+    "AUTH_LOCKED", "CRITICAL_TASK_FAILED", "NETWORK_ERROR",
 })
 
 
@@ -184,6 +184,8 @@ class ExecutorService:
                         if t is stop_task or t.get_name() == "stop-timer":
                             continue
                         exc = t.exception() if not t.cancelled() else None
+                        if self._stop_evt.is_set() and exc is None:
+                            continue
                         self._critical_task_failed = True
                         self._last_error = f"task_{t.get_name()}: {exc or 'exited'}"
                         LOGGER.error(

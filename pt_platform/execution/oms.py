@@ -433,20 +433,22 @@ class OrderManagementSystem:
         self, sym: str, ps: str, coid: str, ex_id: str | None, created_ms: int, now_ms: int
     ) -> None:
         """Retain the reservation on incomplete evidence, including unattributed fills."""
-        if not ex_id:
-            for order in await self._gw.fetch_open_orders(sym):
-                info = order.get("info") or {}
-                if order.get("symbol") not in (None, sym):
-                    continue
-                side = infer_order_meta(order, known_bot_coids=set(), hedged=self._gw.hedged)[3]
-                if side not in ("BOTH", ps):
-                    continue
-                client = (
-                    order.get("clientOrderId") or info.get("clientOrderID")
-                    or info.get("clientOrderId") or info.get("c")
-                )
-                if not client or str(client) == coid:
-                    return
+        for order in await self._gw.fetch_open_orders(sym):
+            info = order.get("info") or {}
+            if order.get("symbol") not in (None, sym):
+                continue
+            side = infer_order_meta(order, known_bot_coids=set(), hedged=self._gw.hedged)[3]
+            if side not in ("BOTH", ps):
+                continue
+            client = (
+                order.get("clientOrderId") or info.get("clientOrderID")
+                or info.get("clientOrderId") or info.get("c")
+            )
+            open_id, _ = exchange_ids(order)
+            if (ex_id and open_id == ex_id) or str(client) == coid:
+                return
+            if not client and (not ex_id or not open_id):
+                return
         for pos in await self._gw.fetch_positions([sym]):
             _, side, qty = position_direction_and_side(pos, hedged=self._gw.hedged)
             if pos.get("symbol") in (None, sym) and side in (ps, "BOTH") and qty > 0:
@@ -724,6 +726,8 @@ class OrderManagementSystem:
         attempt: str,
     ) -> None:
         oid, trigger = exchange_ids(response)
+        if not oid and not trigger:
+            raise ValueError(f"Missing exchange order ID for {role}")
         now = int(time.time() * 1000)
         with self._writer.transaction() as conn:
             _, _, key = upsert_order_conn(

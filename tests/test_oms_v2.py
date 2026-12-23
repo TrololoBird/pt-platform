@@ -630,3 +630,31 @@ def test_tp1_lost_response_resolves_existing_partial_exit(tmp_path: Path) -> Non
         assert writer.fetchone(
             "SELECT 1 FROM orders WHERE role='TP1' AND exchange_order_id='close'"
         )
+
+
+def test_tp1_incomplete_ack_does_not_mark_sent_without_order_id(tmp_path: Path) -> None:
+    import pytest
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, enable_tp1_breakeven=True)
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [{
+            "symbol": symbol, "side": "long", "contracts": 1, "markPrice": 3200,
+        }]
+        oms.handle_ws_positions(gateway.positions)
+        writer.execute("UPDATE orders SET tp1_price=3150, avg_price=3000, protection_pending=0")
+
+        async def incomplete(**kwargs: Any) -> dict[str, Any]:
+            return {"status": "closed"}
+
+        gateway.emergency_close_position = incomplete
+        with pytest.raises(ValueError, match="Missing"):
+            asyncio.run(oms.process_tp1())
+        assert writer.fetchall("SELECT tp1_sent FROM orders WHERE role='ENTRY'")[0][0] == 0
+        assert not writer.fetchone("SELECT 1 FROM orders WHERE role='TP1'")

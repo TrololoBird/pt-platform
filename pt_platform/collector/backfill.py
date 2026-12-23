@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -118,6 +119,10 @@ def _parse_raw_klines(
         open_ts = int(row[0])
         close_ts = int(row[6])
         if close_ts > max_close_ts:
+            continue
+        step = TF_MS[tf]
+        if open_ts < 0 or open_ts % step or close_ts != open_ts + step - 1:
+            LOGGER.warning("Ignoring malformed kline interval for %s %s at %d", symbol, tf, open_ts)
             continue
         candles.append(
             Candle(
@@ -479,11 +484,26 @@ class BinanceRestBackfill:
             LOGGER.warning("fetch_open_interest(%s) failed: %s", symbol, exc)
             return None
 
-        oi_amount = float(data.get("openInterestAmount") or 0.0)
-        oi_value = float(data.get("openInterestValue") or 0.0)
+        ts_ms = data.get("timestamp")
+        if not isinstance(ts_ms, int) or isinstance(ts_ms, bool) or ts_ms <= 0:
+            LOGGER.warning("OI measurement for %s has no valid exchange timestamp", symbol)
+            return None
+        raw_amount = data.get("openInterestAmount")
+        raw_value = data.get("openInterestValue")
+        if isinstance(raw_amount, bool) or isinstance(raw_value, bool):
+            LOGGER.warning("Boolean OI observation for %s", symbol)
+            return None
+        try:
+            oi_amount = float(raw_amount or 0.0)
+            oi_value = float(raw_value or 0.0)
+        except (TypeError, ValueError) as exc:
+            LOGGER.warning("Invalid OI measurement for %s: %s", symbol, exc)
+            return None
         if oi_value == 0.0 and oi_amount > 0.0 and mark_price > 0.0:
             oi_value = oi_amount * mark_price
-        ts_ms = int(data.get("timestamp") or time.time() * 1000)
+        if not all(math.isfinite(v) and v >= 0.0 for v in (oi_amount, oi_value)):
+            LOGGER.warning("Nonfinite or negative OI measurement for %s", symbol)
+            return None
         return OiFundingPoint(
             symbol=symbol,
             ts_ms=ts_ms,
@@ -497,23 +517,50 @@ class BinanceRestBackfill:
 
 
 def recent_gap_windows(
-    writer: DBWriter, timeframes: Sequence[Timeframe], cutoff: int
+    writer: DBWriter, timeframes: Sequence[Timeframe], cutoff: int,
+    bar_limits: Mapping[Timeframe, int] | None = None,
 ) -> dict[tuple[str, str], int]:
-    """A current tail and a large archive do not prove a contiguous two-day window."""
+    """Find internal or leading holes across the configured history and last two days.
+
+    Missing tail bars alone are handled by the incremental request.
+    """
     gaps = {}
     for tf in timeframes:
         step = TF_MS[tf]
         end = cutoff // step * step
-        size = 48 * 3600000 // step
-        if size > _MAX_KLINE_LIMIT - 1:
+        size = max(48 * 3600000 // step, bar_limits[tf] if bar_limits is not None else 0)
+        if size > _MAX_KLINE_LIMIT:
             continue
         for row in writer.fetchall(
             """SELECT symbol FROM candles WHERE tf=? AND open_ts>=? AND open_ts<?
-               AND close_ts=open_ts+?-1 GROUP BY symbol HAVING count(*) < ?""",
-            (tf, end - size * step, end, step, size),
+               GROUP BY symbol
+               HAVING count(*) != count(CASE WHEN close_ts=open_ts+?-1 AND open_ts%?=0
+                                            THEN 1 END)
+                   OR count(*) < ?-(?-max(open_ts))/?""",
+            (tf, end - size * step, end, step, step, size, end - step, step),
         ):
             gaps[row["symbol"], tf] = size
     return gaps
+
+
+def _series_contiguous_through(
+    writer: DBWriter, symbol: str, tf: Timeframe, expected_open: int, limit: int,
+) -> bool:
+    """Prove the persisted window ends at the expected closed bar without a hole.
+
+    A young listing may have fewer leading bars, but no internal gaps or stale tail.
+    """
+    step = TF_MS[tf]
+    row = writer.fetchone(
+        """SELECT count(*) AS n, min(open_ts) AS first_open, max(open_ts) AS last_open,
+                  count(CASE WHEN close_ts=open_ts+?-1 AND open_ts%?=0 THEN 1 END) AS valid
+           FROM candles WHERE symbol=? AND tf=? AND open_ts BETWEEN ? AND ?""",
+        (step, step, symbol, tf, expected_open - (limit - 1) * step, expected_open),
+    )
+    return bool(
+        row is not None and row["n"] > 0 and row["last_open"] == expected_open
+        and row["n"] == row["valid"] == (expected_open - row["first_open"]) // step + 1
+    )
 
 
 async def run_initial_backfill(
@@ -533,7 +580,7 @@ async def run_initial_backfill(
     Returns `(candles_written, failed_or_gapped_series)`.
     """
     existing = await asyncio.to_thread(get_candle_series_state, writer)
-    holes = await asyncio.to_thread(recent_gap_windows, writer, timeframes, ws_ready_ms)
+    holes = await asyncio.to_thread(recent_gap_windows, writer, timeframes, ws_ready_ms, bar_limits)
     jobs: list[tuple[Instrument, Timeframe, int]] = []
     skipped = 0
     for inst in instruments:
@@ -569,6 +616,7 @@ async def run_initial_backfill(
     pending: list[Candle] = []
     pending_lock = asyncio.Lock()
     failed_series: list[tuple[str, Timeframe]] = []
+    needs_verification: list[tuple[str, Timeframe]] = []
     completed = 0
     written_total = 0
 
@@ -596,8 +644,13 @@ async def run_initial_backfill(
                     limit=limit,
                     end_ms=ws_ready_ms,
                 )
-                if gaps > 0:
+                expected_open = last_closed_open_ts(ws_ready_ms, TF_MS[tf])
+                if gaps > 0 or not candles or candles[-1].open_ts != expected_open:
+                    LOGGER.warning("Incomplete backfill for %s %s", inst.symbol, tf)
                     failed_series.append((inst.symbol, tf))
+                elif len(candles) < bar_limits[tf]:
+                    # Full, aligned, contiguous REST windows need no second DB scan.
+                    needs_verification.append((inst.symbol, tf))
             except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
                 LOGGER.warning("Backfill failed for %s %s: %s", inst.symbol, tf, exc)
                 if on_error is not None:
@@ -621,6 +674,20 @@ async def run_initial_backfill(
     await asyncio.gather(*(_worker(inst, tf, lim) for inst, tf, lim in jobs))
     async with pending_lock:
         await _flush_pending_locked()
+
+    def _verify_persisted_jobs() -> list[tuple[str, Timeframe]]:
+        return [
+            (symbol, tf) for symbol, tf in needs_verification
+            if not _series_contiguous_through(
+                writer, symbol, tf, last_closed_open_ts(ws_ready_ms, TF_MS[tf]), bar_limits[tf],
+            )
+        ]
+
+    if not stop_evt.is_set():
+        incomplete = await asyncio.to_thread(_verify_persisted_jobs)
+        if incomplete:
+            LOGGER.warning("Backfill left %d non-contiguous persisted series", len(incomplete))
+            failed_series.extend(incomplete)
     return written_total, failed_series
 
 
@@ -668,11 +735,13 @@ async def heal_reconnected_series(
         expected_open = last_closed_open_ts(now_ms, tf_ms)
         prev = existing.get((symbol, tf))
         limit = bar_limits[tf]
-        if prev is not None:
-            missing = max(int((expected_open - prev[1]) // tf_ms), 0)
-            limit = min(max(missing + 4, 5), bar_limits[tf])
         async with sem:
             try:
+                if prev is not None and await asyncio.to_thread(
+                    _series_contiguous_through, writer, symbol, tf, prev[1], limit,
+                ):
+                    missing = max(int((expected_open - prev[1]) // tf_ms), 0)
+                    limit = min(max(missing + 4, 5), limit)
                 candles, gaps = await rest.fetch_klines_window(
                     symbol=symbol,
                     exchange_id=inst.exchange_id,
@@ -689,10 +758,9 @@ async def heal_reconnected_series(
                     if fresh:
                         on_new_closes(fresh)
                     written_total += written
-                    last_ts = candles[-1].open_ts
-                    if gaps == 0 and last_ts >= expected_open:
-                        unhealed_series.discard((symbol, tf))
-                elif prev is not None and prev[1] >= expected_open:
+                if gaps == 0 and await asyncio.to_thread(
+                    _series_contiguous_through, writer, symbol, tf, expected_open, bar_limits[tf],
+                ):
                     unhealed_series.discard((symbol, tf))
             except (ccxt_async.BaseError, OSError, ValueError, RuntimeError) as exc:
                 LOGGER.warning("Reconnect heal failed for %s %s: %s", symbol, tf, exc)
