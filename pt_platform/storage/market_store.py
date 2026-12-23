@@ -36,33 +36,50 @@ def prune_candles_for_tf(
     tf: Timeframe,
     limit: int,
 ) -> int:
-    """Trim candles for a single timeframe so each symbol keeps at most *limit* latest bars."""
+    """Trim candles per symbol using PK seeks; align 5m retention to 00:00 UTC for >=1d windows."""
     if limit <= 0:
         return 0
+    day_ms = TF_MS["1d"]
+    align_daily = tf == "5m" and limit >= day_ms // TF_MS["5m"]
+    deleted = 0
     with writer.transaction() as conn:
-        cur = conn.execute(
-            """
-            DELETE FROM candles
-            WHERE tf = ?
-              AND (symbol, open_ts) IN (
-                  SELECT symbol, open_ts FROM (
-                      SELECT symbol, open_ts,
-                             ROW_NUMBER() OVER (
-                                 PARTITION BY symbol ORDER BY open_ts DESC
-                             ) AS rn
-                      FROM candles
-                      WHERE tf = ?
-                  )
-                  WHERE rn > ?
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM pending_evaluations p
-                  WHERE p.symbol=candles.symbol AND p.tf=candles.tf AND p.open_ts=candles.open_ts
-              );
-            """,
-            (tf, tf, limit),
-        )
-        return cur.rowcount if cur.rowcount > 0 else 0
+        symbols = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT symbol FROM candles WHERE tf = ?;", (tf,)
+            ).fetchall()
+        ]
+        for symbol in symbols:
+            cutoff_row = conn.execute(
+                """
+                SELECT open_ts FROM candles
+                WHERE symbol = ? AND tf = ?
+                ORDER BY open_ts DESC
+                LIMIT 1 OFFSET ?;
+                """,
+                (symbol, tf, limit - 1),
+            ).fetchone()
+            if cutoff_row is None:
+                continue
+            cutoff = int(cutoff_row[0])
+            if align_daily:
+                # Keep full UTC days so native 15m/1h/4h/1d handover never straddles min(5m).
+                cutoff = (cutoff // day_ms) * day_ms
+            cur = conn.execute(
+                """
+                DELETE FROM candles
+                WHERE symbol = ? AND tf = ? AND open_ts < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pending_evaluations p
+                      WHERE p.symbol=candles.symbol AND p.tf=candles.tf
+                        AND p.open_ts=candles.open_ts
+                  );
+                """,
+                (symbol, tf, cutoff),
+            )
+            if cur.rowcount > 0:
+                deleted += cur.rowcount
+    return deleted
 
 
 def prune_candles_window(

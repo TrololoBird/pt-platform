@@ -225,10 +225,13 @@ def _advance_closed(
             break
         # Do not cancel across a possible fill while its 5m close is still in flight.
         if (state["last_checked_ts"] or 0) < end:
-            if boundary["low"] <= state["entry_price"] <= boundary["high"]:
+            if boundary["low"] <= state["entry_price"] <= boundary["high"] and bar is None:
                 return
-            if boundary["open_ts"] >= state["created_at_ms"] and _advance(state, boundary, policy):
-                return
+            if boundary["open_ts"] >= state["created_at_ms"]:
+                if _advance(state, boundary, policy):
+                    return
+                if state["status"] != "PENDING":
+                    break
         if checked.get(state["plan_id"], -1) >= end:
             continue
         retired = _zone_retired(writer, state, end, cache)

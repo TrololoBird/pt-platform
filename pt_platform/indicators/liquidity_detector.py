@@ -172,37 +172,15 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
     return zone
 
 
-def _squeeze_target(
+def _find_squeeze_in_direction(
     zone: LiquidityZone,
     levels: list[LiquidityZone],
-    t: int,
-    o: float,
     h: float,
     low: float,
-    c: float,
+    direction: ZoneDirection,
+    start: int,
 ) -> int | None:
-    """R-15 requires an actual deeper level on the same excursion."""
-    returning = (
-        zone.state == "TRAP"
-        and zone.impulsive_break
-        and zone.trap_idx is not None
-        and t - zone.trap_idx <= 2
-    )
-    if zone.kind == "PP" or (zone.first_touch_idx is not None and not returning):
-        return None
-    direction = zone.original_direction if returning else zone.direction
     bull = direction == "BULL"
-    if returning:
-        crossed = c > zone.top if bull else c < zone.bottom
-    else:
-        crossed = (
-            min(o, c) >= zone.top and low < zone.bottom
-            if bull
-            else max(o, c) <= zone.bottom and h > zone.top
-        )
-    if not crossed:
-        return None
-    start = zone.trap_idx if returning and zone.trap_idx is not None else t
     candidates: list[int] = []
     for idx, deep in enumerate(levels):
         crossed_during_squeeze = (
@@ -226,6 +204,47 @@ def _squeeze_target(
         if reacted or contacted:
             candidates.append(idx)
     return min(candidates, key=lambda i: levels[i].top if bull else -levels[i].bottom, default=None)
+
+
+def _squeeze_target(
+    zone: LiquidityZone,
+    levels: list[LiquidityZone],
+    t: int,
+    o: float,
+    h: float,
+    low: float,
+    c: float,
+) -> tuple[int, bool] | None:
+    """R-15 requires an actual deeper level on the same excursion."""
+    returning = (
+        zone.state == "TRAP"
+        and zone.impulsive_break
+        and zone.trap_idx is not None
+        and t - zone.trap_idx <= 2
+    )
+    if zone.kind == "PP" or (zone.first_touch_idx is not None and not returning):
+        return None
+    if returning and zone.original_direction is not None:
+        orig_bull = zone.original_direction == "BULL"
+        if c > zone.top if orig_bull else c < zone.bottom:
+            start = zone.trap_idx if zone.trap_idx is not None else t
+            deep_idx = _find_squeeze_in_direction(
+                zone, levels, h, low, zone.original_direction, start
+            )
+            if deep_idx is not None:
+                return deep_idx, True
+    if zone.first_touch_idx is not None:
+        return None
+    bull = zone.direction == "BULL"
+    crossed = (
+        min(o, c) >= zone.top and low < zone.bottom
+        if bull
+        else max(o, c) <= zone.bottom and h > zone.top
+    )
+    if not crossed:
+        return None
+    deep_idx = _find_squeeze_in_direction(zone, levels, h, low, zone.direction, t)
+    return (deep_idx, False) if deep_idx is not None else None
 
 
 def _advance(
@@ -270,6 +289,8 @@ def _advance(
             deepest_contact=None,
             original_direction=zone.direction,
             impulsive_break=impulsive,
+            structure_low=None,
+            structure_high=None,
         ), None
 
     if t >= max(zone.confirmed_idx, zone.trap_idx or 0, zone.double_trap_idx or 0) + 3:
@@ -421,11 +442,12 @@ def compute_liquidity_detector(
         remaining: list[int] = []
         consumed: set[int] = set()
         # Resolve R-15 before an L2 can independently react or flip on this bar.
-        squeezes: set[int] = set()
+        squeezes: dict[int, bool] = {}
         for idx in active:
-            deep = _squeeze_target(zones[idx], zones, t, o, h, low, c)
-            if deep is not None:
-                squeezes.add(idx)
+            match = _squeeze_target(zones[idx], zones, t, o, h, low, c)
+            if match is not None:
+                deep, is_returning = match
+                squeezes[idx] = is_returning
                 consumed.add(deep)
         # An intermediate level can itself be squeezed on the way to a
         # deeper level; only terminal targets are consumed.
@@ -435,8 +457,7 @@ def compute_liquidity_detector(
                 continue
             z = zones[idx]
             if idx in squeezes:
-                returning = z.impulsive_break and z.trap_idx is not None and t - z.trap_idx <= 2
-                restored_direction = z.original_direction if returning else z.direction
+                restored_direction = z.original_direction if squeezes[idx] else z.direction
                 updated = replace(
                     z,
                     state="DOUBLE_TRAP",
@@ -473,7 +494,19 @@ def compute_liquidity_detector(
             remaining.append(idx)
         for idx in consumed:
             if zones[idx].state != "MITIGATED":
-                zones[idx] = replace(zones[idx], state="MITIGATED", swept_idx=t, swept_ts=ts[t])
+                target_zone = zones[idx]
+                restored = (
+                    target_zone.original_direction
+                    if target_zone.state == "TRAP" and target_zone.original_direction is not None
+                    else target_zone.direction
+                )
+                zones[idx] = replace(
+                    target_zone,
+                    state="MITIGATED",
+                    direction=restored,
+                    swept_idx=t,
+                    swept_ts=ts[t],
+                )
                 mitigated_sig[t] = True
         active = remaining
 

@@ -163,7 +163,10 @@ def _local_obstacles(
         if index < floor:
             continue
         edge = zone.bottom if sign > 0 else zone.top
-        if not np.any(sign * (bars.close[index:] - edge) > 0):
+        check_edge = (
+            (zone.top if sign > 0 else zone.bottom) if zone.state == "CHOPPED" else edge
+        )
+        if not np.any(sign * (bars.close[index + 1 :] - check_edge) > 0):
             obstacles.append((edge, zone.state))
     if box is not None:
         edge = box.top if sign > 0 else box.bottom
@@ -305,6 +308,8 @@ def evaluate_profile_strategy_detailed(
     ts = int(bars.open_ts[t])
     close_ts = int(bars.close_ts[t]) if bars.close_ts is not None else None
     price = float(bars.close[t])
+    if not math.isfinite(price) or price <= 0 or not math.isfinite(tick_size):
+        return skip("INVALID_PRICE", "Некорректная цена закрытия", "NO_SETUP")
     bar_close_ts = close_ts if close_ts is not None else ts + TF_MS[tf] - 1
     atr = atr_wilder(bars.high, bars.low, bars.close)
     candidates = [
@@ -374,8 +379,11 @@ def evaluate_profile_strategy_detailed(
     for z in candidates:
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
         sign = 1 if direction == "LONG" else -1
-        entry = round_tick(_entry(z), tick_size)
-        if not math.isfinite(entry) or not math.isfinite(price) or entry <= 0 or price <= 0:
+        raw_entry = _entry(z)
+        if not math.isfinite(raw_entry) or raw_entry <= 0:
+            continue
+        entry = round_tick(raw_entry, tick_size)
+        if not math.isfinite(entry) or entry <= 0:
             continue
         trigger = "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
@@ -414,7 +422,11 @@ def evaluate_profile_strategy_detailed(
         if ctx.missing:
             best = reject("MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing), **fields)
             continue
-        sl = round_tick(structural_stop(outer), tick_size, mode="floor" if sign > 0 else "ceil")
+        raw_sl = structural_stop(outer)
+        if not math.isfinite(raw_sl) or raw_sl <= 0:
+            best = reject("INVALID_STOP", "Некорректный структурный стоп", "REJECTED", **fields)
+            continue
+        sl = round_tick(raw_sl, tick_size, mode="floor" if sign > 0 else "ceil")
         risk = abs(entry - sl)
         candidate.update(sl=sl, stop_pct=risk / entry * 100)
         if stop_too_few_ticks(risk, tick_size):
@@ -463,6 +475,9 @@ def evaluate_profile_strategy_detailed(
             atr=float(atr[t]),
         )
         if not target:
+            best = reject("NO_TARGET", "Нет встречного структурного уровня", **fields)
+            continue
+        if not math.isfinite(target.price) or target.price <= 0:
             best = reject("NO_TARGET", "Нет встречного структурного уровня", **fields)
             continue
         target = replace(target, price=round_tick(target.price, tick_size))

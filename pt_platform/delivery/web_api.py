@@ -122,7 +122,16 @@ class _LiveBars:
         )
         if tick <= now + 1_000:
             self.last_tick = max(self.last_tick, tick)
-        sig = (cb["time"], snap["last_price"], tick, self.forming)
+        ctx = snap.get("context") or {}
+        sig = (
+            cb["time"],
+            snap["last_price"],
+            tick,
+            self.forming,
+            ctx.get("funding_rate"),
+            ctx.get("open_interest"),
+            ctx.get("oi_delta_pct"),
+        )
         if sig == self.last_sent:
             return None
         self.last_sent = sig
@@ -618,7 +627,8 @@ def create_app(
         cur_tf = tf if tf in COLLECTOR_TFS or tf == "1m" else "1h"
         cur_market: MarketKind = "spot" if market == "spot" else "futures"
         seq = 0
-        last_tf_closes: dict[str, int] = {}
+        init_tel = await asyncio.to_thread(rt.load_collector_telemetry)
+        last_tf_closes: dict[str, int] = dict(init_tel.tf_last_close_ms)
         last_dv = -1
         bars = _LiveBars(cur_sym, "1d" if cur_market == "spot" else cur_tf, cur_market)
         try:
@@ -640,16 +650,15 @@ def create_app(
                         prev_v = last_tf_closes.get(tf_k, 0)
                         if close_ts_v > prev_v:
                             last_tf_closes[tf_k] = close_ts_v
-                            if prev_v > 0:
-                                seq += 1
-                                await ws.send_json(
-                                    {
-                                        "seq": seq,
-                                        "event": "bar_closed",
-                                        "tf": tf_k,
-                                        "bar_close_ts": close_ts_v,
-                                    }
-                                )
+                            seq += 1
+                            await ws.send_json(
+                                {
+                                    "seq": seq,
+                                    "event": "bar_closed",
+                                    "tf": tf_k,
+                                    "bar_close_ts": close_ts_v,
+                                }
+                            )
 
                 snap = await bars.poll(rt, changed=changed)
                 if snap is not None:

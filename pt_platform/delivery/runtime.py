@@ -143,7 +143,9 @@ class DeliveryRuntime:
             "last_error": "",
             "oms_events_error": "",
         }
-        self._ind_cache: dict[tuple[str, str, str, int, int], IndicatorBundle] = {}
+        self._ind_cache: dict[
+            tuple[str, str, str, int, int, int, bool], IndicatorBundle
+        ] = {}
         self._inst_cache: dict[tuple[str, bool, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
         self._ind_lock = threading.Lock()
@@ -258,7 +260,8 @@ class DeliveryRuntime:
                          "WHERE plan_id IN (SELECT value FROM json_each(?))")
             rows = self.execution_pool.fetchall(query, (dumps_str(list(plan_ids)),))
             return {str(r["plan_id"]): (str(r["status"]), float(r["filled"])) for r in rows}
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            LOGGER.warning("Cannot read plan execution statuses: %s", exc)
             return {pid: ("UNAVAILABLE", 0.0) for pid in plan_ids}
 
     def load_last_bar_age_ms(self) -> int:
@@ -297,7 +300,7 @@ class DeliveryRuntime:
         ages = read("channel_ages_json")
         skew = ages.get("clock_skew_ms")
         return CollectorTelemetryDto(
-            clock_skew_ms=skew if isinstance(skew, int) else None,
+            clock_skew_ms=skew if isinstance(skew, int) and not isinstance(skew, bool) else None,
             updated_at_ms=int(row["updated_at_ms"]),
             ws_shards_connected=int(row["ws_shards_connected"]),
             ws_shards_total=int(row["ws_shards_total"]),
@@ -528,7 +531,9 @@ class DeliveryRuntime:
             if ohlcv.close_ts is not None
             else bar_open_ts + TF_MS[tf_lit] - 1
         )
-        cache_key = (symbol, market, tf_lit, bar_close_ts, limit)
+        cache_key = (
+            symbol, market, tf_lit, bar_close_ts, len(ohlcv), int(ohlcv.open_ts[0]), oi_available
+        )
         cached = self._ind_cache.get(cache_key)
         if cached is not None:
             return cached
