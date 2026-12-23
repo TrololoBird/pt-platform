@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import logging
 import math
 from enum import StrEnum
@@ -32,6 +34,8 @@ def classify_ccxt_error(exc: BaseException) -> GatewayErrorKind:
         return GatewayErrorKind.AUTH_P0
     if isinstance(exc, (ccxt.RateLimitExceeded, ccxt.DDoSProtection)):
         return GatewayErrorKind.RATE_LIMIT
+    if isinstance(exc, ccxt.DuplicateOrderId):
+        return GatewayErrorKind.IN_FLIGHT
     if isinstance(exc, (ccxt.InvalidOrder, ccxt.InsufficientFunds, ccxt.BadRequest)):
         return GatewayErrorKind.REJECT
     if isinstance(exc, (ccxt.NetworkError, ccxt.RequestTimeout, ccxt.ExchangeNotAvailable)):
@@ -102,7 +106,7 @@ class BingXGateway:
             api_urls = self._ex.urls.get("api") or {}
             hostname_val = str(getattr(self._ex, "hostname", "bingx.com") or "bingx.com")
             swap_url = str(api_urls.get("swap", ""))
-            user_url = str(api_urls.get("user", swap_url))
+            user_url = str(api_urls.get("user", ""))
             ws_url = str((api_urls.get("ws") or {}).get("linear", ""))
             _verify_vst_host("swap", swap_url, hostname_val)
             _verify_vst_host("user", user_url, hostname_val)
@@ -110,6 +114,37 @@ class BingXGateway:
             LOGGER.info("BingXGateway initialized in VST sandbox mode (%s)", swap_url)
         else:
             LOGGER.warning("BingXGateway initialized in LIVE mode")
+        self._install_listen_key_keepalive()
+
+    def _install_listen_key_keepalive(self) -> None:
+        """Prevent ccxt.pro.bingx from minting a fresh listenKey every refresh interval."""
+        ex = self._ex
+
+        async def _keep_alive(params: dict[str, Any] | None = None) -> None:
+            listen_key = ex.safe_string(ex.options, "listenKey")
+            if listen_key is None:
+                return
+            try:
+                await ex.userAuthPrivatePutUserDataStream({"listenKey": listen_key})
+            except ccxt.BaseError as error:
+                LOGGER.warning("BingX listenKey keepalive failed: %s", error)
+                ws_urls = (ex.urls.get("api") or {}).get("ws") or {}
+                for ws_type in ("spot", "linear", "inverse"):
+                    base_url = ex.safe_string(ws_urls, ws_type)
+                    if base_url is None:
+                        continue
+                    client = ex.client(f"{base_url}?listenKey={listen_key}")
+                    for message_hash in list(client.futures.keys()):
+                        client.reject(error, message_hash)
+                ex.options["listenKey"] = None
+                ex.options["lastAuthenticatedTime"] = 0
+                return
+            ex.options["lastAuthenticatedTime"] = ex.milliseconds()
+            refresh_ms = int(ex.safe_integer(ex.options, "listenKeyRefreshRate", 3_600_000))
+            next_ms = max(60_000, refresh_ms - 60_000)
+            ex.delay(next_ms, ex.keep_alive_listen_key, params or {})
+
+        ex.keep_alive_listen_key = _keep_alive
 
     async def start(self) -> None:
         await self._ex.load_markets()
@@ -174,6 +209,8 @@ class BingXGateway:
         Never substitutes local wall-clock time when the exchange omits a timestamp.
         """
         t = await self._ex.fetch_ticker(symbol)
+        # Clear cached headers before fetch_mark_price so ticker Date never leaks into mark_ts.
+        self._ex.last_response_headers = None
         mp = await self._ex.fetch_mark_price(symbol)
         raw_info = mp.get("info")
         if raw_info is not None and not isinstance(raw_info, dict):
@@ -184,6 +221,18 @@ class BingXGateway:
         mark_raw = info.get("markPrice") if mark_raw is None else mark_raw
         ts_mark_raw = mp.get("timestamp")
         ts_mark_raw = info.get("time") if ts_mark_raw is None else ts_mark_raw
+        if ts_mark_raw is None:
+            hdrs = getattr(self._ex, "last_response_headers", None)
+            if isinstance(hdrs, dict):
+                date_hdr = hdrs.get("Date") or hdrs.get("date")
+                if isinstance(date_hdr, str) and date_hdr.strip():
+                    try:
+                        dt = email.utils.parsedate_to_datetime(date_hdr.strip())
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=datetime.UTC)
+                        ts_mark_raw = int(dt.timestamp() * 1000)
+                    except (TypeError, ValueError, OverflowError):
+                        LOGGER.warning("Invalid BingX Date header for %s: %r", symbol, date_hdr)
         try:
             values = (t.get("bid"), t.get("ask"), mark_raw)
             timestamps = (t.get("timestamp"), ts_mark_raw)
@@ -354,8 +403,9 @@ class BingXGateway:
         # Split saturated windows before handing any fills to the durable cursor.
         now = int(self._ex.milliseconds())
         start = since if since is not None else now - 30 * 86_400_000
+        hi_bound = max(start, now + 5_000)
         result: list[dict[str, Any]] = []
-        windows = [(start, now)]
+        windows = [(start, hi_bound)]
         while windows:
             lo, hi = windows.pop()
             if hi - lo > 7 * 86_400_000 - 2:

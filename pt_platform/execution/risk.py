@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from decimal import ROUND_FLOOR, Decimal
 
 from pt_platform.config import ExecutionConfig
 from pt_platform.core.json_codec import loads
@@ -124,7 +125,9 @@ def evaluate_pre_trade_risk(
             return RiskEvaluation(False, "SHORT_LOW_VOLUME")
 
     eff_entry = round_tick(plan.entry_price, tick_size)
-    eff_sl = round_tick(plan.sl_price, tick_size)
+    eff_sl = round_tick(
+        plan.sl_price, tick_size, mode="floor" if plan.direction == "LONG" else "ceil"
+    )
     eff_tp = round_tick(plan.tp_price, tick_size)
 
     if plan.direction == "LONG" and eff_entry >= quote.ask:
@@ -181,7 +184,9 @@ def evaluate_pre_trade_risk(
     if not math.isfinite(amount) or (step_size > 0 and not math.isfinite(amount / step_size)):
         return RiskEvaluation(False, "INVALID_RISK_BUDGET")
     if step_size > 0.0:
-        amount = math.floor(amount / step_size) * step_size
+        step_d = Decimal(str(step_size))
+        floored = (Decimal(str(amount)) / step_d).to_integral_value(rounding=ROUND_FLOOR)
+        amount = float(floored * step_d)
     notional = amount * eff_entry
 
     if amount < min_qty or notional < max(min_notional, 5.0):

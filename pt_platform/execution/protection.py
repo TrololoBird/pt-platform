@@ -76,12 +76,18 @@ def inspect_coverage(
             continue
         owned.append(oid)
         trigger_key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
-        stop = parse_positive_float(
-            info.get("stopPrice")
-            or order.get(trigger_key)
-            or order.get("stopPrice")
-            or order.get("triggerPrice")
-            or 0
+        stop = next(
+            (
+                v
+                for raw in (
+                    info.get("stopPrice"),
+                    order.get(trigger_key),
+                    order.get("stopPrice"),
+                    order.get("triggerPrice"),
+                )
+                if (v := parse_positive_float(raw)) is not None
+            ),
+            None,
         )
         remaining = order.get("remaining")
         amount = parse_positive_float(

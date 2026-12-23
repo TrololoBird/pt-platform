@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import sqlite3
 import time
 from collections.abc import Callable
@@ -32,6 +33,7 @@ from pt_platform.storage.execution_store import (
     update_consumed_plan,
     write_executor_heartbeat,
 )
+from pt_platform.strategies.common import round_tick
 
 LOGGER = logging.getLogger("pt_platform.execution.service")
 
@@ -45,8 +47,22 @@ _TRANSIENT_REJECTIONS = frozenset({
     "UNKNOWN_OPEN_EXPOSURE", "MAX_EXPOSURE_EXCEEDED", "ZERO_FREE_BALANCE", "STALE_BALANCE",
     "STALE_MARKET_DATA", "STALE_BINGX_QUOTE", "STALE_BINGX_MARK_QUOTE", "INVALID_BINGX_QUOTE",
     "BINGX_QUOTE_CLOCK_SKEW", "NOT_RECONCILED", "FILL_HISTORY_GAP", "POS_MODE_UNSYNCED",
-    "AUTH_LOCKED", "CRITICAL_TASK_FAILED", "NETWORK_ERROR",
+    "AUTH_LOCKED", "CRITICAL_TASK_FAILED", "NETWORK_ERROR", "KILL_SWITCH", "KILL_SWITCH_ACTIVE",
+    "EXCHANGE_TRANSIENT",
 })
+_TRANSIENT_EXCHANGE_ERRORS = (
+    ccxt.NetworkError,
+    ccxt.ExchangeNotAvailable,
+    ccxt.RequestTimeout,
+    ccxt.RateLimitExceeded,
+    ccxt.DDoSProtection,
+    ccxt.OperationFailed,
+    OSError,
+)
+
+
+def _is_ws_account_update(payload: object) -> bool:
+    return isinstance(payload, dict) and isinstance(payload.get("info"), list)
 
 
 class ExecutorService:
@@ -60,9 +76,17 @@ class ExecutorService:
     ) -> None:
         self._cfg = config
         self._writer = DBWriter(config.dbs.execution_db)
-        ensure_execution_schema(self._writer)
-        self._market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
-        self._gw = BingXGateway(config.execution)
+        market_pool: ReadOnlyPool | None = None
+        try:
+            ensure_execution_schema(self._writer)
+            market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
+            self._gw = BingXGateway(config.execution)
+        except BaseException:
+            if market_pool is not None:
+                market_pool.close()
+            self._writer.close()
+            raise
+        self._market_pool: ReadOnlyPool = market_pool
         self._oms = OrderManagementSystem(
             writer=self._writer,
             gateway=self._gw,
@@ -141,11 +165,11 @@ class ExecutorService:
     async def run(self, *, duration_s: float | None = None) -> None:
         tasks: list[asyncio.Task[None]] = []
         try:
-            self._recover_interrupted_claims()
+            await asyncio.to_thread(self._recover_interrupted_claims)
             await self._gw.start()
             await self._oms.startup_reconciliation()
             await self._refresh_balance()
-            self._write_heartbeat()
+            await asyncio.to_thread(self._write_heartbeat)
             LOGGER.info(
                 "BingX %s ready | hedged=%s | reconciled=%s | free=%.2f",
                 self._gw.mode_label,
@@ -216,7 +240,7 @@ class ExecutorService:
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop_evt.is_set():
-            self._write_heartbeat()
+            await asyncio.to_thread(self._write_heartbeat)
             await asyncio.sleep(5.0)
 
     def _cancelled_entry_plans(self) -> frozenset[str]:
@@ -243,7 +267,7 @@ class ExecutorService:
                     if not await self._oms.process_protection_pending():
                         self._oms.reconciled = False
                     try:
-                        cancelled = self._cancelled_entry_plans()
+                        cancelled = await asyncio.to_thread(self._cancelled_entry_plans)
                     except sqlite3.Error as exc:
                         LOGGER.warning("Signal outcome check failed, retaining TTL checks: %s", exc)
                         cancelled = frozenset()
@@ -274,7 +298,7 @@ class ExecutorService:
                         triggers = self._oms.handle_ws_orders(orders)
                         for sym, direction, filled_qty, sl_p, tp_p, plan_id, coid in triggers:
                             async with self._oms.symbol_lock(sym):
-                                await self._oms.verify_or_repair_protection(
+                                if not await self._oms.verify_or_repair_protection(
                                     symbol=sym,
                                     direction=direction,
                                     expected_qty=filled_qty,
@@ -282,7 +306,8 @@ class ExecutorService:
                                     tp_price=tp_p,
                                     plan_id=plan_id,
                                     entry_coid=coid,
-                                )
+                                ):
+                                    self._oms.reconciled = False
             except asyncio.CancelledError:
                 raise
             except _SERVICE_ERRORS as exc:
@@ -315,13 +340,22 @@ class ExecutorService:
                     await self._reconcile_after_disconnect(f"watch_positions: {exc}")
 
     async def _watch_balance_loop(self) -> None:
+        last_refresh_s = 0.0
         while not self._stop_evt.is_set():
             try:
                 bal = await self._gw.watch_balance()
-                free = self._gw.free_balance(bal)
-                if free is not None:
-                    self._free_balance_usdt = free
-                    self._balance_updated_ms = int(time.time() * 1000)
+                # BingX swap WS ACCOUNT_UPDATE pushes wallet balance (info is a list),
+                # not availableMargin; refresh via REST in that case (debounced).
+                if _is_ws_account_update(bal):
+                    now_s = time.monotonic()
+                    if now_s - last_refresh_s >= 2.0:
+                        await self._refresh_balance()
+                        last_refresh_s = now_s
+                else:
+                    free = self._gw.free_balance(bal)
+                    if free is not None:
+                        self._free_balance_usdt = free
+                        self._balance_updated_ms = int(time.time() * 1000)
             except asyncio.CancelledError:
                 raise
             except _SERVICE_ERRORS as exc:
@@ -330,6 +364,7 @@ class ExecutorService:
                 if not self._stop_evt.is_set():
                     try:
                         await self._refresh_balance()
+                        last_refresh_s = time.monotonic()
                     except _SERVICE_ERRORS as bal_exc:
                         LOGGER.debug("Balance fallback refresh failed: %s", bal_exc)
 
@@ -383,16 +418,27 @@ class ExecutorService:
         cursor_id = ""
         page_size = 50
         while not self._stop_evt.is_set():
-            rows = self._market_pool.fetchall(
+            rows = await asyncio.to_thread(
+                self._market_pool.fetchall,
                 """
                 SELECT plan_id, symbol, tf, strategy, strategy_bar_ts, direction, entry_mode,
                        entry_price, sl_price, tp_price, created_at_ms, expires_at_ms,
                        risk_scale, reason, meta_json
-                FROM trade_plans
-                WHERE (expires_at_ms > ? OR (COALESCE(expires_at_ms,0)=0 AND EXISTS (
-                    SELECT 1 FROM signal_outcomes o WHERE o.plan_id=trade_plans.plan_id
-                    AND o.status='PENDING')))
-                  AND (created_at_ms > ? OR (created_at_ms = ? AND plan_id > ?))
+                FROM (
+                    SELECT p.plan_id, p.symbol, p.tf, p.strategy, p.strategy_bar_ts, p.direction,
+                           p.entry_mode, p.entry_price, p.sl_price, p.tp_price, p.created_at_ms,
+                           p.expires_at_ms, p.risk_scale, p.reason, p.meta_json
+                    FROM trade_plans p
+                    WHERE p.expires_at_ms > ?
+                    UNION
+                    SELECT p.plan_id, p.symbol, p.tf, p.strategy, p.strategy_bar_ts, p.direction,
+                           p.entry_mode, p.entry_price, p.sl_price, p.tp_price, p.created_at_ms,
+                           p.expires_at_ms, p.risk_scale, p.reason, p.meta_json
+                    FROM signal_outcomes o
+                    JOIN trade_plans p ON p.plan_id = o.plan_id
+                    WHERE o.status = 'PENDING' AND COALESCE(p.expires_at_ms, 0) = 0
+                )
+                WHERE (created_at_ms > ? OR (created_at_ms = ? AND plan_id > ?))
                 ORDER BY created_at_ms ASC, plan_id ASC
                 LIMIT ?;
                 """,
@@ -454,12 +500,20 @@ class ExecutorService:
                 self._finish_plan(plan_id, "REJECTED", "NO_BINGX_MARKET")
                 return
 
-            plan = replace(
-                plan,
-                entry_price=self._gw.format_price(sym, plan.entry_price),
-                sl_price=self._gw.format_price(sym, plan.sl_price),
-                tp_price=self._gw.format_price(sym, plan.tp_price),
-            )
+            if not all(
+                math.isfinite(p) and p > 0 for p in (plan.entry_price, plan.sl_price, plan.tp_price)
+            ):
+                self._finish_plan(plan_id, "REJECTED", "INVALID_PROFILE_PRICE")
+                return
+            _, _, tick_size, _ = self._gw.market_rules(sym)
+            if math.isfinite(tick_size) and tick_size > 0:
+                sl_mode = "floor" if plan.direction == "LONG" else "ceil"
+                plan = replace(
+                    plan,
+                    entry_price=round_tick(plan.entry_price, tick_size),
+                    sl_price=round_tick(plan.sl_price, tick_size, mode=sl_mode),
+                    tp_price=round_tick(plan.tp_price, tick_size),
+                )
             rejection = ""
 
             async def _locked_recheck() -> tuple[float, str]:
@@ -470,14 +524,17 @@ class ExecutorService:
                 if not allowed or (plan.expires_at_ms and plan.expires_at_ms <= now):
                     rejection = reason if not allowed else "EXPIRED_BEFORE_SEND"
                     return 0.0, rejection
-                if not plan.expires_at_ms and not self._market_pool.fetchone(
-                    "SELECT 1 FROM signal_outcomes WHERE plan_id=? AND status='PENDING'", (plan_id,)
+                if not plan.expires_at_ms and not await asyncio.to_thread(
+                    self._market_pool.fetchone,
+                    "SELECT 1 FROM signal_outcomes WHERE plan_id=? AND status='PENDING'",
+                    (plan_id,),
                 ):
                     rejection = "SIGNAL_NO_LONGER_PENDING"
                     return 0.0, rejection
                 ticker = None
                 if plan.direction == "SHORT":
-                    ticker = self._market_pool.fetchone(
+                    ticker = await asyncio.to_thread(
+                        self._market_pool.fetchone,
                         "SELECT volume_24h_usdt, ts_ticker_ms FROM latest_quotes WHERE symbol=?",
                         (sym,),
                     )
@@ -498,6 +555,8 @@ class ExecutorService:
                 return amount, rejection
 
             status = await self._oms.execute_plan(plan=plan, recheck_before_send=_locked_recheck)
+            if status == OrderStatus.REJECTED and not rejection and self._oms.auth_locked:
+                rejection = "AUTH_LOCKED"
             if (
                 status == OrderStatus.REJECTED
                 and not rejection
@@ -509,9 +568,9 @@ class ExecutorService:
                 rejection = "INTRADAY_SLOT_OCCUPIED"
             self._finish_plan(plan_id, status.value, rejection)
             LOGGER.info("Plan %s (%s %s) -> %s", plan_id[:10], sym, plan.direction, status.value)
-        except (ccxt.NetworkError, OSError) as exc:
-            self._finish_plan(plan_id, "REJECTED", "NETWORK_ERROR")
-            LOGGER.warning("Plan %s network error: %s", plan_id[:10], exc)
+        except _TRANSIENT_EXCHANGE_ERRORS as exc:
+            self._finish_plan(plan_id, "REJECTED", "EXCHANGE_TRANSIENT")
+            LOGGER.warning("Plan %s transient exchange error: %s", plan_id[:10], exc)
         except _SERVICE_ERRORS as exc:
             self._finish_plan(plan_id, "ERROR", str(exc)[:200])
             LOGGER.warning("Plan %s processing error: %s", plan_id[:10], exc)

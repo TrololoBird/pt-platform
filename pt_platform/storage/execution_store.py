@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pt_platform.core.types import OrderOwner, OrderRole, OrderState, OrderStatus
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
 from pt_platform.storage.trade_journal import enrich_closed_trade
+
+LOGGER = logging.getLogger("pt_platform.storage.execution_store")
 
 _NO_CANCELLED_PLANS: frozenset[str] = frozenset()
 _STATUS_RANK: dict[str, int] = {
@@ -50,11 +54,50 @@ def map_ccxt_status(raw_status: str | None, filled: float, amount: float) -> Ord
 
 def parse_positive_float(raw: Any) -> float | None:
     """BingX may omit marks or return an empty string on position updates."""
+    if isinstance(raw, bool):
+        return None
     try:
         value = float(raw)
     except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) and value > 0 else None
+
+
+def parse_finite_float(raw: Any, default: float = 0.0) -> float:
+    """Parse finite numeric exchange field, rejecting booleans, blanks, NaN, and Inf."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, str) and not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def parse_opt_finite_float(raw: Any) -> float | None:
+    """Parse optional finite float exchange field without coercing blanks or NaN."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def parse_int_ts(raw: Any, default: int) -> int:
+    """Parse integer millisecond timestamp from exchange payloads safely."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(float(raw)) if isinstance(raw, str) else int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return val if val > 0 else default
 
 
 def position_direction_and_side(
@@ -74,20 +117,22 @@ def position_direction_and_side(
     signed_amt: float | None = None
     for key in ("positionAmt", "pa", "posAmt"):
         val = info.get(key)
-        if val is not None and str(val) != "":
-            try:
-                signed_amt = float(val)
+        if val is not None and str(val).strip() != "":
+            parsed = parse_opt_finite_float(val)
+            if parsed is not None:
+                signed_amt = parsed
                 break
-            except ValueError:
-                pass
+            LOGGER.warning("Ignoring invalid %s value: %r", key, val)
 
     raw_contracts = pos_obj.get("contracts")
     if raw_contracts is None:
         raw_contracts = pos_obj.get("amount")
     has_raw_signed = signed_amt is not None
     if signed_amt is None and raw_contracts is not None:
-        signed_amt = float(raw_contracts)
-    abs_amt = abs(signed_amt or 0.0)
+        signed_amt = parse_opt_finite_float(raw_contracts)
+        if signed_amt is None and str(raw_contracts).strip() != "":
+            LOGGER.warning("Ignoring invalid contracts value: %r", raw_contracts)
+    abs_amt = abs(signed_amt) if signed_amt is not None and math.isfinite(signed_amt) else 0.0
 
     raw_ps = str(
         info.get("positionSide") or info.get("ps") or pos_obj.get("positionSide") or ""
@@ -184,13 +229,28 @@ def insert_queued_order(writer: DBWriter, state: OrderState) -> None:
     with writer.transaction() as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO orders (
+            INSERT INTO orders (
                 client_order_id, account_id, mode, exchange_order_id, plan_id, symbol, side,
                 order_type, owner, role, reduce_only, position_side, status,
                 price, amount, filled, avg_price, sl_price, tp_price,
                 expires_at_ms, protection_pending, event_ts_ms,
                 created_at_ms, updated_at_ms, raw_error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id,mode,symbol,position_side,client_order_id) DO UPDATE SET
+                exchange_order_id = COALESCE(excluded.exchange_order_id, orders.exchange_order_id),
+                plan_id = COALESCE(orders.plan_id, excluded.plan_id),
+                status = excluded.status,
+                price = excluded.price,
+                amount = excluded.amount,
+                filled = MAX(orders.filled, excluded.filled),
+                avg_price = COALESCE(excluded.avg_price, orders.avg_price),
+                sl_price = COALESCE(excluded.sl_price, orders.sl_price),
+                tp_price = COALESCE(excluded.tp_price, orders.tp_price),
+                expires_at_ms = COALESCE(excluded.expires_at_ms, orders.expires_at_ms),
+                protection_pending = MAX(orders.protection_pending, excluded.protection_pending),
+                event_ts_ms = MAX(orders.event_ts_ms, excluded.event_ts_ms),
+                updated_at_ms = excluded.updated_at_ms,
+                raw_error = excluded.raw_error;
             """,
             (
                 state.client_order_id,
@@ -253,12 +313,33 @@ def upsert_order_conn(
             return 0.0, 0.0, ""
         coid = f"conditional:{ex_id}"
     if ex_id:
-        # Try matching an existing BOT order by exchange_order_id
+        # Reclaim an EXTERNAL stub if a known BOT order with NULL exchange_order_id matches coid.
+        bot_match = None
+        if coid and role_hint not in ("SL", "TP"):
+            bot_match = conn.execute(
+                "SELECT client_order_id, exchange_order_id FROM orders "
+                "WHERE account_id=? AND mode=? AND symbol=? AND position_side=? "
+                "AND client_order_id=? AND owner='BOT' LIMIT 1;",
+                (account_id, mode, symbol, ps, coid),
+            ).fetchone()
         match = conn.execute(
-            "SELECT client_order_id FROM orders WHERE account_id = ? AND mode = ? "
+            "SELECT client_order_id, owner FROM orders WHERE account_id = ? AND mode = ? "
             "AND symbol=? AND position_side=? AND exchange_order_id = ? LIMIT 1;",
             (account_id, mode, symbol, ps, ex_id),
         ).fetchone()
+        if (
+            bot_match is not None
+            and not bot_match["exchange_order_id"]
+            and match is not None
+            and str(match["owner"]) == "EXTERNAL"
+            and str(match["client_order_id"]) in (ex_id, f"external:{ex_id}")
+        ):
+            conn.execute(
+                "DELETE FROM orders WHERE account_id=? AND mode=? AND symbol=? "
+                "AND position_side=? AND client_order_id=? AND owner='EXTERNAL';",
+                (account_id, mode, symbol, ps, str(match["client_order_id"])),
+            )
+            match = None
         coid = str(match["client_order_id"]) if match is not None else coid or ex_id
     if not coid:
         return 0.0, 0.0, ""
@@ -271,10 +352,10 @@ def upsert_order_conn(
         ).fetchone()
         if prior and prior[0] and prior[0] != ex_id:
             coid = f"external:{ex_id}"
-    amount = float(ord_obj.get("amount") or 0.0)
-    filled_in = float(ord_obj.get("filled") or 0.0)
+    amount = parse_finite_float(ord_obj.get("amount"), 0.0)
+    filled_in = parse_finite_float(ord_obj.get("filled"), 0.0)
     new_status = map_ccxt_status(ord_obj.get("status"), filled_in, amount).value
-    event_ts = int(ord_obj.get("lastUpdateTimestamp") or ord_obj.get("timestamp") or now_ms)
+    event_ts = parse_int_ts(ord_obj.get("lastUpdateTimestamp") or ord_obj.get("timestamp"), now_ms)
 
     existing = conn.execute(
         """
@@ -294,8 +375,7 @@ def upsert_order_conn(
         if _STATUS_RANK.get(old_st, 0) > _STATUS_RANK.get(new_status, 0):
             final_status = old_st
 
-    raw_avg = ord_obj.get("average") or ord_obj.get("price")
-    avg_in = float(raw_avg) if raw_avg is not None and float(raw_avg) > 0.0 else None
+    avg_in = parse_positive_float(ord_obj.get("average") or ord_obj.get("price"))
     if existing is not None:
         old_ev_ts = int(existing["event_ts_ms"] or 0)
         old_avg = float(existing["avg_price"]) if existing["avg_price"] is not None else None
@@ -319,23 +399,25 @@ def upsert_order_conn(
     pos_side = str(existing["position_side"]) if existing is not None else inf_ps
     eff_plan = str(existing["plan_id"]) if (existing and existing["plan_id"]) else plan_id
 
-    # Mark protection_pending=1 whenever a BOT ENTRY grows its filled quantity (P0.6)
+    # Mark protection_pending=1 whenever a BOT ENTRY grows filled qty or reaches FILLED (P0.6)
     prev_prot = int(existing["protection_pending"]) if existing is not None else 0
     prot_pending = prev_prot
-    if owner == "BOT" and role == "ENTRY" and final_filled > prev_filled + 1e-12:
+    became_filled = final_status == OrderStatus.FILLED.value and (
+        existing is None or str(existing["status"]) != OrderStatus.FILLED.value
+    )
+    if owner == "BOT" and role == "ENTRY" and (final_filled > prev_filled + 1e-12 or became_filled):
         prot_pending = 1
 
-    raw_price = ord_obj.get("price")
-    price_val = float(raw_price) if raw_price is not None else None
+    price_val = parse_opt_finite_float(ord_obj.get("price"))
     sl_val = (
         float(existing["sl_price"])
         if existing is not None and existing["sl_price"] is not None
-        else (float(ord_obj["stopLossPrice"]) if ord_obj.get("stopLossPrice") else None)
+        else parse_positive_float(ord_obj.get("stopLossPrice"))
     )
     tp_val = (
         float(existing["tp_price"])
         if existing is not None and existing["tp_price"] is not None
-        else (float(ord_obj["takeProfitPrice"]) if ord_obj.get("takeProfitPrice") else None)
+        else parse_positive_float(ord_obj.get("takeProfitPrice"))
     )
     exp_val = (
         int(existing["expires_at_ms"])
@@ -385,7 +467,7 @@ def upsert_order_conn(
             exp_val,
             prot_pending,
             final_ev_ts,
-            int(ord_obj.get("timestamp") or now_ms),
+            parse_int_ts(ord_obj.get("timestamp"), now_ms),
             now_ms,
         ),
     )
@@ -414,10 +496,11 @@ def list_protection_pending_entries(
 ) -> list[sqlite3.Row]:
     return writer.fetchall(
         """
-        SELECT client_order_id, symbol, side, position_side, filled, sl_price, tp_price, plan_id
+        SELECT client_order_id, symbol, side, position_side, filled, amount,
+               sl_price, tp_price, plan_id
         FROM orders
         WHERE account_id = ? AND mode = ? AND owner = 'BOT' AND role = 'ENTRY'
-          AND protection_pending = 1 AND filled > 0;
+          AND protection_pending = 1 AND (filled > 0 OR status = 'FILLED');
         """,
         (account_id, mode),
     )
@@ -487,6 +570,16 @@ def update_order_status(
     position_side: str,
 ) -> None:
     with writer.transaction() as conn:
+        row = conn.execute(
+            "SELECT status FROM orders "
+            "WHERE account_id=? AND mode=? AND symbol=? AND position_side=? AND client_order_id=?;",
+            (account_id, mode, symbol, position_side, client_order_id),
+        ).fetchone()
+        new_status = status.value
+        if row is not None and _STATUS_RANK.get(str(row["status"]), 0) > _STATUS_RANK.get(
+            new_status, 0
+        ):
+            new_status = str(row["status"])
         conn.execute(
             """
             UPDATE orders
@@ -494,7 +587,7 @@ def update_order_status(
             WHERE account_id=? AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;
             """,
             (
-                status.value,
+                new_status,
                 raw_error,
                 now_ms,
                 account_id,
@@ -530,6 +623,73 @@ def update_consumed_plan(
         )
 
 
+def record_fills_batch(
+    writer: DBWriter,
+    fills: Sequence[
+        tuple[str, str | None, str | None, str, str, str, float, float, float, str, int]
+    ],
+    *,
+    account_id: str,
+    mode: str,
+    symbol: str,
+) -> int:
+    """Persist validated fills and mark fills_cursor dirty in one transaction."""
+    if not fills:
+        return 0
+    inserted = 0
+    last_ts = 0
+    with writer.transaction() as conn:
+        for (
+            fill_id,
+            coid,
+            ex_id,
+            sym,
+            ps,
+            side,
+            price,
+            amount,
+            fee,
+            fee_currency,
+            ts_ms,
+        ) in fills:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO fills (
+                    fill_id, account_id, mode, client_order_id, exchange_order_id,
+                    symbol, position_side, side, price, amount, fee, fee_currency, ts_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    fill_id,
+                    account_id,
+                    mode,
+                    coid,
+                    ex_id,
+                    sym,
+                    ps,
+                    side.upper(),
+                    price,
+                    amount,
+                    fee,
+                    fee_currency,
+                    ts_ms,
+                ),
+            )
+            if cur.rowcount == 1:
+                inserted += 1
+                last_ts = max(last_ts, ts_ms)
+        if inserted > 0:
+            conn.execute(
+                """INSERT INTO fills_cursor(
+                    account_id,mode,symbol,last_ts_ms,pnl_dirty,updated_at_ms
+                )
+                VALUES (?,?,?,0,1,?) ON CONFLICT(account_id,mode,symbol)
+                DO UPDATE SET pnl_dirty=1, updated_at_ms=excluded.updated_at_ms""",
+                (account_id, mode, symbol, last_ts),
+            )
+    return inserted
+
+
 def record_fill(
     writer: DBWriter,
     *,
@@ -547,39 +707,30 @@ def record_fill(
     mode: str = "VST",
     position_side: str = "BOTH",
 ) -> bool:
-    with writer.transaction() as conn:
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO fills (
-                fill_id, account_id, mode, client_order_id, exchange_order_id,
-                symbol, position_side, side, price, amount, fee, fee_currency, ts_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            (
-                fill_id,
-                account_id,
-                mode,
-                client_order_id,
-                exchange_order_id,
-                symbol,
-                position_side,
-                side.upper(),
-                price,
-                amount,
-                fee,
-                fee_currency,
-                ts_ms,
-            ),
+    return (
+        record_fills_batch(
+            writer,
+            [
+                (
+                    fill_id,
+                    client_order_id,
+                    exchange_order_id,
+                    symbol,
+                    position_side,
+                    side,
+                    price,
+                    amount,
+                    fee,
+                    fee_currency,
+                    ts_ms,
+                )
+            ],
+            account_id=account_id,
+            mode=mode,
+            symbol=symbol,
         )
-        if cur.rowcount != 1:
-            return False
-        conn.execute(
-            """INSERT INTO fills_cursor(account_id,mode,symbol,last_ts_ms,pnl_dirty,updated_at_ms)
-            VALUES (?,?,?,0,1,?) ON CONFLICT(account_id,mode,symbol)
-            DO UPDATE SET pnl_dirty=1, updated_at_ms=excluded.updated_at_ms""",
-            (account_id, mode, symbol, ts_ms),
-        )
-        return True
+        == 1
+    )
 
 
 def record_closed_trade_conn(
@@ -624,7 +775,7 @@ def record_closed_trade_conn(
             plan_id,
             symbol,
             position_side,
-            side.upper(),
+            "LONG" if side.upper() in ("LONG", "BUY") else "SHORT",
             entry_price,
             exit_price,
             amount,

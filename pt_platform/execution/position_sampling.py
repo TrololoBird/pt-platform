@@ -48,7 +48,8 @@ async def sample_open_positions(
         if stop.is_set() or oms.auth_locked or not oms.reconciled:
             continue
         try:
-            active = writer.fetchone(
+            active = await asyncio.to_thread(
+                writer.fetchone,
                 "SELECT 1 FROM positions WHERE account_id=? AND mode=? AND amount>0 LIMIT 1",
                 (gateway.account_id, gateway.mode_label),
             )
