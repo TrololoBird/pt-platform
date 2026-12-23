@@ -423,3 +423,15 @@ test("stats disclose excluded legacy excursions and old-server unknown units", a
     delete global.document;
   }
 });
+
+test("index cache keys match current bytes of all first-party frontend assets", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const crypto = require("node:crypto");
+  const dir = path.join(__dirname, "../pt_platform/delivery/static");
+  const index = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+  for (const asset of ["styles.css", "primitives.js", "signal-stats.js", "app.js"]) {
+    const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, asset))).digest("hex").slice(0, 12);
+    assert.ok(index.includes("/static/" + asset + "?v=" + hash + '"'), "stale cache key: " + asset);
+  }
+});
