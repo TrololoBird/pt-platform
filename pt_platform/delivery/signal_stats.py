@@ -118,6 +118,13 @@ class _Totals:
         )
 
 
+_STOP_BAND_ORDER: dict[str, int] = {"<1%": 0, "1–2%": 1, "2–4%": 2, ">4%": 3}
+_TARGET_SOURCE_ORDER: dict[str, int] = {"SAME_TF_POC": 0, "HTF_POC": 1, "PP": 2, "UNKNOWN": 3}
+_VST_ORDER: dict[str, int] = {"VST": 0, "BINANCE_ONLY": 1}
+_SQUEEZE_ORDER: dict[str, int] = {"SQUEEZE": 0, "NO_SQUEEZE": 1, "UNKNOWN": 2}
+_TF_ORDER: dict[str, int] = {"5m": 0, "15m": 1, "30m": 2, "1h": 3, "4h": 4, "1d": 5}
+
+
 def load_signal_stats(
     pool: ReadOnlyPool,
     *,
@@ -133,33 +140,56 @@ def load_signal_stats(
         try:
             rows = conn.execute(
                 """
-                SELECT tf, direction, structure_type, status, symbol, liquidity_class,
-                       CASE WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
+                SELECT o.tf, o.direction, o.structure_type, o.status, o.symbol, o.liquidity_class,
+                       o.tf || '|' || o.structure_type AS tf_structure,
+                       CASE WHEN o.tradable_on_bingx_vst = 1 THEN 'VST'
+                            ELSE 'BINANCE_ONLY' END AS vst_bucket,
+                       CASE WHEN p.meta_json IS NOT NULL AND json_valid(p.meta_json)
+                                 AND json_extract(p.meta_json, '$.target_source')
+                                     IN ('SAME_TF_POC', 'HTF_POC', 'PP')
+                            THEN json_extract(p.meta_json, '$.target_source')
+                            ELSE 'UNKNOWN' END AS target_source,
+                       CASE WHEN p.meta_json IS NOT NULL AND json_valid(p.meta_json) THEN
+                            CASE json_extract(p.meta_json, '$.bb_squeeze')
+                                 WHEN 1 THEN 'SQUEEZE'
+                                 WHEN 0 THEN 'NO_SQUEEZE'
+                                 ELSE 'UNKNOWN' END
+                            ELSE 'UNKNOWN' END AS bb_squeeze,
+                       CASE WHEN p.meta_json IS NOT NULL AND json_valid(p.meta_json) THEN
+                            CASE json_extract(p.meta_json, '$.htf_1d_bb_squeeze')
+                                 WHEN 1 THEN 'SQUEEZE'
+                                 WHEN 0 THEN 'NO_SQUEEZE'
+                                 ELSE 'UNKNOWN' END
+                            ELSE 'UNKNOWN' END AS htf_1d_bb_squeeze,
+                       CASE WHEN ROUND(100*ABS(o.entry_price-o.sl_price)/NULLIF(o.entry_price,0),8)
                                  <1 THEN '<1%'
-                            WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
+                            WHEN ROUND(100*ABS(o.entry_price-o.sl_price)/NULLIF(o.entry_price,0),8)
                                  <2 THEN '1–2%'
-                            WHEN ROUND(100*ABS(entry_price-sl_price)/NULLIF(entry_price,0),8)
+                            WHEN ROUND(100*ABS(o.entry_price-o.sl_price)/NULLIF(o.entry_price,0),8)
                                  <=4 THEN '2–4%'
                             ELSE '>4%' END AS stop_band,
-                       COUNT(*) AS n, COUNT(*) FILTER(WHERE resolution_tf='5m') AS five,
-                       COUNT(*) FILTER(WHERE resolution_tf!='5m') AS native,
-                       COALESCE(SUM(tp1_hit),0) AS tp1,
-                       COALESCE(SUM(same_bar_conflict),0) AS conflicts,
-                       COALESCE(SUM(MAX(result_r, 0)),0) AS gains,
-                       COALESCE(SUM(MAX(-result_r, 0)),0) AS losses,
-                       COUNT(*) FILTER(WHERE excursion_formula='price_risk_v2'
-                           AND mfe_r IS NOT NULL AND mae_r IS NOT NULL) AS excursion_count,
-                       COUNT(*) FILTER(WHERE excursion_formula!='price_risk_v2')
+                       COUNT(*) AS n, COUNT(*) FILTER(WHERE o.resolution_tf='5m') AS five,
+                       COUNT(*) FILTER(WHERE o.resolution_tf!='5m') AS native,
+                       COALESCE(SUM(o.tp1_hit),0) AS tp1,
+                       COALESCE(SUM(o.same_bar_conflict),0) AS conflicts,
+                       COALESCE(SUM(MAX(o.result_r, 0)),0) AS gains,
+                       COALESCE(SUM(MAX(-o.result_r, 0)),0) AS losses,
+                       COUNT(*) FILTER(WHERE o.excursion_formula='price_risk_v2'
+                           AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL) AS excursion_count,
+                       COUNT(*) FILTER(WHERE o.excursion_formula!='price_risk_v2')
                            AS legacy_excursion_count,
-                       COALESCE(SUM(mfe_r) FILTER(WHERE excursion_formula='price_risk_v2'
-                           AND mfe_r IS NOT NULL AND mae_r IS NOT NULL),0) AS mfe,
-                       COALESCE(SUM(mae_r) FILTER(WHERE excursion_formula='price_risk_v2'
-                           AND mfe_r IS NOT NULL AND mae_r IS NOT NULL),0) AS mae
-                FROM signal_outcomes o WHERE o.created_at_ms >= ?
+                       COALESCE(SUM(o.mfe_r) FILTER(WHERE o.excursion_formula='price_risk_v2'
+                           AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL),0) AS mfe,
+                       COALESCE(SUM(o.mae_r) FILTER(WHERE o.excursion_formula='price_risk_v2'
+                           AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL),0) AS mae
+                FROM signal_outcomes o
+                LEFT JOIN trade_plans p USING(plan_id)
+                WHERE o.created_at_ms >= ?
                   AND (? = 'all' OR o.tf = ?)
                   AND (NOT ? OR o.tradable_on_bingx_vst = 1)
-                GROUP BY tf, direction, structure_type, status, symbol, liquidity_class,
-                         stop_band
+                GROUP BY o.tf, o.direction, o.structure_type, o.status, o.symbol,
+                         o.liquidity_class, tf_structure, vst_bucket, target_source,
+                         bb_squeeze, htf_1d_bb_squeeze, stop_band
             """,
                 params,
             ).fetchall()
@@ -194,6 +224,11 @@ def load_signal_stats(
             "liquidity_class",
             "stop_band",
             "symbol",
+            "tf_structure",
+            "target_source",
+            "vst_bucket",
+            "bb_squeeze",
+            "htf_1d_bb_squeeze",
         )
     }
     for row in rows:
@@ -201,18 +236,37 @@ def load_signal_stats(
         for field, buckets in groups.items():
             buckets[row[field] or "—"].add(row)
 
-    def breakdown(field: str) -> list[SignalGroupDto]:
-        return [v.group(k) for k, v in sorted(groups[field].items())]
+    def breakdown(field: str, order: dict[str, int] | None = None) -> list[SignalGroupDto]:
+        items_sorted = (
+            sorted(groups[field].items(), key=lambda kv: (order.get(kv[0], 99), kv[0]))
+            if order is not None
+            else sorted(groups[field].items())
+        )
+        return [v.group(k) for k, v in items_sorted]
 
+    def _tf_struct_key(kv: tuple[str, _Totals]) -> tuple[int, str]:
+        tf_part, _, rest = kv[0].partition("|")
+        return (_TF_ORDER.get(tf_part, 99), rest)
+
+    by_tf_structure = [
+        v.group(k)
+        for k, v in sorted(groups["tf_structure"].items(), key=_tf_struct_key)
+        if v.group(k).filled > 0
+    ]
     ranked = sorted(breakdown("symbol"), key=lambda group: group.total_net_r)
     return SignalStatsResponse(
         by_liquidity=breakdown("liquidity_class"),
-        by_stop=breakdown("stop_band"),
+        by_stop=breakdown("stop_band", _STOP_BAND_ORDER),
         top_losers=[g for g in ranked if g.total_net_r < 0][:5],
         top_winners=[g for g in reversed(ranked) if g.total_net_r > 0][:5],
         summary=total.summary(),
         by_tf=breakdown("tf"),
         by_direction=breakdown("direction"),
         by_structure=breakdown("structure_type"),
+        by_tf_structure=by_tf_structure,
+        by_target_source=breakdown("target_source", _TARGET_SOURCE_ORDER),
+        by_vst=breakdown("vst_bucket", _VST_ORDER),
+        by_bb_squeeze=breakdown("bb_squeeze", _SQUEEZE_ORDER),
+        by_htf_1d_bb_squeeze=breakdown("htf_1d_bb_squeeze", _SQUEEZE_ORDER),
         items=[SignalOutcomeDto(**dict(r)) for r in items],
     )

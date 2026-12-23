@@ -19,7 +19,7 @@ from pt_platform.indicators.liquidity_detector import (
     compute_liquidity_detector,
     prepare_liquidity_prefix,
 )
-from pt_platform.indicators.profile_context import closed_weeks
+from pt_platform.indicators.profile_context import closed_weeks, course_factors
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW, load_market_snapshot
 
@@ -33,6 +33,7 @@ class Frame:
     zones: tuple[LiquidityZone, ...] = ()
     rsi: RSITrendline | None = None
     reactions: tuple[str, ...] = ()
+    bb_squeeze: bool | None = None
 
 
 def _levels(f: Frame) -> list[tuple[str, float, float]]:
@@ -124,6 +125,7 @@ class Context:
                     levels=len(f.zones),
                     reactions=f.reactions,
                     rsi=asdict(f.rsi) if f.rsi else None,
+                    bb_squeeze=f.bb_squeeze,
                 )
                 for f in self.display or self.frames
             ],
@@ -161,12 +163,16 @@ def frame(
             }
         )
     )
+    bb_squeeze = (
+        bool(course_factors(close).squeeze[-1]) if tf == "1d" and len(close) >= 119 else None
+    )
     return Frame(
         tf,
         int(bars.close_ts[-1]),
         zones,
         line,
         reactions,
+        bb_squeeze,
     )
 
 
@@ -241,6 +247,7 @@ class HigherTimeframes:
                             points=_levels(f),
                             reactions=f.reactions,
                             rsi=asdict(f.rsi) if f.rsi else None,
+                            bb_squeeze=f.bb_squeeze,
                         )
                         conn.execute(
                             "INSERT OR REPLACE INTO htf_cache VALUES (?,?,?,?)",

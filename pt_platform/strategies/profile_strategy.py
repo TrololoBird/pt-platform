@@ -549,6 +549,15 @@ def evaluate_profile_strategy_detailed(
         )
         origin = "PP" if z.kind == "PP" else "FRVP_POC"
         ma = course_factors(bars.close)
+        native_squeeze = bool(ma.squeeze[t]) if len(bars) >= 119 else None
+        if tf == "1d":
+            htf_1d_squeeze: bool | None = native_squeeze
+        else:
+            day_frame = next(
+                (f for f in (ctx.display or ctx.frames) if f.tf == "1d"),
+                None,
+            )
+            htf_1d_squeeze = day_frame.bb_squeeze if day_frame is not None else None
         meta = dict(
             policy_version="profile-2026",
             setup_type=setup,
@@ -588,7 +597,8 @@ def evaluate_profile_strategy_detailed(
             volume_24h_usdt=volume_24h_usdt,
             ticker_ts_ms=now_ms - ticker_age_ms if ticker_age_ms is not None else None,
             stop_pct=stop * 100,
-            bb_squeeze=bool(ma.squeeze[t]) if len(bars) >= 119 else None,
+            bb_squeeze=native_squeeze,
+            htf_1d_bb_squeeze=htf_1d_squeeze,
             ma_confluence=list(ma_confluence(ma, t, z.bottom, z.top, target.price, float(atr[t]))),
         )
         reason = f"{origin} · {setup} · цель {target.tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"

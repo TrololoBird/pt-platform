@@ -460,3 +460,49 @@ test("index cache keys match current bytes of all first-party frontend assets", 
     assert.ok(index.includes("/static/" + asset + "?v=" + hash + '"'), "stale cache key: " + asset);
   }
 });
+
+test("app.js translates RANGE as Боковик and signal-stats renders 5 new diagnostic tables escaped", async () => {
+  const appSrc = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const enumDecl = appSrc.match(/  const ENUM_RU = \{[\s\S]*?\n  \};/)[0];
+  const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
+  assert.equal(ENUM_RU.RANGE, "Боковик");
+  assert.equal(ENUM_RU.PURE_BASE, "Чистая база");
+
+  require("../pt_platform/delivery/static/signal-stats.js");
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  global.document = { getElementById: () => root };
+  try {
+    const load = window.PTSignalStats.mount({
+      apiJson: async () => ({
+        summary: { closed_count: 1, excursion_count: 1 },
+        items: [],
+        by_tf: [],
+        by_direction: [],
+        by_stop: [],
+        by_liquidity: [],
+        by_structure: [],
+        top_losers: [],
+        top_winners: [],
+        by_tf_structure: [{ key: "15m|<b>PURE_BASE</b>", filled: 2, closed: 1, winrate_pct: 50, total_net_r: 1.0, profit_factor_r: 2.0, avg_mfe_r: 1.5 }],
+        by_target_source: [{ key: "HTF_POC", filled: 2, closed: 1 }],
+        by_vst: [{ key: "VST", filled: 1, closed: 1 }, { key: "BINANCE_ONLY", filled: 1, closed: 0 }],
+        by_bb_squeeze: [{ key: "SQUEEZE", filled: 1, closed: 1 }],
+        by_htf_1d_bb_squeeze: [{ key: "NO_SQUEEZE", filled: 1, closed: 1 }],
+      }),
+      trEnum: v => v,
+      shortTicker: v => v,
+    });
+    await load();
+    for (const heading of ["ТФ × Структура", "Источник цели", "Биржа", "Сжатие BB (ТФ)", "Сжатие BB (1D)"]) {
+      assert.ok(root.innerHTML.includes(`<th>${heading}</th>`), "missing heading: " + heading);
+    }
+    assert.ok(root.innerHTML.includes("15m · &lt;b&gt;PURE_BASE&lt;/b&gt;"));
+    assert.ok(root.innerHTML.includes("POC старшего ТФ"));
+    assert.ok(root.innerHTML.includes("BingX VST"));
+    assert.ok(root.innerHTML.includes("Только Binance"));
+    assert.ok(root.innerHTML.includes("Сжатие BB"));
+    assert.ok(root.innerHTML.includes("Без сжатия"));
+  } finally {
+    delete global.document;
+  }
+});

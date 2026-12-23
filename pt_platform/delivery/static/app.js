@@ -102,7 +102,7 @@
     DUMP: "Дамп (LONG)",
     BASE: "База",
     MICRO_BASE: "Микро-база",
-    RANGE: "База",
+    RANGE: "Боковик",
     PP: "ПереПриор", PP_TRUE: "ПП", PP_EARLY: "Ранний ПП",
     PURE_BASE: "Чистая база",
     BASE_IN_BASE: "База в базе",

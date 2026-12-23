@@ -306,8 +306,31 @@ def test_chart_png_distant_tp_nan_and_broken_pool_respawn(monkeypatch: pytest.Mo
                     return fut
                 return orig(exec_, fn, *args)
 
+            kill_calls = 0
+            old_pool = renderer._pool
+            orig_kill_workers = getattr(old_pool, "kill_workers", None)
+
+            def track_kill_workers() -> None:
+                nonlocal kill_calls
+                kill_calls += 1
+                if callable(orig_kill_workers):
+                    orig_kill_workers()
+
+            if callable(orig_kill_workers):
+                monkeypatch.setattr(old_pool, "kill_workers", track_kill_workers, raising=False)
+            else:
+                orig_shutdown = old_pool.shutdown
+
+                def track_shutdown(*a: Any, **kw: Any) -> None:
+                    nonlocal kill_calls
+                    kill_calls += 1
+                    orig_shutdown(*a, **kw)
+
+                monkeypatch.setattr(old_pool, "shutdown", track_shutdown)
+
             monkeypatch.setattr(loop, "run_in_executor", boom_once)
             assert await renderer.render_png(req, timeout_s=10.0) is None
+            assert kill_calls == 1
             res = await renderer.render_png(req, timeout_s=10.0)
             assert res is not None and res.startswith(b"\x89PNG")
         finally:

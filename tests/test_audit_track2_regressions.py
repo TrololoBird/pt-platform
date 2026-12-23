@@ -108,7 +108,20 @@ def test_listen_key_keepalive_updates_last_authenticated_time() -> None:
             gw._ex.delay = lambda ms, fn, *_args: scheduled.append((ms, fn))
             await gw._ex.keep_alive_listen_key()
             assert gw._ex.options["lastAuthenticatedTime"] == 1_501_000
-            assert scheduled and scheduled[0][0] < gw._ex.options["listenKeyRefreshRate"]
+            assert scheduled and scheduled[0][0] == 750_000
+            # With a large refresh interval (e.g. 2h), delay is capped to 30m (1_800_000 ms)
+            gw._ex.options["listenKeyRefreshRate"] = 7_200_000
+            await gw._ex.keep_alive_listen_key()
+            assert scheduled[-1][0] == 1_800_000
+            # Error path resets auth state and must NOT instantiate empty spot/inverse clients
+            gw._ex.clients.clear()
+            gw._ex.userAuthPrivatePutUserDataStream = AsyncMock(
+                side_effect=ccxt.NetworkError("timeout")
+            )
+            await gw._ex.keep_alive_listen_key()
+            assert gw._ex.clients == {}
+            assert gw._ex.options["listenKey"] is None
+            assert gw._ex.options["lastAuthenticatedTime"] == 0
         finally:
             await gw.close()
 

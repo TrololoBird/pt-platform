@@ -113,3 +113,58 @@ def test_historical_parent_poc_uses_catalog_precision() -> None:
 
     raw = '[{"detail":"внешняя структура 1h POC 0.07186304688"}]'
     assert _parse_reasons(raw, 5)[0]["detail"] == "внешняя структура 1h POC 0.07186"
+
+
+def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
+    path = tmp_path / "market.db"
+    _seed_market_db(path)
+    with DBWriter(path) as writer, writer.transaction() as conn:
+        rows = [
+            # (id, tf, structure, vst, sl, status, result, meta_json)
+            ("s1", "15m", "PURE_BASE", 1, 99.5, "HIT_TP", 2.0,
+             '{"target_source":"SAME_TF_POC","bb_squeeze":true,"htf_1d_bb_squeeze":false}'),
+            ("s2", "1h", "TRAP", 0, 98.5, "HIT_SL", -1.0,
+             '{"target_source":"HTF_POC","bb_squeeze":false,"htf_1d_bb_squeeze":true}'),
+            ("s3", "4h", "PP", 1, 97.0, "HIT_TP", 3.0,
+             '{"target_source":"PP","bb_squeeze":null,"htf_1d_bb_squeeze":null}'),
+            ("s4", "1d", "RANGE", 0, 94.0, "HIT_SL", -1.0,
+             '{"target_source":"HEATMAP"}'),
+            ("s5", "5m", "BASE_IN_BASE", 1, 99.5, "PENDING", None,
+             '{"target_source":"PP","bb_squeeze":true}'),
+        ]
+        for pid, tf, structure, vst, sl, status, result, meta in rows:
+            conn.execute(
+                """INSERT INTO trade_plans VALUES
+                (?, 'BTC', ?, 'profile_strategy', 12, 'LONG', 'LIMIT', 100, ?, 105,
+                1, 12, 1, '', ?)""",
+                (pid, tf, sl, meta),
+            )
+            conn.execute(
+                """INSERT INTO signal_outcomes (
+                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx_vst,
+                entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,tp1_hit,
+                same_bar_conflict,result_r,mfe_r,mae_r,updated_at_ms)
+                VALUES (?, 'BTC', ?, 'LONG', 'profile_strategy', ?, ?,
+                100,?,105,1,12,?,0,0,?,1,1,12)""",
+                (pid, tf, structure, vst, sl, status, result),
+            )
+
+    with ReadOnlyPool(path) as pool:
+        page = load_signal_stats(pool, since_ms=0, tf="all", vst_only=False, limit=50)
+        assert [g.key for g in page.by_stop] == ["<1%", "1\u20132%", "2\u20134%", ">4%"]
+        assert [g.key for g in page.by_tf_structure] == [
+            "15m|PURE_BASE",
+            "1h|TRAP",
+            "4h|PP",
+            "1d|RANGE",
+        ]
+        assert all(g.filled > 0 for g in page.by_tf_structure)
+        assert [g.key for g in page.by_target_source] == [
+            "SAME_TF_POC",
+            "HTF_POC",
+            "PP",
+            "UNKNOWN",
+        ]
+        assert [g.key for g in page.by_vst] == ["VST", "BINANCE_ONLY"]
+        assert [g.key for g in page.by_bb_squeeze] == ["SQUEEZE", "NO_SQUEEZE", "UNKNOWN"]
+        assert [g.key for g in page.by_htf_1d_bb_squeeze] == ["SQUEEZE", "NO_SQUEEZE", "UNKNOWN"]

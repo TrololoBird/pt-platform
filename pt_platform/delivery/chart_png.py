@@ -432,6 +432,18 @@ class AsyncChartRenderer:
         self._pool = ProcessPoolExecutor(
             max_workers=1, mp_context=multiprocessing.get_context("spawn")
         )
+        try:
+            kill_workers = getattr(old, "kill_workers", None)
+            if callable(kill_workers):
+                kill_workers()
+            else:
+                procs = getattr(old, "_processes", None)
+                if isinstance(procs, dict):
+                    for proc in list(procs.values()):
+                        if proc.is_alive():
+                            proc.kill()
+        except (OSError, RuntimeError) as exc:
+            LOGGER.warning("Failed to kill timed-out PNG worker: %s", exc)
         old.shutdown(wait=False, cancel_futures=True)
 
     async def render_png(

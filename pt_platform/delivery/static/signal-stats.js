@@ -91,13 +91,28 @@ window.PTSignalStats = (() => {
         items = data.items;
         const liquidity = { major: "BTC / ETH / SOL / BNB", "100M+": "≥ $100 млн",
           "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Нет данных" };
+        const targetSource = { SAME_TF_POC: "POC своего ТФ", HTF_POC: "POC старшего ТФ",
+          PP: "ПП", UNKNOWN: "Нет данных" };
+        const vstLabels = { VST: "BingX VST", BINANCE_ONLY: "Только Binance" };
+        const squeezeLabels = { SQUEEZE: "Сжатие BB", NO_SQUEEZE: "Без сжатия", UNKNOWN: "Нет данных" };
+        const trSafe = k => (format.trEnum ? format.trEnum(k) : String(k ?? "—"));
+        const tfStructLabel = k => {
+          const [tf, st] = String(k ?? "").split("|");
+          return (tf === "1d" ? "1D" : tf) + " · " + trSafe(st);
+        };
         root.innerHTML = summary(data.summary) + '<div class="stats-groups">' +
-          groups(data.by_tf, "ТФ", k => k === "1d" ? "1D" : k) + groups(data.by_direction, "Сторона", format.trEnum) +
+          groups(data.by_tf, "ТФ", k => k === "1d" ? "1D" : k) + groups(data.by_direction, "Сторона", trSafe) +
           groups(data.by_stop, "Стоп", k => k) +
           groups(data.by_liquidity, "Объём · 24ч", k => Object.hasOwn(liquidity, k) ? liquidity[k] : k) +
           groups(data.top_losers, "Топ убытков", format.shortTicker) +
           groups(data.top_winners, "Топ прибыли", format.shortTicker) +
-          groups(data.by_structure, "Структура", format.trEnum) + "</div>" + recent(items, format);
+          groups(data.by_structure, "Структура", trSafe) +
+          groups(data.by_tf_structure || [], "ТФ × Структура", tfStructLabel) +
+          groups(data.by_target_source || [], "Источник цели", k => Object.hasOwn(targetSource, k) ? targetSource[k] : k) +
+          groups(data.by_vst || [], "Биржа", k => Object.hasOwn(vstLabels, k) ? vstLabels[k] : k) +
+          groups(data.by_bb_squeeze || [], "Сжатие BB (ТФ)", k => Object.hasOwn(squeezeLabels, k) ? squeezeLabels[k] : k) +
+          groups(data.by_htf_1d_bb_squeeze || [], "Сжатие BB (1D)", k => Object.hasOwn(squeezeLabels, k) ? squeezeLabels[k] : k) +
+          "</div>" + recent(items, format);
       } catch (err) {
         if (ac.signal.aborted) return;
         root.textContent = "Статистика недоступна · " + err.message;

@@ -440,7 +440,7 @@ def compute_liquidity_detector(
     for t in range(start_at, n):
         o, h, low, c = opens[t], highs[t], lows[t], closes[t]
         remaining: list[int] = []
-        consumed: set[int] = set()
+        consumed: dict[int, ZoneDirection] = {}
         # Resolve R-15 before an L2 can independently react or flip on this bar.
         squeezes: dict[int, bool] = {}
         for idx in active:
@@ -448,10 +448,17 @@ def compute_liquidity_detector(
             if match is not None:
                 deep, is_returning = match
                 squeezes[idx] = is_returning
-                consumed.add(deep)
+                z_src = zones[idx]
+                squeeze_dir = (
+                    z_src.original_direction
+                    if is_returning and z_src.original_direction is not None
+                    else z_src.direction
+                )
+                consumed[deep] = squeeze_dir
         # An intermediate level can itself be squeezed on the way to a
         # deeper level; only terminal targets are consumed.
-        consumed.difference_update(squeezes)
+        for idx in squeezes:
+            consumed.pop(idx, None)
         for idx in active:
             if idx in consumed:
                 continue
@@ -492,12 +499,14 @@ def compute_liquidity_detector(
             if updated.double_trap_idx == t:
                 double_trap_sig[t] = 1 if updated.direction == "BULL" else -1
             remaining.append(idx)
-        for idx in consumed:
+        for idx, squeeze_dir in consumed.items():
             if zones[idx].state != "MITIGATED":
                 target_zone = zones[idx]
                 restored = (
                     target_zone.original_direction
-                    if target_zone.state == "TRAP" and target_zone.original_direction is not None
+                    if target_zone.state == "TRAP"
+                    and target_zone.original_direction is not None
+                    and target_zone.direction != squeeze_dir
                     else target_zone.direction
                 )
                 zones[idx] = replace(

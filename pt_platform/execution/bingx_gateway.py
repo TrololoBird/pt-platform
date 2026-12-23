@@ -133,7 +133,10 @@ class BingXGateway:
                     base_url = ex.safe_string(ws_urls, ws_type)
                     if base_url is None:
                         continue
-                    client = ex.client(f"{base_url}?listenKey={listen_key}")
+                    url = f"{base_url}?listenKey={listen_key}"
+                    if url not in ex.clients:
+                        continue
+                    client = ex.clients[url]
                     for message_hash in list(client.futures.keys()):
                         client.reject(error, message_hash)
                 ex.options["listenKey"] = None
@@ -141,7 +144,7 @@ class BingXGateway:
                 return
             ex.options["lastAuthenticatedTime"] = ex.milliseconds()
             refresh_ms = int(ex.safe_integer(ex.options, "listenKeyRefreshRate", 3_600_000))
-            next_ms = max(60_000, refresh_ms - 60_000)
+            next_ms = max(60_000, min(refresh_ms // 2, 1_800_000))
             ex.delay(next_ms, ex.keep_alive_listen_key, params or {})
 
         ex.keep_alive_listen_key = _keep_alive

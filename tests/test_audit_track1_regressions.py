@@ -15,10 +15,13 @@ import uvicorn
 
 from pt_platform.collector.signal_tracker import track_signals
 from pt_platform.config import DatabasePaths, PlatformConfig
+from pt_platform.core.json_codec import loads
 from pt_platform.core.types import TF_MS, Candle, Timeframe
 from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.delivery.web_api import create_app
+from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
+from pt_platform.indicators.profile_context import course_factors
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     prune_candles_for_tf,
@@ -28,7 +31,7 @@ from pt_platform.storage.market_store import (
 from pt_platform.storage.outcome_context import _reconstruct_excursions
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from pt_platform.strategies.common import StrategyPolicy
-from pt_platform.strategies.higher_timeframes import Context, Frame
+from pt_platform.strategies.higher_timeframes import Context, Frame, frame
 from pt_platform.strategies.profile_strategy import (
     _local_obstacles,
     evaluate_profile_strategy_detailed,
@@ -459,3 +462,118 @@ def test_collector_telemetry_rejects_bool_clock_skew_and_logs_exec_status_err(
         _ = sqlite3.Error
     finally:
         rt.close()
+
+
+def test_consumed_standing_bull_trap_keeps_bull_direction_on_bull_squeeze() -> None:
+    # Lower BEAR base [99, 101] flips upward into a standing BULL TRAP (original_direction="BEAR").
+    # Later an upper BULL base [104, 106] squeezes down into [99, 101] and closes above 106.
+    # The consumed BULL TRAP shares the squeeze direction and MUST keep direction="BULL".
+    down_break: Bar = (100.0, 100.1, 96.0, 97.0)
+    flip_up: Bar = (98.5, 103.5, 98.4, 103.0)
+    hover: list[Bar] = [(103.0, 103.8, 102.5, 103.2)] * 3
+    upper = [(o + 5, h + 5, low + 5, c + 5) for o, h, low, c in BASE]
+    upper_break: Bar = (105.0, 109.0, 104.9, 108.0)
+    squeeze: Bar = (107.0, 108.0, 99.5, 107.5)
+    series = bars([*BASE, down_break, flip_up, *hover, *upper, upper_break, squeeze])
+    liq = compute_liquidity_detector(series, tf="15m")
+    base_zones = [z for z in liq.zones if z.kind != "PP"]
+    lower_zone = next(z for z in base_zones if z.bottom < 102.0)
+    upper_zone = next(z for z in base_zones if z.bottom >= 104.0)
+    assert upper_zone.state == "DOUBLE_TRAP"
+    assert upper_zone.direction == "BULL"
+    assert lower_zone.state == "MITIGATED"
+    assert lower_zone.original_direction == "BEAR"
+    assert lower_zone.direction == "BULL"
+
+
+def test_htf_1d_bb_squeeze_populated_for_ltf_and_1d_plans() -> None:
+    day_ms = TF_MS["1d"]
+    n_short = 40
+    t0 = 1_700_000_000_000 - (1_700_000_000_000 % day_ms)
+    open_ts_short = t0 + np.arange(n_short, dtype=np.int64) * day_ms
+    c_short = np.full(n_short, 100.0, dtype=np.float64)
+    v_short = np.full(n_short, 100.0, dtype=np.float64)
+    bars_short = OHLCVArrays(
+        open_ts=open_ts_short,
+        open=c_short,
+        high=c_short + 0.5,
+        low=c_short - 0.5,
+        close=c_short,
+        volume=v_short,
+        quote_volume=v_short * c_short,
+        taker_buy_quote_volume=v_short * c_short * 0.55,
+        close_ts=open_ts_short + day_ms - 1,
+    )
+    assert frame("BTC/USDT:USDT", "1d", bars_short).bb_squeeze is None
+
+    # 130 daily bars: wide swings in 0..89, transition in 90..98, then exact 31-bar base+breakout.
+    base_31 = _make_base_breakout_and_retest().slice_prefix(31)
+    base_31.low[9] = 99.15
+    n_prefix = 99
+    n_long = n_prefix + len(base_31)
+    open_ts_1d = t0 + np.arange(n_long, dtype=np.int64) * day_ms
+    t_idx = np.arange(n_prefix, dtype=np.float64)
+    c_pre = 92.0 + 6.0 * np.sin(t_idx * 0.4)
+    c_pre[85:] = np.linspace(float(c_pre[84]), 100.0, n_prefix - 85)
+    o_pre = np.r_[c_pre[0], c_pre[:-1]]
+    h_pre = np.maximum(o_pre, c_pre) + 1.5
+    l_pre = np.minimum(o_pre, c_pre) - 1.5
+    o_1d = np.r_[o_pre, base_31.open]
+    h_1d = np.r_[h_pre, base_31.high]
+    l_1d = np.r_[l_pre, base_31.low]
+    c_1d = np.r_[c_pre, base_31.close]
+    v_1d = np.full(n_long, 100.0, dtype=np.float64)
+    bars_1d = OHLCVArrays(
+        open_ts=open_ts_1d,
+        open=o_1d,
+        high=h_1d,
+        low=l_1d,
+        close=c_1d,
+        volume=v_1d,
+        quote_volume=v_1d * c_1d,
+        taker_buy_quote_volume=v_1d * c_1d * 0.55,
+        close_ts=open_ts_1d + day_ms - 1,
+    )
+    expected_1d_squeeze = bool(course_factors(bars_1d.close).squeeze[-1])
+    day_frame = frame("BTC/USDT:USDT", "1d", bars_1d)
+    assert day_frame.bb_squeeze is expected_1d_squeeze
+
+    # LTF 1h plan reads 1d squeeze from ctx.display even if ctx.frames omits 1d
+    full_1h = _make_base_breakout_and_retest().slice_prefix(31)
+    full_1h.low[9] = 99.15
+    now_1h = int(full_1h.open_ts[-1]) + H1
+    base_ctx = _context()
+    res_1h = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=full_1h,
+        volume_24h_usdt=5e8,
+        now_ms=now_1h,
+        context=Context(
+            frames=base_ctx.frames,
+            display=(*base_ctx.frames, Frame("1d", now_1h - 1, (), bb_squeeze=True)),
+        ),
+    )
+    assert res_1h.plan is not None
+    assert loads(res_1h.plan.meta_json)["htf_1d_bb_squeeze"] is True
+
+    # 1d plan uses native bb_squeeze even though 1d is not in ctx.frames
+    now_1d = int(bars_1d.open_ts[-1]) + day_ms
+    week_target = replace(
+        base_ctx.frames[0].zones[0], zone_id="1w-target", bottom=110.0, top=112.0, poc=111.0
+    )
+    res_1d = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1d",
+        ohlcv=bars_1d,
+        volume_24h_usdt=5e8,
+        now_ms=now_1d,
+        context=Context(
+            frames=(Frame("1w", now_1d - 1, (week_target,)),),
+            display=(Frame("1w", now_1d - 1, (week_target,)), day_frame),
+        ),
+    )
+    assert res_1d.plan is not None
+    meta_1d = loads(res_1d.plan.meta_json)
+    assert meta_1d["bb_squeeze"] is expected_1d_squeeze
+    assert meta_1d["htf_1d_bb_squeeze"] is expected_1d_squeeze

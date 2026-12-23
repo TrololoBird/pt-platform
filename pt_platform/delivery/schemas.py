@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, Field, computed_field
 
 API_BUILD = "v3.1"
 
@@ -582,4 +582,9 @@ class SignalStatsResponse(BaseModel):
     by_tf: list[SignalGroupDto]
     by_direction: list[SignalGroupDto]
     by_structure: list[SignalGroupDto]
+    by_tf_structure: list[SignalGroupDto] = Field(default_factory=list)
+    by_target_source: list[SignalGroupDto] = Field(default_factory=list)
+    by_vst: list[SignalGroupDto] = Field(default_factory=list)
+    by_bb_squeeze: list[SignalGroupDto] = Field(default_factory=list)
+    by_htf_1d_bb_squeeze: list[SignalGroupDto] = Field(default_factory=list)
     items: list[SignalOutcomeDto]
