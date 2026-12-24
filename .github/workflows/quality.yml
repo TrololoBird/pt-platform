@@ -127,7 +127,22 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: bash .github/scripts/ci-install.sh
-      - name: Audit installed versions without changing the lock
+      - name: Full dependency audit (all findings visible)
+        id: full-audit
+        continue-on-error: true
         run: |
           site=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           .venv/bin/pip-audit --path "$site" --strict
+      - name: Enforce dependency security policy
+        if: steps.full-audit.outcome == 'failure'
+        run: |
+          site=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          pillow=$(.venv/bin/python -c 'from importlib.metadata import version; print(version("Pillow"))')
+          # Temporary, reviewed exception: see .github/SECURITY.md.
+          # Strict audit still fails on any other advisory or collection error.
+          if [[ "$pillow" == "13.0.0" && "$(date -u +%Y%m%d)" -lt 20270103 ]]; then
+            echo "::warning::Known Pillow CVE-2026-137940; exception expires 2027-01-03 UTC."
+            .venv/bin/pip-audit --path "$site" --strict --ignore-vuln CVE-2026-137940
+          else
+            .venv/bin/pip-audit --path "$site" --strict
+          fi
