@@ -7,7 +7,7 @@ dependencies = [
     "ccxt @ https://github.com/ccxt/ccxt/archive/88567eda42d16eeb9a9d8a92575afb6d94d39367.tar.gz#sha256=d572f11fb950d23b331ca4584c57bf2ff21c17577428970a783a83653124bbd9",
     "uvloop==0.22.1",
     "picows==2.3.1",
-    "numpy==2.5.4",
+    "numpy==2.5.5",
     "aiohttp==3.14.5",
     "meteorjson==3.13.0",
     "fastapi==0.168.1",
