@@ -569,8 +569,9 @@ def create_app(
             rows = rt.market_pool.fetchall(
                 """
                 SELECT p.*, i.price_precision, o.status AS outcome_status, o.result_r AS outcome_r,
-                       o.tp1_hit AS outcome_tp1_hit,o.cancel_reason,q.last_price,
-                       o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,o.resolved_price,o.tp1_hit_at_ms
+                       o.tp1_hit AS outcome_tp1_hit, o.same_bar_conflict, o.cancel_reason,
+                       q.last_price, o.filled_bar_ts, o.filled_at_ms, o.resolved_at_ms,
+                       o.resolved_price, o.tp1_hit_at_ms
                 FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
                 LEFT JOIN instruments i ON i.symbol=p.symbol
                 LEFT JOIN latest_quotes q ON q.symbol=p.symbol

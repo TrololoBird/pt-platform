@@ -86,6 +86,7 @@ class LiquidityDetectorPrimitive {
     this._visible = true;
     this._htfZones = [];
     this._htfVisible = false;
+    this._earlyPpVisible = false;
     this._range = null;
     this._tags = [];
     this._labelView = {
@@ -103,11 +104,12 @@ class LiquidityDetectorPrimitive {
     this._requestUpdate = param.requestUpdate;
   }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
-  setData(zones, visible, htfZones = [], htfVisible = false) {
+  setData(zones, visible, htfZones = [], htfVisible = false, earlyPpVisible = false) {
     this._zones = Array.isArray(zones) ? zones : [];
     this._visible = Boolean(visible);
     this._htfZones = Array.isArray(htfZones) ? htfZones : [];
     this._htfVisible = Boolean(htfVisible);
+    this._earlyPpVisible = Boolean(earlyPpVisible);
     if (this._requestUpdate) this._requestUpdate();
   }
   setRange(trace) {
@@ -115,10 +117,10 @@ class LiquidityDetectorPrimitive {
     this._requestUpdate?.();
   }
   updateAllViews() {}
-  paneViews() { return (this._visible || this._htfVisible) ? [this._paneView, this._labelView] : []; }
+  paneViews() { return (this._visible || this._htfVisible || this._earlyPpVisible) ? [this._paneView, this._labelView] : []; }
 
   _draw(target) {
-    if ((!this._visible && !this._htfVisible) || !this._chart || !this._series) return;
+    if ((!this._visible && !this._htfVisible && !this._earlyPpVisible) || !this._chart || !this._series) return;
     this._tags = [];
     target.useBitmapCoordinateSpace((scope) => {
       const ctx = scope.context;
@@ -149,6 +151,7 @@ class LiquidityDetectorPrimitive {
       if (this._htfVisible && this._htfZones.length > 0) {
         const activeHtf = this._htfZones.filter((z) => ["ACTIVE", "DOUBLE_TRAP", "TRAP"].includes(z.state));
         for (const z of activeHtf) {
+          if (z.structure === "PP_EARLY" && !this._earlyPpVisible) continue;
           const yTop = this._series.priceToCoordinate(z.top);
           const yBot = this._series.priceToCoordinate(z.bottom);
           if (yTop === null || yBot === null) continue;
@@ -177,7 +180,9 @@ class LiquidityDetectorPrimitive {
         }
       }
 
-      for (const z of this._visible ? this._zones : []) {
+      for (const z of (this._visible || this._earlyPpVisible) ? this._zones : []) {
+        const isEarlyPP = z.kind === "PP" && z.structure === "PP_EARLY";
+        if (isEarlyPP ? !this._earlyPpVisible : !this._visible) continue;
         const yTop = this._series.priceToCoordinate(z.top);
         const yBot = this._series.priceToCoordinate(z.bottom);
         if (yTop === null || yBot === null) continue;
@@ -202,9 +207,9 @@ class LiquidityDetectorPrimitive {
 
         let stroke = isBull ? "rgba(13, 148, 136, 0.90)" : "rgba(209, 59, 76, 0.90)";
         let fill = isBull ? "rgba(13, 148, 136, 0.26)" : "rgba(209, 59, 76, 0.26)";
-        if (isMicro) {
-          stroke = "rgba(120, 136, 160, 0.85)";
-          fill = "rgba(120, 136, 160, 0.15)";
+        if (isMicro || isEarlyPP) {
+          stroke = isEarlyPP ? "rgba(148, 163, 184, 0.72)" : "rgba(120, 136, 160, 0.85)";
+          fill = isEarlyPP ? "rgba(148, 163, 184, 0.12)" : "rgba(120, 136, 160, 0.15)";
         }
 
         if (x2Px >= 0 && x1Px <= rightPx) {
@@ -243,7 +248,7 @@ class LiquidityDetectorPrimitive {
           }
 
           let tag = "";
-          if (isPP) tag = z.structure === "PP_EARLY" ? "Ранний ПП" : "ПП";
+          if (isPP) tag = z.structure === "PP_EARLY" ? "Ранний ПП (инфо)" : "ПП";
           else if (z.kind === "WICK_REJECTION") tag = "Фитиль";
           else if (z.state === "TRAP") tag = "Ловушка";
           else if (z.state === "DOUBLE_TRAP") tag = "2x Ловушка";

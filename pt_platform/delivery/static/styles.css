@@ -695,6 +695,7 @@ html, body {
 .sw-gold { background: #eab308; }
 .sw-cyan { background: #06b6d4; }
 .sw-sky { background: #38bdf8; }
+.sw-muted { background: #64748b; }
 
 /* Nearest Zones list */
 .zones-list {

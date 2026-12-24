@@ -241,6 +241,7 @@ def plan_row_to_dto(
         outcome_status=row["outcome_status"] if "outcome_status" in keys else None,
         outcome_r=row["outcome_r"] if "outcome_r" in keys else None,
         outcome_tp1_hit="outcome_tp1_hit" in keys and bool(row["outcome_tp1_hit"]),
+        same_bar_conflict="same_bar_conflict" in keys and bool(row["same_bar_conflict"]),
         filled_bar_ts=row["filled_bar_ts"] if "filled_bar_ts" in keys else None,
         filled_at_ms=row["filled_at_ms"] if "filled_at_ms" in keys else None,
         resolved_at_ms=row["resolved_at_ms"] if "resolved_at_ms" in keys else None,
@@ -511,8 +512,8 @@ def build_decision_trace(
     if plan_id:
         plan_row = rt.market_pool.fetchone(
             "SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,"
-            "o.tp1_hit AS outcome_tp1_hit,o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,"
-            "o.resolved_price,o.tp1_hit_at_ms,"
+            "o.tp1_hit AS outcome_tp1_hit,o.same_bar_conflict,o.filled_bar_ts,o.filled_at_ms,"
+            "o.resolved_at_ms,o.resolved_price,o.tp1_hit_at_ms,"
             " q.last_price FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol) "
             "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
             (plan_id,),
@@ -670,8 +671,8 @@ def build_decision_trace(
         if tr_plan_id:
             plan_row = rt.market_pool.fetchone(
                 "SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,"
-                "o.tp1_hit AS outcome_tp1_hit,o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,"
-                "o.resolved_price,o.tp1_hit_at_ms,"
+                "o.tp1_hit AS outcome_tp1_hit,o.same_bar_conflict,o.filled_bar_ts,o.filled_at_ms,"
+                "o.resolved_at_ms,o.resolved_price,o.tp1_hit_at_ms,"
                 " q.last_price FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol) "
                 "LEFT JOIN signal_outcomes o USING(plan_id) WHERE p.plan_id = ? LIMIT 1;",
                 (tr_plan_id,),
@@ -735,8 +736,8 @@ def build_decision_trace(
     plan_row = rt.market_pool.fetchone(
         """
         SELECT p.*,o.status AS outcome_status,o.result_r AS outcome_r,o.cancel_reason,
-               o.tp1_hit AS outcome_tp1_hit,o.filled_bar_ts,o.filled_at_ms,o.resolved_at_ms,
-               o.resolved_price,o.tp1_hit_at_ms,q.last_price
+               o.tp1_hit AS outcome_tp1_hit,o.same_bar_conflict,o.filled_bar_ts,o.filled_at_ms,
+               o.resolved_at_ms,o.resolved_price,o.tp1_hit_at_ms,q.last_price
         FROM trade_plans p LEFT JOIN latest_quotes q USING(symbol)
         LEFT JOIN signal_outcomes o USING(plan_id)
         WHERE p.symbol = ? AND p.tf = ? AND p.strategy_bar_ts = ?

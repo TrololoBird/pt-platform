@@ -79,10 +79,10 @@
   };
 
   const PRESETS = {
-    structure: { liquidity: true, htf_1d: false, vrvp: true, heatmap: false, neon: false, disbalance: false, peak_dump: false, reversal: false, divergences: false },
-    exhaustion: { liquidity: false, htf_1d: false, vrvp: false, heatmap: false, neon: false, disbalance: false, peak_dump: true, reversal: false, divergences: false },
-    neon: { liquidity: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: false, divergences: false },
-    bottom1d: { liquidity: true, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
+    structure: { liquidity: true, early_pp: false, htf_1d: false, vrvp: true, heatmap: false, neon: false, disbalance: false, peak_dump: false, reversal: false, divergences: false },
+    exhaustion: { liquidity: false, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: false, disbalance: false, peak_dump: true, reversal: false, divergences: false },
+    neon: { liquidity: false, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: false, divergences: false },
+    bottom1d: { liquidity: true, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
   };
 
   const ENUM_RU = {
@@ -565,7 +565,7 @@
     if (plan.meta?.policy_version !== "profile-2026" && (!plan.execution_status || plan.execution_status === "UNAVAILABLE")) {
       return '<span class="badge">Архив</span>';
     }
-    return window.PTSignalStats.badge(plan.outcome_status, plan.outcome_r, plan.outcome_tp1_hit);
+    return window.PTSignalStats.badge(plan.outcome_status, plan.outcome_r, plan.outcome_tp1_hit, Boolean(plan.same_bar_conflict));
   }
 
   function signalSetup(plan) {
@@ -750,7 +750,7 @@
   }
 
   function enabledLayersList() {
-    return Object.entries(state.layers).filter(([k, v]) => k !== "vrvp" && v).map(([k]) => k);
+    return Object.entries(state.layers).filter(([k, v]) => k !== "vrvp" && k !== "early_pp" && v).map(([k]) => k);
   }
 
   // Smart Search with exact match priority & keyboard navigation
@@ -1290,22 +1290,26 @@
 
     const items = [];
     const daily = state.layers.htf_1d ? ind.htf_liquidity_zones || [] : [];
+    const showEarlyPp = Boolean(state.layers.early_pp);
     for (const z of [...(ind.liquidity_zones || []), ...daily]) {
       if (!["ACTIVE", "TRAP", "DOUBLE_TRAP"].includes(z.state)) continue;
+      if (z.structure === "PP_EARLY" && !showEarlyPp) continue;
       const mid = z.poc || (z.top + z.bottom) * 0.5;
       const distPct = window.PTPrimitives.zoneDistancePct(state, mid);
       if (distPct === null) continue;
       const structMap = { BASE_IN_BASE: "БвБ", BASE_ON_BASE: "БнБ", BASE_PLUS_BASE: "Б+Б" };
       const structLbl = structMap[z.structure] ? ` · ${structMap[z.structure]}` : "";
       const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · 2x Ловушка" : "";
+      const isEarlyPp = z.kind === "PP" && z.structure === "PP_EARLY";
+      const baseKind = isEarlyPp ? "Ранний ПП (инфо)" : trEnum(z.kind);
       items.push({
-        kind: `${z.tf === "1d" ? "1D · " : ""}${trEnum(z.kind)}${structLbl}${stateLbl}`,
+        kind: `${z.tf === "1d" ? "1D · " : ""}${baseKind}${structLbl}${stateLbl}`,
         range: `${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}` + (z.kind === "PP" ? "" : " · POC " + candleSeries.priceFormatter().format(z.poc)),
         structural: true,
         price: mid,
         distPct,
         time: z.confirmed_time || z.start_time,
-        tone: z.direction === "BULL" ? "tag-bull" : "tag-bear",
+        tone: isEarlyPp ? "ms-sub" : (z.direction === "BULL" ? "tag-bull" : "tag-bear"),
       });
     }
     for (const b of (ind.heatmap_bands || [])) {
@@ -1362,7 +1366,7 @@
     if (!ind) return;
     profile.setData(state.layers.vrvp ? state.lastBars : []);
     const htfVisible = state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h") && Boolean(state.layers.htf_1d);
-    liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible);
+    liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible, Boolean(state.layers.early_pp));
     hmPrim.setData(state.marketMode === "spot" ? [] : (ind.heatmap_bands || []), state.layers.heatmap && state.marketMode !== "spot");
     divPrim.setData(ind.divergences || [], state.layers.divergences, state.layers.neon);
     neonPrim.setData(ind.neon_channel ? ind.neon_channel.points : [], state.layers.neon);
@@ -1654,7 +1658,7 @@
     rows.forEach((s, idx) => {
       const cls = s.direction === "LONG" ? "tag-bull" : "tag-bear";
       const outcome = s.outcome_status
-        ? window.PTSignalStats.badge(s.outcome_status, s.outcome_r, s.outcome_tp1_hit)
+        ? window.PTSignalStats.badge(s.outcome_status, s.outcome_r, s.outcome_tp1_hit, Boolean(s.same_bar_conflict))
         : planBadge(s);
       const rr = Number.isFinite(s.meta?.net_rr) ? s.meta.net_rr.toFixed(2) : "—";
       const evTimeSec = Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000);
@@ -1918,7 +1922,9 @@
     const tbody = document.getElementById("zones-tbody");
     const cards = document.getElementById("zones-cards");
     const f = state.filters;
+    const showEarlyPp = Boolean(state.layers.early_pp);
     let rows = (state.tabData.zones || []).filter((z) => {
+      if (z.structure === "PP_EARLY" && !showEarlyPp) return false;
       if (f.activeOnly && !["ACTIVE", "TRAP", "DOUBLE_TRAP"].includes(z.state)) return false;
       if (f.side === "LONG" && z.direction !== "BULL") return false;
       if (f.side === "SHORT" && z.direction !== "BEAR") return false;
@@ -1939,13 +1945,17 @@
     const mobLim = state.mobileLimit.zones || MOBILE_PAGE_SIZE;
     rows.forEach((z, idx) => {
       const cls = z.direction === "BULL" ? "tag-bull" : "tag-bear";
+      const isEarlyPp = z.kind === "PP" && z.structure === "PP_EARLY";
+      const kindText = trEnum(z.kind);
+      const structText = isEarlyPp ? "Ранний ПП (инфо)" : trEnum(z.structure);
+      const stateText = isEarlyPp ? "Инфо" : trEnum(z.state);
       const tr = document.createElement("tr");
       tr.className = "clickable";
       tr.innerHTML = `
-        <td>${escapeHtml(trEnum(z.kind))}</td>
-        <td>${escapeHtml(trEnum(z.structure))}</td>
+        <td>${escapeHtml(kindText)}</td>
+        <td>${escapeHtml(structText)}</td>
         <td class="${cls}">${escapeHtml(z.direction)}</td>
-        <td>${escapeHtml(trEnum(z.state))}</td>
+        <td>${escapeHtml(stateText)}</td>
         <td>${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}</td>
         <td>${candleSeries.priceFormatter().format(z.poc)}</td>
         <td>${escapeHtml(z.touches)}</td>
@@ -1959,15 +1969,15 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title"><strong>${escapeHtml(z.kind)}</strong> <span class="${cls}">${escapeHtml(z.direction)}</span></div>
-            <span>${escapeHtml(z.state)}</span>
+            <div class="m-card-title"><strong>${escapeHtml(kindText)}</strong> <span class="${cls}">${escapeHtml(z.direction)}</span></div>
+            <span>${escapeHtml(stateText)}</span>
           </div>
           <div class="m-card-grid">
             <div class="m-card-kv"><span>Границы</span>${signalPrice(state.symbol, z.bottom)}–${signalPrice(state.symbol, z.top)}</div>
             <div class="m-card-kv"><span>POC</span>${candleSeries.priceFormatter().format(z.poc)}</div>
             <div class="m-card-kv"><span>Касаний</span>${escapeHtml(z.touches)}</div>
           </div>
-          <div class="m-card-foot"><span>${escapeHtml(z.structure)}</span><span>${fmtTs(z.confirmed_time)}</span></div>
+          <div class="m-card-foot"><span>${escapeHtml(structText)}</span><span>${fmtTs(z.confirmed_time)}</span></div>
         `;
         card.addEventListener("click", () => centerOnTime(z.confirmed_time, z.poc));
         cards.appendChild(card);
@@ -2530,7 +2540,7 @@
       state.layers[k] = v;
       const el = document.getElementById(`layer-${k}`);
       if (el) el.checked = v;
-      if (v && !state.loadedLayers.has(k)) missing.push(k);
+      if (k !== "vrvp" && k !== "early_pp" && v && !state.loadedLayers.has(k)) missing.push(k);
     }
     state.layersByMarket[state.marketMode] = { ...state.layers };
     syncPresetHighlight();
@@ -2656,7 +2666,7 @@
     btn.addEventListener("click", () => selectView({ tf: btn.dataset.tf, market: "futures" }));
   });
 
-  ["vrvp", "liquidity", "htf_1d", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
+  ["vrvp", "liquidity", "early_pp", "htf_1d", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
     const el = document.getElementById(`layer-${key}`);
     if (!el) return;
     el.addEventListener("change", () => {
@@ -2664,7 +2674,7 @@
       state.layersByMarket[state.marketMode] = { ...state.layers };
       persistState();
       syncPresetHighlight();
-      if (key !== "vrvp" && el.checked && !state.loadedLayers.has(key)) {
+      if (key !== "vrvp" && key !== "early_pp" && el.checked && !state.loadedLayers.has(key)) {
         fetchMissingLayer(key).catch(console.error);
       } else {
         applyOverlays();

@@ -316,6 +316,7 @@ class LiveSignalDto(BaseModel):
     outcome_status: str | None = None
     outcome_r: float | None = None
     outcome_tp1_hit: bool = False
+    same_bar_conflict: bool = False
     filled_bar_ts: int | None = None
     filled_at_ms: int | None = None
     resolved_at_ms: int | None = None

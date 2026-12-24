@@ -289,12 +289,25 @@ def test_delivery_api_read_only_and_endpoints(
                             ?,'LONG','POST_ONLY',last_price-?,1,100000,?,0,1,'test','{}'
                             FROM latest_quotes""", (status, idx, 4 - idx, idx))
                         seed_signal_outcomes(conn, 10, status)
-                        conn.execute("UPDATE signal_outcomes SET status=? WHERE plan_id=?",
-                                     (status, status))
+                        conn.execute(
+                            "UPDATE signal_outcomes SET status=?, same_bar_conflict=? "
+                            "WHERE plan_id=?",
+                            (status, 1 if status == "HIT_SL" else 0, status),
+                        )
                 for flag in ("active_only", "nearest"):
                     async with session.get(f"{base_url}/api/signals?limit=1&{flag}=true") as r:
                         assert r.status == 200
                         assert (await r.json())["items"][0]["plan_id"] == "PENDING"
+                async with session.get(f"{base_url}/api/signals?limit=10") as r:
+                    assert r.status == 200
+                    by_id = {it["plan_id"]: it for it in (await r.json())["items"]}
+                    assert by_id["HIT_SL"]["same_bar_conflict"] is True
+                    assert by_id["PENDING"]["same_bar_conflict"] is False
+                async with session.get(
+                    f"{base_url}/api/decision-trace?symbol=BTC/USDT:USDT&tf=15m&plan_id=HIT_SL"
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["active_plan"]["same_bar_conflict"] is True
         finally:
             server.should_exit = True
             await task

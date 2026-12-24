@@ -553,3 +553,139 @@ test("renderReversalTab VST filter checks futures_symbol rather than spot symbol
   assert.equal(els["rev-tbody"].children.length, 1);
   assert.match(els["rev-tbody"].children[0].innerHTML, /BTC\/USDT:USDT/);
 });
+
+test("PP_EARLY is hidden by default and rendered as informational when enabled", () => {
+  const p = new window.PTPrimitives.LiquidityDetectorPrimitive();
+  const labels = [];
+  const fills = [];
+  const context = new Proxy({
+    measureText: () => ({ width: 50 }),
+    fillText: (text) => labels.push(text),
+    fillRect: function (...args) { fills.push([this.fillStyle, ...args]); },
+  }, { get: (obj, key) => obj[key] || (() => {}) });
+  const target = {
+    useBitmapCoordinateSpace: (fn) => fn({
+      context, horizontalPixelRatio: 1, verticalPixelRatio: 1,
+      mediaSize: { width: 400 }, bitmapSize: { width: 400, height: 150 },
+    }),
+  };
+  p.attached({
+    series: { priceToCoordinate: (v) => 150 - v, priceFormatter: () => ({ format: String }) },
+    chart: { timeScale: () => ({ timeToCoordinate: (sec) => sec }) },
+  });
+  const zones = [
+    { kind: "PP", structure: "PP_EARLY", direction: "BULL", state: "ACTIVE", top: 60, bottom: 50, poc: 55, start_time: 10, end_time: 20 },
+    { kind: "PP", structure: "PP_TRUE", direction: "BEAR", state: "ACTIVE", top: 90, bottom: 80, poc: 85, start_time: 30, end_time: 40 },
+  ];
+  p.setData(zones, true);
+  p.paneViews().forEach((v) => v.renderer().draw(target));
+  assert.equal(labels.includes("Ранний ПП (инфо)"), false);
+  assert.equal(labels.includes("ПП"), true);
+
+  labels.length = 0;
+  fills.length = 0;
+  p.setData(zones, true, [], false, true);
+  p.paneViews().forEach((v) => v.renderer().draw(target));
+  assert.equal(labels.includes("Ранний ПП (инфо)"), true);
+  assert.ok(fills.some(([style]) => String(style).includes("148, 163, 184")));
+});
+
+test("renderZonesTab unifies Russian labels on desktop/mobile and filters PP_EARLY by layer toggle", () => {
+  const mkEl = () => ({
+    innerHTML: "", textContent: "", children: [],
+    addEventListener() {}, appendChild(c) { this.children.push(c); },
+  });
+  const els = { "zones-tbody": mkEl(), "zones-cards": mkEl(), "cnt-zones": mkEl() };
+  const appSrc = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const enumDecl = appSrc.match(/  const ENUM_RU = \{[\s\S]*?\n  \};/)[0];
+  const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
+  const state = {
+    symbol: "BTC/USDT:USDT",
+    filters: { activeOnly: false, side: "ALL" },
+    layers: { early_pp: false },
+    tabData: {
+      zones: [
+        { kind: "PP", structure: "PP_EARLY", direction: "BULL", state: "ACTIVE", bottom: 10, top: 12, poc: 11, touches: 1, confirmed_time: 100 },
+        { kind: "PP", structure: "PP_TRUE", direction: "BULL", state: "ACTIVE", bottom: 20, top: 22, poc: 21, touches: 1, confirmed_time: 200 },
+        { kind: "BASE", structure: "PURE_BASE", direction: "BEAR", state: "TRAP", bottom: 30, top: 32, poc: 31, touches: 4, confirmed_time: 300 },
+      ],
+    },
+    mobileLimit: {},
+  };
+  const api = terminalFunctions(["trEnum", "renderZonesTab"], {
+    state, ENUM_RU, MOBILE_PAGE_SIZE: 50,
+    document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },
+    sortItems: (rows) => rows,
+    updateSortHeaders() {},
+    appendLoadMoreButton() {},
+    signalPrice: (_, v) => String(v),
+    candleSeries: { priceFormatter: () => ({ format: String }) },
+    fmtTs: String,
+    escapeHtml: (v) => String(v ?? "—").replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+    centerOnTime() {},
+  });
+
+  api.renderZonesTab();
+  assert.equal(els["cnt-zones"].textContent, "2");
+  const mobHtml = els["zones-cards"].children.map((c) => c.innerHTML).join(" ");
+  assert.match(mobHtml, /ПереПриор/);
+  assert.match(mobHtml, /Активна/);
+  assert.match(mobHtml, /Ловушка/);
+  assert.match(mobHtml, /Чистая база/);
+  assert.doesNotMatch(mobHtml, /\b(PP_TRUE|PURE_BASE|PP_EARLY)\b/);
+
+  state.layers.early_pp = true;
+  api.renderZonesTab();
+  assert.equal(els["cnt-zones"].textContent, "3");
+  const mobWithEarly = els["zones-cards"].children.map((c) => c.innerHTML).join(" ");
+  assert.match(mobWithEarly, /Ранний ПП \(инфо\)/);
+  assert.match(mobWithEarly, /Инфо/);
+});
+
+test("renderSignalsTab and planBadge propagate same_bar_conflict to desktop rows and mobile cards", () => {
+  require("../pt_platform/delivery/static/signal-stats.js");
+  const mkEl = () => {
+    const q = { textContent: "", title: "" };
+    return {
+      innerHTML: "", textContent: "", children: [], checked: false,
+      addEventListener() {}, appendChild(c) { this.children.push(c); },
+      querySelector() { return q; },
+    };
+  };
+  const els = { "signals-tbody": mkEl(), "signals-cards": mkEl(), "cnt-signals": mkEl(), "flt-near": mkEl() };
+  const state = {
+    filters: { activeOnly: false, side: "ALL", vstOnly: false },
+    tabData: {
+      signals: [{
+        plan_id: "p_conflict", symbol: "BTC/USDT:USDT", tf: "15m", direction: "SHORT",
+        entry_mode: "POST_ONLY", entry_price: 100, sl_price: 101, tp_price: 95,
+        created_at_ms: 1000, outcome_status: "HIT_SL", outcome_r: -1,
+        outcome_tp1_hit: false, same_bar_conflict: true,
+        meta: { net_rr: 4.5, policy_version: "profile-2026" },
+      }],
+    },
+    mobileLimit: {},
+  };
+  const api = terminalFunctions(["planBadge", "renderSignalsTab"], {
+    state, window, MOBILE_PAGE_SIZE: 50,
+    document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },
+    sortItems: (rows) => rows,
+    updateSortHeaders() {},
+    appendLoadMoreButton() {},
+    tickerHtml: (s) => s,
+    signalPrice: (_, v) => String(v),
+    planPrices: (s) => ({ entry: String(s.entry_price), sl: String(s.sl_price), stopPct: "1.00" }),
+    distanceText: () => "1.00%",
+    trEnum: (s) => s,
+    signalSetup: () => "PURE_BASE",
+    formatPlanDescription: () => "",
+    fmtTs: String,
+    escapeHtml: String,
+    openPublishedSignal() {},
+  });
+
+  api.renderSignalsTab();
+  assert.match(els["signals-tbody"].children[0].innerHTML, /спорная свеча/);
+  assert.match(els["signals-cards"].children[0].innerHTML, /спорная свеча/);
+  assert.match(api.planBadge(state.tabData.signals[0]), /спорная свеча/);
+});
