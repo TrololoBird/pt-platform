@@ -1,0 +1,124 @@
+name: PT Quality Gate
+
+on:
+  push:
+    branches: [main, 'ci/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pt-quality-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Python and JS quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: '3.14.8'
+      UV_NO_PROGRESS: '1'
+      PYTHONDEVMODE: '1'
+      PYTHONASYNCIODEBUG: '1'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Install locked environment
+        run: |
+          uv lock --check
+          uv sync --locked --all-groups
+          uv run --locked python -c 'import sys, sqlite3; print(sys.version); print("SQLite:", sqlite3.sqlite_version)'
+      - name: Static quality gate
+        run: |
+          uv run --locked python -W error -m compileall -q -x '/\.venv(/|$)' .
+          uv run --locked pyright
+          uv run --locked ruff check .
+          uv run --locked lint-imports
+          uv run --locked vulture pt_platform --min-confidence 80
+      - name: Python tests and branch coverage
+        run: |
+          mkdir -p reports
+          uv run --locked pytest -q --timeout=25 --cov=pt_platform --cov-branch --cov-report=term-missing --cov-report=xml:reports/coverage.xml --junitxml=reports/pytest.xml
+      - name: Dev-only runtime type verification
+        run: |
+          uv run --locked python -c 'import pytest; from beartype import BeartypeConf; from beartype.claw import beartype_package; beartype_package("pt_platform", conf=BeartypeConf(is_pep484_tower=True)); raise SystemExit(pytest.main(["-q", "--timeout=25"]))'
+      - name: JavaScript tests
+        run: node --test tests/signal_ui.test.cjs
+      - name: Verify changed lines
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git diff --check "$BASE_SHA" HEAD
+          else
+            git show --check --format= HEAD
+          fi
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pt-quality-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  workflow-and-secrets:
+    name: Workflow syntax and secret scanning
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and run actionlint
+        run: |
+          d=$(mktemp -d)
+          curl --fail --silent --show-error --location https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$d/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $d/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$d/actionlint.tar.gz" -C "$d" actionlint
+          "$d/actionlint" -color
+      - name: Scan complete reachable Git history
+        run: |
+          d=$(mktemp -d)
+          curl --fail --silent --show-error --location https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$d/gitleaks.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $d/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$d/gitleaks.tar.gz" -C "$d" gitleaks
+          "$d/gitleaks" git --redact=100 --log-opts=--all --exit-code=1 .
+
+  dependency-audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: '3.14.8'
+      UV_NO_PROGRESS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.0'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - name: Audit installed versions without changing the lock
+        run: |
+          site=$(uv run --locked python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          uvx --from pip-audit==2.10.1 pip-audit --path "$site" --strict
