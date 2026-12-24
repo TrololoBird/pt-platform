@@ -2,10 +2,12 @@ name: PT Quality Gate
 
 on:
   push:
-    branches: [main, 'ci/**']
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
 
 permissions:
   contents: read
@@ -35,15 +37,18 @@ jobs:
           version: '0.13.0'
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - id: node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install locked environment
+        id: install
         run: |
           uv lock --check
           uv sync --locked --all-groups
           uv run --locked python -c 'import sys, sqlite3; print(sys.version); print("SQLite:", sqlite3.sqlite_version)'
       - name: Static quality gate
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           uv run --locked python -W error -m compileall -q -x '/\.venv(/|$)' .
           uv run --locked pyright
@@ -51,15 +56,19 @@ jobs:
           uv run --locked lint-imports
           uv run --locked vulture pt_platform --min-confidence 80
       - name: Python tests and branch coverage
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           mkdir -p reports
           uv run --locked pytest -q --timeout=25 --cov=pt_platform --cov-branch --cov-report=term-missing --cov-report=xml:reports/coverage.xml --junitxml=reports/pytest.xml
       - name: Dev-only runtime type verification
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           uv run --locked python -c 'import pytest; from beartype import BeartypeConf; from beartype.claw import beartype_package; beartype_package("pt_platform", conf=BeartypeConf(is_pep484_tower=True)); raise SystemExit(pytest.main(["-q", "--timeout=25"]))'
       - name: JavaScript tests
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: node --test tests/signal_ui.test.cjs
       - name: Verify changed lines
+        if: ${{ !cancelled() }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
