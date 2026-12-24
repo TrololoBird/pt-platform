@@ -1861,7 +1861,7 @@
     const tbody = document.getElementById("rev-tbody");
     const cards = document.getElementById("rev-cards");
     const f = state.filters;
-    let rows = (state.tabData.reversal || []).filter((item) => !f.vstOnly || isVstSymbol(item.symbol));
+    let rows = (state.tabData.reversal || []).filter((item) => !f.vstOnly || isVstSymbol(item.futures_symbol));
     rows = sortItems(rows, "reversal");
     document.getElementById("cnt-reversal").textContent = String(rows.length);
     updateSortHeaders("reversal");

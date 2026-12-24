@@ -506,3 +506,50 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
     delete global.document;
   }
 });
+
+test("renderReversalTab VST filter checks futures_symbol rather than spot symbol", () => {
+  const mkEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    children: [],
+    addEventListener() {},
+    appendChild(c) { this.children.push(c); },
+  });
+  const els = {
+    "rev-tbody": mkEl(),
+    "rev-cards": mkEl(),
+    "cnt-reversal": mkEl(),
+  };
+  const reversalRows = [
+    { symbol: "BTC/USDT", futures_symbol: "BTC/USDT:USDT", close: 95000, macro_floor: 90000, drawdown_pct: 12, capitulation: 40, status: "ACCUM" },
+    { symbol: "ALT/USDT", futures_symbol: "ALT/USDT:USDT", close: 10, macro_floor: 8, drawdown_pct: 20, capitulation: 60, status: "CAPIT" },
+    { symbol: "SPOTONLY/USDT", futures_symbol: null, close: 5, macro_floor: 4, drawdown_pct: 30, capitulation: 70, status: "CAPIT" },
+  ];
+  const state = {
+    filters: { vstOnly: true },
+    tabData: { reversal: reversalRows },
+    mobileLimit: {},
+    instBySymbol: new Map([
+      ["BTC/USDT:USDT", { tradable_on_bingx_vst: true }],
+      ["ALT/USDT:USDT", { tradable_on_bingx_vst: false }],
+    ]),
+  };
+  const api = terminalFunctions(["isVstSymbol", "renderReversalTab"], {
+    state,
+    MOBILE_PAGE_SIZE: 50,
+    document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },
+    sortItems: (rows) => rows,
+    updateSortHeaders() {},
+    appendLoadMoreButton() {},
+    renderScannerMeta() {},
+    tickerHtml: (s) => s,
+    fmtNum: String,
+    safeFixed: (v, d) => Number(v).toFixed(d),
+    escapeHtml: String,
+    selectView() {},
+  });
+  api.renderReversalTab();
+  assert.equal(els["cnt-reversal"].textContent, "1");
+  assert.equal(els["rev-tbody"].children.length, 1);
+  assert.match(els["rev-tbody"].children[0].innerHTML, /BTC\/USDT:USDT/);
+});

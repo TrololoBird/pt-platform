@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pt_platform.core.types import COLLECTOR_TFS, Timeframe
+from pt_platform.core.types import COLLECTOR_TFS, Timeframe, is_timeframe
 
 DEFAULT_ENV_PATH = Path("/etc/pt-platform.env")
 DEFAULT_LOCAL_TOML = Path("config.local.toml")
@@ -82,8 +82,14 @@ class ExecutionConfig:
     plan_poll_interval_s: float = 2.0
     enable_tp1_breakeven: bool = False
     kill_switch: bool = False
+    single_intraday_slot: bool = False
     listen_key_refresh_ms: int = 1_500_000
     ws_keep_alive_ms: int = 25_000
+
+    @property
+    def effective_max_stop_pct(self) -> float:
+        """Canonical V1 stop ceiling shared across collector publication and execution."""
+        return min(0.10, self.max_stop_pct)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +137,36 @@ def _get_setting(
     return os.environ.get(key) or env_map.get(key) or default
 
 
+def _parse_bool(raw: str) -> bool:
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+def _parse_strict_flag(key: str, env_map: dict[str, str], toml_val: Any) -> bool:
+    env_raw = os.environ.get(key) or env_map.get(key)
+    if env_raw:
+        return _parse_bool(env_raw)
+    return toml_val is True
+
+
+def _parse_timeframes(env_raw: str | None, toml_val: Any) -> tuple[Timeframe, ...]:
+    if env_raw is not None:
+        items: list[Any] = [part.strip() for part in env_raw.split(",") if part.strip()]
+    elif toml_val is not None:
+        if not isinstance(toml_val, (list, tuple)):
+            raise ValueError("collector.timeframes must be a list of timeframe strings")
+        items = list(toml_val)
+    else:
+        return COLLECTOR_TFS
+    result: list[Timeframe] = []
+    for item in items:
+        if not is_timeframe(item):
+            raise ValueError(f"Unsupported collector timeframe: {item!r}")
+        result.append(item)
+    if not result:
+        raise ValueError("collector.timeframes must not be empty")
+    return tuple(result)
+
+
 def load_config(
     *,
     base_dir: Path | None = None,
@@ -171,14 +207,58 @@ def load_config(
     if not (1 <= ws_max_streams <= 200):
         raise ValueError(f"ws_max_streams_per_shard must be in [1, 200], got {ws_max_streams}")
 
+    timeframes = _parse_timeframes(
+        os.environ.get("PT_TIMEFRAMES") or env_map.get("PT_TIMEFRAMES") or None,
+        col_cfg.get("timeframes"),
+    )
     collector = CollectorConfig(
-        ws_market_url=str(
-            col_cfg.get("ws_market_url", "wss://fstream.binance.com/market/stream")
+        ws_market_url=_get_setting(
+            "PT_WS_MARKET_URL",
+            env_map,
+            str(col_cfg.get("ws_market_url", "wss://fstream.binance.com/market/stream")),
         ),
-        ws_public_url=str(
-            col_cfg.get("ws_public_url", "wss://fstream.binance.com/public/stream")
+        ws_public_url=_get_setting(
+            "PT_WS_PUBLIC_URL",
+            env_map,
+            str(col_cfg.get("ws_public_url", "wss://fstream.binance.com/public/stream")),
         ),
         ws_max_streams_per_shard=ws_max_streams,
+        ws_connect_timeout_s=float(
+            _get_setting(
+                "PT_WS_CONNECT_TIMEOUT_S",
+                env_map,
+                str(col_cfg.get("ws_connect_timeout_s", 15.0)),
+            )
+        ),
+        ws_auto_ping_idle_s=float(
+            _get_setting(
+                "PT_WS_AUTO_PING_IDLE_S",
+                env_map,
+                str(col_cfg.get("ws_auto_ping_idle_s", 20.0)),
+            )
+        ),
+        ws_auto_ping_reply_s=float(
+            _get_setting(
+                "PT_WS_AUTO_PING_REPLY_S",
+                env_map,
+                str(col_cfg.get("ws_auto_ping_reply_s", 15.0)),
+            )
+        ),
+        ws_reconnect_min_s=float(
+            _get_setting(
+                "PT_WS_RECONNECT_MIN_S",
+                env_map,
+                str(col_cfg.get("ws_reconnect_min_s", 1.0)),
+            )
+        ),
+        ws_reconnect_max_s=float(
+            _get_setting(
+                "PT_WS_RECONNECT_MAX_S",
+                env_map,
+                str(col_cfg.get("ws_reconnect_max_s", 30.0)),
+            )
+        ),
+        timeframes=timeframes,
         backfill_concurrency=int(
             _get_setting(
                 "PT_BACKFILL_CONCURRENCY",
@@ -200,11 +280,46 @@ def load_config(
                 str(col_cfg.get("oi_requests_per_sec", 2.3)),
             )
         ),
+        context_flush_interval_s=float(
+            _get_setting(
+                "PT_CONTEXT_FLUSH_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("context_flush_interval_s", 60.0)),
+            )
+        ),
+        latest_quotes_flush_interval_s=float(
+            _get_setting(
+                "PT_LATEST_QUOTES_FLUSH_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("latest_quotes_flush_interval_s", 3.0)),
+            )
+        ),
+        candle_flush_interval_s=float(
+            _get_setting(
+                "PT_CANDLE_FLUSH_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("candle_flush_interval_s", 0.3)),
+            )
+        ),
+        prune_interval_s=float(
+            _get_setting(
+                "PT_PRUNE_INTERVAL_S",
+                env_map,
+                str(col_cfg.get("prune_interval_s", 300.0)),
+            )
+        ),
         health_log_interval_s=float(
             _get_setting(
                 "PT_HEALTH_LOG_INTERVAL_S",
                 env_map,
                 str(col_cfg.get("health_log_interval_s", 30.0)),
+            )
+        ),
+        sqlite_busy_timeout_ms=int(
+            _get_setting(
+                "PT_SQLITE_BUSY_TIMEOUT_MS",
+                env_map,
+                str(col_cfg.get("sqlite_busy_timeout_ms", 5_000)),
             )
         ),
     )
@@ -235,16 +350,58 @@ def load_config(
         api_key=api_key,
         api_secret=api_secret,
         vst_sandbox=vst_sandbox,
-        hedged=bool(ex_cfg.get("hedged", False)),
+        hedged=_parse_bool(_get_setting("PT_HEDGED", env_map, str(ex_cfg.get("hedged", False)))),
         risk_usdt=float(_get_setting("PT_RISK_USDT", env_map, str(ex_cfg.get("risk_usdt", 25.0)))),
         risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
-        max_open_positions=int(ex_cfg.get("max_open_positions", 5)),
-        max_exposure_usdt=float(ex_cfg.get("max_exposure_usdt", 1500.0)),
-        max_stop_pct=float(ex_cfg.get("max_stop_pct", 0.10)),
-        min_short_volume_24h_usdt=float(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
-        enable_tp1_breakeven=ex_cfg.get("enable_tp1_breakeven") is True,
-        plan_poll_interval_s=max(float(ex_cfg.get("plan_poll_interval_s", 2.0)), 0.25),
-        kill_switch=kill_raw.strip().lower() in ("1", "true", "yes"),
+        max_open_positions=int(
+            _get_setting("PT_MAX_OPEN_POSITIONS", env_map, str(ex_cfg.get("max_open_positions", 5)))
+        ),
+        max_exposure_usdt=float(
+            _get_setting(
+                "PT_MAX_EXPOSURE_USDT",
+                env_map,
+                str(ex_cfg.get("max_exposure_usdt", 1500.0)),
+            )
+        ),
+        max_stop_pct=float(
+            _get_setting("PT_MAX_STOP_PCT", env_map, str(ex_cfg.get("max_stop_pct", 0.10)))
+        ),
+        min_short_volume_24h_usdt=float(
+            _get_setting(
+                "PT_MIN_SHORT_VOLUME_24H_USDT",
+                env_map,
+                str(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
+            )
+        ),
+        enable_tp1_breakeven=_parse_strict_flag(
+            "PT_ENABLE_TP1_BREAKEVEN", env_map, ex_cfg.get("enable_tp1_breakeven")
+        ),
+        plan_poll_interval_s=max(
+            float(
+                _get_setting(
+                    "PT_PLAN_POLL_INTERVAL_S", env_map, str(ex_cfg.get("plan_poll_interval_s", 2.0))
+                )
+            ),
+            0.25,
+        ),
+        kill_switch=_parse_bool(kill_raw),
+        single_intraday_slot=_parse_strict_flag(
+            "PT_SINGLE_INTRADAY_SLOT", env_map, ex_cfg.get("single_intraday_slot")
+        ),
+        listen_key_refresh_ms=int(
+            _get_setting(
+                "PT_LISTEN_KEY_REFRESH_MS",
+                env_map,
+                str(ex_cfg.get("listen_key_refresh_ms", 1_500_000)),
+            )
+        ),
+        ws_keep_alive_ms=int(
+            _get_setting(
+                "PT_WS_KEEP_ALIVE_MS",
+                env_map,
+                str(ex_cfg.get("ws_keep_alive_ms", 25_000)),
+            )
+        ),
     )
     bar_limits["5m"] = max(576, bar_limits["5m"])
     return PlatformConfig(

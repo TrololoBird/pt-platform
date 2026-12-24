@@ -148,7 +148,7 @@ def evaluate_pre_trade_risk(
     if stop_too_few_ticks(stop_dist, tick_size):
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
-    policy = StrategyPolicy(max_stop_pct=min(0.10, cfg.max_stop_pct))
+    policy = StrategyPolicy(max_stop_pct=cfg.effective_max_stop_pct)
     floor = 2.0 * (policy.maker_fee_rate + policy.taker_fee_rate + policy.spread_cost_rate)
     if stop_pct < floor and not math.isclose(stop_pct, floor, rel_tol=1e-12):
         return RiskEvaluation(False, "STOP_BELOW_FEE_FLOOR")

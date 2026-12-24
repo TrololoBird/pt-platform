@@ -20,7 +20,7 @@ import ccxt
 from pt_platform.core.json_codec import loads
 from pt_platform.core.types import OrderState, OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import GatewayErrorKind, classify_ccxt_error
-from pt_platform.execution.entry_policy import intraday_occupied, profile_rejection
+from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
 from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
 from pt_platform.execution.protection import Coverage, Kind, exchange_ids, inspect_coverage
 from pt_platform.storage.db import DBWriter
@@ -128,8 +128,10 @@ class OrderManagementSystem:
         gateway: ExchangeGatewayProtocol,
         on_p0_alert: Callable[[str], None] | None = None,
         enable_tp1_breakeven: bool = False,
+        single_intraday_slot: bool = False,
     ) -> None:
         self.enable_tp1_breakeven = enable_tp1_breakeven
+        self.single_intraday_slot = single_intraday_slot
         self._writer = writer
         self._gw = gateway
         self._on_p0_alert = on_p0_alert
@@ -886,6 +888,7 @@ class OrderManagementSystem:
         *,
         plan: TradePlan,
         recheck_before_send: Callable[[], Awaitable[tuple[float, str]]],
+        single_intraday_slot: bool | None = None,
     ) -> OrderStatus:
         """Execute a risk-approved TradePlan under per-symbol lock with strict pre-send recheck."""
         coid = make_client_order_id(plan.plan_id, "entry")
@@ -919,8 +922,17 @@ class OrderManagementSystem:
 
             # One writer, one event loop. No await from this cross-symbol check
             # through QUEUED persistence, including after the asynchronous quote.
-            if plan.tf in ("15m", "1h") and intraday_occupied(
-                self._writer, account_id=self.account_id, mode=self.mode
+            use_single_slot = (
+                self.single_intraday_slot
+                if single_intraday_slot is None
+                else single_intraday_slot
+            )
+            if intraday_slot_blocked(
+                self._writer,
+                tf=plan.tf,
+                account_id=self.account_id,
+                mode=self.mode,
+                single_intraday_slot=use_single_slot,
             ):
                 LOGGER.info("Intraday slot occupied, rejecting %s", plan.plan_id)
                 return OrderStatus.REJECTED

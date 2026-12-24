@@ -22,7 +22,7 @@ import ccxt
 from pt_platform.config import PlatformConfig
 from pt_platform.core.types import OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
-from pt_platform.execution.entry_policy import intraday_occupied, profile_rejection
+from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
 from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.execution.position_sampling import sample_open_positions
 from pt_platform.execution.risk import BingXQuote
@@ -92,6 +92,7 @@ class ExecutorService:
             gateway=self._gw,
             on_p0_alert=on_p0_alert,
             enable_tp1_breakeven=config.execution.enable_tp1_breakeven,
+            single_intraday_slot=config.execution.single_intraday_slot,
         )
         self._stop_evt = asyncio.Event()
         self._reconcile_lock = asyncio.Lock()
@@ -554,15 +555,22 @@ class ExecutorService:
                 )
                 return amount, rejection
 
-            status = await self._oms.execute_plan(plan=plan, recheck_before_send=_locked_recheck)
+            status = await self._oms.execute_plan(
+                plan=plan,
+                recheck_before_send=_locked_recheck,
+                single_intraday_slot=self._cfg.execution.single_intraday_slot,
+            )
             if status == OrderStatus.REJECTED and not rejection and self._oms.auth_locked:
                 rejection = "AUTH_LOCKED"
             if (
                 status == OrderStatus.REJECTED
                 and not rejection
-                and plan.tf in ("15m", "1h")
-                and intraday_occupied(
-                    self._writer, account_id=self._gw.account_id, mode=self._gw.mode_label
+                and intraday_slot_blocked(
+                    self._writer,
+                    tf=plan.tf,
+                    account_id=self._gw.account_id,
+                    mode=self._gw.mode_label,
+                    single_intraday_slot=self._cfg.execution.single_intraday_slot,
                 )
             ):
                 rejection = "INTRADAY_SLOT_OCCUPIED"

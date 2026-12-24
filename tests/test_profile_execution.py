@@ -163,7 +163,7 @@ def test_entry_on_another_symbol_during_quote_blocks_send(tmp_path: Path) -> Non
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)
         gateway = BingXGateway(ExecutionConfig())
-        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, single_intraday_slot=True)
         other = replace(_plan("15m"), symbol="ETH/USDT:USDT", plan_id="other")
 
         async def recheck() -> tuple[float, str]:
@@ -174,6 +174,22 @@ def test_entry_on_another_symbol_during_quote_blocks_send(tmp_path: Path) -> Non
         result = asyncio.run(oms.execute_plan(plan=_plan(), recheck_before_send=recheck))
         assert result == OrderStatus.REJECTED
         assert writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is None
+
+
+def test_default_intraday_allows_multiple_symbols_concurrently(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        gateway = BingXGateway(ExecutionConfig())
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        other = replace(_plan("15m"), symbol="ETH/USDT:USDT", plan_id="other")
+        _reserve(writer, other, gateway.account_id, "WORKING", 0)
+
+        async def recheck() -> tuple[float, str]:
+            return 1.0, "OK"
+
+        result = asyncio.run(oms.execute_plan(plan=_plan(), recheck_before_send=recheck))
+        assert result != OrderStatus.REJECTED
+        assert writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is not None
 
 
 def test_late_fill_on_cancelled_entry_reserves_slot(tmp_path: Path) -> None:

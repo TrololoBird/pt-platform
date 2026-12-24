@@ -95,10 +95,12 @@ def inspect_coverage(
             if remaining is not None
             else info.get("origQty") or info.get("quantity") or order.get("amount") or 0
         )
+        raw_status = order.get("status")
+        status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
         valid = (
             reducing
             and stop == price
             and amount == qty
-            and str(order.get("status") or "open").lower() == "open"
+            and status == "open"
         )
     return Coverage(len(owned) == 1 and valid, tuple(owned), foreign)

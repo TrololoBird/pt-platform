@@ -86,3 +86,19 @@ def intraday_occupied(writer: DBWriter, *, account_id: str, mode: str) -> bool:
         scope * 3,
     )
     return row is not None
+
+
+def intraday_slot_blocked(
+    writer: DBWriter,
+    *,
+    tf: str,
+    account_id: str,
+    mode: str,
+    single_intraday_slot: bool,
+) -> bool:
+    """Enforce the global 15m/1h single-slot lock only when explicitly enabled."""
+    return (
+        single_intraday_slot
+        and tf in ("15m", "1h")
+        and intraday_occupied(writer, account_id=account_id, mode=mode)
+    )

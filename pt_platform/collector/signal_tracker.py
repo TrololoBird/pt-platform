@@ -132,7 +132,7 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
         price = sl
         state.update(
             status="HIT_SL",
-            same_bar_conflict=int(filling or sign * (favorable - tp) >= 0),
+            same_bar_conflict=int(sign * (favorable - tp) >= 0),
         )
     elif sign * (confirmed - tp) >= 0:
         price = tp

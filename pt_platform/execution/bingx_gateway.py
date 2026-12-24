@@ -15,6 +15,7 @@ import ccxt.pro as ccxtpro
 from ccxt.base.types import ConstructorArgs
 
 from pt_platform.config import ExecutionConfig
+from pt_platform.strategies.common import round_tick
 
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
 
@@ -202,6 +203,22 @@ class BingXGateway:
     def format_price(self, symbol: str, price: float) -> float:
         return float(self._ex.price_to_precision(symbol, price))
 
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        """Format an SL price to tick precision outward without CCXT nearest-round drift."""
+        markets = getattr(self._ex, "markets", None)
+        if (
+            isinstance(markets, dict)
+            and symbol in markets
+            and getattr(self._ex, "precisionMode", ccxt.TICK_SIZE) == ccxt.TICK_SIZE
+        ):
+            _, _, tick_size, _ = self.market_rules(symbol)
+            if math.isfinite(tick_size) and tick_size > 0.0:
+                mode: Literal["floor", "ceil"] = "floor" if direction == "LONG" else "ceil"
+                return round_tick(price, tick_size, mode=mode)
+        return self.format_price(symbol, price)
+
     def format_amount(self, symbol: str, amount: float) -> float:
         return float(self._ex.amount_to_precision(symbol, amount))
 
@@ -297,7 +314,8 @@ class BingXGateway:
     ) -> dict[str, Any]:
         fmt_amt = self.format_amount(symbol, amount)
         fmt_price = self.format_price(symbol, price) if price is not None else None
-        fmt_sl = self.format_price(symbol, sl_price)
+        sl_dir: Literal["LONG", "SHORT"] = "LONG" if side == "buy" else "SHORT"
+        fmt_sl = self.format_sl_price(symbol, sl_price, direction=sl_dir)
         fmt_tp = self.format_price(symbol, tp_price)
 
         if not math.isfinite(fmt_amt) or fmt_amt <= 0.0:
@@ -355,7 +373,11 @@ class BingXGateway:
         client_order_id: str,
     ) -> dict[str, Any]:
         fmt_amt = self.format_amount(symbol, amount)
-        fmt_trig = self.format_price(symbol, trigger_price)
+        if kind == "STOP_MARKET":
+            sl_dir: Literal["LONG", "SHORT"] = "LONG" if close_side == "sell" else "SHORT"
+            fmt_trig = self.format_sl_price(symbol, trigger_price, direction=sl_dir)
+        else:
+            fmt_trig = self.format_price(symbol, trigger_price)
         key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
         LOGGER.info("Submitting %s on %s for local attempt %s", kind, symbol, client_order_id)
         # Conditional orders are linked by exchange IDs only. Never send a client ID.

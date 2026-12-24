@@ -140,6 +140,9 @@ def test_transient_plan_retry(service: ExecutorService, restriction: str) -> Non
     plan = replace(_plan(), expires_at_ms=0)
     row = _publish(svc, plan)
     if restriction == "INTRADAY_SLOT_OCCUPIED":
+        svc._cfg = replace(
+            svc._cfg, execution=replace(svc._cfg.execution, single_intraday_slot=True)
+        )
         _reserve(
             svc._writer, replace(plan, plan_id="busy", symbol="ETH"), gw.account_id, "WORKING", 0
         )
@@ -434,3 +437,21 @@ def test_gate_blocks_before_reading_any_plans(service: ExecutorService) -> None:
     svc._cfg = replace(svc._cfg, execution=replace(svc._cfg.execution, kill_switch=True))
     assert not asyncio.run(svc._consume_new_trade_plans())
     assert svc._can_accept_new_entries(_now()) == (False, "KILL_SWITCH")
+
+
+def test_default_allows_multiple_intraday_symbols(service: ExecutorService) -> None:
+    svc = service
+    assert svc._cfg.execution.single_intraday_slot is False
+    plan = replace(_plan("15m"), expires_at_ms=0)
+    _reserve(
+        svc._writer,
+        replace(plan, plan_id="busy", symbol="ETH/USDT:USDT"),
+        svc._gw.account_id,
+        "WORKING",
+        0,
+    )
+    svc._writer.execute("UPDATE orders SET price=100")
+    row = _publish(svc, plan)
+    asyncio.run(svc._process_single_plan(row))
+    assert _consumed(svc) == ("WORKING", "")
+    _mock(svc._gw.create_entry_order).assert_awaited_once()

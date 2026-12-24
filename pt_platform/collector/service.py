@@ -202,7 +202,7 @@ class CollectorService:
         self._ex_id_to_inst: dict[str, Instrument] = {}
 
         self._policy = StrategyPolicy(
-            max_stop_pct=config.execution.max_stop_pct,
+            max_stop_pct=config.execution.effective_max_stop_pct,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
         self._higher = HigherTimeframes(self._writer)
@@ -461,11 +461,7 @@ class CollectorService:
 
                 if not self._stop_evt.is_set():
                     seeded = await asyncio.to_thread(
-                        track_signals,
-                        self._writer,
-                        self._policy,
-                        now_ms=self._ws.last_exchange_event_ms,
-                        catch_up=True,
+                        self._catchup_track_signals_sync, ws_ready_ms
                     )
                     LOGGER.info("Signal outcome catch-up: %d published plans added", seeded)
                     # Transfer on the event loop without an await so no WS closes are stranded.
@@ -851,6 +847,20 @@ class CollectorService:
         for item in retry:
             self._eval_queue.put_nowait(item)
 
+    def _catchup_track_signals_sync(self, fallback_ms: int) -> int:
+        ev_ms = self._ws.last_exchange_event_ms if self._ws is not None else 0
+        now_ms = max(ev_ms, fallback_ms)
+        for tf in self._cfg.collector.timeframes:
+            row = self._writer.fetchone(
+                "SELECT close_ts FROM candles WHERE tf=? ORDER BY open_ts DESC LIMIT 1",
+                (tf,),
+            )
+            if row is not None and row[0] is not None:
+                now_ms = max(now_ms, int(row[0]))
+        if now_ms <= 0:
+            now_ms = int(time.time() * 1000)
+        return track_signals(self._writer, self._policy, now_ms=now_ms, catch_up=True)
+
     def _fresh_volume_24h(self, symbol: str, now_ms: int, max_age_ms: int) -> float:
         snap = self._latest_tickers.get(symbol)
         if (
@@ -917,9 +927,12 @@ class CollectorService:
             self._batch.projections.append((snap, result.div, result.peak))
             return 0, 0
         ohlcv = OHLCVArrays.from_snapshot(snap)
+        inst = self._inst_map.get(c.symbol)
         ticker = self._latest_tickers.get(c.symbol)
         ticker_age = now_ms - ticker.ts_ticker_ms if ticker and ticker.ts_ticker_ms > 0 else None
-        vol_24h = ticker.volume_24h_usdt if ticker else 0.0
+        vol_24h = self._fresh_volume_24h(c.symbol, now_ms, 600_000) or (
+            inst.volume_24h_usdt if inst else 0.0
+        )
         liq = self._higher.native_liquidity(c.symbol, c.tf, ohlcv)
         context = self._higher.load(c.symbol, c.tf, c.close_ts)
         result = job.result()
@@ -944,7 +957,7 @@ class CollectorService:
             volume_24h_usdt=vol_24h,
             now_ms=now_ms,
             policy=self._policy,
-            tick_size=inst.tick_size if (inst := self._inst_map.get(c.symbol)) else 0.0,
+            tick_size=inst.tick_size if inst else 0.0,
             price_precision=inst.price_precision if inst else 8,
             registered=registered_zones(self._writer, c.symbol, c.tf),
             funnel=bar_funnel,

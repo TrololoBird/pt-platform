@@ -560,3 +560,124 @@ def test_oi_rejects_missing_timestamp_and_nonfinite_observation(
             await rest.close()
 
     asyncio.run(run())
+
+
+def test_collector_catchup_nonzero_now_and_eval_volume_fallback(tmp_path: Path) -> None:
+    from concurrent.futures import Future
+
+    import numpy as np
+
+    from pt_platform.collector.close_batch import Analysis, analyze_closed
+    from pt_platform.collector.service import CollectorService
+    from pt_platform.config import DatabasePaths, PlatformConfig
+    from pt_platform.core.json_codec import loads
+    from pt_platform.core.types import Candle, Instrument, MarketSnapshot, TickerSnapshot
+    from pt_platform.indicators.common import OHLCVArrays
+    from pt_platform.storage.market_store import write_candles
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+
+    paths = DatabasePaths(
+        tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db"
+    )
+    cfg = PlatformConfig(tmp_path, paths)
+    svc = CollectorService(cfg)
+    try:
+        svc._writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        tf_ms = TF_MS["15m"]
+        base_ts = 1_700_000_000_000 - (1_700_000_000_000 % tf_ms)
+        bars_c = [
+            Candle(
+                "ALT/USDT:USDT",
+                "15m",
+                base_ts + i * tf_ms,
+                base_ts + (i + 1) * tf_ms - 1,
+                100.0,
+                101.0,
+                99.0,
+                100.0,
+                10.0,
+                1000.0,
+                500.0,
+                10,
+                True,
+            )
+            for i in range(35)
+        ]
+        write_candles(svc._writer, bars_c)
+        svc._writer.execute(
+            """INSERT INTO trade_plans VALUES (
+                'p_old','ALT/USDT:USDT','15m','profile_strategy',1,'LONG','POST_ONLY',
+                100.0,98.0,108.0,?,?,?,?,?
+            )""",
+            (base_ts + tf_ms - 1, 0, 0.5, "base", '{"policy_version":"profile-2026"}'),
+        )
+        # Even when _ws is None (last_exchange_event_ms=0) and fallback_ms=0, catch-up advances.
+        seeded = svc._catchup_track_signals_sync(0)
+        assert seeded == 1
+        outcome = svc._writer.fetchone(
+            "SELECT status, updated_at_ms FROM signal_outcomes WHERE plan_id='p_old'"
+        )
+        assert outcome is not None and outcome["status"] == "ACTIVE"
+        assert outcome["updated_at_ms"] > 0
+
+        # Evaluate bar with stale (>600s) ticker -> falls back to inst.volume_24h_usdt.
+        svc._inst_map["ALT/USDT:USDT"] = Instrument(
+            symbol="ALT/USDT:USDT",
+            exchange_id="ALTUSDT",
+            base="ALT",
+            quote="USDT",
+            tick_size=0.01,
+            step_size=0.1,
+            min_qty=0.1,
+            min_notional=5.0,
+            price_precision=2,
+            amount_precision=1,
+            volume_24h_usdt=42_000_000.0,
+            tradable_on_bingx=True,
+            is_active=True,
+            updated_at_ms=base_ts,
+            tradable_on_bingx_live=True,
+            tradable_on_bingx_vst=True,
+        )
+        now_ms = base_ts + 35 * tf_ms
+        svc._latest_tickers["ALT/USDT:USDT"] = TickerSnapshot(
+            symbol="ALT/USDT:USDT",
+            ts_ms=now_ms - 700_000,
+            last_price=100.0,
+            mark_price=100.0,
+            index_price=100.0,
+            funding_rate=0.0,
+            next_funding_ts=now_ms + tf_ms,
+            volume_24h_usdt=1_000.0,
+            price_change_pct_24h=1.0,
+            ts_ticker_ms=now_ms - 700_000,
+        )
+        arr_f = np.full(35, 100.0, dtype=np.float64)
+        open_ts_arr = np.array([c.open_ts for c in bars_c], dtype=np.int64)
+        snap = MarketSnapshot(
+            symbol="ALT/USDT:USDT",
+            tf="15m",
+            open_ts=open_ts_arr,
+            close_ts=open_ts_arr + tf_ms - 1,
+            open=arr_f,
+            high=arr_f + 1.0,
+            low=arr_f - 1.0,
+            close=arr_f,
+            volume=arr_f,
+            quote_volume=arr_f * 100.0,
+            taker_buy_quote_volume=arr_f * 50.0,
+            oi_value=np.zeros(35, dtype=np.float64),
+            oi_ts_ms=np.zeros(35, dtype=np.int64),
+            oi_valid=np.zeros(35, dtype=np.bool_),
+        )
+        fut: Future[Analysis] = Future()
+        fut.set_result(analyze_closed(OHLCVArrays.from_snapshot(snap), []))
+        svc._batch.pending["ALT/USDT:USDT", "15m", bars_c[-1].open_ts] = (snap, fut)
+        svc._evaluate_single_bar_sync(bars_c[-1], now_ms)
+
+        trace_metrics = loads(svc._batch.traces[-1].metrics_json)
+        assert trace_metrics["volume_24h_usdt"] == 42_000_000.0
+    finally:
+        svc._analysis.shutdown(cancel_futures=True)
+        svc._writer.close()
+        svc._ob_worker.close()

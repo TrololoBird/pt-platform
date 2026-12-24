@@ -314,3 +314,145 @@ def test_gateway_never_borrows_bbo_timestamp_for_mark(service: ExecutorService) 
     bid, ask, mark, ts, mark_ts = asyncio.run(gw.fetch_quote("BTC/USDT:USDT"))
     assert (bid, ask, mark, ts, mark_ts) == (101.0, 102.0, 101.5, 1000000, 0)
     assert not _risk(quote=BingXQuote(bid, ask, mark, ts, mark_ts)).approved
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected_valid"),
+    [
+        (None, False),
+        ("", False),
+        ("   ", False),
+        (False, False),
+        ("closed", False),
+        ("canceled", False),
+        ("open", True),
+        ("OPEN", True),
+    ],
+)
+def test_protection_requires_explicit_open_status(
+    raw_status: object, expected_valid: bool
+) -> None:
+    order: dict[str, Any] = {
+        "symbol": "X",
+        "id": "owned",
+        "type": "STOP_MARKET",
+        "side": "sell",
+        "amount": 1,
+        "remaining": 1,
+        "stopPrice": 98,
+        "reduceOnly": True,
+    }
+    if raw_status is not None:
+        order["status"] = raw_status
+    cov = inspect_coverage(
+        [order],
+        symbol="X",
+        position_side="BOTH",
+        close_side="sell",
+        kind="STOP_MARKET",
+        price=98,
+        qty=1,
+        known_ids={"owned"},
+        entry_ids=set(),
+    )
+    assert cov.valid is expected_valid
+
+
+def test_gateway_sl_formatting_stays_outward_without_ccxt_round(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = service._gw
+    sym = "BTC/USDT:USDT"
+    gw._ex.markets = {
+        sym: {
+            "symbol": sym,
+            "active": True,
+            "swap": True,
+            "linear": True,
+            "quote": "USDT",
+            "precision": {"price": 0.01, "amount": 0.001},
+            "limits": {"amount": {"min": 0.001}, "cost": {"min": 5.0}},
+        }
+    }
+    seen_p2p: list[float] = []
+
+    def fake_p2p(_symbol: str, value: float) -> str:
+        seen_p2p.append(value)
+        return str(round(value, 2))
+
+    monkeypatch.setattr(gw._ex, "price_to_precision", fake_p2p)
+    monkeypatch.setattr(gw._ex, "amount_to_precision", lambda _s, a: str(round(a, 3)))
+    created = AsyncMock(return_value={"id": "e1", "status": "open"})
+    monkeypatch.setattr(gw._ex, "create_order", created)
+
+    asyncio.run(
+        gw.create_entry_order(
+            symbol=sym,
+            side="buy",
+            order_type="limit",
+            amount=1.0,
+            price=100.0,
+            sl_price=99.006,
+            tp_price=106.0,
+            client_order_id="pt_long",
+            post_only=True,
+        )
+    )
+    assert created.call_args.args[5]["stopLoss"]["triggerPrice"] == 99.0
+    assert 99.006 not in seen_p2p
+
+    asyncio.run(
+        gw.create_entry_order(
+            symbol=sym,
+            side="sell",
+            order_type="limit",
+            amount=1.0,
+            price=100.0,
+            sl_price=100.994,
+            tp_price=94.0,
+            client_order_id="pt_short",
+            post_only=True,
+        )
+    )
+    assert created.call_args.args[5]["stopLoss"]["triggerPrice"] == 101.0
+    assert 100.994 not in seen_p2p
+
+    seen_p2p.clear()
+    asyncio.run(
+        gw.place_protection_order(
+            symbol=sym,
+            close_side="sell",
+            kind="STOP_MARKET",
+            amount=1.0,
+            trigger_price=99.006,
+            client_order_id="pt_sl_l",
+        )
+    )
+    assert created.call_args.args[5]["stopLossPrice"] == 99.0
+    assert seen_p2p == []
+
+    asyncio.run(
+        gw.place_protection_order(
+            symbol=sym,
+            close_side="buy",
+            kind="STOP_MARKET",
+            amount=1.0,
+            trigger_price=100.994,
+            client_order_id="pt_sl_s",
+        )
+    )
+    assert created.call_args.args[5]["stopLossPrice"] == 101.0
+    assert seen_p2p == []
+
+    asyncio.run(
+        gw.place_protection_order(
+            symbol=sym,
+            close_side="sell",
+            kind="TAKE_PROFIT_MARKET",
+            amount=1.0,
+            trigger_price=105.996,
+            client_order_id="pt_tp_l",
+        )
+    )
+    assert created.call_args.args[5]["takeProfitPrice"] == 106.0
+    assert seen_p2p == [105.996]

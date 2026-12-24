@@ -141,3 +141,97 @@ def test_timeframe_guard_checks_external_values() -> None:
     assert all(is_timeframe(tf) for tf in TF_MS)
     for invalid in ("", "1w", "5M", None, 5, [], {}):
         assert not is_timeframe(invalid)
+
+
+def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.collector.service import CollectorService
+    from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
+    from tests.test_profile_execution import _plan
+
+    toml_file = tmp_path / "config.local.toml"
+    toml_file.write_text(
+        "[collector]\n"
+        "ws_connect_timeout_s = 21.0\n"
+        "ws_auto_ping_idle_s = 22.0\n"
+        "ws_auto_ping_reply_s = 12.0\n"
+        "ws_reconnect_min_s = 2.0\n"
+        "ws_reconnect_max_s = 45.0\n"
+        'timeframes = ["15m", "1h", "4h"]\n'
+        "context_flush_interval_s = 75.0\n"
+        "latest_quotes_flush_interval_s = 4.5\n"
+        "candle_flush_interval_s = 0.5\n"
+        "prune_interval_s = 420.0\n"
+        "sqlite_busy_timeout_ms = 7500\n\n"
+        "[execution]\n"
+        "single_intraday_slot = true\n"
+        "max_stop_pct = 0.15\n"
+        "listen_key_refresh_ms = 900000\n"
+        "ws_keep_alive_ms = 18000\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(base_dir=tmp_path, env_path=None, toml_path=toml_file)
+    assert cfg.collector.ws_connect_timeout_s == 21.0
+    assert cfg.collector.ws_auto_ping_idle_s == 22.0
+    assert cfg.collector.ws_auto_ping_reply_s == 12.0
+    assert cfg.collector.ws_reconnect_min_s == 2.0
+    assert cfg.collector.ws_reconnect_max_s == 45.0
+    assert cfg.collector.timeframes == ("15m", "1h", "4h")
+    assert cfg.collector.context_flush_interval_s == 75.0
+    assert cfg.collector.latest_quotes_flush_interval_s == 4.5
+    assert cfg.collector.candle_flush_interval_s == 0.5
+    assert cfg.collector.prune_interval_s == 420.0
+    assert cfg.collector.sqlite_busy_timeout_ms == 7500
+    assert cfg.execution.single_intraday_slot is True
+    assert cfg.execution.listen_key_refresh_ms == 900000
+    assert cfg.execution.ws_keep_alive_ms == 18000
+    assert cfg.execution.effective_max_stop_pct == 0.10
+
+    env_file = tmp_path / "pt.env"
+    env_file.write_text(
+        "PT_TIMEFRAMES=5m,1h\n"
+        "PT_SINGLE_INTRADAY_SLOT=false\n"
+        "PT_LISTEN_KEY_REFRESH_MS=1200000\n"
+        "PT_WS_KEEP_ALIVE_MS=21000\n"
+        "PT_SQLITE_BUSY_TIMEOUT_MS=8800\n",
+        encoding="utf-8",
+    )
+    cfg_env = load_config(base_dir=tmp_path, env_path=env_file, toml_path=toml_file)
+    assert cfg_env.collector.timeframes == ("5m", "1h")
+    assert cfg_env.collector.sqlite_busy_timeout_ms == 8800
+    assert cfg_env.execution.single_intraday_slot is False
+    assert cfg_env.execution.listen_key_refresh_ms == 1200000
+    assert cfg_env.execution.ws_keep_alive_ms == 21000
+
+    collector = CollectorService(cfg)
+    try:
+        assert collector._policy.max_stop_pct == 0.10
+    finally:
+        collector._analysis.shutdown(cancel_futures=True)
+        collector._writer.close()
+        collector._ob_worker.close()
+
+    # Plan with 12% stop exceeds effective 10% cap even when TOML asks for 0.15.
+    from dataclasses import replace
+
+    wide_plan = replace(_plan("1h"), entry_price=100.0, sl_price=88.0, tp_price=140.0)
+    ev = evaluate_pre_trade_risk(
+        plan=wide_plan,
+        quote=BingXQuote(101.0, 102.0, 101.5, 1_000_000, 1_000_000),
+        free_balance_usdt=1000.0,
+        open_positions_count=0,
+        open_exposure_usdt=0.0,
+        has_symbol_position=False,
+        min_qty=0.01,
+        min_notional=5.0,
+        cfg=cfg.execution,
+        tradable_on_bingx=True,
+        now_ms=1_000_000,
+    )
+    assert not ev.approved and ev.reason == "STOP_TOO_WIDE"
+
+    bad_toml = tmp_path / "bad_tf.toml"
+    bad_toml.write_text('[collector]\ntimeframes = ["5m", "1w"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported collector timeframe"):
+        load_config(base_dir=tmp_path, env_path=None, toml_path=bad_toml)

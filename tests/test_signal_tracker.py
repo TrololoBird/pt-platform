@@ -81,20 +81,26 @@ def test_five_minute_order_net_r_and_restart(db: DBWriter) -> None:
     assert dict(check(db, 7 * M, catch_up=True)) == dict(row)
 
 
-@pytest.mark.parametrize(("entry_stop", "both"), [(True, False), (False, True), (False, False)])
-def test_short_stop_precedence(db: DBWriter, entry_stop: bool, both: bool) -> None:
+@pytest.mark.parametrize(
+    ("entry_stop", "both", "expected_conflict"),
+    [(True, False, 0), (True, True, 1), (False, True, 1), (False, False, 0)],
+)
+def test_short_stop_precedence(
+    db: DBWriter, entry_stop: bool, both: bool, expected_conflict: int
+) -> None:
     db.execute("""UPDATE trade_plans SET direction='SHORT',sl_price=102,tp_price=94,
                   meta_json='{"tp1_price":97}'""")
+    bar1_low = 93 if (entry_stop and both) else 99
     row = check(
         db,
         3 * M,
-        bar(1, 99, 103 if entry_stop else 101, 101),
+        bar(1, bar1_low, 103 if entry_stop else 101, 101),
         bar(2, 93 if both else 96, 103, 101),
         catch_up=True,
     )
     assert row["status"] == "HIT_SL" and row["resolved_price"] == 102
     assert row["result_r"] == pytest.approx(-1)
-    assert row["same_bar_conflict"] == (entry_stop or both)
+    assert row["same_bar_conflict"] == expected_conflict
     assert row["mae_r"] >= 1
     if entry_stop:
         assert row["mfe_r"] == 0
