@@ -32,6 +32,11 @@ dev = [
     "pytest==9.2.0",
 ]
 
+ci = [
+    "pip-audit==2.10.1",
+    "setuptools==84.1.0",
+]
+
 [tool.ruff]
 target-version = "py314"
 line-length = 100

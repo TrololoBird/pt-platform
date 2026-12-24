@@ -11,7 +11,7 @@ Methodology:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import exp, isfinite
 
 import numpy as np
 
@@ -37,13 +37,17 @@ def _causal_nadaraya_watson(close: FloatArr, window: int, bandwidth: float) -> F
     if n == 0:
         return np.empty(0, dtype=np.float64)
 
-    w = min(window, n)
-    lags = np.arange(w, dtype=np.float64)
-    weights = np.exp(-0.5 * (lags / max(bandwidth, 1e-6)) ** 2)
-
-    num = np.convolve(close, weights, mode="full")[:n]
-    ones = np.ones(n, dtype=np.float64)
-    den = np.convolve(ones, weights, mode="full")[:n]
+    # Fixed kernel and addition order: convolve can choose different SIMD
+    # reductions when the input length changes, breaking exact prefix equality.
+    weights = np.array(
+        [exp(-0.5 * (k / max(bandwidth, 1e-6)) ** 2) for k in range(window)],
+        dtype=np.float64,
+    )
+    num = np.zeros(n, dtype=np.float64)
+    den = np.zeros(n, dtype=np.float64)
+    for k in range(min(window, n)):
+        num[k:] += close[: n - k] * weights[k]
+        den[k:] += weights[k]
     return num / np.maximum(den, 1e-12)
 
 
