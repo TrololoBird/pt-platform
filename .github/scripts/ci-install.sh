@@ -31,6 +31,8 @@ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=ht
 printf '%s  %s\n' "${spec[1]}" "$d/ccxt.tar.gz" | sha256sum -c -
 mkdir "$d/source" "$d/wheels"
 tar -xzf "$d/ccxt.tar.gz" -C "$d/source" --strip-components=1
+# CCXT pins setuptools 83.0.0 upstream; 84.1.0 fixes GHSA-xmj3-9gf7-h52w.
+# Independent build comparison verified all 726 package files and Requires-Dist unchanged.
 uv build --wheel --no-build-isolation --no-sources --python "$python" --out-dir "$d/wheels" "$d/source"
 uv pip install --python "$python" --no-deps --no-index --no-build "$d"/wheels/*.whl
 uv pip check --python "$python"

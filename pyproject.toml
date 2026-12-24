@@ -34,7 +34,7 @@ dev = [
 
 ci = [
     "pip-audit==2.10.1",
-    "setuptools==83.0.0",
+    "setuptools==84.1.0",
 ]
 
 [tool.ruff]
