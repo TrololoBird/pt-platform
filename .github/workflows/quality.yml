@@ -44,26 +44,26 @@ jobs:
       - name: Install locked environment
         id: install
         run: |
-          uv lock --check
-          uv sync --locked --all-groups
-          uv run --locked python -c 'import sys, sqlite3; print(sys.version); print("SQLite:", sqlite3.sqlite_version)'
+          bash .github/scripts/ci-install.sh
+          .venv/bin/python -c 'import sys, sqlite3; print(sys.version); print("SQLite:", sqlite3.sqlite_version)'
       - name: Static quality gate
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
-          uv run --locked python -W error -m compileall -q -x '/\.venv(/|$)' .
-          uv run --locked pyright
-          uv run --locked ruff check .
-          uv run --locked lint-imports
-          uv run --locked vulture pt_platform --min-confidence 80
+          .venv/bin/python -W error -m compileall -q -x '/\.venv(/|$)' .
+          .venv/bin/pyright
+          .venv/bin/ruff check .
+          .venv/bin/lint-imports
+          .venv/bin/vulture pt_platform --min-confidence 80
       - name: Python tests and branch coverage
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           mkdir -p reports
-          uv run --locked pytest -q --timeout=25 --cov=pt_platform --cov-branch --cov-report=term-missing --cov-report=xml:reports/coverage.xml --junitxml=reports/pytest.xml
+          .venv/bin/pytest -q --timeout=25 --cov=pt_platform --cov-branch --cov-report=term-missing --cov-report=xml:reports/coverage.xml --junitxml=reports/pytest.xml
+      # Timing assertions are already exercised without the runtime instrumentation above.
       - name: Dev-only runtime type verification
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
-          uv run --locked python -c 'import pytest; from beartype import BeartypeConf; from beartype.claw import beartype_package; beartype_package("pt_platform", conf=BeartypeConf(is_pep484_tower=True)); raise SystemExit(pytest.main(["-q", "--timeout=25"]))'
+          .venv/bin/python -c 'import pytest; from beartype import BeartypeConf; from beartype.claw import beartype_package; beartype_package("pt_platform", conf=BeartypeConf(is_pep484_tower=True)); raise SystemExit(pytest.main(["-q", "--timeout=25", "-k", "not benchmark"]))'
       - name: JavaScript tests
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: node --test tests/signal_ui.test.cjs
@@ -98,14 +98,14 @@ jobs:
       - name: Verify and run actionlint
         run: |
           d=$(mktemp -d)
-          curl --fail --silent --show-error --location https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$d/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$d/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $d/actionlint.tar.gz" | sha256sum -c -
           tar -xzf "$d/actionlint.tar.gz" -C "$d" actionlint
           "$d/actionlint" -color
       - name: Scan complete reachable Git history
         run: |
           d=$(mktemp -d)
-          curl --fail --silent --show-error --location https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$d/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$d/gitleaks.tar.gz"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $d/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$d/gitleaks.tar.gz" -C "$d" gitleaks
           "$d/gitleaks" git --redact=100 --log-opts=--all --exit-code=1 .
@@ -126,8 +126,8 @@ jobs:
           version: '0.13.0'
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv sync --locked --all-groups
+      - run: bash .github/scripts/ci-install.sh
       - name: Audit installed versions without changing the lock
         run: |
-          site=$(uv run --locked python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          uvx --from pip-audit==2.10.1 pip-audit --path "$site" --strict
+          site=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          .venv/bin/pip-audit --path "$site" --strict
