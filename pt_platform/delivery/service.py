@@ -247,16 +247,21 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
         as_of_open_ts=bar,
     )
     plan_id = key.get("plan_id")
-    entry = sl = tp = None
+    entry = sl = tp = tp1 = None
     if plan_id:
         row = runtime.market_pool.fetchone(
-            "SELECT entry_price, sl_price, tp_price FROM trade_plans "
+            "SELECT entry_price, sl_price, tp_price, meta_json FROM trade_plans "
             "WHERE plan_id = ? AND symbol = ? AND tf = ? AND strategy_bar_ts = ?;",
             (plan_id, symbol, tf, bar),
         )
         if row is None:
             raise ValueError("No matching plan for alert bar")
         entry, sl, tp = float(row["entry_price"]), float(row["sl_price"]), float(row["tp_price"])
+        meta = loads(row["meta_json"]) if row["meta_json"] else {}
+        if isinstance(meta, dict):
+            raw_tp1 = meta.get("tp1_price")
+            if isinstance(raw_tp1, (int, float)) and not isinstance(raw_tp1, bool) and raw_tp1 > 0:
+                tp1 = float(raw_tp1)
     return ChartRenderRequest(
         symbol=symbol,
         tf=tf,
@@ -269,6 +274,7 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
         entry_price=entry,
         sl_price=sl,
         tp_price=tp,
+        tp1_price=tp1,
         layers=("reversal",)
         if market == "spot"
         else ("liquidity", "heatmap", "peak_dump", "disbalance"),

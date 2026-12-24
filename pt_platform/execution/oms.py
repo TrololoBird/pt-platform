@@ -42,6 +42,7 @@ from pt_platform.storage.execution_store import (
     upsert_order_conn,
 )
 from pt_platform.storage.trade_journal import record_entry_plan, record_position_mark
+from pt_platform.strategies.common import StrategyPolicy
 
 LOGGER = logging.getLogger("pt_platform.execution.oms")
 
@@ -63,6 +64,9 @@ class ExchangeGatewayProtocol(Protocol):
     account_id: str
 
     def format_price(self, symbol: str, price: float) -> float: ...
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float: ...
     def format_amount(self, symbol: str, amount: float) -> float: ...
     async def create_entry_order(
         self,
@@ -1705,8 +1709,17 @@ class OrderManagementSystem:
                         if not confirmed:
                             continue
                         orig_sl = float(row["sl_price"])
-                        be_stop = self._gw.format_price(
-                            symbol, float(row["avg_price"]) * (1 + sign * 0.0012)
+                        policy = StrategyPolicy()
+                        fee_floor = 2.0 * (
+                            policy.maker_fee_rate
+                            + policy.taker_fee_rate
+                            + policy.spread_cost_rate
+                        )
+                        be_buffer = fee_floor + 0.0004
+                        be_stop = self._gw.format_sl_price(
+                            symbol,
+                            float(row["avg_price"]) * (1 + sign * be_buffer),
+                            direction=direction,
                         )
                         breakeven = bool(mark and sign * (mark - be_stop) > 0)
                         target_sl = be_stop if breakeven else orig_sl

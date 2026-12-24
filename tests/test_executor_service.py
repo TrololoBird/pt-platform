@@ -196,6 +196,27 @@ def test_permanent_refusal_is_consumed_once(service: ExecutorService, reason: st
     _mock(svc._gw.create_entry_order).assert_not_awaited()
 
 
+def test_min_plan_created_at_ms_skips_backlog(service: ExecutorService) -> None:
+    svc = service
+    old_plan = replace(_plan(), plan_id="old_backlog", created_at_ms=1_000, expires_at_ms=0)
+    fresh_plan = replace(
+        _plan(),
+        plan_id="fresh_plan",
+        symbol="ETH",
+        created_at_ms=5_000,
+        expires_at_ms=0,
+    )
+    _publish(svc, old_plan)
+    _publish(svc, fresh_plan)
+    svc._cfg = replace(
+        svc._cfg, execution=replace(svc._cfg.execution, min_plan_created_at_ms=5_000)
+    )
+    assert asyncio.run(svc._consume_new_trade_plans())
+    assert _consumed(svc, "old_backlog") is None
+    assert _consumed(svc, "fresh_plan") == ("WORKING", "")
+    _mock(svc._gw.create_entry_order).assert_awaited_once()
+
+
 @pytest.mark.parametrize("filled", [0.0, 0.5])
 def test_cancelled_profile_limit_checks_final_fill(
     service: ExecutorService,

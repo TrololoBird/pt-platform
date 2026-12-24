@@ -166,6 +166,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "sqlite_busy_timeout_ms = 7500\n\n"
         "[execution]\n"
         "single_intraday_slot = true\n"
+        "min_plan_created_at_ms = 1798000000000\n"
         "max_stop_pct = 0.15\n"
         "listen_key_refresh_ms = 900000\n"
         "ws_keep_alive_ms = 18000\n",
@@ -184,6 +185,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg.collector.prune_interval_s == 420.0
     assert cfg.collector.sqlite_busy_timeout_ms == 7500
     assert cfg.execution.single_intraday_slot is True
+    assert cfg.execution.min_plan_created_at_ms == 1798000000000
     assert cfg.execution.listen_key_refresh_ms == 900000
     assert cfg.execution.ws_keep_alive_ms == 18000
     assert cfg.execution.effective_max_stop_pct == 0.10
@@ -192,6 +194,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     env_file.write_text(
         "PT_TIMEFRAMES=5m,1h\n"
         "PT_SINGLE_INTRADAY_SLOT=false\n"
+        "PT_MIN_PLAN_CREATED_AT_MS=1798050000000\n"
         "PT_LISTEN_KEY_REFRESH_MS=1200000\n"
         "PT_WS_KEEP_ALIVE_MS=21000\n"
         "PT_SQLITE_BUSY_TIMEOUT_MS=8800\n",
@@ -201,6 +204,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg_env.collector.timeframes == ("5m", "1h")
     assert cfg_env.collector.sqlite_busy_timeout_ms == 8800
     assert cfg_env.execution.single_intraday_slot is False
+    assert cfg_env.execution.min_plan_created_at_ms == 1798050000000
     assert cfg_env.execution.listen_key_refresh_ms == 1200000
     assert cfg_env.execution.ws_keep_alive_ms == 21000
 
@@ -235,3 +239,8 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     bad_toml.write_text('[collector]\ntimeframes = ["5m", "1w"]\n', encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported collector timeframe"):
         load_config(base_dir=tmp_path, env_path=None, toml_path=bad_toml)
+
+    bad_cutoff = tmp_path / "bad_cutoff.toml"
+    bad_cutoff.write_text("[execution]\nmin_plan_created_at_ms = -1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="min_plan_created_at_ms must be >= 0"):
+        load_config(base_dir=tmp_path, env_path=None, toml_path=bad_cutoff)

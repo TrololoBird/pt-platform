@@ -73,6 +73,35 @@ def test_risk_scale_applied_once_with_absolute_cap(tf: Timeframe, budget: int) -
 
 
 @pytest.mark.parametrize(
+    ("equity", "tf", "expected_risk"),
+    [
+        (100_000.0, "1h", 12.5),
+        (100_000.0, "4h", 25.0),
+        (1_000.0, "1h", 5.0),
+        (1_000.0, "4h", 10.0),
+    ],
+)
+def test_risk_usdt_caps_high_equity_and_risk_pct_caps_low_equity(
+    equity: float, tf: Timeframe, expected_risk: float
+) -> None:
+    result = evaluate_pre_trade_risk(
+        plan=_plan(tf),
+        quote=BingXQuote(100.2, 100.3, 100.25),
+        free_balance_usdt=equity,
+        open_positions_count=0,
+        open_exposure_usdt=0.0,
+        has_symbol_position=False,
+        min_qty=0.01,
+        min_notional=5.0,
+        cfg=ExecutionConfig(risk_usdt=25.0, risk_pct=0.01, max_exposure_usdt=10_000.0),
+        tradable_on_bingx=True,
+        tick_size=0.1,
+    )
+    assert result.approved
+    assert result.risk_usdt == pytest.approx(expected_risk)
+
+
+@pytest.mark.parametrize(
     "plan",
     [
         replace(_plan(), strategy="peak_dump_strategy"),

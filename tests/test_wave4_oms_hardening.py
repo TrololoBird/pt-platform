@@ -40,6 +40,12 @@ class _StubGateway:
         _ = symbol
         return round(price, 4)
 
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        _ = direction
+        return self.format_price(symbol, price)
+
     def format_amount(self, symbol: str, amount: float) -> float:
         _ = symbol
         return round(amount, 4)

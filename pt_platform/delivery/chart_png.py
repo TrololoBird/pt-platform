@@ -62,6 +62,7 @@ class ChartRenderRequest:
     entry_price: float | None = None
     sl_price: float | None = None
     tp_price: float | None = None
+    tp1_price: float | None = None
 
 
 def _slice_tail(ohlcv: OHLCVArrays, max_bars: int) -> OHLCVArrays:
@@ -121,6 +122,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     layer_set = set(req.layers) if req.layers is not None else None
     is_spot = req.market == "spot"
     show_liq = ("liquidity" in layer_set) if layer_set is not None else req.show_liquidity
+    show_early_pp = ("early_pp" in layer_set) if layer_set is not None else False
     show_hm = (
         ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
     ) and not is_spot
@@ -204,21 +206,21 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 )
             )
 
-        # 2. PT Liquidity Detector
+        # 2. PT Liquidity Detector (matches web_api.py + UI-01 PP_EARLY toggle)
         if ld_res is not None:
             for z in ld_res.zones:
-                if z.state in ("CHOPPED", "INVALIDATED"):
+                if (
+                    z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                    or z.first_touch_idx is not None
+                ):
                     continue
-                if z.state == "MITIGATED" and (z.swept_idx or 0) < start_off:
+                is_early_pp = z.construct == "PP_EARLY"
+                if is_early_pp and not show_early_pp:
                     continue
                 z_start = max(z.start_idx - start_off, 0)
-                z_end = (
-                    min(z.swept_idx - start_off, n - 1)
-                    if z.state == "MITIGATED" and z.swept_idx is not None
-                    else n - 1
-                )
+                z_end = n - 1
                 w = max(z_end - z_start + 1, 1)
-                if z.state == "MITIGATED":
+                if is_early_pp:
                     col, alpha = "#64748b", 0.08
                 elif z.direction == "BULL":
                     col, alpha = "#149e63", 0.18
@@ -231,6 +233,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                         max(z.top - z.bottom, p_span * 0.002),
                         facecolor=col,
                         edgecolor=col,
+                        linestyle="--" if is_early_pp else "-",
                         alpha=alpha,
                         linewidth=0.8,
                         zorder=2,
@@ -240,13 +243,13 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     [z_start, z_end],
                     [z.poc, z.poc],
                     color=col,
-                    linestyle="--" if z.kind == "PP" else "-",
+                    linestyle="--" if (z.kind == "PP" or is_early_pp) else "-",
                     linewidth=1.2,
-                    alpha=0.85,
+                    alpha=0.55 if is_early_pp else 0.85,
                     zorder=3,
                 )
 
-        # 3. PT Heatmap (clipped strictly to visible candle price scale)
+        # 3. PT Heatmap (matches primitives.js palette & clipped to visible price scale)
         if hm_res is not None:
             for b in hm_res.bands:
                 if b.state == "SUPERSEDED" or b.price < y_lo or b.price > y_hi:
@@ -260,8 +263,8 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 if b_end < 0:
                     continue
                 b_end = min(b_end, n - 1)
-                col = "#ef4444" if b.tier == "HIGH" else "#a855f7"
-                alpha = 0.25 if b.state == "SWEPT" else 0.72
+                col = "#ef4444" if b.side == "LONG_LIQ" else "#10b981"
+                alpha = 0.14 if b.state == "SWEPT" else (0.48 if b.tier == "HIGH" else 0.30)
                 ax.hlines(
                     b.price,
                     b_start,
@@ -303,11 +306,12 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     mcol = "#16a34a" if is_dump else "#dc2626"
                 ax.scatter([vi], [ev.price], marker=marker, color=mcol, s=55, zorder=5)
 
-        # 6. TradePlan levels (Entry / SL / TP); clip very distant TP so candles stay legible
+        # 6. TradePlan levels (Entry / SL / TP1 / TP); clip very distant TP so candles stay legible
         base_lo, base_hi = y_lo, y_hi
         for lvl, label, col, ls in (
             (req.entry_price, "ENTRY", "#0ea5e9", "-"),
             (req.sl_price, "SL", "#ef4444", "--"),
+            (req.tp1_price, "TP1", "#149e63", ":"),
             (req.tp_price, "TP", "#16a34a", "--"),
         ):
             if lvl is None or not np.isfinite(lvl) or lvl <= 0.0:

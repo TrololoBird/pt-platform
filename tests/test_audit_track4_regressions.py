@@ -264,7 +264,9 @@ def test_chart_png_distant_tp_nan_and_broken_pool_respawn(monkeypatch: pytest.Mo
         ohlcv=micro,
         entry_price=1e-9,
         sl_price=9.4e-10,
+        tp1_price=1.2e-9,
         tp_price=1e-7,
+        layers=("liquidity", "heatmap", "early_pp"),
     )
     png = render_chart_png_sync(req)
     assert png.startswith(b"\x89PNG")
@@ -367,3 +369,58 @@ def test_telegram_terminal_http_logs_description(
         msg_id, outcome = asyncio.run(run())
     assert (msg_id, outcome) == (None, "FAILED")
     assert "chat not found" in caplog.text
+
+
+def test_chart_png_hides_early_pp_and_mitigated_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pt_platform.delivery.chart_png as chart_png_mod
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult, LiquidityZone
+
+    ohlcv = _ohlcv(40, base=100.0, amp=1.0)
+    z_zeros = np.zeros(40, dtype=np.int64)
+    z_false = np.zeros(40, dtype=bool)
+    mitigated = LiquidityZone(
+        zone_id="z_mit", kind="BASE", construct="PURE_BASE", direction="BULL", state="MITIGATED",
+        start_idx=5, end_idx=10, confirmed_idx=11,
+        start_ts=int(ohlcv.open_ts[5]), end_ts=int(ohlcv.open_ts[10]),
+        confirmed_ts=int(ohlcv.open_ts[11]), top=101.0, bottom=99.0, poc=100.0, touches=3,
+        swept_idx=15, swept_ts=int(ohlcv.open_ts[15]),
+    )
+    early_pp = LiquidityZone(
+        zone_id="z_early", kind="PP", construct="PP_EARLY", direction="BEAR", state="ACTIVE",
+        start_idx=18, end_idx=22, confirmed_idx=23,
+        start_ts=int(ohlcv.open_ts[18]), end_ts=int(ohlcv.open_ts[22]),
+        confirmed_ts=int(ohlcv.open_ts[23]), top=102.0, bottom=100.5, poc=101.2, touches=2,
+    )
+    empty_ld = LiquidityDetectorResult(
+        zones=(), active_bull_count=z_zeros, active_bear_count=z_zeros,
+        pp_signal=z_zeros, trap_signal=z_zeros, double_trap_signal=z_zeros,
+        mitigated_signal=z_false, wick_poke_signal=z_zeros,
+    )
+    fake_ld = LiquidityDetectorResult(
+        zones=(mitigated, early_pp), active_bull_count=z_zeros, active_bear_count=z_zeros,
+        pp_signal=z_zeros, trap_signal=z_zeros, double_trap_signal=z_zeros,
+        mitigated_signal=z_false, wick_poke_signal=z_zeros,
+    )
+    monkeypatch.setattr(chart_png_mod, "compute_liquidity_detector", lambda *_a, **_kw: empty_ld)
+    base_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT", tf="1h", title="T", ohlcv=ohlcv, layers=("liquidity",)
+        )
+    )
+    monkeypatch.setattr(chart_png_mod, "compute_liquidity_detector", lambda *_a, **_kw: fake_ld)
+    default_liq_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT", tf="1h", title="T", ohlcv=ohlcv, layers=("liquidity",)
+        )
+    )
+    early_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT",
+            tf="1h",
+            title="T",
+            ohlcv=ohlcv,
+            layers=("liquidity", "early_pp"),
+        )
+    )
+    assert default_liq_png == base_png
+    assert early_png != base_png

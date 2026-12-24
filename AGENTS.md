@@ -29,5 +29,5 @@
    - Before every commit run:
      `PYTHONDEVMODE=1 .venv/bin/python -W error -m compileall -q -x '/\.venv(/|$)' . && .venv/bin/pyright && .venv/bin/ruff check . && .venv/bin/lint-imports && .venv/bin/vulture pt_platform --min-confidence 80 && PYTHONDEVMODE=1 PYTHONASYNCIODEBUG=1 .venv/bin/pytest -q --timeout=25 && node --test tests/signal_ui.test.cjs && git diff --check`
    - `pyright` must pass with **0 errors**. Run branch coverage and a dev-only runtime type pass separately from the production performance measurements. Use BeartypeConf(is_pep484_tower=True) to follow PEP 484 numeric types; never suppress string/None violations.
-   - Never commit `config.local.toml`, `data/*.db*`, or `/etc/pt-platform.env`. Keep edited files readable (`0644`).
+   - Never commit `config.local.toml`, `data/*.db*`, or `/etc/pt-*.env` (`/etc/pt-platform.env`, `/etc/pt-collector.env`, `/etc/pt-delivery.env`, `/etc/pt-executor.env`). Keep edited files readable (`0644`).
 8. **Server Coexistence Policy.** During `pt-*` runs on this 2-core VM, stop `edgehunter-engine.service` and `edgehunter-delivery.service`; never stop VPN, DNS, or `caddy`.

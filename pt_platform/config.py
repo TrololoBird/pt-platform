@@ -83,6 +83,7 @@ class ExecutionConfig:
     enable_tp1_breakeven: bool = False
     kill_switch: bool = False
     single_intraday_slot: bool = False
+    min_plan_created_at_ms: int = 0
     listen_key_refresh_ms: int = 1_500_000
     ws_keep_alive_ms: int = 25_000
 
@@ -346,6 +347,15 @@ def load_config(
             "BINGX_API_SECRET", env_map, ""
         )
     kill_raw = _get_setting("PT_KILL_SWITCH", env_map, str(ex_cfg.get("kill_switch", False)))
+    min_plan_created_at_ms = int(
+        _get_setting(
+            "PT_MIN_PLAN_CREATED_AT_MS",
+            env_map,
+            str(ex_cfg.get("min_plan_created_at_ms", 0)),
+        )
+    )
+    if min_plan_created_at_ms < 0:
+        raise ValueError(f"min_plan_created_at_ms must be >= 0, got {min_plan_created_at_ms}")
     execution = ExecutionConfig(
         api_key=api_key,
         api_secret=api_secret,
@@ -388,6 +398,7 @@ def load_config(
         single_intraday_slot=_parse_strict_flag(
             "PT_SINGLE_INTRADAY_SLOT", env_map, ex_cfg.get("single_intraday_slot")
         ),
+        min_plan_created_at_ms=min_plan_created_at_ms,
         listen_key_refresh_ms=int(
             _get_setting(
                 "PT_LISTEN_KEY_REFRESH_MS",

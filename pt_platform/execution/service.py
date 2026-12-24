@@ -415,6 +415,7 @@ class ExecutorService:
             LOGGER.debug("Skipping plan poll: %s", gate_reason)
             return False
 
+        min_created_ms = max(0, self._cfg.execution.min_plan_created_at_ms)
         cursor_ts = 0
         cursor_id = ""
         page_size = 50
@@ -439,11 +440,12 @@ class ExecutorService:
                     JOIN trade_plans p ON p.plan_id = o.plan_id
                     WHERE o.status = 'PENDING' AND COALESCE(p.expires_at_ms, 0) = 0
                 )
-                WHERE (created_at_ms > ? OR (created_at_ms = ? AND plan_id > ?))
+                WHERE created_at_ms >= ?
+                  AND (created_at_ms > ? OR (created_at_ms = ? AND plan_id > ?))
                 ORDER BY created_at_ms ASC, plan_id ASC
                 LIMIT ?;
                 """,
-                (now_ms, cursor_ts, cursor_ts, cursor_id, page_size),
+                (now_ms, min_created_ms, cursor_ts, cursor_ts, cursor_id, page_size),
             )
             if not rows:
                 break

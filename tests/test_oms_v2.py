@@ -6,9 +6,12 @@ import asyncio
 from pathlib import Path
 from typing import Any, Literal
 
+import pytest
+
+from pt_platform.config import ExecutionConfig
 from pt_platform.core.types import OrderState, OrderStatus
 from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
-from pt_platform.execution.oms import OrderManagementSystem
+from pt_platform.execution.oms import OrderManagementSystem, make_client_order_id
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import (
     ensure_execution_schema,
@@ -36,6 +39,12 @@ class _StubGateway:
     def format_price(self, symbol: str, price: float) -> float:
         _ = symbol
         return round(price, 4)
+
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        _ = direction
+        return self.format_price(symbol, price)
 
     def format_amount(self, symbol: str, amount: float) -> float:
         _ = symbol
@@ -604,7 +613,120 @@ def test_tp1_timeout_retry_and_retraced_position_protection(tmp_path: Path) -> N
         gateway.positions[0]["markPrice"] = 3050
         asyncio.run(oms.process_tp1())
         assert len(gateway.emergency_closed) == 1
-        assert sorted(o["stopPrice"] for o in gateway.open_orders) == [3003.6, 3300]
+        assert sorted(o["stopPrice"] for o in gateway.open_orders) == [3006.6, 3300]
+
+
+@pytest.mark.parametrize(
+    ("direction", "side", "close_side", "sl_p", "tp1_p", "tp_p", "mark_p", "expected_be"),
+    [
+        ("LONG", "BUY", "sell", 2900.0, 3150.0, 3300.0, 3050.0, 3006.6),
+        ("SHORT", "SELL", "buy", 3100.0, 2850.0, 2700.0, 2950.0, 2993.4),
+    ],
+)
+def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    direction: Literal["LONG", "SHORT"],
+    side: Literal["BUY", "SELL"],
+    close_side: Literal["buy", "sell"],
+    sl_p: float,
+    tp1_p: float,
+    tp_p: float,
+    mark_p: float,
+    expected_be: float,
+) -> None:
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    assert ExecutionConfig().enable_tp1_breakeven is False
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        symbol = "ETH/USDT:USDT"
+        plan_id = f"pt_plan_{direction.lower()}"
+        now_ms = 10
+        writer.execute(
+            """
+            INSERT INTO orders (
+                client_order_id, exchange_order_id, plan_id, symbol, side, order_type, status,
+                price, amount, filled, avg_price, sl_price, tp_price, tp1_price, tp1_sent,
+                created_at_ms, updated_at_ms, owner, role, reduce_only, position_side,
+                account_id, mode, protection_pending
+            ) VALUES (?, ?, ?, ?, ?, 'LIMIT', 'FILLED',
+                      3000, 1.0, 1.0, 3000, ?, ?, ?, 0, ?, ?, 'BOT', 'ENTRY', 0, 'BOTH',
+                      'test_acc', 'VST', 0)
+            """,
+            (
+                f"pt_{plan_id}_entry",
+                "ex_entry_1",
+                plan_id,
+                symbol,
+                side,
+                sl_p,
+                tp_p,
+                tp1_p,
+                now_ms,
+                now_ms,
+            ),
+        )
+        gateway = ProtectionGateway()
+        sl_calls: list[tuple[str, float, Literal["LONG", "SHORT"]]] = []
+        orig_format_sl = gateway.format_sl_price
+
+        def spy_format_sl(
+            sym: str, price: float, *, direction: Literal["LONG", "SHORT"]
+        ) -> float:
+            sl_calls.append((sym, price, direction))
+            return orig_format_sl(sym, price, direction=direction)
+
+        monkeypatch.setattr(gateway, "format_sl_price", spy_format_sl)
+        record_fill(
+            writer,
+            fill_id="entry_fill",
+            client_order_id=f"pt_{plan_id}_entry",
+            exchange_order_id="ex_entry_1",
+            symbol=symbol,
+            account_id="test_acc",
+            mode="VST",
+            side=side,
+            price=3000.0,
+            amount=1.0,
+            fee=0.0,
+            fee_currency="USDT",
+            ts_ms=10,
+        )
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, enable_tp1_breakeven=True)
+        gateway.positions = [{
+            "symbol": symbol,
+            "side": direction.lower(),
+            "contracts": 1.0,
+            "markPrice": tp1_p,
+        }]
+        oms.handle_ws_positions(gateway.positions)
+        asyncio.run(oms.process_tp1())
+        assert gateway.emergency_closed == [(symbol, close_side, 0.5)]
+        record_fill(
+            writer,
+            fill_id="tp1_fill",
+            client_order_id=make_client_order_id(plan_id, "tp1"),
+            exchange_order_id="emg_1",
+            symbol=symbol,
+            account_id="test_acc",
+            mode="VST",
+            side=close_side.upper(),
+            price=tp1_p,
+            amount=0.5,
+            fee=0.0,
+            fee_currency="USDT",
+            ts_ms=20,
+        )
+        gateway.positions[0].update(contracts=0.5, markPrice=mark_p)
+        asyncio.run(oms.process_tp1())
+        assert sl_calls == [(symbol, pytest.approx(expected_be), direction)]
+        assert sorted(o["stopPrice"] for o in gateway.open_orders) == sorted([expected_be, tp_p])
+        row = writer.fetchone(
+            "SELECT tp1_sent, sl_price FROM orders WHERE client_order_id=?",
+            (f"pt_{plan_id}_entry",),
+        )
+        assert row is not None and tuple(row) == (2, expected_be)
 
 
 def test_tp1_lost_response_resolves_existing_partial_exit(tmp_path: Path) -> None:
