@@ -489,8 +489,18 @@ def test_execution_v1_to_v3_migration_and_host_guard(tmp_path: Path) -> None:
     # 1. Exact VST allowlist host guard
     _verify_vst_host("swap", "https://open-api-vst.{hostname}/openApi", "bingx.com")
     _verify_vst_host("ws", "wss://vst-open-api-ws.bingx.com/swap-market", "bingx.com")
-    with pytest.raises(RuntimeError):
-        _verify_vst_host("bad", "https://vst.invalid/openApi", "bingx.com")
+    for bad_label, bad_url in (
+        ("bad", "https://vst.invalid/openApi"),
+        ("swap", "https://open-api-vst.bingx.com:notaport/openApi"),
+        ("swap", "https://open-api-vst.bingx.com:8443/openApi"),
+        ("swap", "http://open-api-vst.bingx.com/openApi"),
+        ("swap", "wss://open-api-vst.bingx.com/openApi"),
+        ("ws", "ws://vst-open-api-ws.bingx.com/swap-market"),
+        ("swap", "https://user:pass@open-api-vst.bingx.com/openApi"),
+        ("swap", "https://@open-api-vst.bingx.com/openApi"),
+    ):
+        with pytest.raises(RuntimeError):
+            _verify_vst_host(bad_label, bad_url, "bingx.com")
 
     # 2. v1 execution.db schema (missing position_side, opened_at_ms, owner, role, reduce_only)
     db_path = tmp_path / "exec_v1.db"

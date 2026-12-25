@@ -640,18 +640,21 @@ def test_execute_plan_blocks_entry_when_vst_set_leverage_fails(
     create.assert_not_awaited()
 
 
-def test_account_fingerprint_uses_kdf_is_deterministic_and_never_leaks_raw_key() -> None:
+def test_account_fingerprint_matches_legacy_sha256_and_never_leaks_raw_key() -> None:
+    import hashlib
+
     from pt_platform.execution.bingx_gateway import account_fingerprint
 
     secret_key = "bingx_super_secret_api_key_987654321"
+    expected_digest = hashlib.sha256(secret_key.encode()).hexdigest()[:20]
     fp_vst_1 = account_fingerprint("VST", secret_key)
     fp_vst_2 = account_fingerprint("VST", secret_key)
     fp_live = account_fingerprint("LIVE", secret_key)
     fp_other = account_fingerprint("VST", "different_key")
 
+    assert fp_vst_1 == f"bingx_vst_{expected_digest}"
     assert fp_vst_1 == fp_vst_2
-    assert fp_vst_1.startswith("bingx_vst_") and len(fp_vst_1) == len("bingx_vst_") + 20
-    assert fp_live.startswith("bingx_live_") and fp_live != fp_vst_1
+    assert fp_live == f"bingx_live_{expected_digest}"
     assert fp_other != fp_vst_1
     assert secret_key not in fp_vst_1
     assert "987654321" not in fp_vst_1

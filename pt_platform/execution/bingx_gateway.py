@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import ccxt
 import ccxt.pro as ccxtpro
@@ -24,20 +25,12 @@ from pt_platform.strategies.common import round_tick
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
 
 _VST_ALLOWED_HOSTS = {"open-api-vst.bingx.com", "vst-open-api-ws.bingx.com"}
-_ACCOUNT_ID_KDF_ITERS = 200_000
 
 
 def account_fingerprint(mode_label: Literal["VST", "LIVE"], api_key: str) -> str:
-    """Derive a deterministic non-reversible account identifier via PBKDF2-HMAC-SHA256."""
-    mode = mode_label.lower()
-    salt = f"pt-platform:bingx-account-id:{mode}:v2".encode()
-    digest = hashlib.pbkdf2_hmac(
-        "sha256",
-        api_key.encode("utf-8"),
-        salt,
-        _ACCOUNT_ID_KDF_ITERS,
-    ).hex()[:20]
-    return f"bingx_{mode}_{digest}"
+    """Derive deterministic account identifier matching legacy SHA-256 prefix format."""
+    digest = hashlib.sha256(api_key.encode()).hexdigest()[:20]
+    return f"bingx_{mode_label.lower()}_{digest}"
 _RESP_HDRS_VAR: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "bingx_resp_headers", default=None
 )
@@ -77,24 +70,26 @@ def classify_ccxt_error(exc: BaseException) -> GatewayErrorKind:
     return GatewayErrorKind.IN_FLIGHT
 
 
-def _extract_host(raw_url: str, hostname_override: str = "bingx.com") -> str:
-    """Pure-string hostname extraction (no urllib) supporting CCXT `{hostname}` templates."""
-    resolved = raw_url.replace("{hostname}", hostname_override).strip()
-    if "://" not in resolved:
-        return ""
-    scheme, rest = resolved.split("://", 1)
-    if scheme.lower() not in ("https", "wss"):
-        return ""
-    authority = rest.split("/", 1)[0].split("?", 1)[0]
-    host = authority.rsplit("@", 1)[-1].split(":", 1)[0]
-    return host.lower()
-
-
 def _verify_vst_host(label: str, raw_url: str, hostname_override: str = "bingx.com") -> None:
     """Unconditional exact-allowlist VST host verification (never disabled under python -O)."""
     if not raw_url:
         raise RuntimeError(f"Missing BingX VST URL for {label}")
-    host = _extract_host(raw_url, hostname_override)
+    resolved = raw_url.replace("{hostname}", hostname_override).strip()
+    parsed = urlsplit(resolved)
+    expected_scheme = "wss" if label.startswith("ws") else "https"
+    if parsed.scheme.lower() != expected_scheme:
+        raise RuntimeError(
+            f"Unsafe scheme for BingX VST {label}: {raw_url!r} (scheme={parsed.scheme!r})"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise RuntimeError(f"Credentials forbidden in BingX VST URL for {label}: {raw_url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid port in BingX VST URL for {label}: {raw_url!r}") from exc
+    if port is not None and port != 443:
+        raise RuntimeError(f"Non-standard port in BingX VST URL for {label}: {raw_url!r}")
+    host = (parsed.hostname or "").lower()
     if host not in _VST_ALLOWED_HOSTS:
         raise RuntimeError(f"Unsafe non-VST host for {label}: {raw_url!r} (host={host!r})")
 
