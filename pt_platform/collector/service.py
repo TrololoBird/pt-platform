@@ -347,6 +347,7 @@ class CollectorService:
             )
 
     def _on_all_shards_connected(self) -> None:
+        self._telemetry.clear_degraded("ws_subscribe_error")
         self._telemetry.clear_degraded("ws_shard_disconnected")
         self._telemetry.clear_degraded("ws_initial_ack_timeout")
 

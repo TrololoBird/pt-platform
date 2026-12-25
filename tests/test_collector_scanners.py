@@ -936,3 +936,50 @@ def test_spot_1d_old_gap_outside_window_no_loop_and_failed_excluded_before_eval(
             svc._writer.close()
 
     asyncio.run(run())
+
+
+def test_ws_subscribe_error_clears_on_full_ack_preserving_counter_and_other_degraded(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+
+    svc = _service(tmp_path)
+    try:
+        ws = BinanceMarketWS(
+            ws_url="wss://example.invalid/stream",
+            exchange_id_to_symbol={"BTCUSDT": "BTC/USDT:USDT", "ETHUSDT": "ETH/USDT:USDT"},
+            timeframes=("15m",),
+            max_streams_per_shard=1,
+            on_closed_candle=svc._on_closed_candle,
+            on_ticker_update=svc._on_ticker_update,
+            on_force_order=svc._on_force_order,
+            on_shard_reconnected=svc._on_shard_reconnected,
+            on_shard_disconnected=svc._on_shard_disconnected,
+            on_subscribe_error=svc._on_subscribe_error,
+            on_all_shards_connected=svc._on_all_shards_connected,
+        )
+        assert ws.shards_total >= 2
+
+        # Subscribe error sets both historical counter and current degraded reason
+        ws._handle_subscribe_error(0, {"code": -1, "msg": "sub fail"})
+        svc._enqueue_heal([("BTC/USDT:USDT", "1h")])
+        assert svc._telemetry.runtime_errors["ws_subscribe"] == 1
+        assert svc._telemetry.degraded is True
+        assert "ws_subscribe_error" in svc._telemetry.degraded_reasons
+        assert "unhealed_series" in svc._telemetry.degraded_reasons
+
+        # Partial ACK (all but last shard) must NOT clear ws_subscribe_error
+        for sid in range(ws.shards_total - 1):
+            ws._mark_ack_ready(sid)
+        assert "ws_subscribe_error" in svc._telemetry.degraded_reasons
+
+        # Full ACK of all shards clears ws_subscribe_error while preserving counter & other reasons
+        ws._mark_ack_ready(ws.shards_total - 1)
+        assert "ws_subscribe_error" not in svc._telemetry.degraded_reasons
+        assert "unhealed_series" in svc._telemetry.degraded_reasons
+        assert svc._telemetry.runtime_errors["ws_subscribe"] == 1
+        assert svc._telemetry.degraded is True
+    finally:
+        svc._ob_worker.close()
+        svc._analysis.shutdown(cancel_futures=True)
+        svc._writer.close()
