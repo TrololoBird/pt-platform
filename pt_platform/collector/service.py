@@ -87,7 +87,7 @@ _MAX_PENDING_CANDLES = 20_000
 _MAX_PENDING_FORCE_ORDERS = 10_000
 _HEAL_RETRY_S = 15.0
 _MAX_HEAL_QUEUE = 64
-_SIGNAL_CHUNK_SIZE = 8
+_SIGNAL_CHUNK_SIZE = 24
 
 
 def _alert_id(module: str, symbol: str, tf: str, bar_ts: int, tag: str) -> str:
@@ -752,6 +752,7 @@ class CollectorService:
             inst = self._inst_map.get(c.symbol)
             self._eval_queue.put_nowait(
                 (
+                    c.tf in ("5m", "30m"),
                     c.close_ts,
                     PRIORITY[c.tf],
                     not (inst and inst.tradable_on_bingx_vst),
@@ -895,23 +896,27 @@ class CollectorService:
                     LOGGER.warning("Cannot prepare %s %s: %s", c.symbol, c.tf, exc)
                     effective_blocked.add((c.symbol, c.tf))
                     failed_bars.append(c)
-        for c in chunk:
-            if (c.symbol, c.tf) in effective_blocked:
-                continue
-            before = len(self._batch.traces)
-            try:
-                p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
-                plans_written += p_w
-                alerts_written += a_w
-                ok_bars.append(c)
-            except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
-                del self._batch.traces[before:]
-                effective_blocked.add((c.symbol, c.tf))
-                failed_bars.append(c)
-                self._telemetry.record_error("signal_eval_bar")
-                LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)
-        if ok_bars:
-            self._batch.publish(self._writer, ok_bars)
+        with self._writer.transaction():
+            for c in chunk:
+                if (c.symbol, c.tf) in effective_blocked:
+                    continue
+                before = len(self._batch.traces)
+                try:
+                    with self._writer.transaction():
+                        p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
+                    plans_written += p_w
+                    alerts_written += a_w
+                    ok_bars.append(c)
+                except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
+                    del self._batch.traces[before:]
+                    effective_blocked.add((c.symbol, c.tf))
+                    failed_bars.append(c)
+                    self._telemetry.record_error("signal_eval_bar")
+                    LOGGER.warning(
+                        "Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc
+                    )
+            if ok_bars:
+                self._batch.publish(self._writer, ok_bars)
         return plans_written, alerts_written, ok_bars, failed_bars
 
     def _evaluate_single_bar_sync(

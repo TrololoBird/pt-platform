@@ -1091,6 +1091,24 @@ def load_spot_market_snapshot(
     )
 
 
+def load_force_order_points(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    first_open_ts: int,
+    last_close_ts: int,
+) -> list[tuple[int, float]]:
+    """Fetch only `(ts_ms, price)` via covering index without ForceOrderEvent hydration."""
+    return db.fetchall_tuples(
+        """
+        SELECT ts_ms, price
+        FROM force_orders
+        WHERE symbol = ? AND ts_ms >= ? AND ts_ms <= ?
+        ORDER BY ts_ms ASC;
+        """,
+        (symbol, first_open_ts, last_close_ts),
+    )
+
+
 def load_market_snapshot(
     db: DBWriter | ReadOnlyPool,
     symbol: str,

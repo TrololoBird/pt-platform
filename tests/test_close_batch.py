@@ -49,20 +49,21 @@ def test_prioritized_separate_writer_and_evaluation(tmp_path: Path) -> None:
             svc._live_candles.append(replace(bar, symbol=name))
         svc._live_candles.extend(
             [
-                replace(bar, tf="5m"),
+                replace(bar, tf="5m", open_ts=59_100_000, close_ts=59_399_999),
                 replace(bar, tf="30m"),
                 replace(bar, tf="1h"),
                 replace(bar, tf="4h"),
+                replace(bar, tf="1d"),
                 replace(bar, is_closed=False),
                 replace(bar, symbol="C"),
             ]
         )
         asyncio.run(svc._flush_pending_writes())
-        assert len(load_pending_evaluations(svc._writer)) == 7
+        assert len(load_pending_evaluations(svc._writer)) == 8
         assert not svc._tf_batch_state
-        items = [svc._eval_queue.get_nowait()[-1] for _ in range(7)]
-        assert [i[1] for i in items] == ["4h", "1h", "15m", "15m", "15m", "30m", "5m"]
-        assert [i[0] for i in items[2:5]] == ["C", "B", "A"]
+        items = [svc._eval_queue.get_nowait()[-1] for _ in range(8)]
+        assert [i[1] for i in items] == ["1d", "4h", "1h", "15m", "15m", "15m", "5m", "30m"]
+        assert [i[0] for i in items[3:6]] == ["C", "B", "A"]
         assert svc._eval_queue.empty()
     finally:
         svc._writer.close()

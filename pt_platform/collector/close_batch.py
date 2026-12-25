@@ -15,11 +15,12 @@ from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     finish_evaluations,
     insert_decision_trace_conn,
+    load_force_order_points,
     load_market_snapshot,
 )
 
-PRIORITY = {"4h": 0, "1h": 1, "15m": 2, "1d": 3, "30m": 4, "5m": 5}
-QueueItem = tuple[int, int, bool, float, tuple[str, str, int]]
+PRIORITY = {"1d": 0, "4h": 1, "1h": 2, "15m": 3, "30m": 4, "5m": 5}
+QueueItem = tuple[bool, int, int, bool, float, tuple[str, str, int]]
 
 
 @dataclass
@@ -54,11 +55,17 @@ class CloseBatch:
     def prepare(self, writer: DBWriter, pool: ProcessPoolExecutor, bar: Candle) -> None:
         trading = bar.tf not in ("5m", "30m")
         snap = load_market_snapshot(
-            writer, bar.symbol, bar.tf, include_force_orders=trading, as_of_open_ts=bar.open_ts
+            writer, bar.symbol, bar.tf, include_force_orders=False, as_of_open_ts=bar.open_ts
         )
         if snap is None or int(snap.open_ts[-1]) != bar.open_ts:
             raise ValueError(f"Missing live bar {bar.symbol} {bar.tf} {bar.open_ts}")
-        orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders] if trading else None
+        orders = (
+            load_force_order_points(
+                writer, bar.symbol, int(snap.open_ts[0]), int(snap.close_ts[-1])
+            )
+            if trading
+            else None
+        )
         job = pool.submit(analyze_closed, OHLCVArrays.from_snapshot(snap), orders)
         self.pending[bar.symbol, bar.tf, bar.open_ts] = (snap, job)
 

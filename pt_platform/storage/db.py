@@ -11,6 +11,17 @@ from pathlib import Path
 from typing import Any
 
 
+def _fetchall_raw(
+    conn: sqlite3.Connection, sql: str, params: Sequence[Any]
+) -> list[tuple[Any, ...]]:
+    prev = conn.row_factory
+    conn.row_factory = None
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.row_factory = prev
+
+
 class DBWriter:
     """Single-writer SQLite WAL connection using BEGIN IMMEDIATE transactions."""
 
@@ -18,6 +29,7 @@ class DBWriter:
         self._path = path
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._savepoint_seq = 0
         self._conn = sqlite3.connect(
             str(self._path),
             isolation_level=None,
@@ -81,22 +93,35 @@ class DBWriter:
 
     @contextmanager
     def transaction(self, *, defer_checkpoint: bool = False) -> Iterator[sqlite3.Connection]:
-        """Execute statements atomically inside a BEGIN IMMEDIATE transaction."""
-        with self._lock, self._checkpoint_policy(defer_checkpoint):
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                yield self._conn
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK;")
-                raise
+        """Execute statements atomically inside BEGIN IMMEDIATE or a nested SAVEPOINT."""
+        with self._lock:
             if self._conn.in_transaction:
+                self._savepoint_seq += 1
+                sp = f"pt_sp_{self._savepoint_seq}"
+                self._conn.execute(f"SAVEPOINT {sp};")
                 try:
-                    self._conn.execute("COMMIT;")
+                    yield self._conn
+                except BaseException:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp};")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp};")
+                    raise
+                self._conn.execute(f"RELEASE SAVEPOINT {sp};")
+                return
+            with self._checkpoint_policy(defer_checkpoint):
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    yield self._conn
                 except BaseException:
                     if self._conn.in_transaction:
                         self._conn.execute("ROLLBACK;")
                     raise
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.execute("COMMIT;")
+                    except BaseException:
+                        if self._conn.in_transaction:
+                            self._conn.execute("ROLLBACK;")
+                        raise
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -109,6 +134,10 @@ class DBWriter:
     def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
+
+    def fetchall_tuples(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        with self._lock:
+            return _fetchall_raw(self._conn, sql, params)
 
     def wal_checkpoint_passive(self) -> tuple[int, int, int]:
         """Run PRAGMA wal_checkpoint(PASSIVE) and return (busy, log, checkpointed)."""
@@ -220,6 +249,10 @@ class ReadOnlyPool:
     def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
         with self.connection() as conn:
             return conn.execute(sql, params).fetchall()
+
+    def fetchall_tuples(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        with self.connection() as conn:
+            return _fetchall_raw(conn, sql, params)
 
     def data_version(self) -> int:
         """Read PRAGMA data_version on a pinned RO observer connection."""

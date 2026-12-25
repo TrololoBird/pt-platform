@@ -202,3 +202,38 @@ def test_read_only_uri_escapes_filename(tmp_path: Path) -> None:
         db.execute("CREATE TABLE proof (id INT)")
         with ReadOnlyPool(db.path) as pool:
             assert pool.fetchall("SELECT * FROM proof") == []
+
+
+def test_covering_force_order_index_and_nested_savepoints(tmp_path: Path) -> None:
+    from pt_platform.storage.market_store import load_force_order_points
+
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        plan_rows = db.fetchall(
+            "EXPLAIN QUERY PLAN SELECT ts_ms, price FROM force_orders "
+            "WHERE symbol=? AND ts_ms>=? AND ts_ms<=? ORDER BY ts_ms ASC",
+            ("BTC/USDT:USDT", 100, 300),
+        )
+        plan_text = " ".join(str(r[3]) for r in plan_rows)
+        assert "COVERING INDEX idx_force_orders_symbol_ts_price" in plan_text
+
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO force_orders VALUES "
+                "(NULL, 'BTC/USDT:USDT', 150, 'BUY', 100.5, 1, 100.5, 'FILLED')"
+            )
+            with pytest.raises(RuntimeError, match="boom"), db.transaction() as inner:
+                inner.execute(
+                    "INSERT INTO force_orders VALUES "
+                    "(NULL, 'BTC/USDT:USDT', 200, 'SELL', 99.5, 1, 99.5, 'FILLED')"
+                )
+                raise RuntimeError("boom")
+            with db.transaction() as inner_ok:
+                inner_ok.execute(
+                    "INSERT INTO force_orders VALUES "
+                    "(NULL, 'BTC/USDT:USDT', 250, 'BUY', 101.0, 1, 101.0, 'FILLED')"
+                )
+        assert load_force_order_points(db, "BTC/USDT:USDT", 100, 300) == [
+            (150, 100.5),
+            (250, 101.0),
+        ]
