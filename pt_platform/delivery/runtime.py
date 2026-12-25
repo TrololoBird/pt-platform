@@ -338,6 +338,7 @@ class DeliveryRuntime:
             eval_queue_max=int(metrics.get("eval_queue_max", 0)),
             last_close_arrival_ms=int(metrics.get("last_close_arrival_ms", 0)),
             last_close_write_ms=int(metrics.get("last_close_write_ms", 0)),
+            sqlite_write_ms=int(metrics.get("sqlite_write_ms", 0)),
             last_close_eval_p50_ms=int(metrics.get("last_close_eval_p50_ms", 0)),
             last_close_eval_p95_ms=int(metrics.get("last_close_eval_p95_ms", 0)),
             last_close_eval_max_ms=int(metrics.get("last_close_eval_max_ms", 0)),

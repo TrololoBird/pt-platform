@@ -82,6 +82,7 @@ class CloseBatch:
 class CloseTiming:
     close: int = 0
     write_ms: int = 0
+    sqlite_write_ms: int = 0
     last_received: int = 0
     arrival_ms: int = 0
     elapsed: list[int] = field(default_factory=list)
@@ -92,7 +93,14 @@ class CloseTiming:
             self.last_received = bar.close_ts
             self.arrival_ms = max(0, now - self.last_received - 1)
 
-    def written(self, bars: Sequence[Candle], now: int, depth: int) -> None:
+    def written(
+        self,
+        bars: Sequence[Candle],
+        now: int,
+        depth: int,
+        *,
+        sqlite_write_ms: int = 0,
+    ) -> None:
         for bar in bars:
             if not bar.is_closed or bar.tf not in ("4h", "1h", "15m"):
                 continue
@@ -100,9 +108,11 @@ class CloseTiming:
                 self.close = bar.close_ts
                 self.elapsed.clear()
                 self.write_ms = 0
+                self.sqlite_write_ms = 0
                 self.maximum = 0
         if self.close and any(b.close_ts == self.close for b in bars):
             self.write_ms = max(self.write_ms, now - self.close - 1)
+            self.sqlite_write_ms += max(0, sqlite_write_ms)
         self.maximum = max(self.maximum, depth)
 
     def evaluated(self, bars: Sequence[Candle], now: int) -> None:
@@ -117,6 +127,7 @@ class CloseTiming:
             eval_queue_max=self.maximum,
             last_close_ts_ms=self.close,
             last_close_write_ms=self.write_ms,
+            sqlite_write_ms=self.sqlite_write_ms,
             last_close_arrival_ms=self.arrival_ms if self.last_received == self.close else 0,
             last_close_eval_count=len(samples),
             last_close_eval_p50_ms=samples[math.ceil(len(samples) * 0.5) - 1] if samples else 0,

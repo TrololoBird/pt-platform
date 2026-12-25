@@ -748,6 +748,7 @@ class CollectorService:
         orders = self._force_orders
         self._live_candles = []
         self._force_orders = []
+        t_write_start = time.monotonic()
         try:
             written = await asyncio.to_thread(
                 write_candles, self._writer, batch, queue_evaluation=True, force_orders=orders
@@ -763,12 +764,15 @@ class CollectorService:
             )
             self._requeue_failed_flush(batch, orders)
             raise
+        sqlite_write_ms = max(0, round((time.monotonic() - t_write_start) * 1000))
         committed = int(time.time() * 1000)
         self._candles_written += written
         self._force_orders_written += len(orders)
         self._telemetry.clear_degraded("candle_write")
         self._enqueue_evaluations(batch)
-        self._close_timing.written(batch, committed, len(self._incomplete_eval_bars))
+        self._close_timing.written(
+            batch, committed, len(self._incomplete_eval_bars), sqlite_write_ms=sqlite_write_ms
+        )
         symbols = {c.symbol for c in batch if c.is_closed} - {
             sym for sym, _ in self._unhealed_series
         }
