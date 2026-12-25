@@ -118,6 +118,8 @@
     MITIGATED: "Снята",
     TRAP: "Ловушка",
     DOUBLE_TRAP: "Ловушка ×2",
+    BULL: "Лонг",
+    BEAR: "Шорт",
     FIRST_TOUCH: "Первое касание зоны",
     BREAKOUT_LIMIT: "Лимит у зоны",
     FRVP_POC: "POC базы", RANGE_EDGE: "Граница флэта", EARLY_PP: "Ранний ПП",
@@ -284,12 +286,36 @@
 
   function candleAutoscale(original) {
     const extras = [];
-    const neon = state.layers.neon && state.lastIndicators?.neon_channel?.points.at(-1);
+    const vr = chart.timeScale().getVisibleRange?.();
+    const neonPts = state.layers.neon ? (state.lastIndicators?.neon_channel?.points || []) : [];
+    let neon = neonPts.at(-1) || null;
+    if (vr && neonPts.length) {
+      neon = null;
+      for (let i = neonPts.length - 1; i >= 0; i--) {
+        const pt = neonPts[i];
+        if (pt.time >= vr.from && pt.time <= vr.to) {
+          neon = pt;
+          break;
+        }
+      }
+    }
     if (neon) extras.push(neon.lower_outer, neon.upper_outer);
-    const peak = state.layers.peak_dump && state.lastIndicators?.peak_dump;
-    if (peak) extras.push(peak.interest_zone, peak.threshold_star_high);
+    const peak = state.layers.peak_dump ? state.lastIndicators?.peak_dump : null;
+    const lastClosedSec = state.lastBars.at(-1)?.time;
+    if (peak && (!vr || (Number.isFinite(lastClosedSec) && lastClosedSec >= vr.from && lastClosedSec <= vr.to))) {
+      extras.push(peak.interest_zone, peak.threshold_star_high);
+    }
     const plan = state.planLines.planId ? state.lastDecisionTrace?.active_plan : null;
-    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras);
+    let planInRange = true;
+    if (plan && vr) {
+      const step = { "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400 }[state.tf] || 3600;
+      const planStart = Math.floor((plan.strategy_bar_ts || plan.created_at_ms || 0) / 1000) || null;
+      const planEnd = plan.resolved_at_ms ? Math.floor(plan.resolved_at_ms / 1000) : (state.formingBar?.time ?? lastClosedSec ?? null);
+      if (planStart && planEnd) {
+        planInRange = !(planEnd < vr.from - step || planStart > vr.to + step);
+      }
+    }
+    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras, { planInRange });
   }
 
   const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
@@ -325,13 +351,17 @@
   tpEdgeButton.hidden = true;
   chartEl.parentElement.appendChild(tpEdgeButton);
   let lastTpEdgeSide = "top";
+  let lastTpEdgeKind = "tp";
   function setTargetEdgeBadge(badge, paneHeight) {
     const expanded = state.expandPlanTarget && state.planLines.planId;
     tpEdgeButton.hidden = !badge && !expanded;
     if (tpEdgeButton.hidden) return;
     if (badge?.side) lastTpEdgeSide = badge.side;
+    if (badge?.kind) lastTpEdgeKind = badge.kind;
     const side = badge?.side || lastTpEdgeSide;
-    tpEdgeButton.textContent = expanded ? "Скрыть дальний TP" : badge.label + " · Показать TP";
+    const actionTxt = badge?.kind === "plan" ? "Показать план" : "Показать TP";
+    const hideTxt = lastTpEdgeKind === "plan" ? "Скрыть дальний план" : "Скрыть дальний TP";
+    tpEdgeButton.textContent = expanded ? hideTxt : badge.label + " · " + actionTxt;
     tpEdgeButton.style.top = (side === "bottom" ? Math.max(4,paneHeight-34) : 4) + "px";
   }
   const planOverlay = new window.PTPrimitives.PlanOverlayPrimitive(setTargetEdgeBadge);
@@ -966,7 +996,7 @@
       `H ${signalPrice(state.symbol, bar.high)}`,
       `L ${signalPrice(state.symbol, bar.low)}`,
       `C ${signalPrice(state.symbol, bar.close)}`,
-      `V ${compactVolume(bar.volume)}`,
+      bar.provisional ? "V —" : `V ${compactVolume(bar.volume)}`,
     ];
     if (bar === state.formingBar) parts.unshift(bar.provisional ? "Ожидание тика" : "Формируется");
     const ind = state.lastIndicators;
@@ -1328,8 +1358,11 @@
         tone: isEarlyPp ? "ms-sub" : (z.direction === "BULL" ? "tag-bull" : "tag-bear"),
       });
     }
-    for (const b of (ind.heatmap_bands || [])) {
-      if (b.state !== "ACTIVE") continue;
+    const refPrice = Number(state.formingBar?.close ?? state.lastBars.at(-1)?.close ?? 0);
+    const activePools = state.marketMode === "spot"
+      ? []
+      : window.PTPrimitives.selectActiveHeatmapPools(ind.heatmap_bands || [], refPrice, 12);
+    for (const b of activePools) {
       const distPct = window.PTPrimitives.zoneDistancePct(state, b.price);
       if (distPct === null) continue;
       items.push({
@@ -1375,7 +1408,7 @@
 
     if (volSeries && state.lastBars.length > 0) {
       const volume = state.lastBars.map(volumePoint);
-      if (state.formingBar) volume.push(volumePoint(state.formingBar));
+      if (state.formingBar && !state.formingBar.provisional) volume.push(volumePoint(state.formingBar));
       volSeries.setData(volume);
     }
 
@@ -1383,7 +1416,8 @@
     profile.setData(state.layers.vrvp ? state.lastBars : []);
     const htfVisible = state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h") && Boolean(state.layers.htf_1d);
     liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible, Boolean(state.layers.early_pp));
-    hmPrim.setData(state.marketMode === "spot" ? [] : (ind.heatmap_bands || []), state.layers.heatmap && state.marketMode !== "spot");
+    const hmRefPrice = Number(state.formingBar?.close ?? state.lastBars.at(-1)?.close ?? 0);
+    hmPrim.setData(state.marketMode === "spot" ? [] : (ind.heatmap_bands || []), state.layers.heatmap && state.marketMode !== "spot", hmRefPrice);
     divPrim.setData(ind.divergences || [], state.layers.divergences, state.layers.neon);
     neonPrim.setData(ind.neon_channel ? ind.neon_channel.points : [], state.layers.neon);
     const neon = state.layers.neon ? ind.neon_channel?.points.at(-1) : null;
@@ -1792,7 +1826,14 @@
         <td>${safeFixed(d.strength, 1)}</td>
         <td>${fmtTs(d.confirmed_time)}</td>
       `;
-      tr.addEventListener("click", () => selectView({ symbol: d.symbol, tf: d.tf, market: "futures", focusTimeSec: d.confirmed_time }));
+      tr.addEventListener("click", () => selectView({
+        symbol: d.symbol,
+        tf: d.tf,
+        market: "futures",
+        focusTimeSec: d.confirmed_time,
+        barTs: d.confirmed_time * 1000,
+        enableLayer: "divergences",
+      }));
       tbody.appendChild(tr);
 
       if (idx < mobLim) {
@@ -1805,7 +1846,14 @@
           </div>
           <div class="m-card-foot"><span>${signalPrice(d.symbol, d.price1)} → ${signalPrice(d.symbol, d.price2)}</span><span>${fmtTs(d.confirmed_time)}</span></div>
         `;
-        card.addEventListener("click", () => selectView({ symbol: d.symbol, tf: d.tf, market: "futures", focusTimeSec: d.confirmed_time }));
+        card.addEventListener("click", () => selectView({
+          symbol: d.symbol,
+          tf: d.tf,
+          market: "futures",
+          focusTimeSec: d.confirmed_time,
+          barTs: d.confirmed_time * 1000,
+          enableLayer: "divergences",
+        }));
         cards.appendChild(card);
       }
     });
@@ -1851,7 +1899,14 @@
         <td>${Number.isFinite(item.v_spike) ? item.v_spike.toFixed(2) + "x" : "—"}</td>
         <td>${fmtTs(item.time)}</td>
       `;
-      tr.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf, market: "futures", focusTimeSec: item.time }));
+      tr.addEventListener("click", () => selectView({
+        symbol: item.symbol,
+        tf: item.tf,
+        market: "futures",
+        focusTimeSec: item.time,
+        barTs: item.time * 1000,
+        enableLayer: "peak_dump",
+      }));
       tbody.appendChild(tr);
 
       if (idx < mobLim) {
@@ -1869,7 +1924,14 @@
           </div>
           <div class="m-card-foot"><span>${signalPrice(item.symbol, item.price)}</span><span>${fmtTs(item.time)}</span></div>
         `;
-        card.addEventListener("click", () => selectView({ symbol: item.symbol, tf: item.tf, market: "futures", focusTimeSec: item.time }));
+        card.addEventListener("click", () => selectView({
+          symbol: item.symbol,
+          tf: item.tf,
+          market: "futures",
+          focusTimeSec: item.time,
+          barTs: item.time * 1000,
+          enableLayer: "peak_dump",
+        }));
         cards.appendChild(card);
       }
     });
@@ -1963,6 +2025,7 @@
       const cls = z.direction === "BULL" ? "tag-bull" : "tag-bear";
       const isEarlyPp = z.kind === "PP" && z.structure === "PP_EARLY";
       const kindText = trEnum(z.kind);
+      const dirText = trEnum(z.direction);
       const structText = isEarlyPp ? "Ранний ПП (инфо)" : trEnum(z.structure);
       const stateText = isEarlyPp ? "Инфо" : trEnum(z.state);
       const tr = document.createElement("tr");
@@ -1970,7 +2033,7 @@
       tr.innerHTML = `
         <td>${escapeHtml(kindText)}</td>
         <td>${escapeHtml(structText)}</td>
-        <td class="${cls}">${escapeHtml(z.direction)}</td>
+        <td class="${cls}">${escapeHtml(dirText)}</td>
         <td>${escapeHtml(stateText)}</td>
         <td>${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}</td>
         <td>${candleSeries.priceFormatter().format(z.poc)}</td>
@@ -1985,7 +2048,7 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title"><strong>${escapeHtml(kindText)}</strong> <span class="${cls}">${escapeHtml(z.direction)}</span></div>
+            <div class="m-card-title"><strong>${escapeHtml(kindText)}</strong> <span class="${cls}">${escapeHtml(dirText)}</span></div>
             <span>${escapeHtml(stateText)}</span>
           </div>
           <div class="m-card-grid">
@@ -2273,6 +2336,7 @@
     focusTimeSec = null,
     planId = null,
     barTs = null,
+    enableLayer = null,
     forceScanners = false,
   } = {}) {
     const normMarket = market === "spot" || market === "spot1d" ? "spot" : "futures";
@@ -2285,6 +2349,13 @@
       state.layersByMarket[state.marketMode] = { ...state.layers };
       state.layers = { ...state.layersByMarket[normMarket] };
       syncLayerCheckboxes();
+    }
+    if (enableLayer && Object.hasOwn(state.layers, enableLayer) && !state.layers[enableLayer]) {
+      state.layers[enableLayer] = true;
+      state.layersByMarket[normMarket] = { ...state.layers };
+      savePrefs();
+      syncLayerCheckboxes();
+      syncPresetHighlight();
     }
 
     state.symbol = symbol;
@@ -2349,8 +2420,9 @@
       // The collector can catch up after the next opening tick has already arrived.
       if (state.formingBar.time < bar.time) state.formingBar = null;
       const bars = state.formingBar ? [...state.lastBars, state.formingBar] : state.lastBars;
+      const volBars = state.formingBar && !state.formingBar.provisional ? bars : state.lastBars;
       candleSeries.setData(bars);
-      volSeries?.setData(bars.map(volumePoint));
+      volSeries?.setData(volBars.map(volumePoint));
     } else {
       state.formingBar = null;
       candleSeries.update(bar);
@@ -2393,7 +2465,7 @@
         state.lastPrice = bar.close;
       }
       candleSeries.update(bar);
-      volSeries?.update(volumePoint(bar));
+      if (!bar.provisional) volSeries?.update(volumePoint(bar));
       if (!state.barByTime.has(state.hoverTime)) refreshHud();
       syncPlanOverlay();
     }
@@ -2716,10 +2788,25 @@
     applyOverlays();
   });
 
+  const resizeChartToContainer = () => {
+    const rect = chartEl.getBoundingClientRect?.();
+    const w = Math.floor(rect?.width || chartEl.clientWidth || 0);
+    const h = Math.floor(rect?.height || chartEl.clientHeight || 0);
+    if (w > 0 && h > 0) chart.resize(w, h);
+  };
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => resizeChartToContainer()).observe(chartEl);
+  }
+
   document.getElementById("fullscreen-btn").addEventListener("click", (e) => {
     state.fullscreen = !state.fullscreen;
     document.querySelector(".app-shell").classList.toggle("chart-fullscreen", state.fullscreen);
     e.currentTarget.classList.toggle("active", state.fullscreen);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => resizeChartToContainer());
+    } else {
+      resizeChartToContainer();
+    }
   });
 
   document.getElementById("autoscale-btn").addEventListener("click", () => resetAutoScale(150));
