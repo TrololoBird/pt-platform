@@ -29,6 +29,7 @@ from pt_platform.delivery.telegram import (
     truncate_safe_html,
 )
 from pt_platform.delivery.web_api import create_app
+from pt_platform.storage.db import ReadOnlyPool
 
 LOGGER = logging.getLogger("pt_platform.delivery.service")
 
@@ -193,6 +194,38 @@ def _format_oms_event_text(row: sqlite3.Row) -> str:
     return truncate_safe_html(header, str(row["message"]), max_len=3500)
 
 
+def _recover_old_oms_p0(pool: ReadOnlyPool, tg: TelegramDispatcher, cutoff_ms: int) -> int:
+    recovered = 0
+    old_p0_rows = pool.fetchall(
+        """
+        SELECT id, severity, event_type, symbol, message, created_at_ms
+        FROM oms_events
+        WHERE created_at_ms < ? AND severity = 'P0'
+        ORDER BY id ASC;
+        """,
+        (cutoff_ms,),
+    )
+    for r in old_p0_rows:
+        if not _is_unresolved_oms_p0(pool, r):
+            continue
+        eid = int(r["id"])
+        created_ms = int(r["created_at_ms"] or 0)
+        if tg.enqueue(
+            topic="system",
+            text=_format_oms_event_text(r),
+            priority=PRIORITY_P0,
+            dedup_key=f"oms_event_{eid}_{created_ms}",
+        ):
+            recovered += 1
+    row = pool.fetchone(
+        "SELECT COALESCE(MAX(id), 0) AS max_id FROM oms_events WHERE created_at_ms < ?;",
+        (cutoff_ms,),
+    )
+    if row is not None:
+        tg.init_cursor_if_missing("last_oms_event_id", str(int(row["max_id"])))
+    return recovered
+
+
 def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
     pool = runtime.execution_pool
     if pool is None:
@@ -200,37 +233,9 @@ def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> i
     raw = tg.get_state("last_oms_event_id")
     if raw is None:
         cutoff_ms = int(time.time() * 1000) - 120_000
-        recovered = 0
-        old_p0_rows = pool.fetchall(
-            """
-            SELECT id, severity, event_type, symbol, message, created_at_ms
-            FROM oms_events
-            WHERE created_at_ms < ? AND severity = 'P0'
-            ORDER BY id ASC;
-            """,
-            (cutoff_ms,),
-        )
-        for r in old_p0_rows:
-            if not _is_unresolved_oms_p0(pool, r):
-                continue
-            eid = int(r["id"])
-            created_ms = int(r["created_at_ms"] or 0)
-            if tg.enqueue(
-                topic="system",
-                text=_format_oms_event_text(r),
-                priority=PRIORITY_P0,
-                dedup_key=f"oms_event_{eid}_{created_ms}",
-            ):
-                recovered += 1
-        row = pool.fetchone(
-            "SELECT COALESCE(MAX(id), 0) FROM oms_events WHERE created_at_ms < ?;",
-            (cutoff_ms,),
-        )
-        if row is not None:
-            tg.init_cursor_if_missing("last_oms_event_id", str(row[0]))
-        return recovered
-    mx_row = pool.fetchone("SELECT COALESCE(MAX(id), 0) FROM oms_events;")
-    mx = int(mx_row[0]) if mx_row is not None else 0
+        return _recover_old_oms_p0(pool, tg, cutoff_ms)
+    mx_row = pool.fetchone("SELECT COALESCE(MAX(id), 0) AS max_id FROM oms_events;")
+    mx = int(mx_row["max_id"]) if mx_row is not None else 0
     try:
         cur = int(raw)
     except ValueError:

@@ -327,7 +327,7 @@ class HeatmapPrimitive {
       ...sweptBands,
     ];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -402,7 +402,7 @@ class DivergenceRayPrimitive {
     this._channelVisible = channelVisible;
     this._signals = Array.isArray(signals) ? signals : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -506,7 +506,7 @@ class NeonChannelPrimitive {
   setData(points, visible) {
     this._points = Array.isArray(points) ? points : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -583,7 +583,7 @@ class PeakDumpPrimitive {
       ? data.events.slice().sort((a, b) => a.time - b.time)
       : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   setReservedPrices(prices) {
     this._reservedPrices = Array.isArray(prices) ? prices.filter((p) => Number.isFinite(p) && p > 0) : [];
@@ -717,7 +717,7 @@ class ReversalOverlayPrimitive {
   setData(points, visible) {
     this._points = Array.isArray(points) ? points : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -783,7 +783,7 @@ class DisbalanceMarkerPrimitive {
   setData(markers, visible) {
     this._markers = Array.isArray(markers) ? markers : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }

@@ -1093,42 +1093,36 @@
       el.textContent = label + " · " + value;
       container.appendChild(el);
     }
-    const hasRsiFact = Array.isArray(facts) && facts.some((f) => f && f.module === "RSI(14)");
-    if (!hasRsiFact && Number.isFinite(metrics.rsi)) {
-      const tl = metrics.rsi_trendline;
-      const summary = "RSI(14) " + fmtNum(metrics.rsi, 2);
+    function rsiBreakText(tl) {
+      if (tl.is_flat_cooling) return "Боковое остывание";
+      if (tl.break_side === "UP") return "Пробой вверх";
+      if (tl.break_side === "DOWN") return "Пробой вниз";
+      return "Нет пробоя";
+    }
+    function appendRsiChip(summary, tl) {
       if (!tl || !tl.touches || tl.line_value == null) {
         chip(summary, "без трендовой");
-      } else {
-        chip(summary, [
-          "линия " + fmtNum(tl.line_value, 2), "касаний " + tl.touches,
-          tl.is_flat_cooling ? "Боковое остывание" : tl.break_side === "UP" ? "Пробой вверх"
-            : tl.break_side === "DOWN" ? "Пробой вниз" : "Нет пробоя",
-        ].join(" · "));
+        return;
       }
+      chip(summary, `линия ${fmtNum(tl.line_value, 2)} · касаний ${tl.touches} · ${rsiBreakText(tl)}`);
+    }
+    const hasRsiFact = Array.isArray(facts) && facts.some((f) => f && f.module === "RSI(14)");
+    if (!hasRsiFact && Number.isFinite(metrics.rsi)) {
+      appendRsiChip("RSI(14) " + fmtNum(metrics.rsi, 2), metrics.rsi_trendline);
     }
     for (const frame of metrics.higher_timeframes?.frames || []) {
-      const r = frame.rsi;
-      if (!r) continue;
-      const summary = frame.tf.toUpperCase() + " RSI " + fmtNum(r.rsi_value, 2);
-      if (!r.touches || r.line_value == null) {
-        chip(summary, "без трендовой");
-        continue;
-      }
-      chip(summary, [
-        "линия " + fmtNum(r.line_value, 2), "касаний " + r.touches,
-        r.is_flat_cooling ? "Боковое остывание" : r.break_side === "UP" ? "Пробой вверх"
-          : r.break_side === "DOWN" ? "Пробой вниз" : "Нет пробоя",
-      ].join(" · "));
+      if (frame.rsi) appendRsiChip(frame.tf.toUpperCase() + " RSI " + fmtNum(frame.rsi.rsi_value, 2), frame.rsi);
     }
     if (metrics.macd != null && metrics.macd_signal != null) {
       const hist = metrics.macd - metrics.macd_signal;
       const divergences = new Set((metrics.macd_div || []).map(k =>
         (k.startsWith("HIDDEN") ? "скрытая " : "") +
         (k.endsWith("BULL") ? "конвергенция" : "дивергенция")));
+      const rel = hist > 0 ? "выше сигнальной" : hist < 0 ? "ниже сигнальной" : "на сигнальной";
+      const cmp = hist > 0 ? "> 0" : hist < 0 ? "< 0" : "= 0";
       chip("MACD (12,26,9)", [
-        hist > 0 ? "выше сигнальной" : hist < 0 ? "ниже сигнальной" : "на сигнальной",
-        "гистограмма " + (hist > 0 ? "> 0" : hist < 0 ? "< 0" : "= 0"),
+        rel,
+        "гистограмма " + cmp,
         [...divergences].join(", ") || "нет дивергенции / конвергенции",
       ].join(" · "));
     }
