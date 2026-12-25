@@ -1,14 +1,21 @@
 """Forward-only estimates for published futures plans using persisted closed candles."""
 
+import math
 import sqlite3
 from collections.abc import Iterator, Set
 from threading import Lock
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from pt_platform.core.json_codec import JSONDecodeError, loads
 from pt_platform.core.types import TF_MS
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityZone,
+    ZoneKind,
+    advance_zone_across_bars,
+    compute_liquidity_detector,
+)
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import load_market_snapshot, seed_signal_outcomes
 from pt_platform.storage.outcome_context import (
@@ -21,7 +28,7 @@ from pt_platform.strategies.common import StrategyPolicy
 # Reconnect catch-up and live flushes may overlap on different collector threads.
 _tracking = Lock()
 _checked: WeakKeyDictionary[DBWriter, dict[str, int]] = WeakKeyDictionary()
-type ZoneCache = dict[tuple[str, str, int], tuple[int, dict[str, LiquidityZone]]]
+type ZoneCache = dict[tuple[str, str, int], tuple[int, dict[str, LiquidityZone], OHLCVArrays]]
 
 _STEP = TF_MS["5m"]
 _UPDATE = """
@@ -49,7 +56,9 @@ _OPEN = """
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
         resolved_at_ms, resolved_price, resolution_tf, excursion_formula,
         (SELECT json_extract(meta_json,'$.zone_id') FROM trade_plans p
-          WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id
+          WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id,
+        (SELECT meta_json FROM trade_plans p
+          WHERE p.plan_id=signal_outcomes.plan_id) AS meta_json
     FROM signal_outcomes WHERE status IN ('PENDING','ACTIVE') AND created_at_ms <= ?
 """
 _BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
@@ -145,6 +154,68 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     return True
 
 
+def _finite_opt(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
+    raw = state.get("meta_json")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        meta = loads(raw)
+    except (JSONDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    bottom = _finite_opt(meta.get("zone_bottom"))
+    top = _finite_opt(meta.get("zone_top"))
+    if bottom is None or top is None:
+        return None
+    raw_kind = meta.get("zone_kind") or meta.get("kind") or "BASE"
+    kind: ZoneKind = (
+        raw_kind
+        if raw_kind in ("BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION")
+        else "BASE"
+    )
+    poc = _finite_opt(meta.get("zone_poc"))
+    if poc is None:
+        poc = 0.5 * (bottom + top)
+    val = _finite_opt(meta.get("zone_val"))
+    vah = _finite_opt(meta.get("zone_vah"))
+    s_low = _finite_opt(meta.get("zone_structure_low"))
+    if s_low is None:
+        s_low = _finite_opt(meta.get("outer_low"))
+    s_high = _finite_opt(meta.get("zone_structure_high"))
+    if s_high is None:
+        s_high = _finite_opt(meta.get("outer_high"))
+    direction = "BULL" if state["direction"] == "LONG" else "BEAR"
+    return LiquidityZone(
+        zone_id=str(state.get("zone_id") or ""),
+        kind=kind,
+        construct="PP_TRUE" if kind == "PP" else ("RANGE_BOX" if kind == "RANGE" else "PURE_BASE"),
+        direction=direction,
+        state="ACTIVE",
+        start_idx=0,
+        end_idx=0,
+        confirmed_idx=0,
+        start_ts=0,
+        end_ts=0,
+        confirmed_ts=int(state["created_at_ms"]),
+        top=top,
+        bottom=bottom,
+        poc=poc,
+        touches=3,
+        structure_low=s_low,
+        structure_high=s_high,
+        val=val,
+        vah=vah,
+        original_direction=direction,
+    )
+
+
 def _zone_retired(
     writer: DBWriter, state: dict[str, Any], end: int, cache: ZoneCache,
 ) -> bool | None:
@@ -158,11 +229,10 @@ def _zone_retired(
         )
         if snap is None or int(snap.close_ts[-1]) != end:
             return None
-        result = compute_liquidity_detector(
-            OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=symbol, tf=tf,
-        )
-        cache[key] = int(snap.open_ts[0]), {z.zone_id: z for z in result.zones}
-    first, zones = cache[key]
+        bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
+        result = compute_liquidity_detector(bars, symbol=symbol, tf=tf)
+        cache[key] = int(snap.open_ts[0]), {z.zone_id: z for z in result.zones}, bars
+    first, zones, snap_bars = cache[key]
     zone = zones.get(state["zone_id"])
     if (
         zone
@@ -170,6 +240,20 @@ def _zone_retired(
         and ((zone.direction == "BULL") == (state["direction"] == "LONG"))
     ):
         return False
+    if zone is None:
+        saved = _zone_from_meta(state)
+        if saved is not None:
+            advanced = advance_zone_across_bars(
+                saved, snap_bars, after_ts_ms=int(state["created_at_ms"])
+            )
+            if (
+                advanced.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                and ((advanced.direction == "BULL") == (state["direction"] == "LONG"))
+            ):
+                return False
+            reason = advanced.state if advanced.state in ("CHOPPED", "MITIGATED") else "INVALIDATED"
+            state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end, cancel_reason=reason)
+            return True
     origin = state["zone_id"].rsplit(":", 2)
     outside = len(origin) == 3 and origin[-2].isdigit() and int(origin[-2]) < first
     reason = (

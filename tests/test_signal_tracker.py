@@ -327,3 +327,63 @@ def test_null_publication_volume_and_native_recovery(db: DBWriter) -> None:
     track_signals(db, POLICY, now_ms=3*M, symbols={"BTC"}, catch_up=True)
     row = db.fetchone("SELECT status FROM signal_outcomes")
     assert row and row[0] == "CANCELLED_BEFORE_FILL"
+
+
+def test_pending_plan_survives_left_window_shift_with_saved_geometry(db: DBWriter) -> None:
+    from pt_platform.core.json_codec import dumps_str
+    from tests.test_structures import BASE, BREAK
+
+    step = TF_MS["15m"]
+    series = [*BASE, BREAK]
+    created = len(series) * step - 1
+    # Zone formed at bars 0..5, then window shifts past bar 5 so zone_id disappears from 500-bar calc
+    zone_id = f"futures:BTC:15m:BASE:0:{5 * step}"
+    meta = {
+        "zone_id": zone_id,
+        "policy_version": "profile-2026",
+        "zone_kind": "BASE",
+        "zone_bottom": 99.0,
+        "zone_top": 101.0,
+        "zone_poc": 100.0,
+        "zone_val": 99.5,
+        "zone_vah": 100.5,
+    }
+    db.execute(
+        "UPDATE trade_plans SET created_at_ms=?, expires_at_ms=0, meta_json=?",
+        (created, dumps_str(meta)),
+    )
+    # Write bars 0..6 (bars after created stay above zone [99, 101])
+    initial = [
+        Candle("BTC", "15m", i * step, (i + 1) * step - 1, o, h, low, c, 1, 1, 1, 1, True)
+        for i, (o, h, low, c) in enumerate(series)
+    ]
+    later_safe = [
+        Candle("BTC", "15m", i * step, (i + 1) * step - 1, 103.0, 104.0, 102.5, 103.5, 1, 1, 1, 1)
+        for i in range(len(series), len(series) + 4)
+    ]
+    write_candles(db, initial + later_safe)
+    # Delete bars 0..3 so the remaining snapshot starts at bar 4 (> zone start_ts=0), dropping zone_id
+    db.execute("DELETE FROM candles WHERE symbol='BTC' AND tf='15m' AND open_ts < ?", (4 * step,))
+
+    row = check(db, later_safe[-1].close_ts, catch_up=True)
+    assert row["status"] == "PENDING"
+
+    # Now a closed native candle breaks below the saved zone -> retires as INVALIDATED
+    break_bar = Candle(
+        "BTC",
+        "15m",
+        (len(series) + 4) * step,
+        (len(series) + 5) * step - 1,
+        98.5,
+        98.8,
+        96.0,
+        97.0,
+        1,
+        1,
+        1,
+        1,
+        True,
+    )
+    row = check(db, break_bar.close_ts, break_bar)
+    assert row["status"] == "CANCELLED_BEFORE_FILL"
+    assert row["cancel_reason"] == "INVALIDATED"

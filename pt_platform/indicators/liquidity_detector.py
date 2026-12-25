@@ -276,16 +276,13 @@ def _advance(
         else (zone.vah if zone.vah is not None else top)
     )
     held = max(o, c) < far if bull else min(o, c) > far
+    prev_c = closes[t - 1] if t > 0 else o
     traded_cross = (
         (h >= top and low < far if bull else low <= bottom and h > far)
         or (
             zone.deepest_contact is not None
             and (zone.deepest_contact <= far if bull else zone.deepest_contact >= far)
-            and (
-                (closes[t - 1] <= far or h >= bottom)
-                if bull
-                else (closes[t - 1] >= far or low <= top)
-            )
+            and ((prev_c <= far or h >= bottom) if bull else (prev_c >= far or low <= top))
         )
     )
     if held and not impulsive and not traded_cross:
@@ -355,6 +352,41 @@ def _advance(
     if reaction:
         zone = replace(zone, state="MITIGATED", swept_idx=t, swept_ts=ts)
     return zone, event
+
+
+def advance_zone_across_bars(
+    zone: LiquidityZone, ohlcv: OHLCVArrays, *, after_ts_ms: int
+) -> LiquidityZone:
+    """Advance an immutable zone across closed bars strictly after `after_ts_ms`."""
+    n = len(ohlcv)
+    if n == 0 or ohlcv.close_ts is None:
+        return zone
+    atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close).tolist()
+    ts_l = ohlcv.open_ts.tolist()
+    close_ts_l = ohlcv.close_ts.tolist()
+    opens_l = ohlcv.open.tolist()
+    highs_l = ohlcv.high.tolist()
+    lows_l = ohlcv.low.tolist()
+    closes_l = ohlcv.close.tolist()
+    confirmed_idx = -1
+    for i, cts in enumerate(close_ts_l):
+        if cts <= after_ts_ms:
+            confirmed_idx = i
+        else:
+            break
+    orig_dir = zone.direction
+    cur = replace(zone, confirmed_idx=confirmed_idx)
+    for t in range(confirmed_idx + 1, n):
+        if cur.first_touch_idx is None and (
+            lows_l[t] > cur.top if cur.direction == "BULL" else highs_l[t] < cur.bottom
+        ):
+            continue
+        cur, _ = _advance(
+            cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t], closes_l, atr[t]
+        )
+        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED") or cur.direction != orig_dir:
+            break
+    return cur
 
 
 @dataclass(frozen=True, slots=True)
