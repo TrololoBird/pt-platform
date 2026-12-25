@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS force_orders (
 CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts
     ON force_orders (symbol, ts_ms DESC);
 
-CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price
+CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price_side
     ON force_orders (symbol, ts_ms, price, side);
 
 CREATE INDEX IF NOT EXISTS idx_force_orders_ts
@@ -725,15 +725,11 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         "ON decision_traces (evaluated_at_ms);"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_force_orders_ts ON force_orders (ts_ms);")
-    fo_idx_cols = [
-        str(r[2]) for r in conn.execute("PRAGMA index_info('idx_force_orders_symbol_ts_price');")
-    ]
-    if fo_idx_cols != ["symbol", "ts_ms", "price", "side"]:
-        conn.execute("DROP INDEX IF EXISTS idx_force_orders_symbol_ts_price;")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price "
-            "ON force_orders (symbol, ts_ms, price, side);"
-        )
+    conn.execute("DROP INDEX IF EXISTS idx_force_orders_symbol_ts_price;")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price_side "
+        "ON force_orders (symbol, ts_ms, price, side);"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_htf_cache_close ON htf_cache (close_ms);")
     conn.execute(
         """

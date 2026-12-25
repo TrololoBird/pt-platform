@@ -210,14 +210,19 @@ def test_covering_force_order_index_and_nested_savepoints(tmp_path: Path) -> Non
     with DBWriter(tmp_path / "market.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
         # Simulate an older 3-column index and verify migration upgrades it to 4 columns
-        db.execute("DROP INDEX idx_force_orders_symbol_ts_price")
+        db.execute("DROP INDEX idx_force_orders_symbol_ts_price_side")
         db.execute(
             "CREATE INDEX idx_force_orders_symbol_ts_price ON force_orders (symbol, ts_ms, price)"
         )
         db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
 
-        idx_cols = [
+        old_cols = [
             str(r[2]) for r in db.fetchall("PRAGMA index_info('idx_force_orders_symbol_ts_price')")
+        ]
+        assert old_cols == []
+        idx_cols = [
+            str(r[2])
+            for r in db.fetchall("PRAGMA index_info('idx_force_orders_symbol_ts_price_side')")
         ]
         assert idx_cols == ["symbol", "ts_ms", "price", "side"]
 
@@ -227,7 +232,7 @@ def test_covering_force_order_index_and_nested_savepoints(tmp_path: Path) -> Non
             ("BTC/USDT:USDT", 100, 300),
         )
         plan_text = " ".join(str(r[3]) for r in plan_rows)
-        assert "COVERING INDEX idx_force_orders_symbol_ts_price" in plan_text
+        assert "COVERING INDEX idx_force_orders_symbol_ts_price_side" in plan_text
 
         with db.transaction() as conn:
             conn.execute(
