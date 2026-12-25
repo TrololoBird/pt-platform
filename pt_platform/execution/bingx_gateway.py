@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime
 import email.utils
 import logging
@@ -23,6 +24,21 @@ from pt_platform.strategies.common import round_tick
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
 
 _VST_ALLOWED_HOSTS = {"open-api-vst.bingx.com", "vst-open-api-ws.bingx.com"}
+_RESP_HDRS_VAR: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "bingx_resp_headers", default=None
+)
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteSnapshot:
+    """BingX quote separating confirmed exchange quote_ts_ms from HTTP Date response_ts_ms."""
+
+    bid: float
+    ask: float
+    mark: float
+    ts_ms: int
+    quote_ts_ms: int
+    response_ts_ms: int = 0
 
 
 class GatewayErrorKind(StrEnum):
@@ -85,6 +101,7 @@ class BingXGateway:
         self.hedged: bool = cfg.hedged
         self.position_mode_synced: bool = False
         self._leverage_cache: dict[tuple[str, bool], int] = {}
+        self._mark_hdr_lock = asyncio.Lock()
         self._ws_state_cb: Callable[[str], None] | None = None
         self.mode_label: Literal["VST", "LIVE"] = "VST" if cfg.vst_sandbox else "LIVE"
         self.account_id: str = (
@@ -129,6 +146,27 @@ class BingXGateway:
 
     def _install_transport_hooks(self) -> None:
         ex = self._ex
+        orig_on_rest = getattr(ex, "on_rest_response", None)
+        if callable(orig_on_rest):
+            def _wrapped_on_rest(
+                status: Any,
+                reason: Any,
+                url: Any,
+                method: Any,
+                headers: Any,
+                body: Any,
+                req_headers: Any,
+                req_body: Any,
+            ) -> Any:
+                holder = _RESP_HDRS_VAR.get()
+                if holder is not None and isinstance(headers, dict):
+                    holder.append(dict(headers))
+                return orig_on_rest(
+                    status, reason, url, method, headers, body, req_headers, req_body
+                )
+
+            ex.on_rest_response = _wrapped_on_rest
+
         for hook_name, event_name in (
             ("on_connected", "connected"),
             ("on_close", "closed"),
@@ -405,8 +443,16 @@ class BingXGateway:
             and 0.0 < bid <= ask
             and mark > 0.0
         ):
-            return 0.0, 0.0, 0.0, ts_ticker, ts_mark
-        return bid, ask, mark, ts_ticker, ts_mark
+            return QuoteSnapshot(0.0, 0.0, 0.0, ts_ticker, quote_ts_ms, response_ts_ms)
+        return QuoteSnapshot(bid, ask, mark, ts_ticker, quote_ts_ms, response_ts_ms)
+
+    async def fetch_quote(self, symbol: str) -> tuple[float, float, float, int, int]:
+        """Fetch live BingX `(bid, ask, mark, ts_ticker_ms, quote_ts_ms)`.
+
+        Never substitutes HTTP `Date` or local wall-clock time as `quote_ts_ms`.
+        """
+        snap = await self.fetch_quote_detail(symbol)
+        return snap.bid, snap.ask, snap.mark, snap.ts_ms, snap.quote_ts_ms
 
     @property
     def balance_codes(self) -> tuple[str, ...]:

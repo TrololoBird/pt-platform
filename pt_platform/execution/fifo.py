@@ -87,7 +87,9 @@ def reconstruct_trades_pnl_from_fills(
         fill_dir = "LONG" if side_raw == "BUY" else "SHORT"
         qty = float(r["amount"])
         price = float(r["price"])
-        fee = float(r["fee"])
+        raw_fee = r["fee"]
+        fee_missing = raw_fee is None
+        fee = 0.0 if fee_missing else float(raw_fee)
         raw_ccy = str(r["fee_currency"] or "").strip().upper()
         fee_ccy = raw_ccy if raw_ccy else "UNKNOWN"
         ts_ms = int(r["ts_ms"])
@@ -106,12 +108,12 @@ def reconstruct_trades_pnl_from_fills(
                 symbol,
                 qty,
                 price,
-                fee,
+                raw_fee,
             )
             continue
-        fee_in_quote = fee_ccy in valid_fee_ccys
+        fee_in_quote = (not fee_missing) and (fee_ccy in valid_fee_ccys)
         fee_per_unit = (fee / qty) if fee_in_quote else 0.0
-        fee_incomplete = (fee != 0.0) and (not fee_in_quote)
+        fee_incomplete = fee_missing or ((fee != 0.0) and (not fee_in_quote))
         lots = lots_by_ps.setdefault(ps, deque())
 
         # Consume every lot in FIFO order, but report only bot entries.

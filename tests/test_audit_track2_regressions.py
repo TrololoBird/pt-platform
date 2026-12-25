@@ -40,7 +40,7 @@ from tests.test_wave4_oms_hardening import _seed_entry, _StubGateway
 _ = service  # pytest fixture import
 
 
-def test_fetch_quote_uses_http_date_header_when_mark_timestamp_absent() -> None:
+def test_fetch_quote_separates_http_date_from_mark_timestamp() -> None:
     gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
 
     async def run() -> None:
@@ -59,19 +59,47 @@ def test_fetch_quote_uses_http_date_header_when_mark_timestamp_absent() -> None:
 
             gw._ex.fetch_ticker = AsyncMock(side_effect=fake_ticker)
             gw._ex.fetch_mark_price = AsyncMock(side_effect=fake_mark_with_hdr)
+            detail = await gw.fetch_quote_detail("BTC/USDT:USDT")
+            assert (
+                detail.bid,
+                detail.ask,
+                detail.mark,
+                detail.ts_ms,
+                detail.quote_ts_ms,
+                detail.response_ts_ms,
+            ) == (101.0, 102.0, 101.5, 1_700_000_000_000, 0, 1_700_000_000_000)
+
             bid, ask, mark, ts, mark_ts = await gw.fetch_quote("BTC/USDT:USDT")
             assert (bid, ask, mark, ts, mark_ts) == (
-                101.0, 102.0, 101.5, 1_700_000_000_000, 1_700_000_000_000
+                101.0, 102.0, 101.5, 1_700_000_000_000, 0
             )
+            # Entry admission rejects missing source mark timestamp even with fresh HTTP Date.
+            ev = evaluate_pre_trade_risk(
+                plan=_plan(),
+                quote=BingXQuote(bid, ask, mark, ts, mark_ts),
+                free_balance_usdt=1000.0,
+                open_positions_count=0,
+                open_exposure_usdt=0.0,
+                has_symbol_position=False,
+                min_qty=0.01,
+                min_notional=5.0,
+                cfg=ExecutionConfig(kill_switch=False),
+                tradable_on_bingx=True,
+                now_ms=1_700_000_000_000,
+                live_volume_24h_usdt=10_000_000.0,
+                live_ticker_ts_ms=1_700_000_000_000,
+            )
+            assert not ev.approved and ev.reason == "MISSING_BINGX_MARK_TIMESTAMP"
 
             # When fetch_mark_price returns NO headers, prior ticker Date header must NOT leak
             async def fake_mark_no_hdr(_sym: str) -> dict[str, Any]:
                 return {"markPrice": 101.5, "info": {}}
 
             gw._ex.fetch_mark_price = AsyncMock(side_effect=fake_mark_no_hdr)
-            _, _, _, ts2, mark_ts2 = await gw.fetch_quote("BTC/USDT:USDT")
-            assert ts2 == 1_700_000_000_000
-            assert mark_ts2 == 0
+            detail2 = await gw.fetch_quote_detail("BTC/USDT:USDT")
+            assert detail2.ts_ms == 1_700_000_000_000
+            assert detail2.quote_ts_ms == 0
+            assert detail2.response_ts_ms == 0
         finally:
             await gw.close()
 
@@ -236,7 +264,7 @@ def test_process_tp1_recovers_fill_without_client_order_id_and_falls_back_on_be_
         orig_place = gw.place_protection_order
 
         async def reject_be(**kw: Any) -> dict[str, Any]:
-            if kw["kind"] == "STOP_MARKET" and kw["trigger_price"] == 3006.6:
+            if kw["kind"] == "STOP_MARKET" and kw["trigger_price"] == 3009.0:
                 raise RuntimeError("would trigger immediately")
             return await orig_place(**kw)
 

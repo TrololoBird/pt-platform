@@ -821,15 +821,77 @@ class DeliveryRuntime:
                    WHERE h.id=1 AND t.mode=? ORDER BY t.closed_at_ms, t.trade_id""",
                 (ex_tel.mode,),
             )
-        total = len(all_rows)
+
+        grouped: dict[tuple[str, str, str, str], list[sqlite3.Row]] = {}
+        for r in all_rows:
+            plan_id = r["plan_id"]
+            cycle_tag = f"plan:{plan_id}" if plan_id else f"open:{int(r['opened_at_ms'])}"
+            key = (str(r["symbol"]), str(r["position_side"]), str(r["side"]), cycle_tag)
+            grouped.setdefault(key, []).append(r)
+
+        logical_trades: list[TradeRowDto] = []
+        for frags in grouped.values():
+            total_amt = sum(float(x["amount"]) for x in frags)
+            if total_amt > 0.0:
+                entry_px = (
+                    sum(float(x["entry_price"]) * float(x["amount"]) for x in frags) / total_amt
+                )
+                exit_px = (
+                    sum(float(x["exit_price"]) * float(x["amount"]) for x in frags) / total_amt
+                )
+            else:
+                entry_px = float(frags[0]["entry_price"])
+                exit_px = float(frags[-1]["exit_price"])
+            mfe_vals = [float(x["mfe_pct"]) for x in frags if x["mfe_pct"] is not None]
+            mae_vals = [float(x["mae_pct"]) for x in frags if x["mae_pct"] is not None]
+            last_row = frags[-1]
+            logical_trades.append(
+                TradeRowDto(
+                    trade_id=str(last_row["trade_id"]),
+                    symbol=str(last_row["symbol"]),
+                    side=str(last_row["side"]),
+                    entry_price=entry_px,
+                    exit_price=exit_px,
+                    amount=total_amt,
+                    net_pnl=sum(float(x["net_pnl"]) for x in frags),
+                    opened_at_ms=min(int(x["opened_at_ms"]) for x in frags),
+                    closed_at_ms=max(int(x["closed_at_ms"]) for x in frags),
+                    tf=next((str(x["tf"]) for x in frags if x["tf"] is not None), None),
+                    setup_type=next(
+                        (str(x["setup_type"]) for x in frags if x["setup_type"] is not None), None
+                    ),
+                    entry_origin=next(
+                        (str(x["entry_origin"]) for x in frags if x["entry_origin"] is not None),
+                        None,
+                    ),
+                    target_source=next(
+                        (str(x["target_source"]) for x in frags if x["target_source"] is not None),
+                        None,
+                    ),
+                    policy_version=next(
+                        (
+                            str(x["policy_version"])
+                            for x in frags
+                            if x["policy_version"] is not None
+                        ),
+                        None,
+                    ),
+                    mfe_pct=max(mfe_vals) if mfe_vals else None,
+                    mae_pct=min(mae_vals) if mae_vals else None,
+                    excursion_samples=max(int(x["excursion_samples"] or 0) for x in frags),
+                )
+            )
+        logical_trades.sort(key=lambda t: (t.closed_at_ms, t.opened_at_ms, t.trade_id))
+
+        total = len(logical_trades)
         wins = 0
         gross_win = 0.0
         gross_loss = 0.0
         equity = 0.0
         peak = 0.0
         max_dd = 0.0
-        for r in all_rows:
-            pnl = float(r["net_pnl"])
+        for tr in logical_trades:
+            pnl = float(tr.net_pnl)
             if pnl > 0.0:
                 wins += 1
                 gross_win += pnl
@@ -843,8 +905,7 @@ class DeliveryRuntime:
 
         pf: float | None = round(gross_win / gross_loss, 2) if gross_loss > 0.0 else None
 
-        page_rows = reversed(all_rows[-100:])
-        trades = [TradeRowDto.model_validate(dict(r)) for r in page_rows]
+        trades = list(reversed(logical_trades[-100:]))
         return TradesSummaryResponse(
             execution_available=True, schema_version=ex_tel.schema_version,
             executor_status=ex_tel.status, executor_mode=ex_tel.mode,

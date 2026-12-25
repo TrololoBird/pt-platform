@@ -380,3 +380,10 @@ def test_strict_bool_parser_rejects_typos_and_empty_env_values(
 
 
 @pytest.mark.parametrize("bad_cutoff", ["1798000000", "12.5", "abc", ""])
+def test_min_plan_created_at_ms_rejects_seconds_and_garbage(
+    tmp_path: Path, bad_cutoff: str
+) -> None:
+    env_file = tmp_path / "bad_cutoff.env"
+    env_file.write_text(f"PT_MIN_PLAN_CREATED_AT_MS={bad_cutoff}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_config(base_dir=tmp_path, env_path=env_file, toml_path=tmp_path / "missing.toml")

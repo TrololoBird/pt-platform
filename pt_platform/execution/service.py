@@ -105,6 +105,7 @@ class ExecutorService:
         self._stop_evt = asyncio.Event()
         self._reconcile_run_lock = asyncio.Lock()
         self._admission_epoch = 0
+        self._startup_ms = int(time.time() * 1000)
         self._last_market_dv = -1
         self._retry_at: dict[str, float] = {}
         self._free_balance_usdt = 0.0
@@ -499,6 +500,9 @@ class ExecutorService:
             return False, "COLLECTOR_STALE"
         return True, "OK"
 
+    def _effective_min_plan_created_at_ms(self) -> int:
+        configured = self._cfg.execution.min_plan_created_at_ms
+        return configured if configured > 0 else self._startup_ms
 
     def _check_pre_send_gate(self, expected_epoch: tuple[int, int]) -> str | None:
         if self._admission_snapshot_epoch() != expected_epoch:
@@ -514,6 +518,7 @@ class ExecutorService:
             LOGGER.debug("Skipping plan poll: %s", gate_reason)
             return False
 
+        min_created_ms = self._effective_min_plan_created_at_ms()
         cursor_rank = -1
         cursor_ts = 0
         cursor_id = ""

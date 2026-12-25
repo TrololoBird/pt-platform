@@ -22,11 +22,11 @@ _STATUS_RANK: dict[str, int] = {
     OrderStatus.SUBMITTED.value: 3,
     OrderStatus.WORKING.value: 4,
     OrderStatus.PARTIALLY_FILLED.value: 5,
-    OrderStatus.FILLED.value: 6,
     OrderStatus.CANCELLED.value: 6,
     OrderStatus.EXPIRED.value: 6,
     OrderStatus.REJECTED.value: 6,
-    OrderStatus.CLOSED.value: 7,
+    OrderStatus.FILLED.value: 7,
+    OrderStatus.CLOSED.value: 8,
 }
 
 
@@ -235,6 +235,41 @@ def infer_order_meta(
     return owner, role, reduce_only, pos_side
 
 
+def mark_fills_dirty_if_present_conn(
+    conn: sqlite3.Connection,
+    *,
+    account_id: str,
+    mode: str,
+    symbol: str,
+    now_ms: int,
+) -> None:
+    """Flag fills_cursor.pnl_dirty=1 when fills exist so late order bindings rebuild PnL."""
+    has_fills = conn.execute(
+        "SELECT 1 FROM fills WHERE account_id=? AND mode=? AND symbol=? LIMIT 1;",
+        (account_id, mode, symbol),
+    ).fetchone()
+    if has_fills is None:
+        return
+    conn.execute(
+        """INSERT INTO fills_cursor(
+            account_id, mode, symbol, last_ts_ms, pnl_dirty, updated_at_ms
+        ) VALUES (?, ?, ?, 0, 1, ?)
+        ON CONFLICT(account_id, mode, symbol)
+        DO UPDATE SET
+            pnl_dirty = 1,
+            updated_at_ms = MAX(fills_cursor.updated_at_ms, excluded.updated_at_ms);""",
+        (account_id, mode, symbol, now_ms),
+    )
+
+
+def list_dirty_pnl_symbols(writer: DBWriter, *, account_id: str, mode: str) -> list[str]:
+    rows = writer.fetchall(
+        "SELECT symbol FROM fills_cursor WHERE account_id=? AND mode=? AND pnl_dirty=1;",
+        (account_id, mode),
+    )
+    return [str(r["symbol"]) for r in rows if r["symbol"]]
+
+
 def insert_queued_order(writer: DBWriter, state: OrderState) -> None:
     with writer.transaction() as conn:
         conn.execute(
@@ -290,6 +325,14 @@ def insert_queued_order(writer: DBWriter, state: OrderState) -> None:
                 state.raw_error,
             ),
         )
+        if state.owner == "BOT":
+            mark_fills_dirty_if_present_conn(
+                conn,
+                account_id=state.account_id,
+                mode=state.mode,
+                symbol=state.symbol,
+                now_ms=state.updated_at_ms,
+            )
 
 
 def load_known_bot_coids(conn: sqlite3.Connection, *, account_id: str, mode: str) -> set[str]:
@@ -322,6 +365,7 @@ def upsert_order_conn(
         if not ex_id:
             return 0.0, 0.0, ""
         coid = f"conditional:{ex_id}"
+    reclaimed_external = False
     if ex_id:
         # Reclaim an EXTERNAL stub if a known BOT order with NULL exchange_order_id matches coid.
         bot_match = None
@@ -350,6 +394,7 @@ def upsert_order_conn(
                 (account_id, mode, symbol, ps, str(match["client_order_id"])),
             )
             match = None
+            reclaimed_external = True
         coid = str(match["client_order_id"]) if match is not None else coid or ex_id
     if not coid:
         return 0.0, 0.0, ""
@@ -363,14 +408,28 @@ def upsert_order_conn(
         if prior and prior[0] and prior[0] != ex_id:
             coid = f"external:{ex_id}"
     amount = parse_finite_float(ord_obj.get("amount"), 0.0)
-    filled_in = parse_finite_float(ord_obj.get("filled"), 0.0)
+    remaining_in = parse_opt_finite_float(ord_obj.get("remaining"))
+    filled_raw = parse_opt_finite_float(ord_obj.get("filled"))
+    if amount <= 0.0 and remaining_in is not None and remaining_in > 0.0:
+        prior_filled = filled_raw if filled_raw is not None and filled_raw >= 0.0 else 0.0
+        amount = remaining_in + prior_filled
+    filled_in = (
+        filled_raw
+        if filled_raw is not None and filled_raw >= 0.0
+        else (
+            max(amount - remaining_in, 0.0)
+            if (amount > 0.0 and remaining_in is not None and remaining_in >= 0.0)
+            else 0.0
+        )
+    )
     new_status = map_ccxt_status(ord_obj.get("status"), filled_in, amount).value
     event_ts = parse_int_ts(ord_obj.get("lastUpdateTimestamp") or ord_obj.get("timestamp"), now_ms)
 
     existing = conn.execute(
         """
         SELECT status, filled, avg_price, owner, role, reduce_only, position_side,
-               plan_id, sl_price, tp_price, expires_at_ms, protection_pending, event_ts_ms
+               plan_id, exchange_order_id, sl_price, tp_price, expires_at_ms,
+               protection_pending, event_ts_ms
         FROM orders WHERE account_id=? AND mode=?
             AND symbol=? AND position_side=? AND client_order_id = ?;
         """,
@@ -382,7 +441,15 @@ def upsert_order_conn(
     final_status = new_status
     if existing is not None:
         old_st = str(existing["status"])
-        if _STATUS_RANK.get(old_st, 0) > _STATUS_RANK.get(new_status, 0):
+        old_ev_ts = int(existing["event_ts_ms"] or 0)
+        old_rank = _STATUS_RANK.get(old_st, 0)
+        new_rank = _STATUS_RANK.get(new_status, 0)
+        if (
+            old_rank > new_rank
+            or (old_rank >= 6 and event_ts < old_ev_ts)
+            or old_st == OrderStatus.FILLED.value
+            or (amount > 0.0 and final_filled >= amount - 1e-12 and filled_in < prev_filled)
+        ):
             final_status = old_st
 
     avg_in = parse_positive_float(ord_obj.get("average") or ord_obj.get("price"))
@@ -481,6 +548,36 @@ def upsert_order_conn(
             now_ms,
         ),
     )
+    eff_ex_id = ex_id or (
+        str(existing["exchange_order_id"])
+        if existing and existing["exchange_order_id"]
+        else None
+    )
+    binding_changed = (
+        reclaimed_external
+        or (existing is None and (owner == "BOT" or eff_plan is not None))
+        or (
+            existing is not None
+            and (
+                str(existing["owner"]) != owner
+                or (str(existing["plan_id"]) if existing["plan_id"] else None) != eff_plan
+                or (
+                    str(existing["exchange_order_id"])
+                    if existing["exchange_order_id"]
+                    else None
+                )
+                != eff_ex_id
+            )
+        )
+    )
+    if binding_changed and symbol:
+        mark_fills_dirty_if_present_conn(
+            conn,
+            account_id=account_id,
+            mode=mode,
+            symbol=symbol,
+            now_ms=now_ms,
+        )
     return prev_filled, final_filled, coid
 
 
@@ -636,17 +733,17 @@ def update_consumed_plan(
 def record_fills_batch(
     writer: DBWriter,
     fills: Sequence[
-        tuple[str, str | None, str | None, str, str, str, float, float, float, str, int]
+        tuple[str, str | None, str | None, str, str, str, float, float, float | None, str, int]
     ],
     *,
     account_id: str,
     mode: str,
     symbol: str,
 ) -> int:
-    """Persist validated fills and mark fills_cursor dirty in one transaction."""
+    """Persist validated fills, enrich missing fee/clientOrderId idempotently, and mark dirty."""
     if not fills:
         return 0
-    inserted = 0
+    changed = 0
     last_ts = 0
     with writer.transaction() as conn:
         for (
@@ -686,18 +783,59 @@ def record_fills_batch(
                 ),
             )
             if cur.rowcount == 1:
-                inserted += 1
+                changed += 1
                 last_ts = max(last_ts, ts_ms)
-        if inserted > 0:
+            else:
+                upd = conn.execute(
+                    """
+                    UPDATE fills
+                    SET fee = CASE WHEN fee IS NULL AND ? IS NOT NULL THEN ? ELSE fee END,
+                        fee_currency = CASE
+                            WHEN (fee IS NULL OR fee_currency = 'UNKNOWN')
+                                 AND ? <> 'UNKNOWN' THEN ?
+                            ELSE fee_currency
+                        END,
+                        client_order_id = COALESCE(client_order_id, ?)
+                    WHERE account_id = ? AND mode = ? AND symbol = ? AND position_side = ?
+                      AND fill_id = ?
+                      AND (
+                          (fee IS NULL AND ? IS NOT NULL)
+                          OR (fee_currency = 'UNKNOWN' AND ? <> 'UNKNOWN')
+                          OR (client_order_id IS NULL AND ? IS NOT NULL)
+                      );
+                    """,
+                    (
+                        fee,
+                        fee,
+                        fee_currency,
+                        fee_currency,
+                        coid,
+                        account_id,
+                        mode,
+                        sym,
+                        ps,
+                        fill_id,
+                        fee,
+                        fee_currency,
+                        coid,
+                    ),
+                )
+                if upd.rowcount == 1:
+                    changed += 1
+                    last_ts = max(last_ts, ts_ms)
+        if changed > 0:
             conn.execute(
                 """INSERT INTO fills_cursor(
                     account_id,mode,symbol,last_ts_ms,pnl_dirty,updated_at_ms
                 )
                 VALUES (?,?,?,0,1,?) ON CONFLICT(account_id,mode,symbol)
-                DO UPDATE SET pnl_dirty=1, updated_at_ms=excluded.updated_at_ms""",
+                DO UPDATE SET pnl_dirty=1,
+                              updated_at_ms=MAX(
+                                  fills_cursor.updated_at_ms, excluded.updated_at_ms
+                              )""",
                 (account_id, mode, symbol, last_ts),
             )
-    return inserted
+    return changed
 
 
 def record_fill(
@@ -710,7 +848,7 @@ def record_fill(
     side: str,
     price: float,
     amount: float,
-    fee: float,
+    fee: float | None,
     fee_currency: str,
     ts_ms: int,
     account_id: str = "default",

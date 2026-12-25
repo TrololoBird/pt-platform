@@ -611,3 +611,30 @@ def test_protection_partial_remaining_and_working_type_mark_price() -> None:
         known_ids={"owned"},
         entry_ids=set(),
     ).valid
+
+
+def test_single_order_exceeds_max_exposure_even_with_existing_open_exposure() -> None:
+    big_plan = replace(_plan("4h"), sl_price=99.5, tp_price=105.0)
+    ev = _risk(
+        plan=big_plan,
+        free_balance_usdt=10_000.0,
+        cfg=ExecutionConfig(kill_switch=False, risk_usdt=25.0, max_exposure_usdt=1500.0),
+        open_exposure_usdt=500.0,
+    )
+    assert not ev.approved and ev.reason == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE"
+
+
+def test_execute_plan_blocks_entry_when_vst_set_leverage_fails(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = service
+    svc._gw._ex.set_leverage = AsyncMock(side_effect=ccxt.BadRequest("leverage failed"))
+    create = AsyncMock()
+    monkeypatch.setattr(svc._gw, "create_entry_order", create)
+    status = asyncio.run(
+        svc._oms.execute_plan(
+            plan=_plan(), recheck_before_send=AsyncMock(return_value=(1.0, "OK"))
+        )
+    )
+    assert status == OrderStatus.REJECTED
+    create.assert_not_awaited()

@@ -421,7 +421,7 @@ CREATE TABLE IF NOT EXISTS fills (
     side TEXT NOT NULL,
     price REAL NOT NULL,
     amount REAL NOT NULL,
-    fee REAL NOT NULL DEFAULT 0.0,
+    fee REAL,
     fee_currency TEXT NOT NULL DEFAULT 'USDT',
     ts_ms INTEGER NOT NULL,
     PRIMARY KEY (account_id, mode, symbol, position_side, fill_id)

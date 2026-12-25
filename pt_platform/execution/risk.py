@@ -101,7 +101,9 @@ def evaluate_pre_trade_risk(
     if now_ms is not None:
         if quote.ts_ms <= 0 or not -1000 <= now_ms - quote.ts_ms <= max_quote_age_ms:
             return RiskEvaluation(False, "STALE_BINGX_QUOTE")
-        if quote.mark_ts_ms <= 0 or not -1000 <= now_ms - quote.mark_ts_ms <= max_quote_age_ms:
+        if quote.mark_ts_ms <= 0:
+            return RiskEvaluation(False, "MISSING_BINGX_MARK_TIMESTAMP")
+        if not -1000 <= now_ms - quote.mark_ts_ms <= max_quote_age_ms:
             return RiskEvaluation(False, "STALE_BINGX_MARK_QUOTE")
         if abs(quote.mark_ts_ms - quote.ts_ms) > 5000:
             return RiskEvaluation(False, "BINGX_QUOTE_CLOCK_SKEW")
@@ -224,6 +226,8 @@ def evaluate_pre_trade_risk(
     if amount < min_qty or notional < max(min_notional, 5.0):
         return RiskEvaluation(False, f"BELOW_MIN_ORDER_SIZE(notional={notional:.2f})")
 
+    if notional > cfg.max_exposure_usdt:
+        return RiskEvaluation(False, "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE")
     if open_exposure_usdt + notional > cfg.max_exposure_usdt:
         return RiskEvaluation(False, "MAX_EXPOSURE_EXCEEDED")
 

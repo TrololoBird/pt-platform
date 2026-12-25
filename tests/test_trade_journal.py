@@ -100,15 +100,27 @@ def test_journal_is_scoped_to_lot_and_survives_rebuild(
         )
     runtime = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
     try:
-        latest, earlier = runtime.load_trades_summary().trades
-        assert latest.tf == "15m" and latest.setup_type == "bounce"
-        assert latest.target_source == "zone" and latest.entry_origin == "retest"
-        assert latest.policy_version == "profile-2026"
-        assert latest.opened_at_ms == 10 and latest.excursion_samples == 2
-        assert latest.mfe_pct == pytest.approx(mfe)
-        assert latest.mae_pct == pytest.approx(mae)
-        assert earlier.mfe_pct is earlier.mae_pct is None
-        assert earlier.excursion_samples == 0
+        assert runtime.execution_pool is not None
+        fifo_rows = runtime.execution_pool.fetchall(
+            "SELECT * FROM trades_pnl ORDER BY closed_at_ms DESC"
+        )
+        assert len(fifo_rows) == 2
+        latest_fifo, earlier_fifo = fifo_rows
+        assert latest_fifo["excursion_samples"] == 2
+        assert latest_fifo["mfe_pct"] == pytest.approx(mfe)
+        assert latest_fifo["mae_pct"] == pytest.approx(mae)
+        assert earlier_fifo["mfe_pct"] is earlier_fifo["mae_pct"] is None
+        assert earlier_fifo["excursion_samples"] == 0
+
+        summary = runtime.load_trades_summary()
+        assert summary.total_trades == 1
+        (trade,) = summary.trades
+        assert trade.tf == "15m" and trade.setup_type == "bounce"
+        assert trade.target_source == "zone" and trade.entry_origin == "retest"
+        assert trade.policy_version == "profile-2026"
+        assert trade.opened_at_ms == 10 and trade.excursion_samples == 2
+        assert trade.mfe_pct == pytest.approx(mfe)
+        assert trade.mae_pct == pytest.approx(mae)
     finally:
         runtime.close()
 
@@ -140,3 +152,58 @@ def test_snapshot_uses_receipt_time_and_skips_zero_or_ambiguous_positions(tmp_pa
         assert [tuple(r) for r in writer.fetchall("SELECT * FROM position_marks")] == [
             ("A", "VST", SYMBOL, "BOTH", "SHORT", 42, 97)
         ]
+
+
+def test_trades_summary_aggregates_fifo_fragments_per_cycle_without_splitting_metrics(
+    tmp_path: Path,
+) -> None:
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    with DBWriter(dbs.market_db) as market:
+        market.init_schema(MARKET_SCHEMA_SQL)
+    with DBWriter(dbs.execution_db) as writer:
+        ensure_execution_schema(writer)
+        writer.execute(
+            """INSERT INTO orders(client_order_id,account_id,mode,plan_id,symbol,side,
+               order_type,owner,role,status,amount,created_at_ms,updated_at_ms)
+               VALUES ('e_cyc','A','VST','p_cyc',?,'BUY','LIMIT','BOT','ENTRY','FILLED',
+                       2.0,1,10)""",
+            (SYMBOL,),
+        )
+        # One trade cycle with two exit fragments: -5.0 and +10.0 => net +5.0!
+        for fid, direction, px, qty, ts in [
+            ("f_in", "BUY", 100.0, 2.0, 10),
+            ("f_out_1", "SELL", 95.0, 1.0, 20),
+            ("f_out_2", "SELL", 110.0, 1.0, 30),
+        ]:
+            writer.execute(
+                """INSERT INTO fills(fill_id,account_id,mode,client_order_id,symbol,
+                   side,price,amount,fee,fee_currency,ts_ms)
+                   VALUES (?,'A','VST',?,?, ?,?,?,0.0,'USDT',?)""",
+                (fid, "e_cyc" if fid == "f_in" else None, SYMBOL, direction, px, qty, ts),
+            )
+        assert reconstruct_trades_pnl_from_fills(writer, SYMBOL, account_id="A", mode="VST") == 2
+        write_executor_heartbeat(
+            writer,
+            account_id="A",
+            mode="VST",
+            updated_at_ms=30,
+            reconciled=True,
+            last_reconcile_ms=30,
+            ws_orders_ok=True,
+            ws_positions_ok=True,
+            position_mode_synced=True,
+            free_balance_usdt=100.0,
+        )
+
+    runtime = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        summary = runtime.load_trades_summary()
+        assert summary.total_trades == 1
+        assert summary.winrate_pct == 100.0
+        assert summary.profit_factor is None
+        assert summary.net_pnl_usdt == 5.0
+        assert len(summary.trades) == 1
+        assert summary.trades[0].net_pnl == 5.0
+        assert summary.trades[0].amount == 2.0
+    finally:
+        runtime.close()

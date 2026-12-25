@@ -581,6 +581,7 @@ def test_ws_missing_mark_uses_entry_for_other_symbol(tmp_path: Path) -> None:
 
 
 def test_tp1_timeout_retry_and_retraced_position_protection(tmp_path: Path) -> None:
+    import ccxt
     import pytest
 
     from tests.test_wave4_oms_hardening import _seed_entry
@@ -605,9 +606,25 @@ def test_tp1_timeout_retry_and_retraced_position_protection(tmp_path: Path) -> N
         gateway.emergency_close_position = timeout
         with pytest.raises(TimeoutError, match="pt_plan_eth_1_tp1"):
             asyncio.run(oms.process_tp1())
-        assert writer.fetchall("SELECT tp1_sent FROM orders")[0][0] == 0
+        # Intent persisted BEFORE send: tp1_sent=1 and IN_FLIGHT TP1 row block blind resend.
+        assert writer.fetchall("SELECT tp1_sent FROM orders WHERE role='ENTRY'")[0][0] == 1
+        assert (
+            writer.fetchall("SELECT status FROM orders WHERE role='TP1'")[0][0] == "IN_FLIGHT"
+        )
         gateway.emergency_close_position = send
+        # While exchange lookup says TP1 is open/uncertain, no second MARKET is sent.
         asyncio.run(oms.process_tp1())
+        assert gateway.emergency_closed == []
+
+        # Only once exchange confirms OrderNotFound + zero fills + full qty can TP1 retry.
+        async def missing_tp1(coid: str, symbol: str) -> dict[str, Any]:
+            _ = symbol
+            raise ccxt.OrderNotFound(coid)
+
+        orig_lookup = gateway.fetch_order_by_client_id
+        gateway.fetch_order_by_client_id = missing_tp1
+        asyncio.run(oms.process_tp1())
+        gateway.fetch_order_by_client_id = orig_lookup
         assert gateway.emergency_closed == [(symbol, "sell", 0.5)]
         record_fill(
             writer, fill_id="tp1", client_order_id="pt_plan_eth_1_tp1", exchange_order_id="emg_1",
@@ -622,14 +639,21 @@ def test_tp1_timeout_retry_and_retraced_position_protection(tmp_path: Path) -> N
         gateway.positions[0]["markPrice"] = 3050
         asyncio.run(oms.process_tp1())
         assert len(gateway.emergency_closed) == 1
-        assert sorted(o["stopPrice"] for o in gateway.open_orders) == [3006.6, 3300]
+        assert sorted(o["stopPrice"] for o in gateway.open_orders) == [3009.0, 3300]
 
 
 @pytest.mark.parametrize(
-    ("direction", "side", "close_side", "sl_p", "tp1_p", "tp_p", "mark_p", "expected_be"),
+    (
+        "direction", "side", "close_side", "avg_p", "tick_size",
+        "sl_p", "tp1_p", "tp_p", "mark_p", "expected_be",
+    ),
     [
-        ("LONG", "BUY", "sell", 2900.0, 3150.0, 3300.0, 3050.0, 3006.6),
-        ("SHORT", "SELL", "buy", 3100.0, 2850.0, 2700.0, 2950.0, 2993.4),
+        ("LONG", "BUY", "sell", 3000.0, 0.0, 2900.0, 3150.0, 3300.0, 3050.0, 3009.0),
+        ("SHORT", "SELL", "buy", 3000.0, 0.0, 3100.0, 2850.0, 2700.0, 2950.0, 2991.0),
+        ("LONG", "BUY", "sell", 0.00600, 0.00001, 0.00570, 0.00650, 0.00700, 0.00620, 0.00602),
+        ("SHORT", "SELL", "buy", 0.00600, 0.00001, 0.00630, 0.00550, 0.00500, 0.00580, 0.00598),
+        ("LONG", "BUY", "sell", 0.00400, 0.00001, 0.00380, 0.00440, 0.00480, 0.00420, 0.00402),
+        ("SHORT", "SELL", "buy", 0.00400, 0.00001, 0.00420, 0.00360, 0.00320, 0.00380, 0.00398),
     ],
 )
 def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
@@ -638,6 +662,8 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
     direction: Literal["LONG", "SHORT"],
     side: Literal["BUY", "SELL"],
     close_side: Literal["buy", "sell"],
+    avg_p: float,
+    tick_size: float,
     sl_p: float,
     tp1_p: float,
     tp_p: float,
@@ -660,7 +686,7 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
                 created_at_ms, updated_at_ms, owner, role, reduce_only, position_side,
                 account_id, mode, protection_pending
             ) VALUES (?, ?, ?, ?, ?, 'LIMIT', 'FILLED',
-                      3000, 1.0, 1.0, 3000, ?, ?, ?, 0, ?, ?, 'BOT', 'ENTRY', 0, 'BOTH',
+                      ?, 1.0, 1.0, ?, ?, ?, ?, 0, ?, ?, 'BOT', 'ENTRY', 0, 'BOTH',
                       'test_acc', 'VST', 0)
             """,
             (
@@ -669,6 +695,8 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
                 plan_id,
                 symbol,
                 side,
+                avg_p,
+                avg_p,
                 sl_p,
                 tp_p,
                 tp1_p,
@@ -677,16 +705,17 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
             ),
         )
         gateway = ProtectionGateway()
-        sl_calls: list[tuple[str, float, Literal["LONG", "SHORT"]]] = []
-        orig_format_sl = gateway.format_sl_price
+        gateway.tick_size = tick_size
+        be_calls: list[tuple[str, float, Literal["LONG", "SHORT"]]] = []
+        orig_format_be = gateway.format_be_price
 
-        def spy_format_sl(
+        def spy_format_be(
             sym: str, price: float, *, direction: Literal["LONG", "SHORT"]
         ) -> float:
-            sl_calls.append((sym, price, direction))
-            return orig_format_sl(sym, price, direction=direction)
+            be_calls.append((sym, price, direction))
+            return orig_format_be(sym, price, direction=direction)
 
-        monkeypatch.setattr(gateway, "format_sl_price", spy_format_sl)
+        monkeypatch.setattr(gateway, "format_be_price", spy_format_be)
         record_fill(
             writer,
             fill_id="entry_fill",
@@ -696,7 +725,7 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
             account_id="test_acc",
             mode="VST",
             side=side,
-            price=3000.0,
+            price=avg_p,
             amount=1.0,
             fee=0.0,
             fee_currency="USDT",
@@ -729,7 +758,12 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
         )
         gateway.positions[0].update(contracts=0.5, markPrice=mark_p)
         asyncio.run(oms.process_tp1())
-        assert sl_calls == [(symbol, pytest.approx(expected_be), direction)]
+        expected_raw = avg_p * (1.0030 if direction == "LONG" else 0.9970)
+        assert be_calls == [
+            (symbol, pytest.approx(expected_raw), direction),
+            (symbol, pytest.approx(expected_be), direction),
+        ]
+        assert abs(expected_be - avg_p) / avg_p >= 0.0030
         assert sorted(o["stopPrice"] for o in gateway.open_orders) == sorted([expected_be, tp_p])
         row = writer.fetchone(
             "SELECT tp1_sent, sl_price FROM orders WHERE client_order_id=?",
@@ -849,6 +883,77 @@ def test_repair_uses_format_sl_and_format_be_instead_of_nearest_round(tmp_path: 
         )
         be_order = next(o for o in gateway.open_orders if o["info"]["type"] == "STOP_MARKET")
         assert be_order["stopPrice"] == 100.31
+
+
+def test_process_tp1_cancels_partially_filled_entry_before_partial_close(tmp_path: Path) -> None:
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        symbol = "ETH/USDT:USDT"
+        plan_id = "p_partial"
+        coid = make_client_order_id(plan_id, "entry")
+        writer.execute(
+            """INSERT INTO orders(client_order_id,exchange_order_id,account_id,mode,plan_id,
+               symbol,side,order_type,status,price,amount,filled,avg_price,sl_price,tp_price,
+               tp1_price,tp1_sent,owner,role,created_at_ms,updated_at_ms,protection_pending)
+               VALUES (?,'oid_p','test_acc','VST',?,?,'BUY','LIMIT','PARTIALLY_FILLED',
+                       3000.0,2.0,1.0,3000.0,2900.0,3300.0,3150.0,0,'BOT','ENTRY',1,1,0)""",
+            (coid, plan_id, symbol),
+        )
+        record_fill(
+            writer, fill_id="f_part", client_order_id=coid, exchange_order_id="oid_p",
+            symbol=symbol, account_id="test_acc", mode="VST", side="BUY",
+            price=3000.0, amount=1.0, fee=0.0, fee_currency="USDT", ts_ms=10,
+        )
+        gateway = ProtectionGateway()
+        gateway.positions = [
+            {"symbol": symbol, "side": "long", "contracts": 1.0, "markPrice": 3050.0}
+        ]
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, enable_tp1_breakeven=True)
+        oms.handle_ws_positions(gateway.positions)
+
+        # Before tp1_price hits: keep remaining entry resting, do not submit TP1.
+        asyncio.run(oms.process_tp1())
+        assert gateway.cancelled == []
+        assert gateway.emergency_closed == []
+
+        # If cancel leaves order open in exchange snapshot, abort TP1 safely.
+        gateway.positions[0]["markPrice"] = 3200.0
+
+        async def still_open(order_id: str, symbol: str) -> dict[str, Any]:
+            return {
+                "id": order_id, "clientOrderId": coid, "symbol": symbol,
+                "side": "buy", "status": "open", "amount": 2.0, "filled": 1.0,
+            }
+
+        gateway.fetch_order = still_open
+        asyncio.run(oms.process_tp1())
+        assert gateway.cancelled == ["oid_p"]
+        assert gateway.emergency_closed == []
+
+        # Once cancelled cleanly on exchange, submit TP1 for half of filled qty (0.5).
+        async def cancelled_order(order_id: str, symbol: str) -> dict[str, Any]:
+            return {
+                "id": order_id, "clientOrderId": coid, "symbol": symbol,
+                "side": "buy", "status": "canceled", "amount": 2.0, "filled": 1.0,
+            }
+
+        gateway.fetch_order = cancelled_order
+        asyncio.run(oms.process_tp1())
+        assert gateway.emergency_closed == [(symbol, "sell", 0.5)]
+        record_fill(
+            writer, fill_id="f_tp1", client_order_id=make_client_order_id(plan_id, "tp1"),
+            exchange_order_id="emg_1", symbol=symbol, account_id="test_acc", mode="VST",
+            side="SELL", price=3200.0, amount=0.5, fee=0.0, fee_currency="USDT", ts_ms=20,
+        )
+        gateway.positions[0].update(contracts=0.5, markPrice=3050.0)
+        asyncio.run(oms.process_tp1())
+        assert sorted(o["stopPrice"] for o in gateway.open_orders) == [3009.0, 3300.0]
+        row = writer.fetchone(
+            "SELECT status, tp1_sent, sl_price FROM orders WHERE client_order_id=?", (coid,)
+        )
+        assert row is not None and tuple(row) == ("CANCELLED", 2, 3009.0)
 
 
 def test_incomplete_owned_sl_emergency_closes_while_foreign_untouched(tmp_path: Path) -> None:
@@ -1056,3 +1161,266 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
         )[2] == 320.0
 
 
+def test_order_status_never_regresses_from_filled_to_stale_cancelled(tmp_path: Path) -> None:
+    from pt_platform.storage.execution_store import upsert_order_conn
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        with writer.transaction() as conn:
+            upsert_order_conn(
+                conn,
+                {
+                    "id": "ord_mono",
+                    "clientOrderId": "c_mono",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "buy",
+                    "status": "closed",
+                    "amount": 1.0,
+                    "filled": 1.0,
+                    "timestamp": 200,
+                },
+                account_id="bingx_vst",
+                mode="VST",
+                now_ms=200,
+            )
+            upsert_order_conn(
+                conn,
+                {
+                    "id": "ord_mono",
+                    "clientOrderId": "c_mono",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "buy",
+                    "status": "canceled",
+                    "amount": 1.0,
+                    "filled": 0.0,
+                    "timestamp": 100,
+                },
+                account_id="bingx_vst",
+                mode="VST",
+                now_ms=300,
+            )
+        row = writer.fetchone(
+            "SELECT status, filled FROM orders WHERE exchange_order_id='ord_mono'"
+        )
+        assert row is not None and tuple(row) == ("FILLED", 1.0)
+
+
+def test_unknown_fee_none_and_subsequent_enrichment_without_duplicate_volume(
+    tmp_path: Path,
+) -> None:
+    from tests.test_wave4_oms_hardening import _seed_entry
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gw = _StubGateway()
+        gw.account_id = "test_acc"
+        sym = "ETH/USDT:USDT"
+        # First event has no fee -> stored as NULL, fee_incomplete=1
+        trades: list[dict[str, Any]] = [
+            {
+                "id": "t_close_1",
+                "symbol": sym,
+                "order": "oid_tp",
+                "side": "sell",
+                "timestamp": 20,
+                "price": 3100.0,
+                "amount": 1.0,
+                "fee": {},
+            }
+        ]
+
+        async def fetch_trades(
+            symbol: str, *, since: int | None = None, limit: int = 100
+        ) -> list[dict[str, Any]]:
+            _ = (symbol, since, limit)
+            return list(trades)
+
+        gw.fetch_my_trades = fetch_trades
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        assert asyncio.run(oms.sync_recent_fills(sym)) == 1
+        f_row = writer.fetchone("SELECT fee, amount FROM fills WHERE fill_id='t_close_1'")
+        assert f_row is not None and f_row["fee"] is None and f_row["amount"] == 1.0
+        pnl1 = writer.fetchone("SELECT fee_incomplete, fee_total FROM trades_pnl")
+        assert pnl1 is not None and tuple(pnl1) == (1, 0.0)
+
+        # Later event on same trade_id supplies fee=0.12 -> updates fee, no volume duplication!
+        trades[0]["fee"] = {"cost": 0.12, "currency": "USDT"}
+        assert asyncio.run(oms.sync_recent_fills(sym)) == 1
+        f_row2 = writer.fetchone("SELECT fee, amount FROM fills WHERE fill_id='t_close_1'")
+        assert f_row2 is not None and f_row2["fee"] == pytest.approx(0.12)
+        tot_amt = writer.fetchone("SELECT SUM(amount) FROM fills WHERE fill_id='t_close_1'")
+        assert tot_amt is not None and tot_amt[0] == 1.0
+        pnl2 = writer.fetchone("SELECT fee_incomplete, fee_total, net_pnl FROM trades_pnl")
+        assert pnl2 is not None and pnl2["fee_incomplete"] == 0
+        assert pnl2["fee_total"] == pytest.approx(0.12)
+        assert pnl2["net_pnl"] == pytest.approx(99.88)
+
+
+def test_late_bot_order_binding_automatically_updates_pnl(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        gw = _StubGateway()
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        sym = "SOL/USDT:USDT"
+        # BOT entry order initially IN_FLIGHT with exchange_order_id=NULL
+        oms.persist_queued_order(
+            OrderState(
+                client_order_id="pt_late_entry",
+                exchange_order_id=None,
+                plan_id="p_late",
+                symbol=sym,
+                side="BUY",
+                order_type="LIMIT",
+                status=OrderStatus.IN_FLIGHT,
+                price=100.0,
+                amount=1.0,
+                filled=0.0,
+                avg_price=None,
+                sl_price=95.0,
+                tp_price=110.0,
+                created_at_ms=1_000,
+                updated_at_ms=1_000,
+                owner="BOT",
+                role="ENTRY",
+                account_id="bingx_vst",
+                mode="VST",
+            )
+        )
+        # Fills arrive first with exchange_order_id='ex_late' (not yet linked to pt_late_entry)
+        record_fill(
+            writer,
+            fill_id="f_late_in",
+            client_order_id=None,
+            exchange_order_id="ex_late",
+            symbol=sym,
+            side="BUY",
+            price=100.0,
+            amount=1.0,
+            fee=0.1,
+            fee_currency="VST",
+            ts_ms=1_100,
+            account_id="bingx_vst",
+            mode="VST",
+        )
+        record_fill(
+            writer,
+            fill_id="f_late_out",
+            client_order_id=None,
+            exchange_order_id="ex_late_tp",
+            symbol=sym,
+            side="SELL",
+            price=110.0,
+            amount=1.0,
+            fee=0.1,
+            fee_currency="VST",
+            ts_ms=1_200,
+            account_id="bingx_vst",
+            mode="VST",
+        )
+        reconstruct_trades_pnl_from_fills(writer, sym, account_id="bingx_vst", mode="VST")
+        assert writer.fetchone("SELECT net_pnl FROM trades_pnl") is None
+
+        # Later resolve_non_terminal_orders binds exchange_order_id -> +9.8 VST appears immediately!
+        async def fetch_by_coid(coid: str, symbol: str) -> dict[str, Any]:
+            return {
+                "id": "ex_late",
+                "clientOrderId": coid,
+                "symbol": symbol,
+                "side": "buy",
+                "type": "limit",
+                "status": "closed",
+                "amount": 1.0,
+                "filled": 1.0,
+                "average": 100.0,
+            }
+
+        gw.fetch_order_by_client_id = fetch_by_coid
+        asyncio.run(oms.resolve_non_terminal_orders())
+        pnl_row = writer.fetchone("SELECT plan_id, net_pnl FROM trades_pnl")
+        assert pnl_row is not None
+        assert pnl_row["plan_id"] == "p_late"
+        assert float(pnl_row["net_pnl"]) == pytest.approx(9.8)
+
+
+def test_tp1_invalid_after_tick_rounding_is_discarded(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from pt_platform.core.types import TradePlan
+    from pt_platform.strategies.common import round_tick
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        gw = ProtectionGateway()
+        gw.tick_size = 0.1
+        gw.format_price = lambda symbol, price: round_tick(price, 0.1, mode="nearest")
+        gw.create_entry_order = AsyncMock(
+            return_value={"id": "ex_1", "status": "open", "amount": 1.0, "filled": 0.0}
+        )
+        oms = OrderManagementSystem(writer=writer, gateway=gw, enable_tp1_breakeven=True)
+        plan = TradePlan(
+            plan_id="p_tp1_round",
+            symbol="SOL/USDT:USDT",
+            tf="1h",
+            strategy="profile_strategy",
+            strategy_bar_ts=1,
+            direction="LONG",
+            entry_mode="POST_ONLY",
+            entry_price=100.0,
+            sl_price=95.0,
+            tp_price=110.0,
+            created_at_ms=10,
+            expires_at_ms=9_000_000_000_000,
+            risk_scale=0.5,
+            reason="test",
+            meta_json=(
+                '{"policy_version":"profile-2026","setup_type":"PURE_BASE",'
+                '"setup_class":"AUTO_LIMIT","entry_origin":"FRVP_POC",'
+                '"target_source":"SAME_TF_POC","risk_scale":0.5,"tp1_price":100.04}'
+            ),
+        )
+        status = asyncio.run(
+            oms.execute_plan(plan=plan, recheck_before_send=AsyncMock(return_value=(1.0, "OK")))
+        )
+        assert status == OrderStatus.WORKING
+        row = writer.fetchone("SELECT tp1_price FROM orders WHERE plan_id='p_tp1_round'")
+        assert row is not None and row["tp1_price"] is None
+
+
+def test_tp1_timeout_persists_intent_and_second_cycle_never_double_sends(tmp_path: Path) -> None:
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        oms = OrderManagementSystem(writer=writer, gateway=gateway, enable_tp1_breakeven=True)
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [
+            {"symbol": symbol, "side": "long", "contracts": 1.0, "markPrice": 3200.0}
+        ]
+        oms.handle_ws_positions(gateway.positions)
+        writer.execute("UPDATE orders SET tp1_price=3150, avg_price=3000, protection_pending=0")
+
+        calls = 0
+
+        async def timeout_once(**_kw: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            raise TimeoutError("network uncertain")
+
+        async def timeout_lookup(coid: str, symbol: str) -> dict[str, Any]:
+            _ = (coid, symbol)
+            raise TimeoutError("lookup timeout")
+
+        gateway.emergency_close_position = timeout_once
+        gateway.fetch_order_by_client_id = timeout_lookup
+        with pytest.raises(TimeoutError):
+            asyncio.run(oms.process_tp1())
+        assert calls == 1
+
+        # Second cycle must NOT send a second MARKET 50% order while exchange state is uncertain!
+        asyncio.run(oms.process_tp1())
+        assert calls == 1

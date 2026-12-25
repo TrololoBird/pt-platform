@@ -763,3 +763,29 @@ def test_ws_disconnect_during_quote_abort_and_slow_rest_does_not_block_protectio
         assert svc._writer.fetchone("SELECT 1 FROM orders WHERE plan_id=?", (plan.plan_id,)) is None
 
     asyncio.run(run())
+
+
+def test_clean_startup_without_cutoff_skips_historical_pending_plans(
+    service: ExecutorService,
+) -> None:
+    svc = service
+    svc._cfg = replace(svc._cfg, execution=replace(svc._cfg.execution, min_plan_created_at_ms=0))
+    old_plan = replace(
+        _plan(),
+        plan_id="old_pending_backlog",
+        created_at_ms=svc._startup_ms - 60_000,
+        expires_at_ms=0,
+    )
+    new_plan = replace(
+        _plan(),
+        plan_id="fresh_after_start",
+        symbol="ETH/USDT:USDT",
+        created_at_ms=svc._startup_ms + 1_000,
+        expires_at_ms=0,
+    )
+    _publish(svc, old_plan)
+    _publish(svc, new_plan)
+    assert asyncio.run(svc._consume_new_trade_plans())
+    assert _consumed(svc, "old_pending_backlog") is None
+    assert _consumed(svc, "fresh_after_start") == ("WORKING", "")
+    _mock(svc._gw.create_entry_order).assert_awaited_once()

@@ -179,6 +179,29 @@ def _parse_bool_setting(
     return default
 
 
+def _parse_min_plan_cutoff_ms(env_map: dict[str, str], toml_val: Any) -> int:
+    env_raw = _lookup_env_setting("PT_MIN_PLAN_CREATED_AT_MS", env_map)
+    if env_raw is not None:
+        stripped = env_raw.strip()
+        if not stripped:
+            raise ValueError("PT_MIN_PLAN_CREATED_AT_MS must not be empty")
+        try:
+            cutoff = int(stripped)
+        except ValueError as exc:
+            raise ValueError(f"Invalid PT_MIN_PLAN_CREATED_AT_MS: {env_raw!r}") from exc
+    elif toml_val is not None:
+        if isinstance(toml_val, bool) or not isinstance(toml_val, int):
+            raise ValueError(f"min_plan_created_at_ms must be an integer, got {toml_val!r}")
+        cutoff = toml_val
+    else:
+        cutoff = 0
+    if cutoff < 0:
+        raise ValueError(f"min_plan_created_at_ms must be >= 0, got {cutoff}")
+    if 0 < cutoff < 1_000_000_000_000:
+        raise ValueError(
+            f"min_plan_created_at_ms must be in milliseconds (>= 1_000_000_000_000), got {cutoff}"
+        )
+    return cutoff
 
 
 def _parse_timeframes(env_raw: str | None, toml_val: Any) -> tuple[Timeframe, ...]:
@@ -379,17 +402,9 @@ def load_config(
         api_secret = _get_setting("BINGX_LIVE_API_SECRET", env_map, "") or _get_setting(
             "BINGX_API_SECRET", env_map, ""
         )
-    min_plan_created_at_ms = int(
-        _get_setting(
-            "PT_MIN_PLAN_CREATED_AT_MS",
-            env_map,
-            str(ex_cfg.get("min_plan_created_at_ms", 0)),
-        )
     kill_switch = _parse_bool_setting(
         "PT_KILL_SWITCH", env_map, ex_cfg.get("kill_switch"), default=True
     )
-    if min_plan_created_at_ms < 0:
-        raise ValueError(f"min_plan_created_at_ms must be >= 0, got {min_plan_created_at_ms}")
     min_plan_created_at_ms = _parse_min_plan_cutoff_ms(
         env_map, ex_cfg.get("min_plan_created_at_ms")
     )
