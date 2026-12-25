@@ -41,7 +41,7 @@ window.PTSignalStats = (() => {
         ? '<span class="tag-warn">Старый API: единицы MFE/MAE могут быть смешаны; значения не подтверждены</span> · '
         : s.closed_count > s.excursion_count
           ? `<span class="tag-warn">MFE/MAE: ${count(s.excursion_count)} закрытых в ценовых единицах; ${count(s.closed_count - s.excursion_count)} неподтверждённых исключено из среднего</span> · ` : "") +
-      `Спорные свечи ${count(s.same_bar_conflict_count)} · PF ${decimal(s.profit_factor_r)}</div>`;
+      `Спорные свечи ${count(s.same_bar_conflict_count)} · PF ${decimal(s.profit_factor_r)} · Модель: закрытие всей позиции, без TP1/БУ</div>`;
   }
 
   function groups(rows, title, trEnum, pf = true) {
@@ -93,7 +93,7 @@ window.PTSignalStats = (() => {
           "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Нет данных" };
         const targetSource = { SAME_TF_POC: "POC своего ТФ", HTF_POC: "POC старшего ТФ",
           PP: "ПП", UNKNOWN: "Нет данных" };
-        const vstLabels = { VST: "BingX VST", BINANCE_ONLY: "Только Binance" };
+        const vstLabels = { VST: "Предв. совместим с VST", BINANCE_ONLY: "Только Binance" };
         const squeezeLabels = { SQUEEZE: "Сжатие BB", NO_SQUEEZE: "Без сжатия", UNKNOWN: "Нет данных" };
         const trSafe = k => (format.trEnum ? format.trEnum(k) : String(k ?? "—"));
         const tfStructLabel = k => {

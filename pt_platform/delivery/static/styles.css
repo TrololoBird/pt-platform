@@ -1212,6 +1212,11 @@ tr.clickable:hover td { background: var(--accent-dim); }
 .app-shell.chart-fullscreen .chart-wrap {
   flex: 1 1 auto !important;
   height: calc(100vh - 86px) !important;
+  height: calc(100dvh - 86px) !important;
+}
+.app-shell.chart-fullscreen #chart-container {
+  min-height: 0 !important;
+  height: 100% !important;
 }
 
 /* Mobile pagination button & sticky bottom nav */

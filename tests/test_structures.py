@@ -423,3 +423,204 @@ def test_two_bar_return_can_close_inside_l1_before_reclaim() -> None:
     assert deep.state == "MITIGATED"
     assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
     assert near.first_touch_idx is None and result.double_trap_signal[-1] == 1
+
+
+def test_macro_height_ceiling_and_min_width_inside_cluster() -> None:
+    from pt_platform.indicators.accumulation import find_accumulation
+
+    # Macro window (width > 22) must enforce 6.0 * atr ceiling even with exit_close set.
+    wide_hi = [110.0, 90.5] * 25
+    wide_lo = [109.5, 90.0] * 25
+    assert find_accumulation(wide_hi, wide_lo, 50, 1.0, exit_close=112.0) is None
+    assert find_accumulation(wide_hi, wide_lo, 50, 4.0, exit_close=114.0) is not None
+
+    # Four-bar inside cluster (1 wide bar + 3 tight inner bars) must not collapse via trimming.
+    in_hi = [103.0, 100.2, 100.1, 100.2]
+    in_lo = [97.0, 99.8, 99.9, 99.8]
+    assert find_accumulation(in_hi, in_lo, 4, 3.0) is None
+
+
+def test_compact_hourly_exit_never_closes_inside_zone_bounds() -> None:
+    # Isolated wicks remain in structure_low/structure_high and FRVP, while [bottom, top]
+    # excludes the confirmed close so INSIDE_STRUCTURE cannot fire on confirmation.
+    seq: list[Bar] = [
+        (45086.7, 45327.6, 45050.0, 45201.7),
+        (45201.8, 45277.4, 44804.6, 44882.3),
+        (44882.2, 45162.8, 44783.9, 44943.3),
+        (44943.2, 45678.0, 44905.4, 45408.4),
+        (45408.4, 45850.0, 45408.3, 45739.1),
+        (45739.1, 45928.0, 45513.3, 45587.2),
+        (45587.2, 45613.6, 45430.8, 45533.1),
+        (45533.1, 46256.6, 45135.2, 45990.2),
+        (45990.2, 46293.6, 45054.3, 45515.0),
+        (45515.0, 45880.0, 45451.3, 45753.3),
+        (45753.4, 46388.0, 45739.4, 46257.8),
+        (46257.8, 46483.2, 46041.2, 46181.2),
+        (46181.2, 46260.7, 45833.3, 45868.1),
+        (45868.0, 46198.5, 45758.5, 46087.6),
+        (46087.6, 46217.7, 45818.0, 45971.5),
+        (45971.4, 45976.3, 45537.7, 45716.2),
+        (45716.2, 45725.5, 44488.0, 44820.2),
+        (44820.2, 45448.1, 44798.0, 45259.9),
+        (45259.9, 45522.4, 45140.7, 45227.6),
+        (45227.5, 45248.0, 44316.0, 44525.6),
+        (44525.6, 44831.0, 44421.4, 44719.2),
+        (44719.1, 44825.9, 44466.0, 44623.3),
+        (44623.3, 44870.7, 44490.0, 44807.9),
+        (44807.9, 45083.8, 44714.6, 44828.3),
+        (44828.2, 44913.6, 44730.0, 44806.7),
+        (44806.7, 44902.2, 44573.6, 44693.7),
+        (44693.6, 44752.8, 44350.5, 44397.5),
+        (44397.5, 44679.0, 44160.4, 44596.4),
+        (44596.5, 44695.4, 44418.2, 44520.0),
+        (44519.9, 44577.8, 44270.0, 44304.6),
+    ]
+    data = bars(seq)
+    result = compute_liquidity_detector(data, tf="1h")
+    for z in result.zones:
+        if z.kind == "PP":
+            continue
+        c = float(data.close[z.confirmed_idx])
+        assert (c > z.top) if z.direction == "BULL" else (c < z.bottom)
+        assert z.bottom <= z.poc <= z.top
+    late = result.zones[-1]
+    assert late.confirmed_idx == 29
+    assert late.structure_low == 44160.4 and late.structure_high == 45248.0
+    for end in range(1, len(data) + 1):
+        pref = compute_liquidity_detector(data.slice_prefix(end), tf="1h")
+        assert np.array_equal(pref.active_bull_count, result.active_bull_count[:end])
+        assert np.array_equal(pref.active_bear_count, result.active_bear_count[:end])
+        assert np.array_equal(pref.pp_signal, result.pp_signal[:end])
+        assert np.array_equal(pref.trap_signal, result.trap_signal[:end])
+        assert np.array_equal(pref.double_trap_signal, result.double_trap_signal[:end])
+        assert np.array_equal(pref.mitigated_signal, result.mitigated_signal[:end])
+        assert np.array_equal(pref.wick_poke_signal, result.wick_poke_signal[:end])
+        expected_ids = [
+            (z.confirmed_idx, z.kind, z.bottom, z.top, z.poc, z.structure_low, z.structure_high)
+            for z in result.zones
+            if z.confirmed_idx < end
+        ]
+        actual_ids = [
+            (z.confirmed_idx, z.kind, z.bottom, z.top, z.poc, z.structure_low, z.structure_high)
+            for z in pref.zones
+        ]
+        assert actual_ids == expected_ids
+
+
+def test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap() -> None:
+    # Multi-bar crossing past far VA edge without reaction flips BULL -> BEAR TRAP.
+    data = bars(
+        [
+            *BASE,
+            BREAK,
+            (101.5, 102.0, 99.6, 99.8),
+            (99.8, 99.9, 98.4, 98.6),
+            (98.6, 98.8, 97.5, 97.8),
+        ]
+    )
+    res = compute_liquidity_detector(data)
+    z = res.zones[0]
+    assert z.state == "TRAP"
+    assert z.direction == "BEAR"
+    assert z.original_direction == "BULL"
+    assert z.trap_idx == 23
+    assert res.trap_signal[23] == -1
+    for end in range(1, len(data) + 1):
+        pref = compute_liquidity_detector(data.slice_prefix(end))
+        assert np.array_equal(pref.trap_signal, res.trap_signal[:end])
+
+    # Multi-bar TRAP on upper base followed within 2 bars by squeeze into deep base -> DOUBLE_TRAP.
+    upper = [(o + 4, h + 4, low + 4, c + 4) for o, h, low, c in BASE]
+    sq_data = bars(
+        [
+            *BASE,
+            BREAK,
+            *upper,
+            (104, 108, 104, 107),
+            (104.5, 104.8, 102.4, 102.6),
+            (102.6, 102.8, 101.8, 102.0),
+            (102.0, 108.0, 100.0, 107.0),
+        ]
+    )
+    sq_res = compute_liquidity_detector(sq_data)
+    deep, near = [x for x in sq_res.zones if x.kind == "BASE"]
+    assert deep.state == "MITIGATED"
+    assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
+    assert sq_res.double_trap_signal[-1] == 1
+    for end in range(1, len(sq_data) + 1):
+        sq_pref = compute_liquidity_detector(sq_data.slice_prefix(end))
+        assert np.array_equal(sq_pref.trap_signal, sq_res.trap_signal[:end])
+        assert np.array_equal(sq_pref.double_trap_signal, sq_res.double_trap_signal[:end])
+
+
+def test_rapid_v_reversal_arms_second_pp_without_clearing_all_pivots() -> None:
+    from pt_platform.indicators.swing_breaks import confirmed_breaks
+
+    # Uptrend L(3), H(7), HL(11), HH(15) breaks down at 19..20 (BEAR PP),
+    # then rapid V-bottom LL(23), LH(27), LL2(31) arms BULL PP on LH(27) without
+    # waiting for 4 brand-new pivots.
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 39
+    for idx in range(21, 35):
+        seq[idx] = (88, 90, 86, 88)
+    seq[3] = (96, 100, 90, 94)
+    seq[7] = (102, 105, 100, 104)
+    seq[11] = (97, 100, 92, 94)
+    seq[15] = (102, 108, 100, 104)
+    seq[19:21] = [(91, 91.5, 90, 90.5), (90.5, 91, 89, 90)]
+    seq[23] = (86, 89, 82, 85)
+    seq[27] = (95, 98, 93, 96)
+    seq[31] = (84, 86, 78, 80)
+    seq[35:37] = [(99, 101, 98.5, 100), (100, 102, 99, 101)]
+    data = bars(seq)
+    events = list(confirmed_breaks(data))
+    assert len(events) == 2
+    assert (events[0][0], events[0][1].bull, events[0][1].pivot) == (20, False, 11)
+    assert (events[1][0], events[1][1].bull, events[1][1].pivot) == (36, True, 27)
+    for cut in range(1, len(data) + 1):
+        assert list(confirmed_breaks(data.slice_prefix(cut))) == [
+            (t, b) for t, b in events if t < cut
+        ]
+
+
+def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> None:
+    # Deep BULL base around [90, 92], parent BULL base [99, 101], child BASE_PLUS_BASE [101.2, 103]
+    deep_seq: list[Bar] = [(o - 9.0, h - 9.0, low - 9.0, c - 9.0) for o, h, low, c in BASE]
+    deep_break: Bar = (91.5, 101.0, 91.5, 100.2)
+    parent_seq: list[Bar] = list(BASE)
+    parent_break: Bar = (100.5, 102.5, 100.4, 102.2)
+    child_seq: list[Bar] = [(o + 2.2, h + 2.0, low + 2.2, c + 2.0) for o, h, low, c in BASE]
+    child_break: Bar = (102.8, 105.0, 102.7, 104.5)
+    prefix: list[Bar] = [*deep_seq, deep_break, *parent_seq, parent_break, *child_seq, child_break]
+
+    # 1-bar DOUBLE_TRAP directly from ACTIVE BASE_PLUS_BASE
+    one_bar = bars([*prefix, (104.0, 105.5, 91.0, 104.5)])
+    res_1 = compute_liquidity_detector(one_bar)
+    dt_1 = next(
+        z for z in res_1.zones if z.state == "DOUBLE_TRAP" and z.construct == "BASE_PLUS_BASE"
+    )
+    assert dt_1.direction == "BULL"
+    assert (dt_1.structure_low, dt_1.structure_high) == (99.0, 103.0)
+
+    # 2-bar TRAP -> DOUBLE_TRAP across two closed candles
+    two_bar = bars(
+        [
+            *prefix,
+            (103.8, 104.0, 98.5, 98.7),
+            (98.7, 105.5, 91.0, 104.5),
+        ]
+    )
+    mid_res = compute_liquidity_detector(two_bar.slice_prefix(len(prefix) + 1))
+    mid_trap = next(z for z in mid_res.zones if z.construct == "BASE_PLUS_BASE")
+    assert mid_trap.state == "TRAP" and mid_trap.structure_low is None
+
+    res_2 = compute_liquidity_detector(two_bar)
+    dt_2 = next(
+        z for z in res_2.zones if z.state == "DOUBLE_TRAP" and z.construct == "BASE_PLUS_BASE"
+    )
+    assert dt_2.direction == "BULL"
+    assert (dt_2.structure_low, dt_2.structure_high) == (dt_1.structure_low, dt_1.structure_high)
+
+    for end in range(1, len(two_bar) + 1):
+        pref = compute_liquidity_detector(two_bar.slice_prefix(end))
+        assert np.array_equal(pref.trap_signal, res_2.trap_signal[:end])
+        assert np.array_equal(pref.double_trap_signal, res_2.double_trap_signal[:end])

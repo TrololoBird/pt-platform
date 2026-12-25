@@ -19,6 +19,7 @@ from typing import Literal
 import numpy as np
 
 from pt_platform.indicators.common import (
+    OI_MAX_AGE_MS,
     FloatArr,
     IntArr,
     OHLCVArrays,
@@ -30,8 +31,6 @@ from pt_platform.indicators.common import (
 
 PeakDumpGrade = Literal["DIAMOND", "GOLDEN", "SNIPER"]
 PeakDumpSide = Literal["PEAK", "DUMP"]
-
-OI_MAX_AGE_MS = 600_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,14 +160,14 @@ def compute_peak_dump(
     raw_grade = np.where(peak_diamond, -1, raw_grade)
     raw_grade = np.where(peak_golden, -2, raw_grade)
     raw_grade = np.where(peak_sniper, -3, raw_grade)
-    raw_grade[: min(14, n)] = 0
+    raw_grade[: min(50, n)] = 0
 
     # Episode & grade-upgrade deduplication (eliminates consecutive DIAMOND spam in trends)
     grade_code = np.zeros(n, dtype=np.int64)
     peak_best = 0
     dump_best = 0
     reset_z = 1.5
-    for i in range(14, n):
+    for i in range(50, n):
         zi = float(z_dev[i])
         if zi < reset_z:
             peak_best = 0

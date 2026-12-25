@@ -29,6 +29,7 @@ from pt_platform.delivery.telegram import (
     truncate_safe_html,
 )
 from pt_platform.delivery.web_api import create_app
+from pt_platform.storage.db import ReadOnlyPool
 
 LOGGER = logging.getLogger("pt_platform.delivery.service")
 
@@ -139,20 +140,105 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
     return enqueued
 
 
-def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> None:
+def _is_unresolved_oms_p0(
+    pool: object,
+    event_type: str,
+    sym: str,
+    created_ms: int,
+) -> bool:
+    """Return True when an older OMS P0 event still has active unresolved DB evidence."""
+    if not isinstance(pool, ReadOnlyPool):
+        return False
+
+    hb = pool.fetchone(
+        "SELECT auth_locked, reconciled, last_reconcile_ms FROM executor_heartbeat WHERE id = 1;"
+    )
+    if hb is not None:
+        auth_locked = bool(hb[0])
+        reconciled = bool(hb[1])
+        last_rec_ms = int(hb[2] or 0)
+        if auth_locked and event_type == "AUTH_P0":
+            return True
+        if not reconciled and (last_rec_ms == 0 or last_rec_ms <= created_ms):
+            return True
+
+    if (
+        pool.fetchone(
+            """SELECT 1 FROM orders
+               WHERE owner='BOT'
+                 AND (protection_pending = 1 OR status IN ('IN_FLIGHT', 'QUEUED'))
+                 AND (? = '' OR symbol = ?)
+               LIMIT 1;""",
+            (sym, sym),
+        )
+        is not None
+    ):
+        return True
+
+    return (
+        pool.fetchone(
+            """SELECT 1 FROM positions
+               WHERE amount > 0 AND origin = 'UNKNOWN'
+                 AND (? = '' OR symbol = ?)
+               LIMIT 1;""",
+            (sym, sym),
+        )
+        is not None
+    )
+
+
+def _format_oms_event_text(
+    severity: str,
+    event_type: str,
+    symbol: str,
+    message: str,
+) -> str:
+    header = f"{severity} {event_type}" + (f" | {symbol}" if symbol else "")
+    return truncate_safe_html(header, message, max_len=3500)
+
+
+def _recover_old_oms_p0(pool: ReadOnlyPool, tg: TelegramDispatcher, cutoff_ms: int) -> int:
+    recovered = 0
+    old_p0_rows = pool.fetchall_tuples(
+        """
+        SELECT id, severity, event_type, symbol, message, created_at_ms
+        FROM oms_events
+        WHERE created_at_ms < ? AND severity = 'P0'
+        ORDER BY id ASC;
+        """,
+        (cutoff_ms,),
+    )
+    for eid_raw, sev_raw, evt_raw, sym_raw, msg_raw, created_raw in old_p0_rows:
+        evt_type = str(evt_raw or "")
+        sym = str(sym_raw or "")
+        created_ms = int(created_raw or 0)
+        if not _is_unresolved_oms_p0(pool, evt_type, sym, created_ms):
+            continue
+        eid = int(eid_raw)
+        if tg.enqueue(
+            topic="system",
+            text=_format_oms_event_text(str(sev_raw), evt_type, sym, str(msg_raw)),
+            priority=PRIORITY_P0,
+            dedup_key=f"oms_event_{eid}_{created_ms}",
+        ):
+            recovered += 1
+    row = pool.fetchone(
+        "SELECT COALESCE(MAX(id), 0) FROM oms_events WHERE created_at_ms < ?;",
+        (cutoff_ms,),
+    )
+    if row is not None:
+        tg.init_cursor_if_missing("last_oms_event_id", str(int(row[0])))
+    return recovered
+
+
+def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
     pool = runtime.execution_pool
     if pool is None:
-        return
+        return 0
     raw = tg.get_state("last_oms_event_id")
     if raw is None:
         cutoff_ms = int(time.time() * 1000) - 120_000
-        row = pool.fetchone(
-            "SELECT COALESCE(MAX(id), 0) FROM oms_events WHERE created_at_ms < ?;",
-            (cutoff_ms,),
-        )
-        if row is not None:
-            tg.init_cursor_if_missing("last_oms_event_id", str(row[0]))
-        return
+        return _recover_old_oms_p0(pool, tg, cutoff_ms)
     mx_row = pool.fetchone("SELECT COALESCE(MAX(id), 0) FROM oms_events;")
     mx = int(mx_row[0]) if mx_row is not None else 0
     try:
@@ -162,6 +248,7 @@ def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> N
     if cur > mx:
         LOGGER.warning("OMS event cursor %s ahead of max id %d; resetting to 0", raw, mx)
         tg.set_state("last_oms_event_id", "0")
+    return 0
 
 
 def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
@@ -171,16 +258,15 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         runtime.tg_worker_status["oms_events_error"] = ""
         return 0
     try:
-        _init_oms_cursor_safe(runtime, tg)
+        enqueued = _init_oms_cursor_safe(runtime, tg)
     except sqlite3.Error as exc:
         LOGGER.warning("OMS cursor init failed: %s", exc)
         runtime.tg_worker_status["oms_events_error"] = str(exc)
         return 0
     cursor = int(tg.get_state("last_oms_event_id") or "0")
-    enqueued = 0
     while True:
         try:
-            rows = runtime.execution_pool.fetchall(
+            rows = runtime.execution_pool.fetchall_tuples(
                 """
                 SELECT id, severity, event_type, symbol, message, created_at_ms
                 FROM oms_events
@@ -198,9 +284,9 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         if not rows:
             break
         pending_skip_eid: int | None = None
-        for r in rows:
-            eid = int(r["id"])
-            sev = str(r["severity"])
+        for eid_raw, sev_raw, evt_raw, sym_raw, msg_raw, created_raw in rows:
+            eid = int(eid_raw)
+            sev = str(sev_raw)
             if sev not in ("P0", "P1"):
                 pending_skip_eid = eid
                 cursor = eid
@@ -209,10 +295,8 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
                 tg.set_state("last_oms_event_id", str(pending_skip_eid))
                 pending_skip_eid = None
             prio = _SEVERITY_MAP[sev]
-            sym = str(r["symbol"] or "")
-            header = f"{sev} {r['event_type']}" + (f" | {sym}" if sym else "")
-            text = truncate_safe_html(header, str(r["message"]), max_len=3500)
-            created_ms = int(r["created_at_ms"] or 0)
+            text = _format_oms_event_text(sev, str(evt_raw or ""), str(sym_raw or ""), str(msg_raw))
+            created_ms = int(created_raw or 0)
             if tg.enqueue(
                 topic="system",
                 text=text,
@@ -247,16 +331,21 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
         as_of_open_ts=bar,
     )
     plan_id = key.get("plan_id")
-    entry = sl = tp = None
+    entry = sl = tp = tp1 = None
     if plan_id:
         row = runtime.market_pool.fetchone(
-            "SELECT entry_price, sl_price, tp_price FROM trade_plans "
+            "SELECT entry_price, sl_price, tp_price, meta_json FROM trade_plans "
             "WHERE plan_id = ? AND symbol = ? AND tf = ? AND strategy_bar_ts = ?;",
             (plan_id, symbol, tf, bar),
         )
         if row is None:
             raise ValueError("No matching plan for alert bar")
         entry, sl, tp = float(row["entry_price"]), float(row["sl_price"]), float(row["tp_price"])
+        meta = loads(row["meta_json"]) if row["meta_json"] else {}
+        if isinstance(meta, dict):
+            raw_tp1 = meta.get("tp1_price")
+            if isinstance(raw_tp1, (int, float)) and not isinstance(raw_tp1, bool) and raw_tp1 > 0:
+                tp1 = float(raw_tp1)
     return ChartRenderRequest(
         symbol=symbol,
         tf=tf,
@@ -269,6 +358,7 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
         entry_price=entry,
         sl_price=sl,
         tp_price=tp,
+        tp1_price=tp1,
         layers=("reversal",)
         if market == "spot"
         else ("liquidity", "heatmap", "peak_dump", "disbalance"),

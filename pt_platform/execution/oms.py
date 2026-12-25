@@ -28,12 +28,15 @@ from pt_platform.storage.execution_store import (
     clear_protection_pending,
     infer_order_meta,
     insert_queued_order,
+    list_dirty_pnl_symbols,
     list_expired_bot_entries,
     list_non_terminal_orders,
     list_protection_pending_entries,
+    mark_fills_dirty_if_present_conn,
     parse_finite_float,
     parse_int_ts,
     parse_opt_finite_float,
+    parse_position_state,
     parse_positive_float,
     position_direction_and_side,
     record_fills_batch,
@@ -42,6 +45,7 @@ from pt_platform.storage.execution_store import (
     upsert_order_conn,
 )
 from pt_platform.storage.trade_journal import record_entry_plan, record_position_mark
+from pt_platform.strategies.common import StrategyPolicy
 
 LOGGER = logging.getLogger("pt_platform.execution.oms")
 
@@ -63,7 +67,14 @@ class ExchangeGatewayProtocol(Protocol):
     account_id: str
 
     def format_price(self, symbol: str, price: float) -> float: ...
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float: ...
+    def format_be_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float: ...
     def format_amount(self, symbol: str, amount: float) -> float: ...
+    async def ensure_leverage(self, symbol: str, leverage: int) -> None: ...
     async def create_entry_order(
         self,
         *,
@@ -127,20 +138,54 @@ class OrderManagementSystem:
         writer: DBWriter,
         gateway: ExchangeGatewayProtocol,
         on_p0_alert: Callable[[str], None] | None = None,
-        enable_tp1_breakeven: bool = False,
+        on_reconcile_invalidated: Callable[[], None] | None = None,
+        enable_tp1_breakeven: bool = True,
         single_intraday_slot: bool = False,
+        leverage: int = 5,
     ) -> None:
         self.enable_tp1_breakeven = enable_tp1_breakeven
         self.single_intraday_slot = single_intraday_slot
+        self._leverage = leverage
         self._writer = writer
         self._gw = gateway
         self._on_p0_alert = on_p0_alert
+        self._on_reconcile_invalidated = on_reconcile_invalidated
         self._locks: dict[str, asyncio.Lock] = {}
-        self.reconciled: bool = False
+        self._reconciled: bool = False
+        self.reconcile_epoch: int = 0
         self.last_reconcile_ms: int = 0
         self.auth_locked: bool = False
         self.fill_gaps: set[str] = set()
         self._used_fallback_sl: set[tuple[str, str]] = set()
+
+    @property
+    def reconciled(self) -> bool:
+        return self._reconciled
+
+    @reconciled.setter
+    def reconciled(self, value: bool) -> None:
+        self._reconciled = bool(value)
+        if not value:
+            self.reconcile_epoch += 1
+            if self._on_reconcile_invalidated is not None:
+                self._on_reconcile_invalidated()
+
+    def rebuild_dirty_pnl(self, symbol: str | None = None) -> int:
+        """Rebuild FIFO PnL for any symbols whose fills or bot order bindings changed."""
+        symbols = (
+            [symbol]
+            if symbol
+            else list_dirty_pnl_symbols(self._writer, account_id=self.account_id, mode=self.mode)
+        )
+        rebuilt = 0
+        for sym in symbols:
+            if not symbol or sym in list_dirty_pnl_symbols(
+                self._writer, account_id=self.account_id, mode=self.mode
+            ):
+                rebuilt += reconstruct_trades_pnl_from_fills(
+                    self._writer, sym, account_id=self.account_id, mode=self.mode
+                )
+        return rebuilt
 
     @property
     def account_id(self) -> str:
@@ -308,7 +353,24 @@ class OrderManagementSystem:
                 )
 
         await self.sync_recent_fills()
+        self.rebuild_dirty_pnl()
         # 3. Reconcile positions with strict ownership & BOTH/Hedge direction normalization
+        parsed_positions: list[
+            tuple[dict[str, Any], Literal["LONG", "SHORT"] | None, str, float | None]
+        ] = []
+        for pos in positions:
+            direction, pos_side, contracts = parse_position_state(pos, hedged=self._gw.hedged)
+            if contracts is None:
+                sym = str(pos.get("symbol") or "")
+                self.reconciled = False
+                self._safe_emit_p0(
+                    f"Corrupt/non-finite position quantity during reconcile on {sym}: {pos!r}",
+                    event_type="CORRUPT_POSITION_PAYLOAD",
+                    symbol=sym,
+                )
+                return False
+            parsed_positions.append((pos, direction, pos_side, contracts))
+
         internal_to_verify: list[
             tuple[str, Literal["LONG", "SHORT"], float, str, str, float, float, str]
         ] = []
@@ -318,11 +380,8 @@ class OrderManagementSystem:
                 "DELETE FROM positions WHERE account_id = ? AND mode = ?;",
                 (self.account_id, self.mode),
             )
-            for pos in positions:
-                direction, pos_side, contracts = position_direction_and_side(
-                    pos, hedged=self._gw.hedged
-                )
-                if contracts <= 0.0:
+            for pos, direction, pos_side, contracts in parsed_positions:
+                if contracts is None or contracts <= 0.0:
                     continue
                 sym = str(pos.get("symbol") or "")
                 if not sym or direction is None:
@@ -472,6 +531,7 @@ class OrderManagementSystem:
                 except _RECONCILIATION_ERRORS as exc:
                     all_ok = False
                     LOGGER.warning("Order resolve retry for %s (%s): %s", coid, sym, exc)
+        self.rebuild_dirty_pnl()
         return all_ok
 
     async def _resolve_missing_order(
@@ -565,17 +625,24 @@ class OrderManagementSystem:
         if symbol in self.fill_gaps:
             return False
 
+        pos_entry_price: float | None = None
+
         async def current_qty() -> float:
+            nonlocal pos_entry_price
             positions = await self._gw.fetch_positions([symbol])
             total = 0.0
             for position in positions:
                 if position.get("symbol") != symbol:
                     continue
-                d, side, qty = position_direction_and_side(position, hedged=self._gw.hedged)
+                d, side, qty = parse_position_state(position, hedged=self._gw.hedged)
+                if qty is None:
+                    raise ValueError("Corrupt or non-finite position quantity")
                 if qty and (d is None or (side == ps and d != direction)):
                     raise ValueError("Unknown or conflicting position side")
                 if side == ps:
                     total += qty
+                    if pos_entry_price is None:
+                        pos_entry_price = parse_positive_float(position.get("entryPrice"))
             if total:
                 _, meta = self._prove_position_ownership(
                     symbol=symbol, position_side=ps, direction=direction, contracts=total
@@ -630,16 +697,32 @@ class OrderManagementSystem:
             return False
 
         rows = self._writer.fetchall(
-            """SELECT role, exchange_order_id,trigger_order_id FROM orders
+            """SELECT role, exchange_order_id, trigger_order_id, avg_price, price FROM orders
             WHERE account_id=? AND mode=? AND symbol=?
                 AND position_side=? AND plan_id=? AND owner='BOT'""",
             (*scope, plan_id),
         )
         entries = {str(r[1]) for r in rows if r[0] == "ENTRY" and r[1]}
+        avg_entry: float | None = None
+        for r in rows:
+            if r[0] == "ENTRY":
+                avg_entry = parse_positive_float(r[3]) or parse_positive_float(r[4])
+                if avg_entry is not None:
+                    break
+        if avg_entry is None:
+            avg_entry = pos_entry_price
+        sign = 1 if direction == "LONG" else -1
+
+        def format_protection_price(kind: Kind, raw_price: float) -> float:
+            if kind == "STOP_MARKET":
+                if avg_entry is not None and sign * (raw_price - avg_entry) > 0:
+                    return self._gw.format_be_price(symbol, raw_price, direction=direction)
+                return self._gw.format_sl_price(symbol, raw_price, direction=direction)
+            return self._gw.format_price(symbol, raw_price)
 
         async def repair(kind: Kind, price: float) -> bool:
             role = "SL" if kind == "STOP_MARKET" else "TP"
-            price = self._gw.format_price(symbol, price)
+            price = format_protection_price(kind, price)
             known = {
                 str(v)
                 for r in rows
@@ -722,7 +805,7 @@ class OrderManagementSystem:
                 if role == "TP":
                     raise
                 if fallback_sl_price is not None:
-                    fb = self._gw.format_price(symbol, fallback_sl_price)
+                    fb = format_protection_price(kind, fallback_sl_price)
                     if fb != price and fb > 0:
                         LOGGER.warning(
                             "SL %s rejected on %s (%s); attempting fallback SL %s",
@@ -771,8 +854,32 @@ class OrderManagementSystem:
                 )
                 # A timed-out creation may have succeeded. Check for a live stop.
                 current = coverage(await self._gw.fetch_open_orders(symbol))
-                if current.foreign or current.owned:
+                if current.valid:
+                    return True
+                if current.foreign:
                     return False
+                for oid in current.owned:
+                    try:
+                        await self._gw.cancel_order(oid, symbol)
+                    except ccxt.OrderNotFound:
+                        LOGGER.info(
+                            "Incomplete owned %s %s already absent on %s", role, oid, symbol
+                        )
+                    except _EXCHANGE_ERRORS as cancel_exc:
+                        LOGGER.warning(
+                            "Cancel incomplete owned %s %s (%s) failed: %s",
+                            role,
+                            oid,
+                            symbol,
+                            cancel_exc,
+                        )
+                    else:
+                        self._writer.execute(
+                            """UPDATE orders SET status='CANCELLED', updated_at_ms=?
+                               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                                 AND exchange_order_id=? AND owner='BOT' AND role=?""",
+                            (int(time.time() * 1000), *scope, oid, role),
+                        )
                 for order in orders:
                     oid, _ = exchange_ids(order)
                     if oid in entries and order.get("symbol") == symbol:
@@ -882,6 +989,14 @@ class OrderManagementSystem:
                        AND tp1_sent=0""",
                     (self.account_id, self.mode, symbol, ps, plan_id),
                 )
+            mark_fills_dirty_if_present_conn(
+                conn,
+                account_id=self.account_id,
+                mode=self.mode,
+                symbol=symbol,
+                now_ms=now,
+            )
+        self.rebuild_dirty_pnl(symbol)
 
     async def execute_plan(
         self,
@@ -889,6 +1004,7 @@ class OrderManagementSystem:
         plan: TradePlan,
         recheck_before_send: Callable[[], Awaitable[tuple[float, str]]],
         single_intraday_slot: bool | None = None,
+        pre_send_gate: Callable[[], str | None] | None = None,
     ) -> OrderStatus:
         """Execute a risk-approved TradePlan under per-symbol lock with strict pre-send recheck."""
         coid = make_client_order_id(plan.plan_id, "entry")
@@ -948,13 +1064,24 @@ class OrderManagementSystem:
                     )
                     raw_tp1 = None
                 parsed_tp1 = parse_opt_finite_float(raw_tp1)
-                if (
-                    parsed_tp1 is not None
-                    and min(plan.entry_price, plan.tp_price)
-                    < parsed_tp1
-                    < max(plan.entry_price, plan.tp_price)
-                ):
-                    tp1_val = self._gw.format_price(plan.symbol, parsed_tp1)
+                if parsed_tp1 is not None:
+                    cand_tp1 = self._gw.format_price(plan.symbol, parsed_tp1)
+                    eff_entry = self._gw.format_price(plan.symbol, plan.entry_price)
+                    eff_tp = self._gw.format_price(plan.symbol, plan.tp_price)
+                    valid_tp1 = (
+                        eff_entry < cand_tp1 < eff_tp
+                        if plan.direction == "LONG"
+                        else eff_tp < cand_tp1 < eff_entry
+                    )
+                    if valid_tp1:
+                        tp1_val = cand_tp1
+                    else:
+                        LOGGER.warning(
+                            "Ignoring invalid rounded tp1_price=%r (formatted=%r) on %s",
+                            raw_tp1,
+                            cand_tp1,
+                            plan.plan_id,
+                        )
                 elif raw_tp1 is not None:
                     LOGGER.warning("Ignoring invalid tp1_price=%r on %s", raw_tp1, plan.plan_id)
 
@@ -992,6 +1119,45 @@ class OrderManagementSystem:
                     AND symbol=? AND position_side=? AND client_order_id=?""",
                     (tp1_val, self.account_id, self.mode, plan.symbol, pos_side, coid),
                 )
+            try:
+                await self._gw.ensure_leverage(plan.symbol, self._leverage)
+            except _EXCHANGE_ERRORS as exc:
+                kind = classify_ccxt_error(exc)
+                err_ts = int(time.time() * 1000)
+                if kind == GatewayErrorKind.AUTH_P0:
+                    self.auth_locked = True
+                    self._safe_emit_p0(
+                        f"BingX auth failed on {plan.symbol}: {exc}",
+                        event_type="AUTH_P0",
+                        symbol=plan.symbol,
+                    )
+                update_order_status(
+                    self._writer,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    symbol=plan.symbol,
+                    position_side=pos_side,
+                    client_order_id=coid,
+                    status=OrderStatus.REJECTED,
+                    now_ms=err_ts,
+                    raw_error=str(exc),
+                )
+                return OrderStatus.REJECTED
+            if pre_send_gate is not None:
+                gate_err = pre_send_gate()
+                if gate_err:
+                    update_order_status(
+                        self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        symbol=plan.symbol,
+                        position_side=pos_side,
+                        client_order_id=coid,
+                        status=OrderStatus.REJECTED,
+                        now_ms=int(time.time() * 1000),
+                        raw_error=gate_err,
+                    )
+                    return OrderStatus.REJECTED
             try:
                 resp = await self._gw.create_entry_order(
                     symbol=plan.symbol,
@@ -1149,18 +1315,29 @@ class OrderManagementSystem:
                             coid,
                         )
                     )
+        self.rebuild_dirty_pnl()
         return triggers
 
     def handle_ws_positions(self, positions: list[dict[str, Any]]) -> list[str]:
         """Upsert WS positions with signed direction normalization & event_ts_ms guard."""
         now_ms = int(time.time() * 1000)
         closed_syms: list[str] = []
+        corrupt_seen = False
         with self._writer.transaction() as conn:
             for pos in positions:
                 sym = str(pos.get("symbol") or "")
                 if not sym:
                     continue
-                direction, pos_side, amt = position_direction_and_side(pos, hedged=self._gw.hedged)
+                direction, pos_side, amt = parse_position_state(pos, hedged=self._gw.hedged)
+                if amt is None:
+                    LOGGER.warning(
+                        "Ignoring corrupt/non-finite WS position qty on %s (%s): %r",
+                        sym,
+                        pos_side,
+                        pos,
+                    )
+                    corrupt_seen = True
+                    continue
                 ev_ts = parse_int_ts(pos.get("lastUpdateTimestamp") or pos.get("timestamp"), now_ms)
                 existing = conn.execute(
                     "SELECT event_ts_ms, origin FROM positions "
@@ -1240,6 +1417,8 @@ class OrderManagementSystem:
                         now_ms,
                     ),
                 )
+        if corrupt_seen:
+            self.reconciled = False
         return closed_syms
 
     async def poll_and_expire_orders(
@@ -1322,7 +1501,7 @@ class OrderManagementSystem:
         """
         pos_rows = self._writer.fetchall(
             """
-            SELECT symbol, position_side, amount, entry_price, mark_price
+            SELECT symbol, position_side, amount, entry_price, mark_price, opened_at_ms, event_ts_ms
             FROM positions
             WHERE account_id = ? AND mode = ? AND amount > 0;
             """,
@@ -1364,8 +1543,22 @@ class OrderManagementSystem:
             occupied_slots.add(slot_key)
             amt = abs(float(r["amount"]))
             pos_qty_by_key[slot_key] = pos_qty_by_key.get(slot_key, 0.0) + amt
+            pos_mark = parse_positive_float(r["mark_price"])
+            pos_ts = int(r["event_ts_ms"] or 0)
+            sampled_row = self._writer.fetchone(
+                """SELECT mark_price, observed_at_ms FROM position_marks
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                   ORDER BY observed_at_ms DESC LIMIT 1;""",
+                (self.account_id, self.mode, s, ps),
+            )
+            sampled_mark = (
+                parse_positive_float(sampled_row["mark_price"])
+                if sampled_row is not None and int(sampled_row["observed_at_ms"] or 0) >= pos_ts
+                else None
+            )
             px = (
-                parse_positive_float(r["mark_price"])
+                sampled_mark
+                or pos_mark
                 or (parse_positive_float(quote_mark) if s == symbol else None)
                 or parse_positive_float(r["entry_price"])
             )
@@ -1378,11 +1571,16 @@ class OrderManagementSystem:
             ps = str(r["position_side"])
             slot_key = (s, ps) if self._gw.hedged else (s, "BOTH")
             st = str(r["status"])
-            amt = float(r["amount"])
-            filled = float(r["filled"]) or float(r["amount"])
-            px = float(r["avg_price"] or r["price"] or (quote_mark if s == symbol else 0.0))
+            amt = parse_finite_float(r["amount"], 0.0)
+            filled = parse_finite_float(r["filled"], 0.0)
+            px = (
+                parse_positive_float(r["avg_price"])
+                or parse_positive_float(r["price"])
+                or (parse_positive_float(quote_mark) if s == symbol else None)
+                or 0.0
+            )
 
-            if st not in ("FILLED", "CANCELLED"):
+            if st not in ("FILLED", "CANCELLED", "EXPIRED", "REJECTED"):
                 occupied_slots.add(slot_key)
                 rem = max(amt - filled, 0.0)
                 if rem > 0.0:
@@ -1486,7 +1684,19 @@ class OrderManagementSystem:
                 trades = await self._gw.fetch_my_trades(sym, since=since_ms, limit=100)
                 occurrences: dict[str, int] = {}
                 batch: list[
-                    tuple[str, str | None, str | None, str, str, str, float, float, float, str, int]
+                    tuple[
+                        str,
+                        str | None,
+                        str | None,
+                        str,
+                        str,
+                        str,
+                        float,
+                        float,
+                        float | None,
+                        str,
+                        int,
+                    ]
                 ] = []
                 for tr in trades:
                     raw_info = tr.get("info")
@@ -1513,14 +1723,18 @@ class OrderManagementSystem:
                         raise ValueError("Malformed fill fee payload")
                     fee = raw_fee or {}
                     currency = str(fee.get("currency") or info.get("currency") or "UNKNOWN")
-                    cost = parse_opt_finite_float(fee.get("cost"))
-                    if fee.get("cost") is not None and cost is None:
-                        raise ValueError("Non-finite fill fee")
-                    cost_val = cost if cost is not None else 0.0
+                    raw_cost = fee.get("cost")
+                    if raw_cost is not None:
+                        cost_val: float | None = parse_opt_finite_float(raw_cost)
+                        if cost_val is None:
+                            raise ValueError("Non-finite fill fee")
+                    else:
+                        cost_val = None
                     fid = str(tr.get("id") or "")
                     if not fid:
                         # Count identical fills per window when tradeId is absent.
-                        base = f"{order_id}:{ts_ms}:{side}:{ps}:{price}:{qty}:{currency}:{cost_val}"
+                        cost_tag = "none" if cost_val is None else f"{cost_val}"
+                        base = f"{order_id}:{ts_ms}:{side}:{ps}:{price}:{qty}:{currency}:{cost_tag}"
                         occurrences[base] = occurrences.get(base, 0) + 1
                         fid = f"{base}:{occurrences[base]}"
                     batch.append(
@@ -1629,6 +1843,178 @@ class OrderManagementSystem:
         )
         return True
 
+    async def _cancel_partial_entry_before_tp1(
+        self,
+        *,
+        symbol: str,
+        ps: str,
+        plan: str,
+        coid: str,
+        direction: Literal["LONG", "SHORT"],
+        ex_id: str | None,
+        prev_filled: float,
+        sl_price: float,
+        tp_price: float,
+    ) -> tuple[bool, float, Decimal, float | None]:
+        """Cancel remaining open ENTRY order on a PARTIALLY_FILLED fill before TP1/BE."""
+        if not ex_id:
+            LOGGER.warning(
+                "Cannot cancel PARTIALLY_FILLED entry %s without exchange_order_id",
+                coid,
+            )
+            return False, 0.0, Decimal("0"), None
+        try:
+            await self._gw.cancel_order(ex_id, symbol)
+        except ccxt.OrderNotFound:
+            LOGGER.info("PARTIALLY_FILLED entry %s already absent on %s", coid, symbol)
+        except _EXCHANGE_ERRORS as exc:
+            LOGGER.warning("Cancel PARTIALLY_FILLED entry %s (%s) failed: %s", coid, symbol, exc)
+        try:
+            final_ord = await self._gw.fetch_order(ex_id, symbol)
+        except _RECONCILIATION_ERRORS as exc:
+            LOGGER.warning("Post-cancel fetch failed for %s (%s): %s", coid, symbol, exc)
+            return False, 0.0, Decimal("0"), None
+        with self._writer.transaction() as conn:
+            _, final_filled, _ = upsert_order_conn(
+                conn,
+                final_ord,
+                account_id=self.account_id,
+                mode=self.mode,
+                now_ms=int(time.time() * 1000),
+                hedged=self._gw.hedged,
+            )
+        updated = self._writer.fetchone(
+            """SELECT status, filled, avg_price FROM orders
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                 AND client_order_id=?""",
+            (self.account_id, self.mode, symbol, ps, coid),
+        )
+        if updated is None or str(updated["status"]) not in ("FILLED", "CANCELLED", "EXPIRED"):
+            LOGGER.warning(
+                "PARTIALLY_FILLED entry %s still non-terminal (%s) before TP1",
+                coid,
+                updated["status"] if updated else "missing",
+            )
+            return False, 0.0, Decimal("0"), None
+        await self.sync_recent_fills(symbol)
+        if symbol in self.fill_gaps:
+            return False, 0.0, Decimal("0"), None
+        refreshed_qty = 0.0
+        for pos in await self._gw.fetch_positions([symbol]):
+            d, side, q = position_direction_and_side(pos, hedged=self._gw.hedged)
+            if pos.get("symbol") == symbol and side == ps and d == direction and q:
+                refreshed_qty = q
+                break
+        if not refreshed_qty:
+            return False, 0.0, Decimal("0"), None
+        if final_filled > prev_filled + 1e-12:
+            ok_prot = await self.verify_or_repair_protection(
+                symbol=symbol,
+                direction=direction,
+                expected_qty=refreshed_qty,
+                sl_price=sl_price,
+                tp_price=tp_price,
+                plan_id=plan,
+                entry_coid=coid,
+            )
+            if not ok_prot:
+                self.reconciled = False
+                return False, 0.0, Decimal("0"), None
+        return (
+            True,
+            refreshed_qty,
+            Decimal(str(updated["filled"])),
+            parse_positive_float(updated["avg_price"]),
+        )
+
+    async def _reconcile_tp1_in_flight(
+        self,
+        *,
+        symbol: str,
+        ps: str,
+        plan: str,
+        coid: str,
+        attempt: str,
+        initial: float,
+    ) -> bool:
+        """Verify an IN_FLIGHT TP1 order on exchange before allowing any retry.
+
+        Returns True ONLY when exchange proves zero TP1 order/fill and full qty intact.
+        """
+        try:
+            fetched = await self._gw.fetch_order_by_client_id(attempt, symbol)
+        except ccxt.OrderNotFound:
+            await self.sync_recent_fills(symbol)
+            if symbol in self.fill_gaps:
+                return False
+            tp1_fill = self._writer.fetchone(
+                """SELECT 1 FROM fills WHERE account_id=? AND mode=? AND symbol=?
+                   AND position_side=? AND client_order_id=? LIMIT 1""",
+                (self.account_id, self.mode, symbol, ps, attempt),
+            )
+            if tp1_fill is not None:
+                return False
+            for pos in await self._gw.fetch_positions([symbol]):
+                _, side, q = parse_position_state(pos, hedged=self._gw.hedged)
+                if pos.get("symbol") == symbol and side == ps and q is not None and q < initial:
+                    return False
+            now_ms = int(time.time() * 1000)
+            with self._writer.transaction() as conn:
+                conn.execute(
+                    """UPDATE orders SET status='REJECTED', updated_at_ms=?,
+                       raw_error='TP1 IN_FLIGHT verified absent on exchange'
+                       WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                         AND client_order_id=? AND role='TP1' AND status='IN_FLIGHT'""",
+                    (now_ms, self.account_id, self.mode, symbol, ps, attempt),
+                )
+                conn.execute(
+                    """UPDATE orders SET tp1_sent=0, updated_at_ms=?
+                       WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                         AND client_order_id=? AND tp1_sent=1""",
+                    (now_ms, self.account_id, self.mode, symbol, ps, coid),
+                )
+            return True
+        except _RECONCILIATION_ERRORS as exc:
+            LOGGER.warning(
+                "TP1 in-flight reconciliation deferred for %s (%s): %s", attempt, symbol, exc
+            )
+            return False
+
+        now_ms = int(time.time() * 1000)
+        with self._writer.transaction() as conn:
+            _, _, key = upsert_order_conn(
+                conn,
+                {**fetched, "symbol": symbol, "clientOrderId": attempt, "positionSide": ps},
+                account_id=self.account_id,
+                mode=self.mode,
+                plan_id=plan,
+                now_ms=now_ms,
+                hedged=self._gw.hedged,
+            )
+            conn.execute(
+                """UPDATE orders SET owner='BOT', role='TP1', reduce_only=1, plan_id=?
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                     AND client_order_id=?""",
+                (plan, self.account_id, self.mode, symbol, ps, key),
+            )
+        row = self._writer.fetchone(
+            """SELECT status, filled FROM orders
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                 AND client_order_id=?""",
+            (self.account_id, self.mode, symbol, ps, key),
+        )
+        if row is not None and str(row["status"]) in ("CANCELLED", "EXPIRED", "REJECTED") and float(
+            row["filled"]
+        ) <= 0.0:
+            self._writer.execute(
+                """UPDATE orders SET tp1_sent=0, updated_at_ms=?
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                     AND client_order_id=? AND tp1_sent=1""",
+                (now_ms, self.account_id, self.mode, symbol, ps, coid),
+            )
+            return True
+        return False
+
     async def process_tp1(self) -> None:
         """Submit at most one partial exit. Move SL only after a confirmed reduction."""
         if not self.enable_tp1_breakeven:
@@ -1637,7 +2023,9 @@ class OrderManagementSystem:
             """SELECT o.*,p.amount AS live_qty,p.mark_price FROM orders o
             JOIN positions p USING(account_id,mode,symbol,position_side)
             WHERE o.account_id=? AND o.mode=? AND o.owner='BOT' AND o.role='ENTRY'
-            AND o.status='FILLED' AND o.tp1_price>0 AND o.tp1_sent<2 AND o.avg_price>0
+            AND (o.status IN ('FILLED', 'PARTIALLY_FILLED')
+                 OR (o.status IN ('CANCELLED', 'EXPIRED') AND o.filled > 0))
+            AND o.tp1_price>0 AND o.tp1_sent<2 AND o.avg_price>0
             AND (o.tp1_sent=1 OR o.protection_pending=0)""",
             (self.account_id, self.mode),
         )
@@ -1672,14 +2060,91 @@ class OrderManagementSystem:
                     args = (self.account_id, self.mode, symbol, ps, coid)
                     initial = Decimal(str(row["filled"]))
                     remaining = Decimal(str(qty))
-                    if not row["tp1_sent"] and remaining == initial:
+                    avg_entry = float(row["avg_price"])
+                    entry_status = str(row["status"])
+                    tp1_sent = int(row["tp1_sent"])
+                    attempt = make_client_order_id(plan, "tp1")
+                    if tp1_sent == 1 and remaining == initial:
+                        can_retry = await self._reconcile_tp1_in_flight(
+                            symbol=symbol,
+                            ps=ps,
+                            plan=plan,
+                            coid=coid,
+                            attempt=attempt,
+                            initial=float(initial),
+                        )
+                        if not can_retry:
+                            continue
+                        tp1_sent = 0
+                    if not tp1_sent and remaining == initial:
                         if not mark or sign * (mark - float(row["tp1_price"])) < 0:
                             continue
+                        if entry_status == "PARTIALLY_FILLED":
+                            ok_c, new_qty, new_init, new_avg = (
+                                await self._cancel_partial_entry_before_tp1(
+                                    symbol=symbol,
+                                    ps=ps,
+                                    plan=plan,
+                                    coid=coid,
+                                    direction=direction,
+                                    ex_id=(
+                                        str(row["exchange_order_id"])
+                                        if row["exchange_order_id"]
+                                        else None
+                                    ),
+                                    prev_filled=float(initial),
+                                    sl_price=float(row["sl_price"]),
+                                    tp_price=float(row["tp_price"]),
+                                )
+                            )
+                            if not ok_c:
+                                continue
+                            qty, initial = new_qty, new_init
+                            remaining = Decimal(str(qty))
+                            if new_avg is not None:
+                                avg_entry = new_avg
                         half = self._gw.format_amount(symbol, qty / 2)
                         if not 0 < half < qty:
                             continue
                         close_side: Literal["buy", "sell"] = "sell" if sign == 1 else "buy"
-                        attempt = make_client_order_id(plan, "tp1")
+                        now_tp1 = int(time.time() * 1000)
+                        with self._writer.transaction() as conn:
+                            conn.execute(
+                                """INSERT INTO orders (
+                                    client_order_id, account_id, mode, exchange_order_id,
+                                    plan_id, symbol, side, order_type, owner, role,
+                                    reduce_only, position_side, status, price, amount, filled,
+                                    created_at_ms, updated_at_ms, raw_error
+                                ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'MARKET', 'BOT', 'TP1', 1, ?,
+                                          'IN_FLIGHT', NULL, ?, 0.0, ?, ?, '')
+                                ON CONFLICT(account_id,mode,symbol,position_side,client_order_id)
+                                DO UPDATE SET
+                                    status = CASE
+                                        WHEN orders.status IN ('CANCELLED','EXPIRED','REJECTED')
+                                        THEN 'IN_FLIGHT'
+                                        ELSE orders.status
+                                    END,
+                                    amount = excluded.amount,
+                                    updated_at_ms = excluded.updated_at_ms;""",
+                                (
+                                    attempt,
+                                    self.account_id,
+                                    self.mode,
+                                    plan,
+                                    symbol,
+                                    close_side.upper(),
+                                    ps,
+                                    half,
+                                    now_tp1,
+                                    now_tp1,
+                                ),
+                            )
+                            conn.execute(
+                                """UPDATE orders SET tp1_sent=1, updated_at_ms=?
+                                   WHERE account_id=? AND mode=? AND symbol=?
+                                     AND position_side=? AND client_order_id=? AND tp1_sent=0""",
+                                (now_tp1, *args),
+                            )
                         response = await self._gw.emergency_close_position(
                             symbol=symbol,
                             close_side=close_side,
@@ -1690,7 +2155,40 @@ class OrderManagementSystem:
                             response, symbol, ps, plan, close_side, half, "TP1", attempt
                         )
                     elif remaining < initial:
-                        if not row["tp1_sent"] and not await self._recover_tp1_fill(
+                        if entry_status == "PARTIALLY_FILLED":
+                            ok_c, new_qty, new_init, new_avg = (
+                                await self._cancel_partial_entry_before_tp1(
+                                    symbol=symbol,
+                                    ps=ps,
+                                    plan=plan,
+                                    coid=coid,
+                                    direction=direction,
+                                    ex_id=(
+                                        str(row["exchange_order_id"])
+                                        if row["exchange_order_id"]
+                                        else None
+                                    ),
+                                    prev_filled=float(initial),
+                                    sl_price=float(row["sl_price"]),
+                                    tp_price=float(row["tp_price"]),
+                                )
+                            )
+                            if not ok_c:
+                                continue
+                            qty, initial = new_qty, new_init
+                            remaining = Decimal(str(qty))
+                            if new_avg is not None:
+                                avg_entry = new_avg
+                            if remaining >= initial:
+                                continue
+                        has_tp1_ex = self._writer.fetchone(
+                            """SELECT 1 FROM orders
+                               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                                 AND plan_id=? AND owner='BOT' AND role='TP1'
+                                 AND exchange_order_id IS NOT NULL AND exchange_order_id <> ''""",
+                            (*args[:4], plan),
+                        )
+                        if has_tp1_ex is None and not await self._recover_tp1_fill(
                             symbol, ps, plan, sign, float(initial), qty
                         ):
                             continue
@@ -1705,10 +2203,24 @@ class OrderManagementSystem:
                         if not confirmed:
                             continue
                         orig_sl = float(row["sl_price"])
-                        be_stop = self._gw.format_price(
-                            symbol, float(row["avg_price"]) * (1 + sign * 0.0012)
+                        tp1_price = float(row["tp1_price"])
+                        policy = StrategyPolicy()
+                        fee_floor = 2.0 * (
+                            policy.maker_fee_rate
+                            + policy.taker_fee_rate
+                            + policy.spread_cost_rate
                         )
-                        breakeven = bool(mark and sign * (mark - be_stop) > 0)
+                        be_buffer = fee_floor + 0.0012
+                        be_stop = self._gw.format_be_price(
+                            symbol,
+                            avg_entry * (1 + sign * be_buffer),
+                            direction=direction,
+                        )
+                        breakeven = bool(
+                            mark
+                            and sign * (mark - be_stop) > 0
+                            and sign * (tp1_price - be_stop) > 0
+                        )
                         target_sl = be_stop if breakeven else orig_sl
                         ok = await self.verify_or_repair_protection(
                             symbol=symbol,

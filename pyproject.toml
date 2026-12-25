@@ -30,6 +30,9 @@ dev = [
     "pyright==1.1.414",
     "ruff==0.17.7",
     "pytest==9.2.0",
+    "TA-Lib==0.8.4",
+    "py-spy==0.4.4",
+    "httpx==0.29.0",
 ]
 
 ci = [
@@ -75,4 +78,13 @@ type = "acyclic_siblings"
 ancestors = [
     "pt_platform.delivery", "pt_platform.collector",
     "pt_platform.execution", "pt_platform.strategies",
+]
+
+[[tool.importlinter.contracts]]
+name = "Runtime forbidden dev and network modules"
+type = "forbidden"
+source_modules = ["pt_platform"]
+forbidden_modules = [
+    "talib", "httpx", "py_spy", "pyarrow", "polars",
+    "numba", "requests",
 ]

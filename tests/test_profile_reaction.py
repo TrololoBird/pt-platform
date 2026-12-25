@@ -226,7 +226,7 @@ def test_open_direction_blocks_only_same_side() -> None:
     liq = compute_liquidity_detector(bars)
     long = liq.zones[0]
     short = replace(long, direction="BEAR", zone_id="short", bottom=102, top=104, poc=103.45)
-    far = replace(short, zone_id="far", bottom=104, top=105, poc=104.8)
+    far = replace(short, zone_id="far", bottom=104, top=106, poc=104.8)
     registered = {("short", "SHORT"): ("near", "PENDING", 103.45)}
 
     def evaluate():

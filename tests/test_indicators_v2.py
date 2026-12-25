@@ -267,3 +267,39 @@ def test_micro_macd_ray_rejects_intersection() -> None:
     from pt_platform.indicators.divergences import _is_ray_clean_list
 
     assert not _is_ray_clean_list([1e-9, 1e-9, 1.9e-9, 1e-9], 0, 3, is_upper=True)
+
+
+def test_liq_heatmap_oi_boost_respects_oi_max_age_ms() -> None:
+    from dataclasses import replace
+
+    from pt_platform.indicators.common import OI_MAX_AGE_MS
+
+    data = _make_rich_ohlcv(80, seed=2)
+    assert data.close_ts is not None
+    # Construct sharp swing low at bar 20 with fresh intra-bar OI jump vs stale prev OI.
+    data.low[20] = data.low[20] * 0.85
+    data.quote_volume[20] = float(np.max(data.quote_volume) * 3.0)
+    oi = np.full(80, 10_000.0, dtype=np.float64)
+    oi[20] = 10_500.0
+    oi_prev = np.full(80, 10_000.0, dtype=np.float64)
+    oi_ts = data.close_ts - 60_000
+    fresh = replace(
+        data,
+        open_interest=oi,
+        oi_ts_ms=oi_ts,
+        oi_valid=np.ones(80, dtype=np.bool_),
+        oi_prev_value=oi_prev,
+        oi_prev_ts_ms=data.close_ts - OI_MAX_AGE_MS,
+        oi_prev_valid=np.ones(80, dtype=np.bool_),
+    )
+    stale = replace(fresh, oi_prev_ts_ms=data.close_ts - (OI_MAX_AGE_MS + 1))
+
+    res_fresh = compute_liq_heatmap(fresh)
+    res_stale = compute_liq_heatmap(stale)
+    bands_fresh = [b for b in res_fresh.bands if b.start_idx == 24 and b.side == "LONG_LIQ"]
+    bands_stale = [b for b in res_stale.bands if b.start_idx == 24 and b.side == "LONG_LIQ"]
+    assert bands_fresh and bands_stale
+    assert bands_fresh[0].intensity > bands_stale[0].intensity
+    # Zero-repainting check with OI freshness fields populated
+    pref = compute_liq_heatmap(fresh.slice_prefix(25))
+    assert np.allclose(pref.max_active_intensity, res_fresh.max_active_intensity[:25])

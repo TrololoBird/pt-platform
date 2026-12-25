@@ -1,14 +1,21 @@
 """Forward-only estimates for published futures plans using persisted closed candles."""
 
+import math
 import sqlite3
 from collections.abc import Iterator, Set
 from threading import Lock
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from pt_platform.core.json_codec import JSONDecodeError, loads
 from pt_platform.core.types import TF_MS
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityZone,
+    ZoneKind,
+    advance_zone_across_bars,
+    compute_liquidity_detector,
+)
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import load_market_snapshot, seed_signal_outcomes
 from pt_platform.storage.outcome_context import (
@@ -21,7 +28,7 @@ from pt_platform.strategies.common import StrategyPolicy
 # Reconnect catch-up and live flushes may overlap on different collector threads.
 _tracking = Lock()
 _checked: WeakKeyDictionary[DBWriter, dict[str, int]] = WeakKeyDictionary()
-type ZoneCache = dict[tuple[str, str, int], tuple[int, dict[str, LiquidityZone]]]
+type ZoneCache = dict[tuple[str, str, int], tuple[int, dict[str, LiquidityZone], OHLCVArrays]]
 
 _STEP = TF_MS["5m"]
 _UPDATE = """
@@ -49,7 +56,9 @@ _OPEN = """
         filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
         resolved_at_ms, resolved_price, resolution_tf, excursion_formula,
         (SELECT json_extract(meta_json,'$.zone_id') FROM trade_plans p
-          WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id
+          WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id,
+        (SELECT meta_json FROM trade_plans p
+          WHERE p.plan_id=signal_outcomes.plan_id) AS meta_json
     FROM signal_outcomes WHERE status IN ('PENDING','ACTIVE') AND created_at_ms <= ?
 """
 _BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
@@ -59,29 +68,63 @@ _BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
 
 def _closed_bars(
     writer: DBWriter,
-    plan: sqlite3.Row,
+    plan: sqlite3.Row | dict[str, Any],
     now_ms: int,
     catch_up: bool,
 ) -> Iterator[sqlite3.Row]:
-    """Use native bars only for the pruned prefix. Never count overlapping bars twice."""
+    """Use native bars only for the pruned prefix. Stop strictly before any candle gap."""
     symbol = plan["symbol"]
-    start = (
-        plan["created_at_ms"] if plan["last_checked_ts"] is None else plan["last_checked_ts"] + 1
-    )
-    if catch_up and plan["tf"] != "5m":
+    last_checked = plan["last_checked_ts"]
+    start = int(plan["created_at_ms"]) if last_checked is None else int(last_checked) + 1
+    first_5m_expected = ((start + _STEP - 1) // _STEP) * _STEP
+    first_5m: int | None = None
+    if catch_up:
         row = writer.fetchone(
             "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'",
             (symbol,),
         )
-        first = row[0] if row else None
-        boundary = first if first is not None else now_ms
-        if boundary > ((start + _STEP - 1) // _STEP) * _STEP:
+        first_5m = int(row[0]) if row is not None and row[0] is not None else None
+    if last_checked is not None:
+        expected_open: int | None = start
+    elif not catch_up or (first_5m is not None and first_5m <= first_5m_expected):
+        expected_open = first_5m_expected
+    else:
+        expected_open = None
+    if catch_up and plan["tf"] != "5m":
+        boundary = first_5m if first_5m is not None else now_ms
+        if boundary > first_5m_expected:
             # A native bar straddling the boundary would mask the retained 5m tail.
-            until = min(boundary - 1, now_ms) if first is not None else now_ms
+            until = min(boundary - 1, now_ms) if first_5m is not None else now_ms
+            tf_step = TF_MS[plan["tf"]]
+            first_native_expected = ((start + tf_step - 1) // tf_step) * tf_step
+            native_row = writer.fetchone(
+                "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf=?",
+                (symbol, plan["tf"]),
+            )
+            first_native = (
+                int(native_row[0])
+                if native_row is not None and native_row[0] is not None
+                else None
+            )
+            native_expected: int | None = (
+                first_native_expected
+                if first_native is not None and first_native <= first_native_expected
+                else None
+            )
             for bar in writer.fetchall(_BARS, (symbol, plan["tf"], start, boundary, until)):
+                open_ts, close_ts, *_ = bar
+                if native_expected is not None and open_ts != native_expected:
+                    return
                 yield bar
-                start = bar["close_ts"] + 1
-    yield from writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms))
+                native_expected = close_ts + 1
+                expected_open = close_ts + 1
+                start = close_ts + 1
+    for bar in writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms)):
+        open_ts, close_ts, *_ = bar
+        if expected_open is not None and open_ts != expected_open:
+            return
+        yield bar
+        expected_open = close_ts + 1
 
 
 def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
@@ -145,6 +188,68 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     return True
 
 
+def _finite_opt(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
+    raw = state.get("meta_json")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        meta = loads(raw)
+    except (JSONDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    bottom = _finite_opt(meta.get("zone_bottom"))
+    top = _finite_opt(meta.get("zone_top"))
+    if bottom is None or top is None:
+        return None
+    raw_kind = meta.get("zone_kind") or meta.get("kind") or "BASE"
+    kind: ZoneKind = (
+        raw_kind
+        if raw_kind in ("BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION")
+        else "BASE"
+    )
+    poc = _finite_opt(meta.get("zone_poc"))
+    if poc is None:
+        poc = 0.5 * (bottom + top)
+    val = _finite_opt(meta.get("zone_val"))
+    vah = _finite_opt(meta.get("zone_vah"))
+    s_low = _finite_opt(meta.get("zone_structure_low"))
+    if s_low is None:
+        s_low = _finite_opt(meta.get("outer_low"))
+    s_high = _finite_opt(meta.get("zone_structure_high"))
+    if s_high is None:
+        s_high = _finite_opt(meta.get("outer_high"))
+    direction = "BULL" if state["direction"] == "LONG" else "BEAR"
+    return LiquidityZone(
+        zone_id=str(state.get("zone_id") or ""),
+        kind=kind,
+        construct="PP_TRUE" if kind == "PP" else ("RANGE_BOX" if kind == "RANGE" else "PURE_BASE"),
+        direction=direction,
+        state="ACTIVE",
+        start_idx=0,
+        end_idx=0,
+        confirmed_idx=0,
+        start_ts=0,
+        end_ts=0,
+        confirmed_ts=int(state["created_at_ms"]),
+        top=top,
+        bottom=bottom,
+        poc=poc,
+        touches=3,
+        structure_low=s_low,
+        structure_high=s_high,
+        val=val,
+        vah=vah,
+        original_direction=direction,
+    )
+
+
 def _zone_retired(
     writer: DBWriter, state: dict[str, Any], end: int, cache: ZoneCache,
 ) -> bool | None:
@@ -158,11 +263,10 @@ def _zone_retired(
         )
         if snap is None or int(snap.close_ts[-1]) != end:
             return None
-        result = compute_liquidity_detector(
-            OHLCVArrays.from_snapshot(snap, include_oi=False), symbol=symbol, tf=tf,
-        )
-        cache[key] = int(snap.open_ts[0]), {z.zone_id: z for z in result.zones}
-    first, zones = cache[key]
+        bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
+        result = compute_liquidity_detector(bars, symbol=symbol, tf=tf)
+        cache[key] = int(snap.open_ts[0]), {z.zone_id: z for z in result.zones}, bars
+    first, zones, snap_bars = cache[key]
     zone = zones.get(state["zone_id"])
     if (
         zone
@@ -170,6 +274,20 @@ def _zone_retired(
         and ((zone.direction == "BULL") == (state["direction"] == "LONG"))
     ):
         return False
+    if zone is None:
+        saved = _zone_from_meta(state)
+        if saved is not None:
+            advanced = advance_zone_across_bars(
+                saved, snap_bars, after_ts_ms=int(state["created_at_ms"])
+            )
+            if (
+                advanced.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                and ((advanced.direction == "BULL") == (state["direction"] == "LONG"))
+            ):
+                return False
+            reason = advanced.state if advanced.state in ("CHOPPED", "MITIGATED") else "INVALIDATED"
+            state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end, cancel_reason=reason)
+            return True
     origin = state["zone_id"].rsplit(":", 2)
     outside = len(origin) == 3 and origin[-2].isdigit() and int(origin[-2]) < first
     reason = (
@@ -226,11 +344,19 @@ def _advance_closed(
         # Do not cancel across a possible fill while its 5m close is still in flight.
         if (state["last_checked_ts"] or 0) < end:
             if boundary["low"] <= state["entry_price"] <= boundary["high"] and bar is None:
-                return
+                later_5m = writer.fetchone(
+                    "SELECT 1 FROM candles WHERE symbol=? AND tf='5m' "
+                    "AND open_ts > ? AND close_ts <= ? LIMIT 1",
+                    (state["symbol"], end, now_ms),
+                )
+                if later_5m is None:
+                    return
             if boundary["open_ts"] >= state["created_at_ms"]:
                 if _advance(state, boundary, policy):
                     return
                 if state["status"] != "PENDING":
+                    bars = _closed_bars(writer, state, now_ms, catch_up)
+                    bar = next(bars, None)
                     break
         if checked.get(state["plan_id"], -1) >= end:
             continue

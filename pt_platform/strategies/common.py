@@ -32,6 +32,7 @@ class StrategyPolicy:
     maker_fee_rate: float = 0.0002
     taker_fee_rate: float = 0.0005
     spread_cost_rate: float = 0.0002
+    min_stop_pct: float = 0.005
 
 
 def round_tick(
@@ -376,7 +377,13 @@ def build_indicator_facts_and_metrics(
                 ),
             )
         )
-    line = rsi_trendline_last(div.rsi, ohlcv.close, tf) if tf in ("1h", "4h", "1d") else None
+    rsi_val = float(div.rsi[last_idx])
+    rsi_finite = math.isfinite(rsi_val)
+    line = (
+        rsi_trendline_last(div.rsi, ohlcv.close, tf)
+        if tf in ("15m", "1h", "4h", "1d")
+        else None
+    )
     trend = line.event if line else "NONE"
     matches: tuple[str, ...] = ()
     confluence: list[str] = []
@@ -393,16 +400,27 @@ def build_indicator_facts_and_metrics(
             if target_price is not None and abs(avg - target_price) <= atr[-1] / 2:
                 confluence.append(f"{name} у цели")
     if trend != "NONE":
+        rsi_prefix = f"RSI {rsi_val:.2f} · " if rsi_finite else ""
         facts.append(
             {
                 "module": "RSI(14)",
                 "label": trend,
-                "detail": {
+                "detail": rsi_prefix
+                + {
                     "SIDEWAYS": "Боковое остывание без подтверждения ценой",
                     "RSI_TRENDLINE_BREAK_UP": "Пробой сопротивления RSI с ростом цены",
                     "RSI_TRENDLINE_BREAK_DOWN": "Пробой поддержки RSI со снижением цены",
                 }[trend],
                 "tone": {"UP": "bull", "DOWN": "bear"}.get(trend.split("_")[-1], "neutral"),
+            }
+        )
+    elif rsi_finite:
+        facts.append(
+            {
+                "module": "RSI(14)",
+                "label": f"{rsi_val:.2f}",
+                "detail": "без трендовой",
+                "tone": "neutral",
             }
         )
     for d0 in div_last:

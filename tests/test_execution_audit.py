@@ -26,7 +26,11 @@ from tests.test_profile_execution import _plan
 def service(tmp_path: Path) -> Iterator[ExecutorService]:
     paths = DatabasePaths(tmp_path / "m.db", tmp_path / "e.db", tmp_path / "d.db")
     DBWriter(paths.market_db).close()
-    svc = ExecutorService(PlatformConfig(tmp_path, paths))
+    svc = ExecutorService(
+        PlatformConfig(tmp_path, paths, execution=ExecutionConfig(kill_switch=False))
+    )
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = True
     try:
         yield svc
     finally:
@@ -71,6 +75,8 @@ def _risk(**changes: Any) -> RiskEvaluation:
         plan=_plan(),
         quote=BingXQuote(101, 102, 101, 1000000, 1000000),
         now_ms=1000000,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=1000000,
         min_qty=0.01,
         min_notional=5.0,
         open_exposure_usdt=0.0,
@@ -78,7 +84,7 @@ def _risk(**changes: Any) -> RiskEvaluation:
         has_symbol_position=False,
         free_balance_usdt=1000.0,
         tradable_on_bingx=True,
-        cfg=ExecutionConfig(),
+        cfg=ExecutionConfig(kill_switch=False),
     )
     return evaluate_pre_trade_risk(**(kwargs | changes))
 
@@ -116,7 +122,10 @@ def test_partial_live_short_quote_cannot_use_plan_timestamp() -> None:
     meta = _plan().meta_json.replace("{", '{"ticker_ts_ms":1000000,')
     plan = replace(_plan(), direction="SHORT", sl_price=102, tp_price=94, meta_json=meta)
     decision = _risk(
-        plan=plan, quote=BingXQuote(98, 99, 99, 1000000, 1000000), live_volume_24h_usdt=25_000_000.0
+        plan=plan,
+        quote=BingXQuote(98, 99, 99, 1000000, 1000000),
+        live_volume_24h_usdt=25_000_000.0,
+        live_ticker_ts_ms=None,
     )
     assert decision.reason == "STALE_MARKET_DATA"
 
@@ -134,11 +143,11 @@ def test_invalid_formatted_amount(
         BingXQuote(101, 102, 101, 9000, 9000),
         9000,
         1000.0,
-        ExecutionConfig(),
+        ExecutionConfig(kill_switch=False),
         gw,
         service._oms,
-        live_volume_24h_usdt=None,
-        live_ticker_ts_ms=None,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=9000,
     )
     assert result == (0.0, "INVALID_ROUNDED_AMOUNT")
 
@@ -178,7 +187,8 @@ def test_failed_balance_refresh_blocks_reconciliation(
 
     service._gw.position_mode_synced = True
     service._balance_updated_ms = 1_000_000
-    assert not service._ws_orders_ok
+    service._ws_orders_ok = True
+    service._ws_positions_ok = True
     service._oms.reconciled = True
     assert service._can_accept_new_entries(1_000_000) == (True, "OK")
     monkeypatch.setattr(service._oms, "startup_reconciliation", reconcile)
@@ -203,6 +213,7 @@ def test_entry_failure_state(
     expected: OrderStatus,
     locked: bool,
 ) -> None:
+    monkeypatch.setattr(service._gw, "ensure_leverage", AsyncMock())
     monkeypatch.setattr(service._gw, "create_entry_order", AsyncMock(side_effect=exception))
     status = asyncio.run(
         service._oms.execute_plan(
@@ -456,3 +467,196 @@ def test_gateway_sl_formatting_stays_outward_without_ccxt_round(
     )
     assert created.call_args.args[5]["takeProfitPrice"] == 106.0
     assert seen_p2p == [105.996]
+
+
+def test_long_volume_min_stop_basis_and_single_order_exposure_guards() -> None:
+    # 1. LONG volume floor (5M default) + stale LONG snapshot
+    assert _risk(live_volume_24h_usdt=4_999_999.0).reason == "LONG_LOW_VOLUME"
+    assert _risk(live_volume_24h_usdt=5_000_000.0).approved
+    assert _risk(live_ticker_ts_ms=1_000_000 - 600_001).reason == "STALE_MARKET_DATA"
+
+    # 2. min_stop_pct (0.5%) vs STOP_BELOW_FEE_FLOOR (0.18%)
+    assert _risk(plan=replace(_plan(), sl_price=99.9)).reason == "STOP_BELOW_FEE_FLOOR"
+    assert _risk(plan=replace(_plan(), sl_price=99.6)).reason == "STOP_TOO_TIGHT"
+    assert _risk(plan=replace(_plan(), sl_price=99.5)).approved
+
+    # 3. Cross-exchange basis guard
+    wide_q = BingXQuote(101.0, 102.0, 101.6, 1000000, 1000000)
+    ok_q = BingXQuote(101.0, 102.0, 101.4, 1000000, 1000000)
+    assert _risk(binance_mark=100.0, quote=wide_q).reason == "BINANCE_BINGX_BASIS_TOO_WIDE"
+    assert _risk(binance_mark=100.0, quote=ok_q).approved
+    assert _risk(binance_mark=None).approved
+    assert _risk(binance_mark=0.0).approved
+
+    # 4. Single order exceeding max_exposure_usdt vs cumulative open exposure
+    big_plan = replace(_plan("4h"), sl_price=99.5, tp_price=105.0)
+    assert (
+        _risk(
+            plan=big_plan,
+            free_balance_usdt=10_000.0,
+            cfg=ExecutionConfig(kill_switch=False, risk_usdt=25.0, max_exposure_usdt=1500.0),
+            open_exposure_usdt=0.0,
+        ).reason
+        == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE"
+    )
+    assert (
+        _risk(
+            plan=big_plan,
+            free_balance_usdt=10_000.0,
+            cfg=ExecutionConfig(kill_switch=False, risk_usdt=25.0, max_exposure_usdt=5000.0),
+            open_exposure_usdt=2000.0,
+        ).reason
+        == "MAX_EXPOSURE_EXCEEDED"
+    )
+
+
+def test_gateway_ensure_leverage_idempotent_and_rejects_errors() -> None:
+    gw = BingXGateway(ExecutionConfig(vst_sandbox=True, hedged=False))
+    gw._ex.set_leverage = AsyncMock(return_value={})
+    asyncio.run(gw.ensure_leverage("BTC/USDT:USDT", 5))
+    asyncio.run(gw.ensure_leverage("BTC/USDT:USDT", 5))
+    gw._ex.set_leverage.assert_awaited_once_with(5, "BTC/USDT:USDT", {"side": "BOTH"})
+    asyncio.run(gw.close())
+
+    gw_hedged = BingXGateway(ExecutionConfig(vst_sandbox=True, hedged=True))
+    gw_hedged._ex.set_leverage = AsyncMock(return_value={})
+    asyncio.run(gw_hedged.ensure_leverage("ETH/USDT:USDT", 5))
+    assert gw_hedged._ex.set_leverage.await_count == 2
+    asyncio.run(gw_hedged.close())
+
+    gw_err = BingXGateway(ExecutionConfig(vst_sandbox=True))
+    gw_err._ex.set_leverage = AsyncMock(side_effect=ccxt.BadRequest("sandbox unsupported"))
+    with pytest.raises(ccxt.BadRequest):
+        asyncio.run(gw_err.ensure_leverage("SOL/USDT:USDT", 5))
+    asyncio.run(gw_err.close())
+
+    gw_live = BingXGateway(ExecutionConfig(vst_sandbox=False))
+    gw_live._ex.set_leverage = AsyncMock(side_effect=ccxt.BadRequest("live reject"))
+    with pytest.raises(ccxt.BadRequest):
+        asyncio.run(gw_live.ensure_leverage("SOL/USDT:USDT", 5))
+    asyncio.run(gw_live.close())
+
+
+def test_protection_partial_remaining_and_working_type_mark_price() -> None:
+    # Partial SL without remaining (origQty=1.0, filled=0.4 -> remaining 0.6 != 1.0)
+    partial_no_rem = {
+        "symbol": "X",
+        "id": "owned",
+        "type": "STOP_MARKET",
+        "side": "sell",
+        "status": "open",
+        "amount": 1.0,
+        "filled": 0.4,
+        "stopPrice": 98.0,
+        "reduceOnly": True,
+        "info": {"workingType": "MARK_PRICE"},
+    }
+    assert not inspect_coverage(
+        [partial_no_rem],
+        symbol="X",
+        position_side="BOTH",
+        close_side="sell",
+        kind="STOP_MARKET",
+        price=98.0,
+        qty=1.0,
+        known_ids={"owned"},
+        entry_ids=set(),
+    ).valid
+
+    # Missing both remaining and filled must fail closed (never assume full origQty)
+    unknown_filled = {
+        "symbol": "X",
+        "id": "owned",
+        "type": "STOP_MARKET",
+        "side": "sell",
+        "status": "open",
+        "amount": 1.0,
+        "stopPrice": 98.0,
+        "reduceOnly": True,
+        "info": {"workingType": "MARK_PRICE"},
+    }
+    assert not inspect_coverage(
+        [unknown_filled],
+        symbol="X",
+        position_side="BOTH",
+        close_side="sell",
+        kind="STOP_MARKET",
+        price=98.0,
+        qty=1.0,
+        known_ids={"owned"},
+        entry_ids=set(),
+    ).valid
+
+    # LAST_PRICE must never be accepted when MARK_PRICE is required
+    last_price_sl = {
+        "symbol": "X",
+        "id": "owned",
+        "type": "STOP_MARKET",
+        "side": "sell",
+        "status": "open",
+        "amount": 1.0,
+        "remaining": 1.0,
+        "stopPrice": 98.0,
+        "reduceOnly": True,
+        "info": {"workingType": "LAST_PRICE"},
+    }
+    assert not inspect_coverage(
+        [last_price_sl],
+        symbol="X",
+        position_side="BOTH",
+        close_side="sell",
+        kind="STOP_MARKET",
+        price=98.0,
+        qty=1.0,
+        known_ids={"owned"},
+        entry_ids=set(),
+    ).valid
+
+
+def test_single_order_exceeds_max_exposure_even_with_existing_open_exposure() -> None:
+    big_plan = replace(_plan("4h"), sl_price=99.5, tp_price=105.0)
+    ev = _risk(
+        plan=big_plan,
+        free_balance_usdt=10_000.0,
+        cfg=ExecutionConfig(kill_switch=False, risk_usdt=25.0, max_exposure_usdt=1500.0),
+        open_exposure_usdt=500.0,
+    )
+    assert not ev.approved and ev.reason == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE"
+
+
+def test_execute_plan_blocks_entry_when_vst_set_leverage_fails(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = service
+    svc._gw._ex.set_leverage = AsyncMock(side_effect=ccxt.BadRequest("leverage failed"))
+    create = AsyncMock()
+    monkeypatch.setattr(svc._gw, "create_entry_order", create)
+    status = asyncio.run(
+        svc._oms.execute_plan(
+            plan=_plan(), recheck_before_send=AsyncMock(return_value=(1.0, "OK"))
+        )
+    )
+    assert status == OrderStatus.REJECTED
+    create.assert_not_awaited()
+
+
+def test_account_fingerprint_matches_legacy_sha256_and_never_leaks_raw_key() -> None:
+    import hashlib
+
+    from pt_platform.execution.bingx_gateway import account_fingerprint
+
+    secret_key = "bingx_super_secret_api_key_987654321"
+    expected_digest = hashlib.sha256(secret_key.encode()).hexdigest()[:20]
+    fp_vst_1 = account_fingerprint("VST", secret_key)
+    fp_vst_2 = account_fingerprint("VST", secret_key)
+    fp_live = account_fingerprint("LIVE", secret_key)
+    fp_other = account_fingerprint("VST", "different_key")
+
+    assert fp_vst_1 == f"bingx_vst_{expected_digest}"
+    assert fp_vst_1 == fp_vst_2
+    assert fp_live == f"bingx_live_{expected_digest}"
+    assert fp_other != fp_vst_1
+    assert secret_key not in fp_vst_1
+    assert "987654321" not in fp_vst_1
+    gw = BingXGateway(ExecutionConfig(api_key=secret_key, vst_sandbox=True))
+    assert gw.account_id == fp_vst_1

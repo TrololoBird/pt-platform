@@ -224,3 +224,226 @@ def test_breakout_wick_invalidates_on_subsequent_bars() -> None:
             context=_context(),
         )
         assert result.reason_code == "INVALIDATED_WICK"
+
+
+def test_tp1_clearance_enforced_for_tf_minus_1_and_entry_floor() -> None:
+    from pt_platform.strategies.profile_strategy import Target, intermediate_target
+
+    target = Target(110.0, 109.9, "HTF_POC", "1h", "final", 109.9, 111.0, 110.0, 0, 1)
+    base = _context().frames[0].zones[0]
+    # TF-1 level within 15% of entry->TP (110 - 1.5 = 108.5) must be skipped, even 1 tick away
+    too_close = replace(base, zone_id="too-close", poc=109.99)
+    too_close_pp = replace(base, zone_id="close-pp", kind="PP", bottom=109.0, top=111.0, poc=110.0)
+    below_risk = replace(base, zone_id="below-risk", poc=100.8)
+    valid_lower = replace(base, zone_id="valid-lower", poc=108.5)
+    assert intermediate_target(
+        target, 100.0, 101.0, 1.0, 1, (too_close, too_close_pp, below_risk), tick_size=0.01
+    ) == (None, None)
+    assert intermediate_target(
+        target, 100.0, 101.0, 1.0, 1, (too_close, valid_lower), tick_size=0.01
+    ) == (108.5, "valid-lower")
+
+    # Symmetric SHORT check
+    short_target = Target(90.0, 90.1, "HTF_POC", "4h", "sfinal", 89.0, 90.1, 90.0, 0, 1)
+    short_close = replace(base, zone_id="sclose", direction="BULL", poc=91.0)
+    short_valid = replace(base, zone_id="svalid", direction="BULL", poc=91.5)
+    assert intermediate_target(
+        short_target, 100.0, 99.0, 1.0, -1, (short_close,), tick_size=0.01
+    ) == (None, None)
+    assert intermediate_target(
+        short_target, 100.0, 99.0, 1.0, -1, (short_close, short_valid), tick_size=0.01
+    ) == (91.5, "svalid")
+
+
+def test_protected_zone_blocks_1w_wrapping_on_intraday_and_4h() -> None:
+    from pt_platform.strategies.profile_strategy import _protected_zone
+
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    bars.low[9] = 99.15
+    liq = compute_liquidity_detector(bars)
+    zone = liq.zones[0]
+    weekly_parent = replace(zone, zone_id="1w-macro", bottom=40.0, top=160.0, poc=80.0)
+    daily_parent = replace(zone, zone_id="1d-parent", bottom=98.5, top=101.0, poc=99.5)
+    target = replace(_context().frames[0].zones[0], bottom=105.5, top=107.5, poc=106.5)
+    for tf in ("15m", "1h", "4h"):
+        ctx = Context(
+            (
+                Frame("1w", 1, (weekly_parent,)),
+                Frame("1d", 1, (daily_parent,)),
+                Frame({"15m": "1h", "1h": "4h", "4h": "1d"}[tf], 1, (target,)),
+            )
+        )
+        protected, label = _protected_zone(zone, ctx, 4, tf=tf)
+        assert label and label.startswith("1d")
+        assert protected.structure_low == 98.5 and protected.structure_high == 101.0
+        result = evaluate_profile_strategy_detailed(
+            symbol="X",
+            tf=tf,
+            ohlcv=bars,
+            volume_24h_usdt=1e8,
+            now_ms=1,
+            context=ctx,
+            precomputed_liq=liq,
+        )
+        assert result.plan is not None
+        assert loads(result.plan.meta_json)["parent_structure"].startswith("1d POC")
+
+    # 1d entries still wrap in TF+1 (1w) when enclosed
+    protected_1d, label_1d = _protected_zone(
+        zone, Context((Frame("1w", 1, (weekly_parent,)),)), 4, tf="1d"
+    )
+    assert label_1d and label_1d.startswith("1w")
+    assert protected_1d.structure_low == 40.0
+
+
+def test_min_stop_pct_enforced_at_strategy_publication() -> None:
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    liq = compute_liquidity_detector(bars)
+    tight = replace(liq.zones[0], bottom=99.8, top=100.2, poc=100.0)
+    result = evaluate_profile_strategy_detailed(
+        symbol="X",
+        tf="1h",
+        ohlcv=bars,
+        volume_24h_usdt=1e8,
+        now_ms=1,
+        context=_context(),
+        precomputed_liq=replace(liq, zones=(tight,)),
+        tick_size=0.001,
+    )
+    assert result.plan is None
+    assert result.reason_code == "STOP_TOO_TIGHT"
+    assert result.observed["stop_pct"] < 0.5
+    # Opting into smaller min_stop_pct via policy allows it cleanly
+    relaxed = evaluate_profile_strategy_detailed(
+        symbol="X",
+        tf="1h",
+        ohlcv=bars,
+        volume_24h_usdt=1e8,
+        now_ms=1,
+        policy=StrategyPolicy(min_stop_pct=0.001),
+        context=_context(),
+        precomputed_liq=replace(liq, zones=(tight,)),
+        tick_size=0.001,
+    )
+    assert relaxed.plan is not None
+
+
+def test_htf_opposition_and_swing_noise_and_pp_anchor() -> None:
+    from pt_platform.strategies.profile_strategy import _entry, _local_obstacles
+
+    bars = _make_base_breakout_and_retest().slice_prefix(31)
+    bars.low[9] = 99.15
+    # Unbroken 3+3 swing high before the base while preventing current_accumulation (> 6 ATR)
+    bars.low[5] = 93.0
+    bars.high[4] = 102.5
+    assert current_accumulation(bars) is None
+    liq = compute_liquidity_detector(bars)
+    assert _local_obstacles(bars, liq.zones, None, 1) == ()
+    target_1h = replace(_context().frames[0].zones[0], bottom=105.0, top=107.0, poc=106.0)
+    ok_res = evaluate_profile_strategy_detailed(
+        symbol="X",
+        tf="15m",
+        ohlcv=bars,
+        volume_24h_usdt=1e8,
+        now_ms=1,
+        context=Context((Frame("1h", 1, (target_1h,)),)),
+        precomputed_liq=liq,
+    )
+    assert ok_res.plan is not None
+
+    # Adding an opposing TF+2 (4h) wall at ~1.9R rejects via NEAR_OBSTACLE
+    wall_4h = replace(target_1h, zone_id="4h-wall", bottom=102.0, top=103.0, poc=102.2)
+    blocked = evaluate_profile_strategy_detailed(
+        symbol="X",
+        tf="15m",
+        ohlcv=bars,
+        volume_24h_usdt=1e8,
+        now_ms=1,
+        context=Context((Frame("1h", 1, (target_1h,)), Frame("4h", 1, (wall_4h,)))),
+        precomputed_liq=liq,
+    )
+    assert blocked.plan is None
+    assert blocked.reason_code == "NEAR_OBSTACLE"
+    assert blocked.nearest_obstacle_price == 102.2
+    assert "HTF_POC 4h" in blocked.detail
+
+    # PP entry aligns with near edge (top for BULL, bottom for BEAR)
+    pp_bull = replace(
+        liq.zones[0],
+        kind="PP",
+        construct="PP_TRUE",
+        direction="BULL",
+        bottom=98.0,
+        top=100.0,
+        poc=99.0,
+    )
+    pp_bear = replace(pp_bull, direction="BEAR")
+    assert _entry(pp_bull) == 100.0
+    assert _entry(pp_bear) == 98.0
+
+
+def test_range_middle_allows_cleanly_exited_prior_poc_inside_wide_accumulation() -> None:
+    import numpy as np
+
+    from pt_platform.core.types import TF_MS
+    from pt_platform.indicators.common import OHLCVArrays
+
+    # Wide 40-bar accumulation [96, 108] where a prior BULL base [100, 101] already exited to 103.8
+    n = 40
+    tf_ms = TF_MS["1h"]
+    open_ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * tf_ms
+    o = np.full(n, 102.0)
+    c = np.full(n, 102.0)
+    h = np.full(n, 106.0)
+    lo = np.full(n, 100.5)
+    # Alternating touches early (bars 1..4), then stay above sl (99.85) after confirmed_idx=9
+    h[1], lo[1] = 108.0, 101.0
+    h[2], lo[2] = 102.0, 96.0
+    h[3], lo[3] = 108.0, 101.0
+    h[4], lo[4] = 102.0, 96.0
+    h[-1], lo[-1], o[-1], c[-1] = 104.2, 102.5, 103.0, 103.8
+    vol = np.full(n, 100.0)
+    bars = OHLCVArrays(
+        open_ts=open_ts,
+        close_ts=open_ts + tf_ms - 1,
+        open=o,
+        high=h,
+        low=lo,
+        close=c,
+        volume=vol,
+        quote_volume=vol * c,
+        taker_buy_quote_volume=vol * c * 0.55,
+    )
+    box = current_accumulation(bars)
+    assert box is not None and box.bottom == 96.0 and box.top == 108.0
+    liq = compute_liquidity_detector(bars)
+    exited_sub_base = replace(
+        _context().frames[0].zones[0],
+        zone_id="sub-bull",
+        kind="BASE",
+        construct="PURE_BASE",
+        direction="BULL",
+        state="ACTIVE",
+        start_idx=5,
+        end_idx=8,
+        confirmed_idx=9,
+        bottom=100.0,
+        top=101.0,
+        poc=100.5,
+        first_touch_idx=None,
+    )
+    # entry=100.525 sits at 37.7% of [96, 108], yet exited_sub_base exited cleanly (103.8 > 101.0)
+    # and FORMING_RANGE top=108.0 gives > 5R vs sl=99.85
+    target = replace(_context().frames[0].zones[0], bottom=107.5, top=109.5, poc=108.5)
+    assert bars.close_ts is not None
+    result = evaluate_profile_strategy_detailed(
+        symbol="X",
+        tf="15m",
+        ohlcv=bars,
+        volume_24h_usdt=1e8,
+        now_ms=int(bars.close_ts[-1]) + 1,
+        context=Context((Frame("1h", int(bars.close_ts[-1]), (target,)),)),
+        precomputed_liq=replace(liq, zones=(exited_sub_base,)),
+    )
+    assert result.plan is not None
+    assert result.reason_code == "PLAN_FORMED"

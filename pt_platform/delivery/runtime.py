@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -15,11 +16,12 @@ from typing import Any, cast
 import aiohttp
 from fastapi import HTTPException
 
-from pt_platform.config import PlatformConfig
+from pt_platform.config import PlatformConfig, capture_build_info
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
 from pt_platform.delivery.schemas import (
+    BuildInfoDto,
     CollectorTelemetryDto,
     ExecutorTelemetryDto,
     FormingBarDto,
@@ -47,9 +49,18 @@ from pt_platform.storage.market_store import (
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
 
 LOGGER = logging.getLogger(__name__)
+_EXCHANGE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,40}$")
 
 
-def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto | None:
+def _sanitize_log_text(value: object) -> str:
+    """Strip CR/LF and control characters before logging untrusted values."""
+    cleaned = str(value).replace("\r", "").replace("\n", "")
+    return "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in cleaned)
+
+
+def parse_forming_bar(
+    row: list[Any], interval: int, now: int, *, provisional: bool = False
+) -> FormingBarDto | None:
     """Only the current, UTC-aligned Binance interval can be displayed as forming."""
     opened, closed = int(row[0]), int(row[6])
     if opened != now // interval * interval or closed != opened + interval - 1:
@@ -61,7 +72,7 @@ def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto 
         return None
     return FormingBarDto(
         time=opened // 1000, open_ts_ms=opened, close_ts_ms=closed,
-        open=o, high=h, low=low, close=c, volume=vol,
+        open=o, high=h, low=low, close=c, volume=vol, provisional=provisional,
     )
 
 
@@ -126,6 +137,7 @@ class DeliveryRuntime:
 
     def __init__(self, config: PlatformConfig) -> None:
         self.cfg = config
+        self.build_info = capture_build_info(config.base_dir)
         self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=6)
         # Dedicated fast RO pool for /api/health so heavy scanners never delay health checks
         self.health_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
@@ -144,7 +156,19 @@ class DeliveryRuntime:
             "oms_events_error": "",
         }
         self._ind_cache: dict[
-            tuple[str, str, str, int, int, int, bool], IndicatorBundle
+            tuple[
+                str,
+                str,
+                str,
+                int,
+                int,
+                int,
+                bool,
+                int,
+                int,
+                tuple[int, int, float, str],
+            ],
+            IndicatorBundle,
         ] = {}
         self._inst_cache: dict[tuple[str, bool, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
@@ -298,6 +322,17 @@ class DeliveryRuntime:
             for k, v in read("tf_batch_state_json").items() if isinstance(v, dict)
         }
         ob_status = read("orderbook_status_json")
+        build_raw = read("build_info_json")
+        build_started = build_raw.get("started_at_ms", 0)
+        collector_build = BuildInfoDto(
+            git_sha=str(build_raw.get("git_sha", "")),
+            git_dirty=bool(build_raw.get("git_dirty", False)),
+            started_at_ms=(
+                int(build_started)
+                if isinstance(build_started, int) and not isinstance(build_started, bool)
+                else 0
+            ),
+        )
         metrics = _integer_metrics(read("close_metrics_json"), "close_metrics_json")
         ages = read("channel_ages_json")
         skew = ages.get("clock_skew_ms")
@@ -330,12 +365,17 @@ class DeliveryRuntime:
             eval_queue_max=int(metrics.get("eval_queue_max", 0)),
             last_close_arrival_ms=int(metrics.get("last_close_arrival_ms", 0)),
             last_close_write_ms=int(metrics.get("last_close_write_ms", 0)),
+            sqlite_write_ms=int(metrics.get("sqlite_write_ms", 0)),
+            last_close_sqlite_write_ms=int(
+                metrics.get("last_close_sqlite_write_ms", metrics.get("sqlite_write_ms", 0))
+            ),
             last_close_eval_p50_ms=int(metrics.get("last_close_eval_p50_ms", 0)),
             last_close_eval_p95_ms=int(metrics.get("last_close_eval_p95_ms", 0)),
             last_close_eval_max_ms=int(metrics.get("last_close_eval_max_ms", 0)),
             last_close_ts_ms=int(metrics.get("last_close_ts_ms", 0)),
             last_close_eval_count=int(metrics.get("last_close_eval_count", 0)),
             orderbook_status=ob_status,
+            build_info=collector_build,
         )
 
     def load_executor_telemetry(self) -> ExecutorTelemetryDto:
@@ -486,7 +526,7 @@ class DeliveryRuntime:
         *,
         market: MarketKind = "futures",
         as_of_open_ts: int | None = None,
-    ) -> tuple[OHLCVArrays, list[tuple[int, float]], bool]:
+    ) -> tuple[OHLCVArrays, list[tuple[int, float, str]], bool]:
         if market == "spot":
             snap = load_spot_market_snapshot(
                 self.market_pool, symbol, limit=limit, as_of_open_ts=as_of_open_ts
@@ -509,7 +549,7 @@ class DeliveryRuntime:
             if snap is None:
                 raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
         ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=True)
-        force_orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
+        force_orders = [(fo.ts_ms, fo.price, fo.side) for fo in snap.force_orders]
         return ohlcv, force_orders, snap.oi_available
 
     def get_or_compute_indicators(
@@ -533,8 +573,28 @@ class DeliveryRuntime:
             if ohlcv.close_ts is not None
             else bar_open_ts + TF_MS[tf_lit] - 1
         )
+        oi_count = int(ohlcv.oi_valid.sum()) if ohlcv.oi_valid is not None else 0
+        oi_last_ts = (
+            int(ohlcv.oi_ts_ms[ohlcv.oi_valid][-1])
+            if oi_count > 0 and ohlcv.oi_ts_ms is not None
+            else 0
+        )
+        fo_rev = (
+            (len(force_orders), force_orders[-1][0], force_orders[-1][1], force_orders[-1][2])
+            if force_orders
+            else (0, 0, 0.0, "")
+        )
         cache_key = (
-            symbol, market, tf_lit, bar_close_ts, len(ohlcv), int(ohlcv.open_ts[0]), oi_available
+            symbol,
+            market,
+            tf_lit,
+            bar_close_ts,
+            len(ohlcv),
+            int(ohlcv.open_ts[0]),
+            oi_available,
+            oi_count,
+            oi_last_ts,
+            fo_rev,
         )
         cached = self._ind_cache.get(cache_key)
         if cached is not None:
@@ -645,7 +705,14 @@ class DeliveryRuntime:
         if source is None:
             return None
         interval = TF_MS[cast(Timeframe, tf)]
-        key = (source["exchange_id"], tf, market)
+        exchange_id = str(source["exchange_id"] or "")
+        if not _EXCHANGE_ID_RE.fullmatch(exchange_id):
+            LOGGER.warning(
+                "Skipping forming bar with invalid exchange_id: %s",
+                _sanitize_log_text(exchange_id),
+            )
+            return None
+        key = (exchange_id, tf, market)
         async with self._bar_locks.setdefault(key, asyncio.Lock()):
             now = int(time.time() * 1000)
             opened = now // interval * interval
@@ -661,7 +728,14 @@ class DeliveryRuntime:
                     bar.observed_ms = int(time.time() * 1000)
             except (aiohttp.ClientError, TimeoutError, ValueError, TypeError,
                     IndexError, OverflowError) as exc:
-                LOGGER.debug("Live kline unavailable for %s: %r", key, exc)
+                LOGGER.debug(
+                    "Live kline unavailable for (%s, %s, %s): %s(%s)",
+                    _sanitize_log_text(exchange_id),
+                    _sanitize_log_text(tf),
+                    _sanitize_log_text(market),
+                    type(exc).__name__,
+                    _sanitize_log_text(exc),
+                )
                 bar = None
             now = int(time.time() * 1000)
             opened = now // interval * interval
@@ -672,7 +746,9 @@ class DeliveryRuntime:
                     o = source["close"]
                     bar = parse_forming_bar(
                         [opened, o, max(o, price), min(o, price), price, 0, opened + interval - 1],
-                        interval, now,
+                        interval,
+                        now,
+                        provisional=True,
                     )
             self._forming[key] = (time.monotonic() + 2.5, opened, bar)
             return bar
@@ -821,15 +897,77 @@ class DeliveryRuntime:
                    WHERE h.id=1 AND t.mode=? ORDER BY t.closed_at_ms, t.trade_id""",
                 (ex_tel.mode,),
             )
-        total = len(all_rows)
+
+        grouped: dict[tuple[str, str, str, str], list[sqlite3.Row]] = {}
+        for r in all_rows:
+            plan_id = r["plan_id"]
+            cycle_tag = f"plan:{plan_id}" if plan_id else f"open:{int(r['opened_at_ms'])}"
+            key = (str(r["symbol"]), str(r["position_side"]), str(r["side"]), cycle_tag)
+            grouped.setdefault(key, []).append(r)
+
+        logical_trades: list[TradeRowDto] = []
+        for frags in grouped.values():
+            total_amt = sum(float(x["amount"]) for x in frags)
+            if total_amt > 0.0:
+                entry_px = (
+                    sum(float(x["entry_price"]) * float(x["amount"]) for x in frags) / total_amt
+                )
+                exit_px = (
+                    sum(float(x["exit_price"]) * float(x["amount"]) for x in frags) / total_amt
+                )
+            else:
+                entry_px = float(frags[0]["entry_price"])
+                exit_px = float(frags[-1]["exit_price"])
+            mfe_vals = [float(x["mfe_pct"]) for x in frags if x["mfe_pct"] is not None]
+            mae_vals = [float(x["mae_pct"]) for x in frags if x["mae_pct"] is not None]
+            last_row = frags[-1]
+            logical_trades.append(
+                TradeRowDto(
+                    trade_id=str(last_row["trade_id"]),
+                    symbol=str(last_row["symbol"]),
+                    side=str(last_row["side"]),
+                    entry_price=entry_px,
+                    exit_price=exit_px,
+                    amount=total_amt,
+                    net_pnl=sum(float(x["net_pnl"]) for x in frags),
+                    opened_at_ms=min(int(x["opened_at_ms"]) for x in frags),
+                    closed_at_ms=max(int(x["closed_at_ms"]) for x in frags),
+                    tf=next((str(x["tf"]) for x in frags if x["tf"] is not None), None),
+                    setup_type=next(
+                        (str(x["setup_type"]) for x in frags if x["setup_type"] is not None), None
+                    ),
+                    entry_origin=next(
+                        (str(x["entry_origin"]) for x in frags if x["entry_origin"] is not None),
+                        None,
+                    ),
+                    target_source=next(
+                        (str(x["target_source"]) for x in frags if x["target_source"] is not None),
+                        None,
+                    ),
+                    policy_version=next(
+                        (
+                            str(x["policy_version"])
+                            for x in frags
+                            if x["policy_version"] is not None
+                        ),
+                        None,
+                    ),
+                    mfe_pct=max(mfe_vals) if mfe_vals else None,
+                    mae_pct=min(mae_vals) if mae_vals else None,
+                    excursion_samples=max(int(x["excursion_samples"] or 0) for x in frags),
+                )
+            )
+        logical_trades.sort(key=lambda t: (t.closed_at_ms, t.opened_at_ms, t.trade_id))
+
+        total = len(logical_trades)
         wins = 0
         gross_win = 0.0
         gross_loss = 0.0
         equity = 0.0
         peak = 0.0
         max_dd = 0.0
-        for r in all_rows:
-            pnl = float(r["net_pnl"])
+        for tr in logical_trades:
+            pnl = float(tr.net_pnl)
             if pnl > 0.0:
                 wins += 1
                 gross_win += pnl
@@ -843,8 +981,7 @@ class DeliveryRuntime:
 
         pf: float | None = round(gross_win / gross_loss, 2) if gross_loss > 0.0 else None
 
-        page_rows = reversed(all_rows[-100:])
-        trades = [TradeRowDto.model_validate(dict(r)) for r in page_rows]
+        trades = list(reversed(logical_trades[-100:]))
         return TradesSummaryResponse(
             execution_available=True, schema_version=ex_tel.schema_version,
             executor_status=ex_tel.status, executor_mode=ex_tel.mode,

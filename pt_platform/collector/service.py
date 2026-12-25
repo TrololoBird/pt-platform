@@ -35,7 +35,7 @@ from pt_platform.collector.close_batch import PRIORITY, CloseBatch, CloseTiming,
 from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_spot, refresh_futures
 from pt_platform.collector.signal_tracker import track_signals
-from pt_platform.config import PlatformConfig
+from pt_platform.config import PlatformConfig, capture_build_info
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import (
     TF_MS,
@@ -87,7 +87,7 @@ _MAX_PENDING_CANDLES = 20_000
 _MAX_PENDING_FORCE_ORDERS = 10_000
 _HEAL_RETRY_S = 15.0
 _MAX_HEAL_QUEUE = 64
-_SIGNAL_CHUNK_SIZE = 8
+_SIGNAL_CHUNK_SIZE = 24
 
 
 def _alert_id(module: str, symbol: str, tf: str, bar_ts: int, tag: str) -> str:
@@ -203,6 +203,7 @@ class CollectorService:
 
         self._policy = StrategyPolicy(
             max_stop_pct=config.execution.effective_max_stop_pct,
+            min_stop_pct=config.execution.min_stop_pct,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
         self._higher = HigherTimeframes(self._writer)
@@ -217,6 +218,7 @@ class CollectorService:
         self._backfill_ready = asyncio.Event()
         self._stop_evt = asyncio.Event()
         self._telemetry = CollectorTelemetry()
+        self._build_info = capture_build_info(config.base_dir)
 
         self._ws_candle_buffer: list[Candle] = []
         self._live_candles: list[Candle] = []
@@ -234,8 +236,12 @@ class CollectorService:
         )
 
         self._candles_written = 0
+        self._candles_overflow_dropped = 0
         self._force_orders_written = 0
         self._force_orders_dropped = 0
+        self._write_errors = 0
+        self._write_dropped_candles = 0
+        self._write_dropped_force_orders = 0
         self._oi_points_written = 0
         self._oi_errors = 0
 
@@ -273,6 +279,7 @@ class CollectorService:
             tf_last_close_ms=dict(self._tf_last_close_ms),
             close_metrics=self._close_timing.snapshot(len(self._incomplete_eval_bars)),
             tf_batch_state={k: dict(v) for k, v in self._tf_batch_state.items()},
+            build_info=dict(self._build_info),
         )
 
     def _enqueue_heal(self, series: list[tuple[str, Timeframe]]) -> None:
@@ -292,6 +299,9 @@ class CollectorService:
             return
         pair = (candle.symbol, candle.tf)
         prev_open = self._last_closed_open_ts.get(pair, -1)
+        if prev_open >= 0 and candle.open_ts > prev_open + TF_MS[candle.tf]:
+            self._disconnect_watermark.setdefault(pair, prev_open)
+            self._enqueue_heal([pair])
         if candle.open_ts > prev_open:
             self._last_closed_open_ts[pair] = candle.open_ts
         self._close_timing.received(candle, int(time.time() * 1000))
@@ -305,8 +315,10 @@ class CollectorService:
         else:
             self._live_candles.append(candle)
             if len(self._live_candles) > _MAX_PENDING_CANDLES:
-                dropped = self._live_candles[:-_MAX_PENDING_CANDLES]
-                del self._live_candles[:-_MAX_PENDING_CANDLES]
+                excess = len(self._live_candles) - _MAX_PENDING_CANDLES
+                dropped = self._live_candles[:excess]
+                del self._live_candles[:excess]
+                self._candles_overflow_dropped += excess
                 self._telemetry.record_error("candle_buffer_overflow")
                 self._enqueue_heal(list({(c.symbol, c.tf) for c in dropped}))
 
@@ -319,6 +331,7 @@ class CollectorService:
             excess = len(self._force_orders) - _MAX_PENDING_FORCE_ORDERS
             del self._force_orders[:excess]
             self._force_orders_dropped += excess
+            self._telemetry.record_error("force_order_buffer_overflow")
 
     def _on_subscribe_error(self, shard_id: int, _err: Any) -> None:
         self._telemetry.record_error("ws_subscribe")
@@ -339,6 +352,7 @@ class CollectorService:
             )
 
     def _on_all_shards_connected(self) -> None:
+        self._telemetry.clear_degraded("ws_subscribe_error")
         self._telemetry.clear_degraded("ws_shard_disconnected")
         self._telemetry.clear_degraded("ws_initial_ack_timeout")
 
@@ -596,18 +610,22 @@ class CollectorService:
                     )
                 continue
             cleared_syms: set[str] = set()
+            healed_pairs: list[tuple[str, Timeframe]] = []
             for pair in series_list:
                 if pair not in self._unhealed_series:
                     self._disconnect_watermark.pop(pair, None)
                     self._heal_attempts.pop(pair, None)
                     self._heal_next_retry.pop(pair, None)
                     cleared_syms.add(pair[0])
+                    healed_pairs.append(pair)
                 else:
                     attempts = self._heal_attempts.get(pair, 0) + 1
                     self._heal_attempts[pair] = attempts
                     self._heal_next_retry[pair] = time.monotonic() + min(
                         _HEAL_RETRY_S * (2 ** (attempts - 1)), max(300.0, _HEAL_RETRY_S)
                     )
+            if healed > 0 and healed_pairs:
+                await asyncio.to_thread(self._invalidate_healed_htf, healed_pairs)
             if cleared_syms:
                 self._release_blocked_evals(symbols=cleared_syms)
             self._candles_written += healed
@@ -630,6 +648,11 @@ class CollectorService:
                         )
             if not self._unhealed_series:
                 self._telemetry.clear_degraded("unhealed_series")
+
+    def _invalidate_healed_htf(self, pairs: Sequence[tuple[str, Timeframe]]) -> None:
+        for sym, tf in pairs:
+            if tf in ("1h", "4h", "1d"):
+                self._higher.invalidate(sym, tf)
 
     def _release_blocked_evals(self, *, symbols: set[str] | None = None) -> None:
         keys = (
@@ -708,11 +731,39 @@ class CollectorService:
             await asyncio.sleep(interval)
             await self._flush_pending_writes()
 
+    def _requeue_failed_flush(
+        self, batch: list[Candle], orders: list[ForceOrderEvent]
+    ) -> None:
+        """Restore failed flush batch ahead of newer events without exceeding memory limits."""
+        if batch:
+            combined_c = [*batch, *self._live_candles]
+            if len(combined_c) > _MAX_PENDING_CANDLES:
+                evicted = combined_c[:-_MAX_PENDING_CANDLES]
+                self._live_candles = combined_c[-_MAX_PENDING_CANDLES:]
+                self._write_dropped_candles += len(evicted)
+                self._telemetry.record_error("candle_write_dropped")
+                self._enqueue_heal(list({(c.symbol, c.tf) for c in evicted}))
+            else:
+                self._live_candles = combined_c
+        if orders:
+            combined_o = [*orders, *self._force_orders]
+            if len(combined_o) > _MAX_PENDING_FORCE_ORDERS:
+                evicted_o = len(combined_o) - _MAX_PENDING_FORCE_ORDERS
+                self._force_orders = combined_o[-_MAX_PENDING_FORCE_ORDERS:]
+                self._write_dropped_force_orders += evicted_o
+                self._telemetry.record_error("force_order_write_dropped")
+            else:
+                self._force_orders = combined_o
+
     async def _flush_pending_writes(self) -> None:
-        """Commit both buffers and durable evaluation keys before notifying analytics."""
+        """Atomically detach buffers before SQLite write so overflow never loses newer items."""
         if not self._live_candles and not self._force_orders:
             return
-        batch, orders = list(self._live_candles), list(self._force_orders)
+        batch = self._live_candles
+        orders = self._force_orders
+        self._live_candles = []
+        self._force_orders = []
+        t_write_start = time.monotonic()
         try:
             written = await asyncio.to_thread(
                 write_candles, self._writer, batch, queue_evaluation=True, force_orders=orders
@@ -720,16 +771,23 @@ class CollectorService:
         except Exception:
             self._telemetry.add_degraded("candle_write")
             self._telemetry.record_error("candle_write")
-            LOGGER.exception("Failed to commit %d candles to market.db", len(batch))
+            self._write_errors += 1
+            LOGGER.exception(
+                "Failed to commit %d candles and %d force orders to market.db",
+                len(batch),
+                len(orders),
+            )
+            self._requeue_failed_flush(batch, orders)
             raise
+        sqlite_write_ms = max(0, round((time.monotonic() - t_write_start) * 1000))
         committed = int(time.time() * 1000)
-        del self._live_candles[: len(batch)]
-        del self._force_orders[: len(orders)]
         self._candles_written += written
         self._force_orders_written += len(orders)
         self._telemetry.clear_degraded("candle_write")
         self._enqueue_evaluations(batch)
-        self._close_timing.written(batch, committed, len(self._incomplete_eval_bars))
+        self._close_timing.written(
+            batch, committed, len(self._incomplete_eval_bars), sqlite_write_ms=sqlite_write_ms
+        )
         symbols = {c.symbol for c in batch if c.is_closed} - {
             sym for sym, _ in self._unhealed_series
         }
@@ -752,6 +810,7 @@ class CollectorService:
             inst = self._inst_map.get(c.symbol)
             self._eval_queue.put_nowait(
                 (
+                    c.tf in ("5m", "30m"),
                     c.close_ts,
                     PRIORITY[c.tf],
                     not (inst and inst.tradable_on_bingx_vst),
@@ -895,23 +954,27 @@ class CollectorService:
                     LOGGER.warning("Cannot prepare %s %s: %s", c.symbol, c.tf, exc)
                     effective_blocked.add((c.symbol, c.tf))
                     failed_bars.append(c)
-        for c in chunk:
-            if (c.symbol, c.tf) in effective_blocked:
-                continue
-            before = len(self._batch.traces)
-            try:
-                p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
-                plans_written += p_w
-                alerts_written += a_w
-                ok_bars.append(c)
-            except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
-                del self._batch.traces[before:]
-                effective_blocked.add((c.symbol, c.tf))
-                failed_bars.append(c)
-                self._telemetry.record_error("signal_eval_bar")
-                LOGGER.warning("Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc)
-        if ok_bars:
-            self._batch.publish(self._writer, ok_bars)
+        with self._writer.transaction():
+            for c in chunk:
+                if (c.symbol, c.tf) in effective_blocked:
+                    continue
+                before = len(self._batch.traces)
+                try:
+                    with self._writer.transaction():
+                        p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
+                    plans_written += p_w
+                    alerts_written += a_w
+                    ok_bars.append(c)
+                except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
+                    del self._batch.traces[before:]
+                    effective_blocked.add((c.symbol, c.tf))
+                    failed_bars.append(c)
+                    self._telemetry.record_error("signal_eval_bar")
+                    LOGGER.warning(
+                        "Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc
+                    )
+            if ok_bars:
+                self._batch.publish(self._writer, ok_bars)
         return plans_written, alerts_written, ok_bars, failed_bars
 
     def _evaluate_single_bar_sync(
@@ -1103,19 +1166,39 @@ class CollectorService:
                 )
                 if spot_insts:
                     self._spot_instruments = spot_insts
-                    targets = (
-                        list(updated_syms)
-                        if self._spot_1d_ready
-                        else [inst.symbol for inst in spot_insts if inst.is_active]
-                    )
+                    was_ready = self._spot_1d_ready
+                    failed = set(self._spot_rest.last_failed_symbols)
+                    if failed:
+                        self._spot_1d_ready = False
+                        self._telemetry.add_degraded("spot_1d_incomplete")
+                        self._telemetry.record_error("spot_1d_incomplete")
+                    else:
+                        self._telemetry.clear_degraded("spot_1d_incomplete")
+                        self._spot_1d_ready = True
+                    targets = [
+                        sym
+                        for sym in (
+                            updated_syms
+                            if was_ready
+                            else [inst.symbol for inst in spot_insts if inst.is_active]
+                        )
+                        if sym not in failed
+                    ]
                     if targets:
                         await asyncio.to_thread(
-                            self._evaluate_spot_1d_alerts, targets, alert_symbols=set(updated_syms)
+                            self._evaluate_spot_1d_alerts,
+                            targets,
+                            alert_symbols=set(updated_syms) - failed,
                         )
-                    self._spot_1d_ready = True
+                else:
+                    self._spot_1d_ready = False
+                    self._telemetry.add_degraded("spot_1d_incomplete")
+                    self._telemetry.record_error("spot_1d_incomplete")
             except asyncio.CancelledError:
                 raise
             except (ccxt_async.BaseError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                self._spot_1d_ready = False
+                self._telemetry.add_degraded("spot_1d_incomplete")
                 self._telemetry.record_error("spot_1d_loop")
                 LOGGER.warning("Spot 1D refresh loop error: %s", exc)
             # Re-check every 10 minutes (picks up 00:00 UTC daily close promptly)

@@ -90,7 +90,7 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
             if edge > armed.top if bull else edge < armed.bottom:
                 del protected[bull]
                 failed.clear()
-                pivots.clear()
+                pivots = pivots[-2:]
                 yield t, armed
                 break
         else:

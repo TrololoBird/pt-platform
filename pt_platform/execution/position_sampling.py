@@ -37,6 +37,12 @@ def record_snapshot(
             record_position_mark(
                 conn, account_id, mode, symbol, ps, direction, observed_at_ms, mark
             )
+            conn.execute(
+                """UPDATE positions SET mark_price = ?
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                     AND amount > 0 AND event_ts_ms <= ?""",
+                (mark, account_id, mode, symbol, ps, observed_at_ms),
+            )
 
 
 async def sample_open_positions(

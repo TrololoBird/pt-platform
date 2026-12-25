@@ -146,6 +146,9 @@ CREATE TABLE IF NOT EXISTS force_orders (
 CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts
     ON force_orders (symbol, ts_ms DESC);
 
+CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price_side
+    ON force_orders (symbol, ts_ms, price, side);
+
 CREATE INDEX IF NOT EXISTS idx_force_orders_ts
     ON force_orders (ts_ms);
 
@@ -192,7 +195,8 @@ CREATE TABLE IF NOT EXISTS collector_health (
     spot_symbols_total INTEGER NOT NULL DEFAULT 0,
     tf_last_close_json TEXT NOT NULL DEFAULT '{}',
     tf_batch_state_json TEXT NOT NULL DEFAULT '{}',
-    close_metrics_json TEXT NOT NULL DEFAULT '{}'
+    close_metrics_json TEXT NOT NULL DEFAULT '{}',
+    build_info_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -418,7 +422,7 @@ CREATE TABLE IF NOT EXISTS fills (
     side TEXT NOT NULL,
     price REAL NOT NULL,
     amount REAL NOT NULL,
-    fee REAL NOT NULL DEFAULT 0.0,
+    fee REAL,
     fee_currency TEXT NOT NULL DEFAULT 'USDT',
     ts_ms INTEGER NOT NULL,
     PRIMARY KEY (account_id, mode, symbol, position_side, fill_id)
@@ -589,12 +593,15 @@ def _copy_rows(
     conn.execute(statement)
 
 
+_JSON_OBJ_DEFAULT = "TEXT NOT NULL DEFAULT '{}'"
+
+
 def migrate_market_schema(conn: sqlite3.Connection) -> None:
     """Upgrade market tables in the collector transaction."""
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version > 8:
         raise RuntimeError(f"Unsupported market schema v{version}")
-    _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+    _add_column_if_missing(conn, "trade_plans", "meta_json", _JSON_OBJ_DEFAULT)
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
@@ -650,25 +657,28 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         conn, "collector_health", "degraded_reasons_json", "TEXT NOT NULL DEFAULT '[]'"
     )
     _add_column_if_missing(
-        conn, "collector_health", "channel_ages_json", "TEXT NOT NULL DEFAULT '{}'"
+        conn, "collector_health", "channel_ages_json", _JSON_OBJ_DEFAULT
     )
     _add_column_if_missing(
-        conn, "collector_health", "orderbook_status_json", "TEXT NOT NULL DEFAULT '{}'"
+        conn, "collector_health", "orderbook_status_json", _JSON_OBJ_DEFAULT
     )
     _add_column_if_missing(conn, "collector_health", "spot_1d_ready", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(
         conn, "collector_health", "spot_symbols_total", "INTEGER NOT NULL DEFAULT 0"
     )
     _add_column_if_missing(
-        conn, "collector_health", "tf_last_close_json", "TEXT NOT NULL DEFAULT '{}'"
+        conn, "collector_health", "tf_last_close_json", _JSON_OBJ_DEFAULT
     )
     _add_column_if_missing(
-        conn, "collector_health", "tf_batch_state_json", "TEXT NOT NULL DEFAULT '{}'"
+        conn, "collector_health", "tf_batch_state_json", _JSON_OBJ_DEFAULT
     )
     _add_column_if_missing(
-        conn, "collector_health", "close_metrics_json", "TEXT NOT NULL DEFAULT '{}'"
+        conn, "collector_health", "close_metrics_json", _JSON_OBJ_DEFAULT
     )
-    _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+    _add_column_if_missing(
+        conn, "collector_health", "build_info_json", _JSON_OBJ_DEFAULT
+    )
+    _add_column_if_missing(conn, "trade_plans", "meta_json", _JSON_OBJ_DEFAULT)
 
     conn.execute(
         """
@@ -722,6 +732,11 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         "ON decision_traces (evaluated_at_ms);"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_force_orders_ts ON force_orders (ts_ms);")
+    conn.execute("DROP INDEX IF EXISTS idx_force_orders_symbol_ts_price;")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price_side "
+        "ON force_orders (symbol, ts_ms, price, side);"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_htf_cache_close ON htf_cache (close_ms);")
     conn.execute(
         """

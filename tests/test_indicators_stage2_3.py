@@ -92,7 +92,7 @@ def test_zero_repainting_liquidity_detector() -> None:
 
 def test_zero_repainting_liq_heatmap() -> None:
     full = _make_synthetic_ohlcv(240, seed=11)
-    fo = [(int(full.open_ts[30]), 50_000.0), (int(full.open_ts[110]), 120_000.0)]
+    fo = [(int(full.open_ts[30]), 50_000.0, "SELL"), (int(full.open_ts[110]), 120_000.0, "BUY")]
     full_res = compute_liq_heatmap(full, force_orders=fo)
 
     for t in (45, 90, 135, 180, 239):
@@ -250,7 +250,7 @@ def test_heatmap_swept_cutoff_and_divergence_ray_cleanliness() -> None:
 
     starts = open_ts[0] + np.arange(n, dtype=np.int64) * TF_MS["4h"]
     four = replace(ohlcv, open_ts=starts, close_ts=starts + TF_MS["4h"] - 1)
-    early = (int(starts[24]) + 1_800_000, long_bands[0].price)
+    early = (int(starts[24]) + 1_800_000, long_bands[0].price, "SELL")
     bands = compute_liq_heatmap(four, force_orders=[early]).bands
     assert any(b.start_idx == 24 and b.cascade_validated for b in bands)
 
@@ -260,6 +260,55 @@ def test_heatmap_swept_cutoff_and_divergence_ray_cleanliness() -> None:
     for sig in div_res.signals:
         assert 8 <= sig.pivot2_idx - sig.pivot1_idx <= 60
         assert sig.confirmed_idx == sig.pivot2_idx + 3
+
+
+def test_liq_heatmap_force_order_side_validation() -> None:
+    from dataclasses import replace
+
+    # Build a synthetic sequence with both a confirmed swing low (LONG_LIQ) and high (SHORT_LIQ)
+    ohlcv = _make_synthetic_ohlcv(120, seed=17)
+    starts = ohlcv.open_ts[0] + np.arange(len(ohlcv), dtype=np.int64) * TF_MS["4h"]
+    four = replace(ohlcv, open_ts=starts, close_ts=starts + TF_MS["4h"] - 1)
+    base_res = compute_liq_heatmap(four)
+    long_band = next(b for b in base_res.bands if b.side == "LONG_LIQ")
+    short_band = next(b for b in base_res.bands if b.side == "SHORT_LIQ")
+
+    long_fo_ts = int(starts[long_band.start_idx]) + 1_800_000
+    short_fo_ts = int(starts[short_band.start_idx]) + 1_800_000
+
+    # Opposite sides must NOT validate cascades
+    wrong_sides = compute_liq_heatmap(
+        four,
+        force_orders=[
+            (long_fo_ts, long_band.price, "BUY"),
+            (short_fo_ts, short_band.price, "SELL"),
+        ],
+    )
+    assert not any(
+        b.side == "LONG_LIQ" and b.start_idx == long_band.start_idx and b.cascade_validated
+        for b in wrong_sides.bands
+    )
+    assert not any(
+        b.side == "SHORT_LIQ" and b.start_idx == short_band.start_idx and b.cascade_validated
+        for b in wrong_sides.bands
+    )
+
+    # Matching sides (LONG_LIQ <-> SELL, SHORT_LIQ <-> BUY) MUST validate cascades
+    right_sides = compute_liq_heatmap(
+        four,
+        force_orders=[
+            (long_fo_ts, long_band.price, "SELL"),
+            (short_fo_ts, short_band.price, "BUY"),
+        ],
+    )
+    assert any(
+        b.side == "LONG_LIQ" and b.start_idx == long_band.start_idx and b.cascade_validated
+        for b in right_sides.bands
+    )
+    assert any(
+        b.side == "SHORT_LIQ" and b.start_idx == short_band.start_idx and b.cascade_validated
+        for b in right_sides.bands
+    )
 
 
 def test_benchmark_450_symbols_x_500_bars() -> None:
