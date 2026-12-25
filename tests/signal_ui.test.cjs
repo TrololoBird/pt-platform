@@ -499,6 +499,7 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
     assert.ok(root.innerHTML.includes("15m · &lt;b&gt;PURE_BASE&lt;/b&gt;"));
     assert.ok(root.innerHTML.includes("POC старшего ТФ"));
     assert.ok(root.innerHTML.includes("Предв. совместим с VST"));
+    assert.ok(root.innerHTML.includes("Статическая модель 100% (без TP1/БУ)"));
     assert.ok(root.innerHTML.includes("Только Binance"));
     assert.ok(root.innerHTML.includes("Сжатие BB"));
     assert.ok(root.innerHTML.includes("Без сжатия"));
