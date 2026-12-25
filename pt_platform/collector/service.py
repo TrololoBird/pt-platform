@@ -1147,22 +1147,30 @@ class CollectorService:
                 )
                 if spot_insts:
                     self._spot_instruments = spot_insts
-                    targets = (
-                        list(updated_syms)
-                        if self._spot_1d_ready
-                        else [inst.symbol for inst in spot_insts if inst.is_active]
-                    )
-                    if targets:
-                        await asyncio.to_thread(
-                            self._evaluate_spot_1d_alerts, targets, alert_symbols=set(updated_syms)
-                        )
-                    if self._spot_rest.last_failed_symbols:
+                    was_ready = self._spot_1d_ready
+                    failed = set(self._spot_rest.last_failed_symbols)
+                    if failed:
                         self._spot_1d_ready = False
                         self._telemetry.add_degraded("spot_1d_incomplete")
                         self._telemetry.record_error("spot_1d_incomplete")
                     else:
                         self._telemetry.clear_degraded("spot_1d_incomplete")
                         self._spot_1d_ready = True
+                    targets = [
+                        sym
+                        for sym in (
+                            updated_syms
+                            if was_ready
+                            else [inst.symbol for inst in spot_insts if inst.is_active]
+                        )
+                        if sym not in failed
+                    ]
+                    if targets:
+                        await asyncio.to_thread(
+                            self._evaluate_spot_1d_alerts,
+                            targets,
+                            alert_symbols=set(updated_syms) - failed,
+                        )
                 else:
                     self._spot_1d_ready = False
                     self._telemetry.add_degraded("spot_1d_incomplete")

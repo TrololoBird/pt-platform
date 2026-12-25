@@ -984,7 +984,7 @@ def get_spot_1d_series_state(writer: DBWriter) -> dict[str, tuple[int, int]]:
 
 
 def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[str]:
-    """Return spot symbols whose 1D history has internal gaps or invalid bar alignment."""
+    """Return spot symbols with gaps or invalid alignment inside `[win_start, expected_open]`."""
     step = TF_MS["1d"]
     win_start = expected_open - max(limit - 1, 0) * step
     win_rows = writer.fetchall(
@@ -1001,33 +1001,7 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
         """,
         (step, step, win_start, expected_open),
     )
-    all_rows = writer.fetchall(
-        """
-        SELECT symbol,
-               COUNT(*) AS n_all,
-               MIN(open_ts) AS min_all,
-               MAX(open_ts) AS max_all,
-               COUNT(CASE WHEN close_ts = open_ts + ? - 1 AND open_ts % ? = 0 THEN 1 END)
-                   AS valid_all
-        FROM spot_candles_1d
-        GROUP BY symbol;
-        """,
-        (step, step),
-    )
-    totals = {
-        str(r["symbol"]): (
-            int(r["n_all"]),
-            int(r["min_all"]),
-            int(r["max_all"]),
-            int(r["valid_all"]),
-        )
-        for r in all_rows
-        if r["min_all"] is not None and r["max_all"] is not None
-    }
     gapped: set[str] = set()
-    for sym, (n_all, min_all, max_all, valid_all) in totals.items():
-        if n_all != valid_all or n_all != ((max_all - min_all) // step + 1):
-            gapped.add(sym)
     for r in win_rows:
         sym = str(r["symbol"])
         n_win = int(r["n_win"])
@@ -1035,10 +1009,6 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
         last_open = int(r["last_open"])
         valid_win = int(r["valid_win"])
         if n_win != valid_win or n_win != ((last_open - first_open) // step + 1):
-            gapped.add(sym)
-            continue
-        n_all, min_all, _, _ = totals.get(sym, (n_win, first_open, last_open, valid_win))
-        if min_all < win_start and n_all >= limit and n_win < limit:
             gapped.add(sym)
     return gapped
 

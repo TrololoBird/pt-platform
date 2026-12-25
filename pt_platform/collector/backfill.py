@@ -1143,23 +1143,23 @@ async def run_spot_1d_backfill(
                     on_error("spot_1d_fetch")
                 failed_symbols.append(si.symbol)
                 return
+            series_ok = True
             if not candles or candles[-1].open_ts < expected_open:
                 LOGGER.warning("Incomplete Spot 1D tail for %s", si.symbol)
                 failed_symbols.append(si.symbol)
+                series_ok = False
                 if not candles:
                     return
             elif detect_candle_gaps([c.open_ts for c in candles], TF_MS["1d"]):
                 LOGGER.warning("Spot 1D window still has gaps for %s", si.symbol)
                 failed_symbols.append(si.symbol)
+                series_ok = False
             async with pending_lock:
-                if (
-                    lim == limit
-                    and candles[-1].open_ts >= expected_open
-                    and not detect_candle_gaps([c.open_ts for c in candles], TF_MS["1d"])
-                ):
+                if lim == limit and series_ok:
                     checked_symbols[si.symbol] = (expected_open, limit)
                 pending.extend(candles)
-                updated_symbols.append(si.symbol)
+                if series_ok:
+                    updated_symbols.append(si.symbol)
                 if len(pending) >= 2_500:
                     await _flush_locked()
 
@@ -1171,6 +1171,9 @@ async def run_spot_1d_backfill(
     for sym in post_gaps:
         if sym not in failed_symbols:
             failed_symbols.append(sym)
+    if post_gaps:
+        failed_set = set(failed_symbols)
+        updated_symbols = [sym for sym in updated_symbols if sym not in failed_set]
     spot_rest.last_failed_symbols = failed_symbols
     LOGGER.info(
         "Spot 1D backfill finished: pairs=%d written=%d updated=%d failed=%d",
