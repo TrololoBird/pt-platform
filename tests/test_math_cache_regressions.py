@@ -209,3 +209,56 @@ def test_facts_handle_empty_and_nonfinite_values() -> None:
         oi_valid_last=False,
         tf="1h",
     ) == ([], {})
+
+
+def test_htf_cache_invalidates_after_mid_window_heal(tmp_path: Path) -> None:
+    step = TF_MS["4h"]
+    # 35 bars so the hole at index 5 is > 20 bars behind the latest bar (last_open_ts unchanged)
+    raw = [*BASE, BREAK] + [(103.0, 104.0, 102.0, 103.0)] * 29
+    candles = [
+        Candle("BTC", "4h", i * step, (i + 1) * step - 1, o, h, low, c, 10.0, 100.0, 50.0, 5)
+        for i, (o, h, low, c) in enumerate(raw)
+    ]
+    missing_bar = candles[2]
+    gapped = [c for idx, c in enumerate(candles) if idx != 2]
+    last_close_ms = candles[-1].close_ts
+
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        write_candles(db, gapped)
+
+        htf = HigherTimeframes(db)
+        before = htf.load("BTC", "15m", last_close_ms)
+        before_4h = next(f for f in before.frames if f.tf == "4h")
+
+        # Heal the missing candle in the middle of the window without advancing last_open_ts
+        write_candles(db, [missing_bar])
+        htf.invalidate("BTC", "4h")
+        after = htf.load("BTC", "15m", last_close_ms)
+        after_4h = next(f for f in after.frames if f.tf == "4h")
+
+        clean = HigherTimeframes(db).load("BTC", "15m", last_close_ms)
+        clean_4h = next(f for f in clean.frames if f.tf == "4h")
+
+        assert after_4h == clean_4h
+        assert after_4h.zones != before_4h.zones
+
+        # Also verify HTFContextCache.compute directly detects changed count on identical open_ts
+        cache = HTFContextCache()
+        snap_full = load_market_snapshot(db, "BTC", "4h", include_oi=False, include_force_orders=False)
+        assert snap_full is not None
+        full_bars = OHLCVArrays.from_snapshot(snap_full, include_oi=False)
+        gapped_bars = OHLCVArrays(
+            open_ts=np.delete(full_bars.open_ts, 2),
+            open=np.delete(full_bars.open, 2),
+            high=np.delete(full_bars.high, 2),
+            low=np.delete(full_bars.low, 2),
+            close=np.delete(full_bars.close, 2),
+            volume=np.delete(full_bars.volume, 2),
+            quote_volume=np.delete(full_bars.quote_volume, 2),
+            taker_buy_quote_volume=np.delete(full_bars.taker_buy_quote_volume, 2),
+            close_ts=np.delete(full_bars.close_ts, 2) if full_bars.close_ts is not None else None,
+        )
+        c1 = cache.compute("BTC", "4h", gapped_bars)
+        c2 = cache.compute("BTC", "4h", full_bars)
+        assert c2.native == clean_4h and c2.native.zones != c1.native.zones

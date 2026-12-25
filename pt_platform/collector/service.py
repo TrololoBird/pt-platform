@@ -605,18 +605,22 @@ class CollectorService:
                     )
                 continue
             cleared_syms: set[str] = set()
+            healed_pairs: list[tuple[str, Timeframe]] = []
             for pair in series_list:
                 if pair not in self._unhealed_series:
                     self._disconnect_watermark.pop(pair, None)
                     self._heal_attempts.pop(pair, None)
                     self._heal_next_retry.pop(pair, None)
                     cleared_syms.add(pair[0])
+                    healed_pairs.append(pair)
                 else:
                     attempts = self._heal_attempts.get(pair, 0) + 1
                     self._heal_attempts[pair] = attempts
                     self._heal_next_retry[pair] = time.monotonic() + min(
                         _HEAL_RETRY_S * (2 ** (attempts - 1)), max(300.0, _HEAL_RETRY_S)
                     )
+            if healed > 0 and healed_pairs:
+                await asyncio.to_thread(self._invalidate_healed_htf, healed_pairs)
             if cleared_syms:
                 self._release_blocked_evals(symbols=cleared_syms)
             self._candles_written += healed
@@ -639,6 +643,11 @@ class CollectorService:
                         )
             if not self._unhealed_series:
                 self._telemetry.clear_degraded("unhealed_series")
+
+    def _invalidate_healed_htf(self, pairs: Sequence[tuple[str, Timeframe]]) -> None:
+        for sym, tf in pairs:
+            if tf in ("1h", "4h", "1d"):
+                self._higher.invalidate(sym, tf)
 
     def _release_blocked_evals(self, *, symbols: set[str] | None = None) -> None:
         keys = (

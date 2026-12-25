@@ -179,6 +179,8 @@ def frame(
 @dataclass(frozen=True, slots=True)
 class _ClosedContext:
     open_ts: int
+    count: int
+    first_open_ts: int
     liquidity: LiquidityDetectorResult
     native: Frame
     week: Frame | None
@@ -194,14 +196,28 @@ class HTFContextCache:
         cached = self._latest.get((symbol, tf))
         return cached if cached and cached.open_ts == open_ts else None
 
+    def invalidate(self, symbol: str, tf: Timeframe | None = None) -> None:
+        if tf is None:
+            for key in [k for k in self._latest if k[0] == symbol]:
+                self._latest.pop(key, None)
+            return
+        self._latest.pop((symbol, tf), None)
+
     def compute(
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays, prefix: LiquidityPrefix | None = None
     ) -> _ClosedContext:
         if not len(bars):
             raise ValueError("Closed context requires bars")
         start = int(bars.open_ts[-1])
+        count = len(bars)
+        first_open = int(bars.open_ts[0])
         previous = self._latest.get((symbol, tf))
-        if previous and previous.open_ts == start:
+        if (
+            previous
+            and previous.open_ts == start
+            and previous.count == count
+            and previous.first_open_ts == first_open
+        ):
             return previous
         liquidity = compute_liquidity_detector(bars, symbol=symbol, tf=tf, prefix=prefix)
         native = frame(symbol, tf, bars, liquidity)
@@ -212,8 +228,8 @@ class HTFContextCache:
                 if weeks.close_ts is None:
                     raise ValueError("Closed weeks require close timestamps")
                 week = frame(symbol, "1w", weeks)
-        result = _ClosedContext(start, liquidity, native, week)
-        if previous is None or start > previous.open_ts:
+        result = _ClosedContext(start, count, first_open, liquidity, native, week)
+        if previous is None or start >= previous.open_ts:
             self._latest[symbol, tf] = result
         return result
 
@@ -226,13 +242,38 @@ class HigherTimeframes:
         self.cache = HTFContextCache()
         self._prefix: dict[tuple[str, Timeframe], LiquidityPrefix] = {}
 
+    def invalidate(self, symbol: str, tf: Timeframe | None = None) -> None:
+        """Drop in-memory and persisted HTF projections for `(symbol, tf)` after history heal."""
+        self.cache.invalidate(symbol, tf)
+        if tf is None:
+            for key in [k for k in self._prefix if k[0] == symbol]:
+                self._prefix.pop(key, None)
+        else:
+            self._prefix.pop((symbol, tf), None)
+        if isinstance(self.db, DBWriter):
+            with self.db.transaction() as conn:
+                if tf is None:
+                    conn.execute("DELETE FROM htf_cache WHERE symbol = ?", (symbol,))
+                elif tf == "1d":
+                    conn.execute(
+                        "DELETE FROM htf_cache WHERE symbol = ? AND tf IN ('1d', '1w')", (symbol,)
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM htf_cache WHERE symbol = ? AND tf = ?", (symbol, tf)
+                    )
+
     def _compute(
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays, prefix: LiquidityPrefix | None = None
     ) -> _ClosedContext:
         if not len(bars):
             raise ValueError("Closed context requires bars")
         previous = self.cache.get(symbol, tf, int(bars.open_ts[-1]))
-        if previous:
+        if (
+            previous
+            and previous.count == len(bars)
+            and previous.first_open_ts == int(bars.open_ts[0])
+        ):
             return previous
         prefix = self._matching_prefix(symbol, tf, bars, prefix)
         result = self.cache.compute(symbol, tf, bars, prefix)
