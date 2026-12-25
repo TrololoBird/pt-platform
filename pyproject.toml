@@ -28,7 +28,7 @@ dev = [
     "import-linter==2.18",
     "radon==6.0.1",
     "pyright==1.1.414",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "pytest==9.2.0",
     "TA-Lib==0.8.4",
     "py-spy==0.4.4",
@@ -37,7 +37,7 @@ dev = [
 
 ci = [
     "pip-audit==2.10.1",
-    "setuptools==84.1.0",
+    "setuptools==84.2.1",
 ]
 
 [tool.ruff]
