@@ -103,9 +103,9 @@ class DBWriter:
                     yield self._conn
                 except BaseException:
                     self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp};")
-                    self._conn.execute(f"RELEASE SAVEPOINT {sp};")
                     raise
-                self._conn.execute(f"RELEASE SAVEPOINT {sp};")
+                finally:
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp};")
                 return
             with self._checkpoint_policy(defer_checkpoint):
                 self._conn.execute("BEGIN IMMEDIATE;")
