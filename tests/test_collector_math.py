@@ -684,8 +684,14 @@ def test_collector_catchup_nonzero_now_and_eval_volume_fallback(tmp_path: Path) 
 
 
 def test_prune_auxiliary_tables_preserves_daily_causal_oi_beyond_7d(tmp_path: Path) -> None:
-    from pt_platform.core.types import OiFundingPoint
-    from pt_platform.storage.market_store import write_oi_funding
+    import numpy as np
+
+    from pt_platform.core.types import Candle, OiFundingPoint
+    from pt_platform.storage.market_store import (
+        load_market_snapshot,
+        write_candles,
+        write_oi_funding,
+    )
 
     day = TF_MS["1d"]
     base_day = 1_700_006_400_000  # 00:00 UTC aligned
@@ -717,10 +723,28 @@ def test_prune_auxiliary_tables_preserves_daily_causal_oi_beyond_7d(tmp_path: Pa
             d_open = base_day + i * day
             # Two intraday OI samples per day -> only the latest per UTC day survives >7d prune
             oi_pts.append(
-                OiFundingPoint("BTC/USDT:USDT", d_open + 3_600_000, 1000.0 + i, 10_000.0 + i)
+                OiFundingPoint(
+                    "BTC/USDT:USDT",
+                    d_open + 3_600_000,
+                    1000.0 + i,
+                    10_000.0 + i,
+                    funding_rate=0.0,
+                    mark_price=100.0,
+                    index_price=100.0,
+                    next_funding_ts=d_open + day,
+                )
             )
             oi_pts.append(
-                OiFundingPoint("BTC/USDT:USDT", d_open + 12 * 3_600_000, 2000.0 + i, 20_000.0 + i)
+                OiFundingPoint(
+                    "BTC/USDT:USDT",
+                    d_open + 12 * 3_600_000,
+                    2000.0 + i,
+                    20_000.0 + i,
+                    funding_rate=0.0,
+                    mark_price=100.0,
+                    index_price=100.0,
+                    next_funding_ts=d_open + day,
+                )
             )
         write_oi_funding(db, oi_pts)
 

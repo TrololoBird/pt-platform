@@ -1008,8 +1008,14 @@ def test_live_ws_gap_enqueues_heal_and_blocks_series_evaluation(tmp_path: Path) 
         svc._on_closed_candle(bar3)
         import asyncio
 
-        asyncio.run(svc._flush_pending_writes())
-        plans, alerts, ok_bars, failed_bars = svc._eval_chunk_sync([bar3])
+        async def flush_and_drain() -> None:
+            await svc._flush_pending_writes()
+            await svc._drain_evaluations()
+
+        asyncio.run(flush_and_drain())
+        plans, alerts, ok_bars, failed_bars = svc._eval_chunk_sync(
+            [bar3], blocked=set(svc._unhealed_series)
+        )
         assert plans == 0 and alerts == 0 and ok_bars == [] and failed_bars == []
         assert ("BTC/USDT:USDT", "1h") in svc._blocked_evals
     finally:

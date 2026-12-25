@@ -245,7 +245,9 @@ def test_htf_cache_invalidates_after_mid_window_heal(tmp_path: Path) -> None:
 
         # Also verify HTFContextCache.compute directly detects changed count on identical open_ts
         cache = HTFContextCache()
-        snap_full = load_market_snapshot(db, "BTC", "4h", include_oi=False, include_force_orders=False)
+        snap_full = load_market_snapshot(
+            db, "BTC", "4h", include_oi=False, include_force_orders=False
+        )
         assert snap_full is not None
         full_bars = OHLCVArrays.from_snapshot(snap_full, include_oi=False)
         gapped_bars = OHLCVArrays(

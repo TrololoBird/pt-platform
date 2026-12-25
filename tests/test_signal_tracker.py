@@ -336,7 +336,7 @@ def test_pending_plan_survives_left_window_shift_with_saved_geometry(db: DBWrite
     step = TF_MS["15m"]
     series = [*BASE, BREAK]
     created = len(series) * step - 1
-    # Zone formed at bars 0..5, then window shifts past bar 5 so zone_id disappears from 500-bar calc
+    # Zone formed at bars 0..5, then window shifts past bar 5 so zone_id drops from calc
     zone_id = f"futures:BTC:15m:BASE:0:{5 * step}"
     meta = {
         "zone_id": zone_id,
@@ -362,7 +362,7 @@ def test_pending_plan_survives_left_window_shift_with_saved_geometry(db: DBWrite
         for i in range(len(series), len(series) + 4)
     ]
     write_candles(db, initial + later_safe)
-    # Delete bars 0..3 so the remaining snapshot starts at bar 4 (> zone start_ts=0), dropping zone_id
+    # Delete bars 0..3 so snapshot starts at bar 4 (> zone start_ts=0), dropping zone_id
     db.execute("DELETE FROM candles WHERE symbol='BTC' AND tf='15m' AND open_ts < ?", (4 * step,))
 
     row = check(db, later_safe[-1].close_ts, catch_up=True)

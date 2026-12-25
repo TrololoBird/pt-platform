@@ -595,8 +595,9 @@ def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> 
     # 1-bar DOUBLE_TRAP directly from ACTIVE BASE_PLUS_BASE
     one_bar = bars([*prefix, (104.0, 105.5, 91.0, 104.5)])
     res_1 = compute_liquidity_detector(one_bar)
-    dt_1 = next(z for z in res_1.zones if z.state == "DOUBLE_TRAP")
-    assert dt_1.construct == "BASE_PLUS_BASE"
+    dt_1 = next(
+        z for z in res_1.zones if z.state == "DOUBLE_TRAP" and z.construct == "BASE_PLUS_BASE"
+    )
     assert dt_1.direction == "BULL"
     assert (dt_1.structure_low, dt_1.structure_high) == (99.0, 103.0)
 
@@ -608,9 +609,14 @@ def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> 
             (98.7, 105.5, 91.0, 104.5),
         ]
     )
+    mid_res = compute_liquidity_detector(two_bar.slice_prefix(len(prefix) + 1))
+    mid_trap = next(z for z in mid_res.zones if z.construct == "BASE_PLUS_BASE")
+    assert mid_trap.state == "TRAP" and mid_trap.structure_low is None
+
     res_2 = compute_liquidity_detector(two_bar)
-    dt_2 = next(z for z in res_2.zones if z.state == "DOUBLE_TRAP")
-    assert dt_2.construct == "BASE_PLUS_BASE"
+    dt_2 = next(
+        z for z in res_2.zones if z.state == "DOUBLE_TRAP" and z.construct == "BASE_PLUS_BASE"
+    )
     assert dt_2.direction == "BULL"
     assert (dt_2.structure_low, dt_2.structure_high) == (dt_1.structure_low, dt_1.structure_high)
 
