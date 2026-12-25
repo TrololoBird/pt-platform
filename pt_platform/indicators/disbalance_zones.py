@@ -100,7 +100,8 @@ def compute_disbalance_zones(
 
     # Strict episode state machine: re-arms only AFTER checking current bar (no double-firing)
     reset_level = attention_level * 0.65
-    warmup = 14
+    warmup = 50
+    in_attention[: min(warmup, n)] = False
     bull_armed = True
     bear_armed = True
     score_l: list[float] = score.tolist()

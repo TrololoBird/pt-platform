@@ -163,10 +163,12 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
             zone,
             construct=construct,
             structure_low=min(
-                old.structure_low if old.structure_low is not None else old.bottom, zone.bottom
+                old.structure_low if old.structure_low is not None else old.bottom,
+                zone.structure_low if zone.structure_low is not None else zone.bottom,
             ),
             structure_high=max(
-                old.structure_high if old.structure_high is not None else old.top, zone.top
+                old.structure_high if old.structure_high is not None else old.top,
+                zone.structure_high if zone.structure_high is not None else zone.top,
             ),
         )
     return zone
@@ -266,17 +268,29 @@ def _advance(
         return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
     crossed = o >= top and c < bottom if bull else o <= bottom and c > top
     impulsive = crossed and abs(o - c) >= 0.5 * atr
-    # A full body beyond the far value edge cancels the old polarity.
-    # A gap without a traded crossing invalidates, but cannot prove a trap.
+    # A full body beyond the far value edge flips polarity as a trap after
+    # traded traversal, whereas an untraded gap invalidates the old polarity.
     far = (
         (zone.val if zone.val is not None else bottom)
         if bull
         else (zone.vah if zone.vah is not None else top)
     )
     held = max(o, c) < far if bull else min(o, c) > far
-    if held and not impulsive:
+    traded_cross = (
+        (h >= top and low < far if bull else low <= bottom and h > far)
+        or (
+            zone.deepest_contact is not None
+            and (zone.deepest_contact <= far if bull else zone.deepest_contact >= far)
+            and (
+                (closes[t - 1] <= far or h >= bottom)
+                if bull
+                else (closes[t - 1] >= far or low <= top)
+            )
+        )
+    )
+    if held and not impulsive and not traded_cross:
         return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
-    if impulsive:
+    if impulsive or (held and traded_cross):
         flipped: ZoneDirection = "BEAR" if bull else "BULL"
         return replace(
             zone,
@@ -288,7 +302,7 @@ def _advance(
             first_touch_idx=None,
             deepest_contact=None,
             original_direction=zone.direction,
-            impulsive_break=impulsive,
+            impulsive_break=True,
             structure_low=None,
             structure_high=None,
         ), None
@@ -548,8 +562,21 @@ def compute_liquidity_detector(
             for confirmed in (macro, box):
                 if confirmed is None or (profile := fixed_range_profile(ohlcv, confirmed)) is None:
                     continue
-                boundary = body_box if confirmed is box and body_box is not None else confirmed
+                is_body_box = confirmed is box and body_box is not None
+                boundary = body_box if is_body_box and body_box is not None else confirmed
                 start = confirmed.start_idx
+                zone_bottom, zone_top = confirmed.bottom, confirmed.top
+                stop_low: float | None = None
+                stop_high: float | None = None
+                if is_body_box:
+                    body_min = min(*opens[start:t], *closes[start:t])
+                    body_max = max(*opens[start:t], *closes[start:t])
+                    zone_bottom = min(body_min, profile.val)
+                    zone_top = max(body_max, profile.vah)
+                    if zone_bottom <= c <= zone_top:
+                        continue
+                    stop_low = confirmed.bottom
+                    stop_high = confirmed.top
                 kind: ZoneKind = (
                     "RANGE"
                     if confirmed.top - confirmed.bottom > 2.5 * atr[t]
@@ -570,10 +597,12 @@ def compute_liquidity_detector(
                     ts[start],
                     ts[t - 1],
                     ts[t],
-                    confirmed.top,
-                    confirmed.bottom,
+                    zone_top,
+                    zone_bottom,
                     profile.poc,
                     confirmed.touches,
+                    structure_low=stop_low,
+                    structure_high=stop_high,
                     val=profile.val,
                     vah=profile.vah,
                     original_direction=direction,

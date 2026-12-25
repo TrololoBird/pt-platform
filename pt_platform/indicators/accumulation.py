@@ -137,13 +137,16 @@ def find_accumulation(
         height = top - bottom
         if width < min_width or height <= 0:
             continue
-        # Long distributions can contain several smaller bases. Validate them
-        # by complete cross-range swings instead of a single-day ATR ceiling.
-        confirmed_macro = width > 22 and exit_close is not None
         ceiling = (
-            6.0 if width > 22 and allow_wide else 3.2 if width >= 22 else 2.5 if width >= 7 else 2.0
+            6.0
+            if width > 22 and (allow_wide or exit_close is not None)
+            else 3.2
+            if width >= 22
+            else 2.5
+            if width >= 7
+            else 2.0
         )
-        if confirmed_macro or height <= ceiling * atr:
+        if height <= ceiling * atr:
             windows.append((start, top, bottom))
     for win_start, top, bottom in reversed(windows):
         start = win_start
@@ -151,10 +154,15 @@ def find_accumulation(
         tol = min(0.25 * height, max(0.18 * height, 0.15 * atr))
         while start > floor and highs[start - 1] <= top and lows[start - 1] >= bottom:
             start -= 1
-        # A single overshoot must not erase repeated visits to the same edge.
-        # Keep the full extremes for profile, exit and stop calculations.
-        upper = sorted(highs[start:end])[-2]
-        lower = sorted(lows[start:end])[1]
+        # A single overshoot must not erase repeated visits to the same edge
+        # on 5+ bar ranges; 4-bar windows keep full extremes to avoid collapsing
+        # inside-bar clusters to their middle two bars.
+        if end - start > 4:
+            upper = sorted(highs[start:end])[-2]
+            lower = sorted(lows[start:end])[1]
+        else:
+            upper = max(highs[start:end])
+            lower = min(lows[start:end])
         if upper <= lower:
             continue
         tol = min(tol, (upper - lower) * 0.25)

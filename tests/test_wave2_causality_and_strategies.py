@@ -258,9 +258,10 @@ def test_rsi_break_uses_confirmed_line_and_price_direction() -> None:
     assert (event.touches, event.line_value, event.rsi_value) == (3, 59.5, 63)
     assert event.break_side == "UP" and not event.is_flat_cooling
     assert rsi_trendline(100 - rsi, 300 - close, "4h")[38].event == "RSI_TRENDLINE_BREAK_DOWN"
+    assert rsi_trendline(rsi, close, "15m")[38].event == "RSI_TRENDLINE_BREAK_UP"
     flat = rsi_trendline(rsi, 100 + close * 1e-7, "1d")[38]
     assert flat.event == "SIDEWAYS" and flat.is_flat_cooling
-    for tf in ("5m", "15m", "30m", "1w"):
+    for tf in ("5m", "30m", "1w"):
         assert all(x.event == "NONE" for x in rsi_trendline(rsi, close, tf))
     for end in range(1, len(close) + 1):
         assert rsi_trendline(rsi[:end], close[:end], "1h") == result[:end]

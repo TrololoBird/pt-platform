@@ -144,3 +144,64 @@ def test_trace_facts_use_instrument_precision_and_correct_russian() -> None:
         4,
     )
     assert [f.detail for f in facts] == ["0.3182 – 0.4333", "0.3689 / 0.3924"]
+
+
+def test_macd_zero_cross_uses_segment_scale_and_15m_rsi_trendline_enabled() -> None:
+    from pt_platform.indicators.divergences import (
+        _check_osc_and_emit,
+        rsi_trendline,
+        rsi_trendline_last,
+    )
+
+    # Zero-cross from +0.0001 to -0.0001 inside a 0.5-scale swing must stay small, not 100.0.
+    osc = [-0.1] * 30
+    osc[10] = 0.0001
+    osc[15] = -0.5
+    osc[22] = -0.0001
+    sig = _check_osc_and_emit(
+        metric="MACD",
+        p_val1=100.0,
+        p_val2=100.5,
+        price_pct=0.005,
+        osc_list=osc,
+        open_ts=list(range(30)),
+        p1=10,
+        p2=22,
+        confirm_t=25,
+        is_high=True,
+        min_osc_diff=0.0,
+    )
+    assert sig is None
+
+    # Symmetrical cross (+0.5 -> -0.5) must bound osc_pct <= 1.0 (strength <= 50 + price_pct*100).
+    osc2 = [-0.5] * 30
+    osc2[10] = 0.5
+    osc2[15] = -0.5
+    osc2[22] = -0.5
+    sig2 = _check_osc_and_emit(
+        metric="MACD",
+        p_val1=100.0,
+        p_val2=100.5,
+        price_pct=0.005,
+        osc_list=osc2,
+        open_ts=list(range(30)),
+        p1=10,
+        p2=22,
+        confirm_t=25,
+        is_high=True,
+        min_osc_diff=0.0,
+    )
+    assert sig2 is not None and sig2.strength == 50.5
+
+    # 15m RSI trendline is enabled alongside 1h/4h/1d, while 5m/30m/1w remain NONE.
+    rsi = np.interp(
+        np.arange(42),
+        [0, 14, 17, 21, 25, 29, 33, 36, 37, 38, 41],
+        [40, 40, 70, 40, 66, 40, 62, 50, 55, 63, 65],
+    )
+    close = 100 + np.arange(len(rsi), dtype=np.float64)
+    res_15m = rsi_trendline(rsi, close, "15m")
+    assert res_15m[38].event == "RSI_TRENDLINE_BREAK_UP"
+    assert rsi_trendline_last(rsi[:39], close[:39], "15m") == res_15m[38]
+    for inactive_tf in ("5m", "30m", "1w"):
+        assert all(ev.event == "NONE" for ev in rsi_trendline(rsi, close, inactive_tf))

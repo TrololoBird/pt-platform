@@ -150,8 +150,15 @@ def _check_osc_and_emit(
         osc_pct = min(abs(diff_osc) / seg_abs, 1.0)
         if osc_pct < 0.08:
             return None
+    elif metric == "MACD":
+        seg = [v for v in osc_list[p1 : p2 + 1] if isfinite(v)]
+        if not seg:
+            return None
+        seg_hi, seg_lo = max(seg), min(seg)
+        osc_scale = max(abs(seg_hi), abs(seg_lo), seg_hi - seg_lo, 1e-15)
+        osc_pct = abs(diff_osc) / osc_scale
     else:
-        osc_scale = max(abs(o_val1), abs(o_val2), 1e-15 if metric == "MACD" else 1.0)
+        osc_scale = max(abs(o_val1), abs(o_val2), 1.0)
         osc_pct = abs(diff_osc) / osc_scale
 
     strength = round(min((price_pct * 100.0) + (osc_pct * 50.0), 100.0), 2)
@@ -383,7 +390,7 @@ def _trendline_events(
     """
     n = len(rsi)
     events = [RSITrendline(value) for value in rsi[start:].tolist()]
-    if tf not in ("1h", "4h", "1d"):
+    if tf not in ("15m", "1h", "4h", "1d"):
         return tuple(events)
     highs, lows = causal_pivot_confirmations(rsi, rsi)
     for pivots, sign, side in ((highs, 1, "UP"), (lows, -1, "DOWN")):

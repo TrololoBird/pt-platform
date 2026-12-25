@@ -176,3 +176,55 @@ def test_extreme_volatility_bounds() -> None:
     assert np.isfinite(neon.upper_outer).all() and np.isfinite(neon.upper_inner).all()
     levels = compute_peak_dump(bars)
     assert levels.interest_zone == levels.threshold_star_low == 0
+
+
+def test_warmup_masks_suppress_early_bars_for_disbalance_peak_dump_and_reversal() -> None:
+    # Build 120 bars with an extreme spike at bar 25 (before EMA_50 / SMA_50 / EMA_100 warmup)
+    # and verify all three indicators stay strictly silent during their warmup windows.
+    n = 120
+    tf_ms = TF_MS["1h"]
+    open_ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * tf_ms
+    o = np.full(n, 100.0, dtype=np.float64)
+    h = np.full(n, 100.5, dtype=np.float64)
+    lo = np.full(n, 99.5, dtype=np.float64)
+    c = np.full(n, 100.0, dtype=np.float64)
+    v = np.full(n, 1000.0, dtype=np.float64)
+    for i in range(18, 25):
+        c[i] = 100.0 + (i - 17) * 0.6
+        o[i] = c[i] - 0.3
+        h[i] = c[i] + 0.2
+        lo[i] = o[i] - 0.1
+    # Extreme blow-off at bar 25 followed by mean reversion at bar 26
+    o[25], c[25], h[25], lo[25], v[25] = 105.0, 110.0, 116.0, 104.5, 8000.0
+    o[26], c[26], h[26], lo[26] = 110.0, 99.0, 110.5, 98.5
+    # Deep drawdown at bar 35..45 (before bar 100) for reversal_zones
+    for i in range(35, 45):
+        c[i] = 50.0
+        o[i] = 48.0
+        h[i] = 51.0
+        lo[i] = 30.0
+    qv = v * c
+    tb_qv = qv * 0.85
+    tb_qv[25] = qv[25] * 0.15
+    ohlcv = OHLCVArrays(
+        open_ts=open_ts,
+        open=o,
+        high=h,
+        low=lo,
+        close=c,
+        volume=v,
+        quote_volume=qv,
+        taker_buy_quote_volume=tb_qv,
+    )
+
+    dz = compute_disbalance_zones(ohlcv)
+    assert not dz.in_attention[:50].any()
+    assert not dz.signal[:50].any()
+
+    pd_res = compute_peak_dump(ohlcv)
+    assert not pd_res.grade_code[:50].any()
+    assert all(e.bar_idx >= 50 for e in pd_res.events)
+
+    rz = compute_reversal_zones(ohlcv)
+    assert not rz.touch_signal[:100].any()
+    assert not rz.accumulation_bar[:100].any()
