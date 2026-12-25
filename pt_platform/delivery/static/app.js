@@ -125,7 +125,6 @@
     STRUCTURAL: "встречная зона",
     HEATMAP: "пул ликвидности",
     INTERMEDIATE: "промежуточный ориентир",
-    FALLBACK: "расчётная 2.2R",
   };
 
   function safeFixed(val, digits = 2) {
@@ -1056,13 +1055,27 @@
       "Закрытая свеча " + range.slice(11);
   }
 
-  function renderTraceFactors(container, metrics) {
+  function renderTraceFactors(container, metrics, facts = null) {
     if (!metrics) return;
     function chip(label, value) {
       const el = document.createElement("span");
       el.className = "fact-chip trace-factor";
       el.textContent = label + " · " + value;
       container.appendChild(el);
+    }
+    const hasRsiFact = Array.isArray(facts) && facts.some((f) => f && f.module === "RSI(14)");
+    if (!hasRsiFact && Number.isFinite(metrics.rsi)) {
+      const tl = metrics.rsi_trendline;
+      const summary = "RSI(14) " + fmtNum(metrics.rsi, 2);
+      if (!tl || !tl.touches || tl.line_value == null) {
+        chip(summary, "без трендовой");
+      } else {
+        chip(summary, [
+          "линия " + fmtNum(tl.line_value, 2), "касаний " + tl.touches,
+          tl.is_flat_cooling ? "Боковое остывание" : tl.break_side === "UP" ? "Пробой вверх"
+            : tl.break_side === "DOWN" ? "Пробой вниз" : "Нет пробоя",
+        ].join(" · "));
+      }
     }
     for (const frame of metrics.higher_timeframes?.frames || []) {
       const r = frame.rsi;
@@ -1153,6 +1166,9 @@
           return `<span class="fact-chip"><strong>MA / EMA 200</strong> ${escapeHtml(f.detail)}${escapeHtml(matches.length ? " · " + matches.join(", ") : "")}</span>`;
         }
         const tCls = f.tone === "bull" ? "tone-bull" : f.tone === "bear" ? "tone-bear" : f.tone === "warn" ? "tone-warn" : "";
+        if (f.module === "RSI(14)") {
+          return `<span class="fact-chip ${tCls}"><strong>RSI(14)</strong> ${escapeHtml(translateFact(f.label))} · ${escapeHtml(translateFact(f.detail))}</span>`;
+        }
         return `<span class="fact-chip ${tCls}"><strong>${escapeHtml(f.module)}:</strong> ${escapeHtml(translateFact(f.label))} · ${escapeHtml(f.module === "PT Зоны разворота" ? f.detail : translateFact(f.detail))}</span>`;
       }).join("");
     }
@@ -1188,7 +1204,7 @@
     verdictEl.onclick = trace.active_plan ? () => openPublishedSignal(trace.active_plan) : null;
     verdictEl.title = trace.active_plan ? "Открыть план" : "";
 
-    renderTraceFactors(factsEl, trace.metrics);
+    renderTraceFactors(factsEl, trace.metrics, trace.facts);
     const rowsHtml = [];
     if (trace.active_plan) {
       const p = trace.active_plan;

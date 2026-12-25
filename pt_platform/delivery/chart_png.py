@@ -308,6 +308,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
 
         # 6. TradePlan levels (Entry / SL / TP1 / TP); clip very distant TP so candles stay legible
         base_lo, base_hi = y_lo, y_hi
+        used_right_ys: list[float] = []
         for lvl, label, col, ls in (
             (req.entry_price, "ENTRY", "#0ea5e9", "-"),
             (req.sl_price, "SL", "#ef4444", "--"),
@@ -328,6 +329,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     va="center",
                     zorder=7,
                 )
+                used_right_ys.append(edge_y)
                 continue
             y_lo = min(y_lo, lvl - 0.04 * p_span)
             y_hi = max(y_hi, lvl + 0.04 * p_span)
@@ -342,14 +344,66 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 va="center",
                 zorder=7,
             )
+            used_right_ys.append(float(lvl))
 
-        # 6b. Spot 1D Macro Floor overlay
+        # 6a. Peak & Dump dynamic threshold lines/labels within visible price range
+        if pd_res is not None:
+            min_label_gap = 0.055 * max(y_hi - y_lo, p_span)
+            for lvl, label, col in (
+                (pd_res.threshold_star_high, "Порог ★", "#f59e0b"),
+                (pd_res.overheat_zone, "Перегрев", "#d13b4c"),
+                (pd_res.interest_zone, "Интерес", "#14b8a6"),
+                (pd_res.threshold_star_low, "Порог ★", "#f59e0b"),
+            ):
+                if not np.isfinite(lvl) or lvl <= 0.0 or lvl < y_lo or lvl > y_hi:
+                    continue
+                ax.axhline(lvl, color=col, linestyle=":", linewidth=0.9, alpha=0.55, zorder=2)
+                if all(abs(lvl - py) >= min_label_gap for py in used_right_ys):
+                    ax.text(
+                        n - 0.5,
+                        lvl,
+                        f" {label}",
+                        color=col,
+                        fontsize=7.0,
+                        fontweight="bold",
+                        va="center",
+                        alpha=0.9,
+                        zorder=7,
+                    )
+                    used_right_ys.append(float(lvl))
+
+        # 6b. Spot 1D Macro Floor, accumulation bars & touch dots overlay
+        acc_idx = np.empty(0, dtype=np.intp)
         if rv_res is not None:
             fl = rv_res.macro_floor[start_off:]
             ax.plot(x, fl, color="#f59e0b", linewidth=1.4, linestyle="-", alpha=0.9, zorder=5)
             fl_ok = fl[np.isfinite(fl)]
             if fl_ok.size > 0:
                 y_lo = min(y_lo, float(np.min(fl_ok)) - 0.04 * p_span)
+            acc_idx = np.nonzero(rv_res.accumulation_bar[start_off:] & np.isfinite(fl))[0]
+            if acc_idx.size > 0:
+                bar_depth = 0.07 * p_span
+                ax.vlines(
+                    acc_idx,
+                    fl[acc_idx] - bar_depth,
+                    fl[acc_idx],
+                    colors="#10b981",
+                    linewidth=2.4,
+                    alpha=0.85,
+                    zorder=4,
+                )
+                y_lo = min(y_lo, float(np.min(fl[acc_idx])) - bar_depth - 0.02 * p_span)
+            touch_idx = np.nonzero(rv_res.touch_signal[start_off:] & np.isfinite(fl))[0]
+            if touch_idx.size > 0:
+                ax.scatter(
+                    touch_idx,
+                    fl[touch_idx] + 0.012 * p_span,
+                    marker="o",
+                    color="#f43f5e",
+                    s=24,
+                    linewidths=0.0,
+                    zorder=6,
+                )
 
         # 7. PT Disbalance Zones or Spot Capitulation lower subplot
         if has_subpane and ax_sub is not None and dz_res is not None:
@@ -391,6 +445,8 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
             cap_ema = rv_res.capitulation_ema[start_off:]
             ax_sub.set_facecolor(bg)
             ax_sub.tick_params(colors=fg)
+            if acc_idx.size > 0:
+                ax_sub.bar(acc_idx, 105.0, width=0.9, color="#14b8a6", alpha=0.18, zorder=1)
             ax_sub.plot(x, cap_arr, color="#f59e0b", linewidth=1.2, zorder=3)
             ax_sub.plot(x, cap_ema, color="#38bdf8", linewidth=1.0, linestyle="--", zorder=2)
             ax_sub.axhline(55.0, color="#ef4444", linestyle=":", linewidth=0.8)

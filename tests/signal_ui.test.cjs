@@ -689,3 +689,25 @@ test("renderSignalsTab and planBadge propagate same_bar_conflict to desktop rows
   assert.match(els["signals-cards"].children[0].innerHTML, /спорная свеча/);
   assert.match(api.planBadge(state.tabData.signals[0]), /спорная свеча/);
 });
+
+test("ENUM_RU omits dead FALLBACK and renderTraceFactors renders numeric RSI(14) without duplicating facts", () => {
+  const appSrc = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const enumDecl = appSrc.match(/  const ENUM_RU = \{[\s\S]*?\n  \};/)[0];
+  const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
+  assert.equal(Object.hasOwn(ENUM_RU, "FALLBACK"), false);
+
+  const labels = [];
+  const api = terminalFunctions(["renderTraceFactors", "fmtNum"], {
+    document: { createElement: () => ({}) },
+  });
+  api.renderTraceFactors({ appendChild: el => labels.push(el.textContent) }, { rsi: 54.32 });
+  assert.deepEqual(labels, ["RSI(14) 54.32 · без трендовой"]);
+
+  labels.length = 0;
+  api.renderTraceFactors(
+    { appendChild: el => labels.push(el.textContent) },
+    { rsi: 54.32 },
+    [{ module: "RSI(14)", label: "54.32", detail: "без трендовой" }],
+  );
+  assert.deepEqual(labels, []);
+});
