@@ -31,6 +31,7 @@ class CandleBar(BaseModel):
     low: float
     close: float
     volume: float
+    provisional: bool = False
     quote_volume: float
     taker_buy_quote_volume: float
 
@@ -45,6 +46,7 @@ class FormingBarDto(BaseModel):
     low: float
     close: float
     volume: float
+    provisional: bool = False
 
 
 class CandlesResponse(BaseModel):

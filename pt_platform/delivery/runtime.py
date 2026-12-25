@@ -57,7 +57,9 @@ def _sanitize_log_text(value: object) -> str:
     return "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in cleaned)
 
 
-def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto | None:
+def parse_forming_bar(
+    row: list[Any], interval: int, now: int, *, provisional: bool = False
+) -> FormingBarDto | None:
     """Only the current, UTC-aligned Binance interval can be displayed as forming."""
     opened, closed = int(row[0]), int(row[6])
     if opened != now // interval * interval or closed != opened + interval - 1:
@@ -69,7 +71,7 @@ def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto 
         return None
     return FormingBarDto(
         time=opened // 1000, open_ts_ms=opened, close_ts_ms=closed,
-        open=o, high=h, low=low, close=c, volume=vol,
+        open=o, high=h, low=low, close=c, volume=vol, provisional=provisional,
     )
 
 
@@ -152,7 +154,19 @@ class DeliveryRuntime:
             "oms_events_error": "",
         }
         self._ind_cache: dict[
-            tuple[str, str, str, int, int, int, bool], IndicatorBundle
+            tuple[
+                str,
+                str,
+                str,
+                int,
+                int,
+                int,
+                bool,
+                int,
+                int,
+                tuple[int, int, float, str],
+            ],
+            IndicatorBundle,
         ] = {}
         self._inst_cache: dict[tuple[str, bool, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
@@ -545,8 +559,28 @@ class DeliveryRuntime:
             if ohlcv.close_ts is not None
             else bar_open_ts + TF_MS[tf_lit] - 1
         )
+        oi_count = int(ohlcv.oi_valid.sum()) if ohlcv.oi_valid is not None else 0
+        oi_last_ts = (
+            int(ohlcv.oi_ts_ms[ohlcv.oi_valid][-1])
+            if oi_count > 0 and ohlcv.oi_ts_ms is not None
+            else 0
+        )
+        fo_rev = (
+            (len(force_orders), force_orders[-1][0], force_orders[-1][1], force_orders[-1][2])
+            if force_orders
+            else (0, 0, 0.0, "")
+        )
         cache_key = (
-            symbol, market, tf_lit, bar_close_ts, len(ohlcv), int(ohlcv.open_ts[0]), oi_available
+            symbol,
+            market,
+            tf_lit,
+            bar_close_ts,
+            len(ohlcv),
+            int(ohlcv.open_ts[0]),
+            oi_available,
+            oi_count,
+            oi_last_ts,
+            fo_rev,
         )
         cached = self._ind_cache.get(cache_key)
         if cached is not None:
@@ -698,7 +732,9 @@ class DeliveryRuntime:
                     o = source["close"]
                     bar = parse_forming_bar(
                         [opened, o, max(o, price), min(o, price), price, 0, opened + interval - 1],
-                        interval, now,
+                        interval,
+                        now,
+                        provisional=True,
                     )
             self._forming[key] = (time.monotonic() + 2.5, opened, bar)
             return bar

@@ -421,3 +421,78 @@ def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) 
         assert {item["symbol"] for item in all_hits["items"]} == {"LIVE", "OTHER"}
     finally:
         rt.close()
+
+
+def test_indicator_cache_invalidates_on_late_oi_or_force_orders_and_provisional_forming_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pt_platform.storage.schemas import migrate_market_schema
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        last_row = writer.fetchone(
+            "SELECT open_ts, close_ts, close FROM candles WHERE symbol='BTC/USDT:USDT' AND tf='1h' "
+            "ORDER BY open_ts DESC LIMIT 1"
+        )
+        assert last_row is not None
+        last_open, last_close, last_px = (
+            int(last_row["open_ts"]),
+            int(last_row["close_ts"]),
+            float(last_row["close"]),
+        )
+        with writer.transaction() as conn:
+            conn.execute(
+                "INSERT INTO market_context (symbol, ts_ms, open_interest, open_interest_usdt) "
+                "VALUES (?, ?, ?, ?)",
+                ("BTC/USDT:USDT", last_close - 60_000, 1000.0, 1000.0 * last_px),
+            )
+
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        b1 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b1.oi_available is True
+
+        # Late OI point inside the same closed bar window must invalidate cached IndicatorBundle
+        with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+            conn.execute(
+                "INSERT INTO market_context (symbol, ts_ms, open_interest, open_interest_usdt) "
+                "VALUES (?, ?, ?, ?)",
+                ("BTC/USDT:USDT", last_close, 1500.0, 1500.0 * last_px),
+            )
+        b2 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b2 is not b1
+
+        # Late forceOrder arrival inside the window must also invalidate cached IndicatorBundle
+        with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+            conn.execute(
+                "INSERT INTO force_orders VALUES (NULL, ?, ?, 'SELL', ?, 5.0, ?, 'FILLED')",
+                ("BTC/USDT:USDT", last_open + 1_000, last_px, 5.0 * last_px),
+            )
+        b3 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b3 is not b2
+
+        # Synthetic fallback forming bar must set provisional=True
+        now_ms = int(time.time() * 1000)
+        opened = now_ms // TF_MS["1h"] * TF_MS["1h"]
+        monkeypatch.setattr(
+            rt,
+            "_forming_source",
+            lambda _s, _t, _m: {
+                "exchange_id": "BTCUSDT",
+                "close_ts": opened - 1,
+                "close": 100.0,
+                "last_price": 101.0,
+                "ts_ticker_ms": now_ms,
+            },
+        )
+
+        async def _fail_rest(_ex_id: str, _tf: str, _mkt: str) -> list[object]:
+            raise TimeoutError("rest down")
+
+        monkeypatch.setattr(rt, "_request_kline", _fail_rest)
+        prov = asyncio.run(rt.fetch_forming_bar("BTC/USDT:USDT", "1h", "futures"))
+        assert prov is not None and prov.provisional is True and prov.volume == 0.0
+    finally:
+        rt.close()
