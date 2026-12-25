@@ -494,7 +494,7 @@ class DeliveryRuntime:
         *,
         market: MarketKind = "futures",
         as_of_open_ts: int | None = None,
-    ) -> tuple[OHLCVArrays, list[tuple[int, float]], bool]:
+    ) -> tuple[OHLCVArrays, list[tuple[int, float, str]], bool]:
         if market == "spot":
             snap = load_spot_market_snapshot(
                 self.market_pool, symbol, limit=limit, as_of_open_ts=as_of_open_ts
@@ -517,7 +517,7 @@ class DeliveryRuntime:
             if snap is None:
                 raise HTTPException(status_code=404, detail=f"No candles for {symbol} {tf}")
         ohlcv = OHLCVArrays.from_snapshot(snap, include_oi=True)
-        force_orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders]
+        force_orders = [(fo.ts_ms, fo.price, fo.side) for fo in snap.force_orders]
         return ohlcv, force_orders, snap.oi_available
 
     def get_or_compute_indicators(

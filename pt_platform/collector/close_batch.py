@@ -30,7 +30,7 @@ class Analysis:
     heatmap: HeatmapResult | None
 
 
-def analyze_closed(bars: OHLCVArrays, orders: list[tuple[int, float]] | None) -> Analysis:
+def analyze_closed(bars: OHLCVArrays, orders: list[tuple[int, float, str]] | None) -> Analysis:
     """CPU worker receives closed arrays only. No DB connection or trading state."""
     return Analysis(
         compute_divergences(bars, confirmations_from=len(bars) - 35),

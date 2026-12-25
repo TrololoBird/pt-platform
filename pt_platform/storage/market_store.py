@@ -1126,11 +1126,11 @@ def load_force_order_points(
     symbol: str,
     first_open_ts: int,
     last_close_ts: int,
-) -> list[tuple[int, float]]:
-    """Fetch only `(ts_ms, price)` via covering index without ForceOrderEvent hydration."""
+) -> list[tuple[int, float, str]]:
+    """Fetch `(ts_ms, price, side)` via covering index without ForceOrderEvent hydration."""
     return db.fetchall_tuples(
         """
-        SELECT ts_ms, price
+        SELECT ts_ms, price, side
         FROM force_orders
         WHERE symbol = ? AND ts_ms >= ? AND ts_ms <= ?
         ORDER BY ts_ms ASC;

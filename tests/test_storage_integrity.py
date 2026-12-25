@@ -209,8 +209,20 @@ def test_covering_force_order_index_and_nested_savepoints(tmp_path: Path) -> Non
 
     with DBWriter(tmp_path / "market.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        # Simulate an older 3-column index and verify migration upgrades it to 4 columns
+        db.execute("DROP INDEX idx_force_orders_symbol_ts_price")
+        db.execute(
+            "CREATE INDEX idx_force_orders_symbol_ts_price ON force_orders (symbol, ts_ms, price)"
+        )
+        db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+
+        idx_cols = [
+            str(r[2]) for r in db.fetchall("PRAGMA index_info('idx_force_orders_symbol_ts_price')")
+        ]
+        assert idx_cols == ["symbol", "ts_ms", "price", "side"]
+
         plan_rows = db.fetchall(
-            "EXPLAIN QUERY PLAN SELECT ts_ms, price FROM force_orders "
+            "EXPLAIN QUERY PLAN SELECT ts_ms, price, side FROM force_orders "
             "WHERE symbol=? AND ts_ms>=? AND ts_ms<=? ORDER BY ts_ms ASC",
             ("BTC/USDT:USDT", 100, 300),
         )
@@ -234,6 +246,6 @@ def test_covering_force_order_index_and_nested_savepoints(tmp_path: Path) -> Non
                     "(NULL, 'BTC/USDT:USDT', 250, 'BUY', 101.0, 1, 101.0, 'FILLED')"
                 )
         assert load_force_order_points(db, "BTC/USDT:USDT", 100, 300) == [
-            (150, 100.5),
-            (250, 101.0),
+            (150, 100.5, "BUY"),
+            (250, 101.0, "BUY"),
         ]

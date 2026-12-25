@@ -97,7 +97,7 @@ def _causal_tier(score: float, sorted_history: list[float]) -> HeatmapTier | Non
 def compute_liq_heatmap(
     ohlcv: OHLCVArrays,
     *,
-    force_orders: Sequence[tuple[int, float]] | None = None,
+    force_orders: Sequence[tuple[int, float, str]] | None = None,
     swing_left: int = 4,
     swing_right: int = 4,
     decay_half_life_bars: float = 160.0,
@@ -150,7 +150,7 @@ def compute_liq_heatmap(
     bar_end_ts_l: list[int] = close_ts_l if close_ts_l is not None else ohlcv.open_ts.tolist()
     fo_ts_list = sorted(force_orders, key=lambda item: item[0]) if force_orders else []
     fo_cursor = 0
-    recent_fo_prices: list[tuple[int, float]] = []
+    recent_fo_prices: list[tuple[int, float, str]] = []
 
     bands: list[HeatmapBand] = []
     band_last_upd: list[int] = []
@@ -293,10 +293,15 @@ def compute_liq_heatmap(
                         if already_swept:
                             continue
 
-                        # Proximity-aware forceOrder validation within 2 ATR
+                        # Proximity-aware forceOrder validation within 2 ATR and matching side
+                        expected_fo_side = "SELL" if side == "LONG_LIQ" else "BUY"
                         cascade_ok = False
-                        for _, fo_p in recent_fo_prices:
-                            if isfinite(fo_p) and abs(fo_p - liq_price) <= fo_rad:
+                        for _, fo_p, fo_side in recent_fo_prices:
+                            if (
+                                fo_side == expected_fo_side
+                                and isfinite(fo_p)
+                                and abs(fo_p - liq_price) <= fo_rad
+                            ):
                                 cascade_ok = True
                                 break
                         fo_boost = 0.25 if cascade_ok else 0.0

@@ -48,7 +48,7 @@ class ChartRenderRequest:
     title: str
     ohlcv: OHLCVArrays
     market: str = "futures"
-    force_orders: tuple[tuple[int, float], ...] = ()
+    force_orders: tuple[tuple[int, float, str], ...] = ()
     theme: str = "light"
     show_liquidity: bool = True
     show_heatmap: bool = True
