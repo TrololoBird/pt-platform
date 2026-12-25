@@ -69,6 +69,8 @@ class LiquidityZone:
     wick_poke_idx: int | None = None
     deepest_contact: float | None = None
     double_trap_idx: int | None = None
+    original_structure_low: float | None = None
+    original_structure_high: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +304,16 @@ def _advance(
             impulsive_break=True,
             structure_low=None,
             structure_high=None,
+            original_structure_low=(
+                zone.original_structure_low
+                if zone.original_structure_low is not None
+                else zone.structure_low
+            ),
+            original_structure_high=(
+                zone.original_structure_high
+                if zone.original_structure_high is not None
+                else zone.structure_high
+            ),
         ), None
 
     if t >= max(zone.confirmed_idx, zone.trap_idx or 0, zone.double_trap_idx or 0) + 3:
@@ -521,6 +533,10 @@ def compute_liquidity_detector(
                     double_trap_idx=t,
                     first_touch_idx=None,
                     deepest_contact=None,
+                    structure_low=z.original_structure_low if squeezes[idx] else z.structure_low,
+                    structure_high=z.original_structure_high if squeezes[idx] else z.structure_high,
+                    original_structure_low=None,
+                    original_structure_high=None,
                 )
                 event = None
             elif z.first_touch_idx is None and (

@@ -580,3 +580,41 @@ def test_rapid_v_reversal_arms_second_pp_without_clearing_all_pivots() -> None:
         assert list(confirmed_breaks(data.slice_prefix(cut))) == [
             (t, b) for t, b in events if t < cut
         ]
+
+
+def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> None:
+    # Deep BULL base around [90, 92], parent BULL base [99, 101], child BASE_PLUS_BASE [101.2, 103]
+    deep_seq: list[Bar] = [(o - 9.0, h - 9.0, low - 9.0, c - 9.0) for o, h, low, c in BASE]
+    deep_break: Bar = (91.5, 101.0, 91.5, 100.2)
+    parent_seq: list[Bar] = list(BASE)
+    parent_break: Bar = (100.5, 102.5, 100.4, 102.2)
+    child_seq: list[Bar] = [(o + 2.2, h + 2.0, low + 2.2, c + 2.0) for o, h, low, c in BASE]
+    child_break: Bar = (102.8, 105.0, 102.7, 104.5)
+    prefix: list[Bar] = [*deep_seq, deep_break, *parent_seq, parent_break, *child_seq, child_break]
+
+    # 1-bar DOUBLE_TRAP directly from ACTIVE BASE_PLUS_BASE
+    one_bar = bars([*prefix, (104.0, 105.5, 91.0, 104.5)])
+    res_1 = compute_liquidity_detector(one_bar)
+    dt_1 = next(z for z in res_1.zones if z.state == "DOUBLE_TRAP")
+    assert dt_1.construct == "BASE_PLUS_BASE"
+    assert dt_1.direction == "BULL"
+    assert (dt_1.structure_low, dt_1.structure_high) == (99.0, 103.0)
+
+    # 2-bar TRAP -> DOUBLE_TRAP across two closed candles
+    two_bar = bars(
+        [
+            *prefix,
+            (103.8, 104.0, 98.5, 98.7),
+            (98.7, 105.5, 91.0, 104.5),
+        ]
+    )
+    res_2 = compute_liquidity_detector(two_bar)
+    dt_2 = next(z for z in res_2.zones if z.state == "DOUBLE_TRAP")
+    assert dt_2.construct == "BASE_PLUS_BASE"
+    assert dt_2.direction == "BULL"
+    assert (dt_2.structure_low, dt_2.structure_high) == (dt_1.structure_low, dt_1.structure_high)
+
+    for end in range(1, len(two_bar) + 1):
+        pref = compute_liquidity_detector(two_bar.slice_prefix(end))
+        assert np.array_equal(pref.trap_signal, res_2.trap_signal[:end])
+        assert np.array_equal(pref.double_trap_signal, res_2.double_trap_signal[:end])
