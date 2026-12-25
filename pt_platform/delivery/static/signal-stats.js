@@ -93,7 +93,7 @@ window.PTSignalStats = (() => {
           "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Нет данных" };
         const targetSource = { SAME_TF_POC: "POC своего ТФ", HTF_POC: "POC старшего ТФ",
           PP: "ПП", UNKNOWN: "Нет данных" };
-        const vstLabels = { VST: "BingX VST", BINANCE_ONLY: "Только Binance" };
+        const vstLabels = { VST: "Предв. совместим с VST", BINANCE_ONLY: "Только Binance" };
         const squeezeLabels = { SQUEEZE: "Сжатие BB", NO_SQUEEZE: "Без сжатия", UNKNOWN: "Нет данных" };
         const trSafe = k => (format.trEnum ? format.trEnum(k) : String(k ?? "—"));
         const tfStructLabel = k => {
