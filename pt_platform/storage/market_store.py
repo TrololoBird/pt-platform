@@ -805,10 +805,10 @@ def write_collector_health(
                 wal_busy, wal_log, wal_checkpointed,
                 runtime_errors_json, channel_ages_json, orderbook_status_json,
                 spot_1d_ready, spot_symbols_total, tf_last_close_json, tf_batch_state_json,
-                close_metrics_json
+                close_metrics_json, build_info_json
             ) VALUES (
                 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             );
             """,
             (
@@ -843,6 +843,7 @@ def write_collector_health(
                 dumps_str(health.get("tf_last_close_ms", {})),
                 dumps_str(health.get("tf_batch_state", {})),
                 dumps_str(health.get("close_metrics", {})),
+                dumps_str(health.get("build_info", {})),
             ),
         )
 
@@ -1012,16 +1013,20 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
     win_rows = writer.fetchall(
         """
         SELECT symbol,
-               COUNT(*) AS n_win,
-               MIN(open_ts) AS first_open,
+               SUM(CASE WHEN open_ts >= ? THEN 1 ELSE 0 END) AS n_win,
+               MIN(CASE WHEN open_ts >= ? THEN open_ts END) AS first_open,
                MAX(open_ts) AS last_open,
-               COUNT(CASE WHEN close_ts = open_ts + ? - 1 AND open_ts % ? = 0 THEN 1 END)
-                   AS valid_win
+               MAX(CASE WHEN open_ts < ? THEN 1 ELSE 0 END) AS has_older,
+               COUNT(
+                   CASE WHEN open_ts >= ? AND close_ts = open_ts + ? - 1 AND open_ts % ? = 0
+                        THEN 1 END
+               ) AS valid_win
         FROM spot_candles_1d
-        WHERE open_ts >= ? AND open_ts <= ?
-        GROUP BY symbol;
+        WHERE open_ts <= ?
+        GROUP BY symbol
+        HAVING n_win > 0;
         """,
-        (step, step, win_start, expected_open),
+        (win_start, win_start, win_start, win_start, step, step, expected_open),
     )
     gapped: set[str] = set()
     for r in win_rows:
@@ -1030,7 +1035,8 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
         first_open = int(r["first_open"])
         last_open = int(r["last_open"])
         valid_win = int(r["valid_win"])
-        if n_win != valid_win or n_win != ((last_open - first_open) // step + 1):
+        leading_gap = bool(r["has_older"]) and first_open > win_start
+        if leading_gap or n_win != valid_win or n_win != ((last_open - first_open) // step + 1):
             gapped.add(sym)
     return gapped
 

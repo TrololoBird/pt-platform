@@ -1022,3 +1022,67 @@ def test_live_ws_gap_enqueues_heal_and_blocks_series_evaluation(tmp_path: Path) 
         svc._ob_worker.close()
         svc._analysis.shutdown(cancel_futures=True)
         svc._writer.close()
+
+
+def test_spot_1d_gaps_catches_missing_window_start_only_when_older_history_exists(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.market_store import get_spot_1d_gaps, write_spot_candles_1d
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+
+    step = TF_MS["1d"]
+    expected_open = 600 * step
+    win_start = 101 * step  # limit=500 -> [101..600]
+    writer = DBWriter(tmp_path / "spot_leading_gap.db")
+    try:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        # Missing exact win_start (day 101) WITH older history (days 95..100)
+        lead_gap_days = [i for i in range(95, 601) if i != 101]
+        write_spot_candles_1d(
+            writer,
+            [
+                Candle(
+                    "LEADGAP/USDT",
+                    "1d",
+                    i * step,
+                    (i + 1) * step - 1,
+                    10.0,
+                    11.0,
+                    9.0,
+                    10.5,
+                    100.0,
+                    1000.0,
+                    500.0,
+                    10,
+                )
+                for i in lead_gap_days
+            ],
+        )
+        # Young listing (only days 481..600, no bars before win_start)
+        write_spot_candles_1d(
+            writer,
+            [
+                Candle(
+                    "YOUNG/USDT",
+                    "1d",
+                    i * step,
+                    (i + 1) * step - 1,
+                    5.0,
+                    6.0,
+                    4.0,
+                    5.5,
+                    50.0,
+                    500.0,
+                    250.0,
+                    10,
+                )
+                for i in range(481, 601)
+            ],
+        )
+        gaps = get_spot_1d_gaps(writer, expected_open, 500)
+        assert win_start == 101 * step
+        assert "LEADGAP/USDT" in gaps
+        assert "YOUNG/USDT" not in gaps
+    finally:
+        writer.close()
