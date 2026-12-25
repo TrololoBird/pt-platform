@@ -6,12 +6,12 @@ import asyncio
 import contextvars
 import datetime
 import email.utils
+import hashlib
 import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from hashlib import sha256
 from typing import Any, Literal
 
 import ccxt
@@ -24,6 +24,20 @@ from pt_platform.strategies.common import round_tick
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
 
 _VST_ALLOWED_HOSTS = {"open-api-vst.bingx.com", "vst-open-api-ws.bingx.com"}
+_ACCOUNT_ID_KDF_ITERS = 200_000
+
+
+def account_fingerprint(mode_label: Literal["VST", "LIVE"], api_key: str) -> str:
+    """Derive a deterministic non-reversible account identifier via PBKDF2-HMAC-SHA256."""
+    mode = mode_label.lower()
+    salt = f"pt-platform:bingx-account-id:{mode}:v2".encode()
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        api_key.encode("utf-8"),
+        salt,
+        _ACCOUNT_ID_KDF_ITERS,
+    ).hex()[:20]
+    return f"bingx_{mode}_{digest}"
 _RESP_HDRS_VAR: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "bingx_resp_headers", default=None
 )
@@ -104,9 +118,7 @@ class BingXGateway:
         self._mark_hdr_lock = asyncio.Lock()
         self._ws_state_cb: Callable[[str], None] | None = None
         self.mode_label: Literal["VST", "LIVE"] = "VST" if cfg.vst_sandbox else "LIVE"
-        self.account_id: str = (
-            f"bingx_{self.mode_label.lower()}_{sha256(cfg.api_key.encode()).hexdigest()[:20]}"
-        )
+        self.account_id: str = account_fingerprint(self.mode_label, cfg.api_key)
         ex_cfg: ConstructorArgs = {
             "apiKey": cfg.api_key,
             "secret": cfg.api_secret,

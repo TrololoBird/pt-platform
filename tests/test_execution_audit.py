@@ -638,3 +638,22 @@ def test_execute_plan_blocks_entry_when_vst_set_leverage_fails(
     )
     assert status == OrderStatus.REJECTED
     create.assert_not_awaited()
+
+
+def test_account_fingerprint_uses_kdf_is_deterministic_and_never_leaks_raw_key() -> None:
+    from pt_platform.execution.bingx_gateway import account_fingerprint
+
+    secret_key = "bingx_super_secret_api_key_987654321"
+    fp_vst_1 = account_fingerprint("VST", secret_key)
+    fp_vst_2 = account_fingerprint("VST", secret_key)
+    fp_live = account_fingerprint("LIVE", secret_key)
+    fp_other = account_fingerprint("VST", "different_key")
+
+    assert fp_vst_1 == fp_vst_2
+    assert fp_vst_1.startswith("bingx_vst_") and len(fp_vst_1) == len("bingx_vst_") + 20
+    assert fp_live.startswith("bingx_live_") and fp_live != fp_vst_1
+    assert fp_other != fp_vst_1
+    assert secret_key not in fp_vst_1
+    assert "987654321" not in fp_vst_1
+    gw = BingXGateway(ExecutionConfig(api_key=secret_key, vst_sandbox=True))
+    assert gw.account_id == fp_vst_1

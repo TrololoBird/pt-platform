@@ -228,7 +228,7 @@
     lastPrice: null,
     lastPricePct24h: null,
     lastPriceTsMs: 0,
-    lastRefreshedCloseKey: {},
+    lastRefreshedCloseKey: new Map(),
     lastHealth: null,
     lastHealthTsMs: 0,
     ws: null,
@@ -2463,6 +2463,16 @@
     loadChart(++state.chartSeq, state.symbol, state.tf, null, {market: state.marketMode, preserveRange: true, resync: true}).catch(console.error);
   });
 
+  const VALID_WS_TFS = new Set(["5m", "15m", "30m", "1h", "4h", "1d", "1w"]);
+
+  function recordBarClosedRefresh(closeMap, tf, barCloseTs) {
+    if (typeof tf !== "string" || !VALID_WS_TFS.has(tf)) return false;
+    const closeKey = `${tf}:${barCloseTs}`;
+    if (closeMap.get(tf) === closeKey) return false;
+    closeMap.set(tf, closeKey);
+    return true;
+  }
+
   function syncLiveWs() {
     const subPayload = JSON.stringify({ symbol: state.symbol, tf: state.tf, market: state.marketMode });
     if (!state.committed) return;
@@ -2491,9 +2501,7 @@
         }
         // Handle explicit collector bar_closed broadcast (deduped by TF + close key!)
         if (msg.event === "bar_closed") {
-          const closeKey = `${msg.tf}:${msg.bar_close_ts}`;
-          if (state.lastRefreshedCloseKey[msg.tf] === closeKey) return;
-          state.lastRefreshedCloseKey[msg.tf] = closeKey;
+          if (!recordBarClosedRefresh(state.lastRefreshedCloseKey, msg.tf, msg.bar_close_ts)) return;
           clearTimeout(state.signalsRefreshTimer);
           loadSignalsTab();
           if (msg.tf === state.tf && !state.historicalPlanId && !state.historicalBarTs) {

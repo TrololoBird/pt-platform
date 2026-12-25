@@ -318,6 +318,79 @@ def test_delivery_api_read_only_and_endpoints(
         assert ro_check_after.data_version() == dv_before
 
 
+def test_fetch_forming_bar_sanitizes_crlf_and_rejects_malformed_exchange_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    from pt_platform.config import PlatformConfig
+    from pt_platform.delivery.runtime import DeliveryRuntime, _sanitize_log_text
+    from pt_platform.storage.schemas import migrate_market_schema
+
+    assert "\r" not in _sanitize_log_text("BTC\r\nFAKE LOG\tLINE")
+    assert "\n" not in _sanitize_log_text("BTC\r\nFAKE LOG\tLINE")
+
+    dbs = DatabasePaths(
+        market_db=tmp_path / "market.db",
+        execution_db=tmp_path / "execution.db",
+        delivery_db=tmp_path / "delivery.db",
+    )
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    rt = DeliveryRuntime(cfg)
+    try:
+        # 1. Malformed exchange_id containing CRLF is rejected and sanitized in warning log
+        monkeypatch.setattr(
+            rt,
+            "_forming_source",
+            lambda _s, _t, _m: {
+                "exchange_id": "BTCUSDT\r\nFAKE_ADMIN_EVENT",
+                "close_ts": 0,
+                "close": 100.0,
+                "last_price": None,
+                "ts_ticker_ms": None,
+            },
+        )
+        with caplog.at_level(logging.DEBUG, logger="pt_platform.delivery.runtime"):
+            res = asyncio.run(rt.fetch_forming_bar("BTC/USDT:USDT", "1h", "futures"))
+        assert res is None
+        assert any("invalid exchange_id" in rec.getMessage() for rec in caplog.records)
+        assert all(
+            "\r" not in rec.getMessage() and "\n" not in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # 2. Valid exchange_id with CRLF inside exception text is sanitized in debug log
+        caplog.clear()
+        monkeypatch.setattr(
+            rt,
+            "_forming_source",
+            lambda _s, _t, _m: {
+                "exchange_id": "BTCUSDT",
+                "close_ts": 0,
+                "close": 100.0,
+                "last_price": None,
+                "ts_ticker_ms": None,
+            },
+        )
+
+        async def _boom(_ex_id: str, _tf: str, _mkt: str) -> list[object]:
+            raise ValueError("bad upstream\r\nINJECTED_LINE")
+
+        monkeypatch.setattr(rt, "_request_kline", _boom)
+        with caplog.at_level(logging.DEBUG, logger="pt_platform.delivery.runtime"):
+            res2 = asyncio.run(rt.fetch_forming_bar("BTC/USDT:USDT", "1h", "futures"))
+        assert res2 is None
+        assert any("Live kline unavailable" in rec.getMessage() for rec in caplog.records)
+        assert all(
+            "\r" not in rec.getMessage() and "\n" not in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        rt.close()
+
+
 def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) -> None:
     dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
     with DBWriter(dbs.market_db) as writer:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -47,6 +48,13 @@ from pt_platform.storage.market_store import (
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
 
 LOGGER = logging.getLogger(__name__)
+_EXCHANGE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,40}$")
+
+
+def _sanitize_log_text(value: object) -> str:
+    """Strip CR/LF and control characters before logging untrusted values."""
+    cleaned = str(value).replace("\r", "").replace("\n", "")
+    return "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in cleaned)
 
 
 def parse_forming_bar(row: list[Any], interval: int, now: int) -> FormingBarDto | None:
@@ -645,7 +653,14 @@ class DeliveryRuntime:
         if source is None:
             return None
         interval = TF_MS[cast(Timeframe, tf)]
-        key = (source["exchange_id"], tf, market)
+        exchange_id = str(source["exchange_id"] or "")
+        if not _EXCHANGE_ID_RE.fullmatch(exchange_id):
+            LOGGER.warning(
+                "Skipping forming bar with invalid exchange_id: %s",
+                _sanitize_log_text(exchange_id),
+            )
+            return None
+        key = (exchange_id, tf, market)
         async with self._bar_locks.setdefault(key, asyncio.Lock()):
             now = int(time.time() * 1000)
             opened = now // interval * interval
@@ -661,7 +676,14 @@ class DeliveryRuntime:
                     bar.observed_ms = int(time.time() * 1000)
             except (aiohttp.ClientError, TimeoutError, ValueError, TypeError,
                     IndexError, OverflowError) as exc:
-                LOGGER.debug("Live kline unavailable for %s: %r", key, exc)
+                LOGGER.debug(
+                    "Live kline unavailable for (%s, %s, %s): %s(%s)",
+                    _sanitize_log_text(exchange_id),
+                    _sanitize_log_text(tf),
+                    _sanitize_log_text(market),
+                    type(exc).__name__,
+                    _sanitize_log_text(exc),
+                )
                 bar = None
             now = int(time.time() * 1000)
             opened = now // interval * interval

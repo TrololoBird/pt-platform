@@ -711,3 +711,20 @@ test("ENUM_RU omits dead FALLBACK and renderTraceFactors renders numeric RSI(14)
   );
   assert.deepEqual(labels, []);
 });
+
+test("recordBarClosedRefresh enforces TF allowlist and Map storage against prototype injection", () => {
+  const api = terminalFunctions(["recordBarClosedRefresh"], {
+    VALID_WS_TFS: new Set(["5m", "15m", "30m", "1h", "4h", "1d", "1w"]),
+  });
+  const closeMap = new Map();
+  for (const bad of ["__proto__", "constructor", "prototype", "toString", "2h", "", null, 123]) {
+    assert.equal(api.recordBarClosedRefresh(closeMap, bad, 1000), false);
+  }
+  assert.equal(closeMap.size, 0);
+  assert.equal(({}).polluted, undefined);
+
+  assert.equal(api.recordBarClosedRefresh(closeMap, "1h", 1700000000000), true);
+  assert.equal(api.recordBarClosedRefresh(closeMap, "1h", 1700000000000), false);
+  assert.equal(api.recordBarClosedRefresh(closeMap, "1h", 1700003600000), true);
+  assert.equal(closeMap.get("1h"), "1h:1700003600000");
+});
