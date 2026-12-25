@@ -681,3 +681,63 @@ def test_collector_catchup_nonzero_now_and_eval_volume_fallback(tmp_path: Path) 
         svc._analysis.shutdown(cancel_futures=True)
         svc._writer.close()
         svc._ob_worker.close()
+
+
+def test_prune_auxiliary_tables_preserves_daily_causal_oi_beyond_7d(tmp_path: Path) -> None:
+    from pt_platform.core.types import OiFundingPoint
+    from pt_platform.storage.market_store import write_oi_funding
+
+    day = TF_MS["1d"]
+    base_day = 1_700_006_400_000  # 00:00 UTC aligned
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        # 45 days of 1D candles (day 0..44); gap day 20 has no OI (must stay invalid, not 0)
+        bars_1d = [
+            Candle(
+                "BTC/USDT:USDT",
+                "1d",
+                base_day + i * day,
+                base_day + (i + 1) * day - 1,
+                100.0,
+                102.0,
+                99.0,
+                101.0,
+                10.0,
+                1000.0,
+                500.0,
+                10,
+            )
+            for i in range(45)
+        ]
+        write_candles(db, bars_1d)
+        oi_pts: list[OiFundingPoint] = []
+        for i in range(45):
+            if i == 20:
+                continue
+            d_open = base_day + i * day
+            # Two intraday OI samples per day -> only the latest per UTC day survives >7d prune
+            oi_pts.append(
+                OiFundingPoint("BTC/USDT:USDT", d_open + 3_600_000, 1000.0 + i, 10_000.0 + i)
+            )
+            oi_pts.append(
+                OiFundingPoint("BTC/USDT:USDT", d_open + 12 * 3_600_000, 2000.0 + i, 20_000.0 + i)
+            )
+        write_oi_funding(db, oi_pts)
+
+        now_ms = base_day + 45 * day
+        deleted, _ = prune_auxiliary_tables(db, now_ms)
+        assert deleted > 0
+
+        # Old (>7d) days keep 1 latest OI point/day; recent 7d keeps all intraday points
+        kept_rows = db.fetchall(
+            "SELECT ts_ms, open_interest FROM market_context "
+            "WHERE symbol='BTC/USDT:USDT' AND open_interest IS NOT NULL ORDER BY ts_ms ASC"
+        )
+        old_kept = [r for r in kept_rows if int(r["ts_ms"]) < now_ms - 7 * day]
+        assert len(old_kept) == 37  # 38 days before 7d cutoff minus gapped day 20
+        assert all(float(r["open_interest"]) >= 2000.0 for r in old_kept)
+
+        snap = load_market_snapshot(db, "BTC/USDT:USDT", "1d", include_force_orders=False)
+        assert snap is not None
+        assert int(np.count_nonzero(snap.oi_valid)) > 30
+        assert not bool(snap.oi_valid[20]) or float(snap.oi_value[20]) != 0.0

@@ -867,24 +867,46 @@ def prune_auxiliary_tables(
     writer: DBWriter,
     now_ms: int,
 ) -> tuple[int, tuple[int, int, int]]:
-    """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
-    ticker_cutoff = now_ms - 1_800_000          # 30m of ticker-only rows
-    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding & force_orders
-    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts & decision_traces
+    """Trim old auxiliary rows while keeping 1 daily causal OI point per UTC day up to 500d."""
+    ticker_cutoff = now_ms - 1_800_000           # 30m of ticker-only rows
+    oi_cutoff = now_ms - 7 * 86_400_000          # 7d of high-freq OI/funding & force_orders
+    daily_oi_cutoff = now_ms - 500 * 86_400_000  # 500d of 1 daily OI point for 1D history
+    alerts_cutoff = now_ms - 14 * 86_400_000     # 14d of alerts & decision_traces
     deleted = 0
     with writer.transaction() as conn:
-        for sql, param in (
+        for sql, params in (
             (
                 "DELETE FROM market_context WHERE open_interest IS NULL AND ts_ms < ?;",
-                ticker_cutoff,
+                (ticker_cutoff,),
             ),
-            ("DELETE FROM market_context WHERE ts_ms < ?;", oi_cutoff),
-            ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
-            ("DELETE FROM htf_cache WHERE close_ms < ?", alerts_cutoff),
-            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", alerts_cutoff),
-            ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
+            ("DELETE FROM market_context WHERE ts_ms < ?;", (daily_oi_cutoff,)),
+            (
+                """
+                DELETE FROM market_context
+                WHERE ts_ms < ?
+                  AND (
+                      open_interest IS NULL
+                      OR open_interest <= 0
+                      OR ts_ms < (
+                          SELECT MAX(m2.ts_ms)
+                          FROM market_context m2
+                          WHERE m2.symbol = market_context.symbol
+                            AND m2.ts_ms >= (market_context.ts_ms / 86400000) * 86400000
+                            AND m2.ts_ms < ((market_context.ts_ms / 86400000) + 1) * 86400000
+                            AND m2.ts_ms < ?
+                            AND m2.open_interest IS NOT NULL
+                            AND m2.open_interest > 0
+                      )
+                  );
+                """,
+                (oi_cutoff, oi_cutoff),
+            ),
+            ("DELETE FROM force_orders WHERE ts_ms < ?;", (oi_cutoff,)),
+            ("DELETE FROM htf_cache WHERE close_ms < ?", (alerts_cutoff,)),
+            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", (alerts_cutoff,)),
+            ("DELETE FROM alerts WHERE created_at_ms < ?;", (alerts_cutoff,)),
         ):
-            cur = conn.execute(sql, (param,))
+            cur = conn.execute(sql, params)
             if cur.rowcount > 0:
                 deleted += cur.rowcount
     ckpt = writer.wal_checkpoint_passive()
