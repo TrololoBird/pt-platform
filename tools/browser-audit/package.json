@@ -1,0 +1,14 @@
+{
+  "name": "pt-browser-audit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Isolated Node + playwright-core dev harness for PT Platform live UI verification",
+  "type": "module",
+  "scripts": {
+    "install:browser": "playwright-core install chromium",
+    "audit": "node audit.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

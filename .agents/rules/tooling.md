@@ -28,7 +28,7 @@ Applies to all agent sessions in `/opt/pt-platform` alongside `AGENTS.md` (witho
 - Invoke `/boost` (or the `Boost` plugin if installed) or an independent fresh-context reviewer subagent (`egm-design`, `egm-codebase-details`, `egm-zoom-out`, or isolated `research`/`self` subagent) tasked specifically with trying to falsify the solution, find counterexamples, or break causality/invariants.
 
 ## 5. UI Verification (`Chrome DevTools` + `Playwright`)
-- For any change to `pt_platform/delivery/static/**` or delivery UI endpoints, verify the live rendered page (via `chrome-devtools` MCP / `browser` subagent, and Playwright when present in the test harness):
+- For any change to `pt_platform/delivery/static/**` or delivery UI endpoints, verify the live rendered page (via `chrome-devtools` MCP / `browser` subagent, and the isolated Node + `playwright-core` harness `npm --prefix tools/browser-audit run audit`):
   - Real candles, chart overlays/primitives, interactive state, network requests, WebSocket updates, console errors, and memory/DOM stability.
   - Both desktop and mobile viewports.
 - Cross-check displayed UI values against the HTTP API responses and read-only SQLite (`mode=ro`, `PRAGMA query_only=ON`).
