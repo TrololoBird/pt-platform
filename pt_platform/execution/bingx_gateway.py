@@ -29,6 +29,8 @@ _VST_ALLOWED_HOSTS = {"open-api-vst.bingx.com", "vst-open-api-ws.bingx.com"}
 
 def account_fingerprint(mode_label: Literal["VST", "LIVE"], api_key: str) -> str:
     """Derive deterministic account identifier matching legacy SHA-256 prefix format."""
+    # High-entropy API key DB partition ID (not password storage; preserves execution.db keys).
+    # codeql[py/weak-sensitive-data-hashing]
     digest = hashlib.sha256(api_key.encode()).hexdigest()[:20]
     return f"bingx_{mode_label.lower()}_{digest}"
 _RESP_HDRS_VAR: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
