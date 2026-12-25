@@ -35,7 +35,7 @@ from pt_platform.collector.close_batch import PRIORITY, CloseBatch, CloseTiming,
 from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_spot, refresh_futures
 from pt_platform.collector.signal_tracker import track_signals
-from pt_platform.config import PlatformConfig
+from pt_platform.config import PlatformConfig, capture_build_info
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import (
     TF_MS,
@@ -218,6 +218,7 @@ class CollectorService:
         self._backfill_ready = asyncio.Event()
         self._stop_evt = asyncio.Event()
         self._telemetry = CollectorTelemetry()
+        self._build_info = capture_build_info(config.base_dir)
 
         self._ws_candle_buffer: list[Candle] = []
         self._live_candles: list[Candle] = []
@@ -278,6 +279,7 @@ class CollectorService:
             tf_last_close_ms=dict(self._tf_last_close_ms),
             close_metrics=self._close_timing.snapshot(len(self._incomplete_eval_bars)),
             tf_batch_state={k: dict(v) for k, v in self._tf_batch_state.items()},
+            build_info=dict(self._build_info),
         )
 
     def _enqueue_heal(self, series: list[tuple[str, Timeframe]]) -> None:

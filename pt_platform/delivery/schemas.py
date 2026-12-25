@@ -350,6 +350,12 @@ class LiveSignalsResponse(BaseModel):
     items: list[LiveSignalDto]
 
 
+class BuildInfoDto(BaseModel):
+    git_sha: str = ""
+    git_dirty: bool = False
+    started_at_ms: int = 0
+
+
 class CollectorTelemetryDto(BaseModel):
     clock_skew_ms: int | None = None
     updated_at_ms: int = 0
@@ -381,6 +387,7 @@ class CollectorTelemetryDto(BaseModel):
     last_close_eval_count: int = 0
     tf_batch_state: dict[str, dict[str, int]] = {}
     orderbook_status: dict[str, Any] = {}
+    build_info: BuildInfoDto = BuildInfoDto()
 
 
 class ExecutorTelemetryDto(BaseModel):
@@ -404,6 +411,7 @@ class ExecutorTelemetryDto(BaseModel):
 class HealthResponse(BaseModel):
     status: str
     api_build: str = API_BUILD
+    build_info: BuildInfoDto = BuildInfoDto()
     market_symbols: int
     market_candles: int
     last_bar_age_ms: int = 0

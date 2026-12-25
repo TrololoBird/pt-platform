@@ -16,11 +16,12 @@ from typing import Any, cast
 import aiohttp
 from fastapi import HTTPException
 
-from pt_platform.config import PlatformConfig
+from pt_platform.config import PlatformConfig, capture_build_info
 from pt_platform.core.json_codec import dumps_str, loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
 from pt_platform.delivery.schemas import (
+    BuildInfoDto,
     CollectorTelemetryDto,
     ExecutorTelemetryDto,
     FormingBarDto,
@@ -136,6 +137,7 @@ class DeliveryRuntime:
 
     def __init__(self, config: PlatformConfig) -> None:
         self.cfg = config
+        self.build_info = capture_build_info(config.base_dir)
         self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=6)
         # Dedicated fast RO pool for /api/health so heavy scanners never delay health checks
         self.health_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
@@ -320,6 +322,17 @@ class DeliveryRuntime:
             for k, v in read("tf_batch_state_json").items() if isinstance(v, dict)
         }
         ob_status = read("orderbook_status_json")
+        build_raw = read("build_info_json")
+        build_started = build_raw.get("started_at_ms", 0)
+        collector_build = BuildInfoDto(
+            git_sha=str(build_raw.get("git_sha", "")),
+            git_dirty=bool(build_raw.get("git_dirty", False)),
+            started_at_ms=(
+                int(build_started)
+                if isinstance(build_started, int) and not isinstance(build_started, bool)
+                else 0
+            ),
+        )
         metrics = _integer_metrics(read("close_metrics_json"), "close_metrics_json")
         ages = read("channel_ages_json")
         skew = ages.get("clock_skew_ms")
@@ -362,6 +375,7 @@ class DeliveryRuntime:
             last_close_ts_ms=int(metrics.get("last_close_ts_ms", 0)),
             last_close_eval_count=int(metrics.get("last_close_eval_count", 0)),
             orderbook_status=ob_status,
+            build_info=collector_build,
         )
 
     def load_executor_telemetry(self) -> ExecutorTelemetryDto:

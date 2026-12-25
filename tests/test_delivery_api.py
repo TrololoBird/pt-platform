@@ -166,12 +166,73 @@ def test_delivery_api_read_only_and_endpoints(
                     h = await r.json()
                     assert h["status"] == "ok"
                     assert h["api_build"] == "v3.1"
+                    assert h["build_info"]["git_sha"]
+                    assert isinstance(h["build_info"]["git_dirty"], bool)
+                    assert h["build_info"]["started_at_ms"] > 0
                     assert h["market_symbols"] == 1
                     assert h["market_candles"] == 120
                     assert h["db_modes"] == {
                         "market": "ro",
                         "execution": "absent",
                         "delivery": "rw",
+                    }
+
+                assert h["collector"]["build_info"]["started_at_ms"] == 0
+                from pt_platform.storage.db import DBWriter
+                from pt_platform.storage.market_store import write_collector_health
+                from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+
+                cw = DBWriter(dbs.market_db)
+                try:
+                    cw.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+                    write_collector_health(
+                        cw,
+                        {
+                            "symbols_total": 1,
+                            "symbols_bingx": 1,
+                            "symbols_bingx_vst": 1,
+                            "ws_shards_connected": 1,
+                            "ws_shards_total": 1,
+                            "ws_reconnects": 0,
+                            "candles_written": 1,
+                            "force_orders_written": 0,
+                            "force_orders_dropped": 0,
+                            "oi_points_written": 0,
+                            "oi_errors": 0,
+                            "cpu_pct": 1.0,
+                            "loop_lag_p95_ms": 0.5,
+                            "loop_lag_max_ms": 1.0,
+                            "gc_pause_max_ms": 0.2,
+                            "last_exchange_event_ms": 1,
+                            "backfill_complete": True,
+                            "degraded": False,
+                            "degraded_reasons": [],
+                            "wal_busy": 0,
+                            "wal_log": 0,
+                            "wal_checkpointed": 0,
+                            "runtime_errors": {},
+                            "channel_ages_ms": {},
+                            "orderbook_status": {},
+                            "spot_1d_ready": True,
+                            "spot_symbols_total": 1,
+                            "tf_last_close_ms": {},
+                            "build_info": {
+                                "git_sha": "abc123456789",
+                                "git_dirty": False,
+                                "started_at_ms": 1700000000000,
+                            },
+                        },
+                        updated_at_ms=1700000001000,
+                    )
+                finally:
+                    cw.close()
+                async with session.get(f"{base_url}/api/health") as r2:
+                    assert r2.status == 200
+                    h2 = await r2.json()
+                    assert h2["collector"]["build_info"] == {
+                        "git_sha": "abc123456789",
+                        "git_dirty": False,
+                        "started_at_ms": 1700000000000,
                     }
 
                 async with session.get(f"{base_url}/api/instruments?q=BTC&bingx_only=true") as r:

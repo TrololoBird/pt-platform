@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import subprocess
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pt_platform.core.types import COLLECTOR_TFS, Timeframe, is_timeframe
+
+_LOGGER = logging.getLogger("pt_platform.config")
 
 DEFAULT_ENV_PATH = Path("/etc/pt-platform.env")
 DEFAULT_LOCAL_TOML = Path("config.local.toml")
@@ -500,3 +505,44 @@ def load_config(
         execution=execution,
         log_level=log_level.upper(),
     )
+
+
+def capture_build_info(repo_dir: Path | None = None) -> dict[str, Any]:
+    """Capture git revision, tracked dirty flag, and process start timestamp once at startup."""
+    fallback_root = Path(__file__).resolve().parents[1]
+    root = repo_dir if repo_dir is not None and (repo_dir / ".git").exists() else fallback_root
+    started_at_ms = int(time.time() * 1000)
+    git_sha = ""
+    git_dirty = False
+    try:
+        sha_res = subprocess.run(
+            ["/usr/bin/git", "rev-parse", "--short=12", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if sha_res.returncode == 0:
+            git_sha = sha_res.stdout.strip()
+        else:
+            _LOGGER.warning("git rev-parse returned %s in %s", sha_res.returncode, root)
+        st_res = subprocess.run(
+            ["/usr/bin/git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if st_res.returncode == 0:
+            git_dirty = bool(st_res.stdout.strip())
+        else:
+            _LOGGER.warning("git status returned %s in %s", st_res.returncode, root)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOGGER.warning("Cannot read git build info in %s: %s", root, exc)
+    return {
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "started_at_ms": started_at_ms,
+    }

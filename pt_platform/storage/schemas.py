@@ -195,7 +195,8 @@ CREATE TABLE IF NOT EXISTS collector_health (
     spot_symbols_total INTEGER NOT NULL DEFAULT 0,
     tf_last_close_json TEXT NOT NULL DEFAULT '{}',
     tf_batch_state_json TEXT NOT NULL DEFAULT '{}',
-    close_metrics_json TEXT NOT NULL DEFAULT '{}'
+    close_metrics_json TEXT NOT NULL DEFAULT '{}',
+    build_info_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -670,6 +671,9 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     )
     _add_column_if_missing(
         conn, "collector_health", "close_metrics_json", "TEXT NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "build_info_json", "TEXT NOT NULL DEFAULT '{}'"
     )
     _add_column_if_missing(conn, "trade_plans", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
 
