@@ -882,6 +882,7 @@ def test_spot_1d_old_gap_outside_window_no_loop_and_failed_excluded_before_eval(
                 assert fetch_mock.await_args is not None
                 assert fetch_mock.await_args.kwargs["symbol"] == "BADGAP/USDT"
                 assert "BADGAP/USDT" in spot_rest.last_failed_symbols
+                assert "OLDGAP/USDT" not in spot_rest.last_failed_symbols
                 assert "BADGAP/USDT" not in updated
             finally:
                 await spot_rest.close()
