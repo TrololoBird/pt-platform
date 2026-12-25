@@ -387,3 +387,19 @@ def test_pending_plan_survives_left_window_shift_with_saved_geometry(db: DBWrite
     row = check(db, break_bar.close_ts, break_bar)
     assert row["status"] == "CANCELLED_BEFORE_FILL"
     assert row["cancel_reason"] == "INVALIDATED"
+
+
+def test_signal_tracker_stops_strictly_before_5m_gap_and_resumes_after_heal(db: DBWriter) -> None:
+    # Fill entry on bar 1 (last_checked_ts = 2*M - 1)
+    row = check(db, 2 * M, bar(1, 99, 102, 101), catch_up=True)
+    assert row["status"] == "ACTIVE" and row["last_checked_ts"] == 2 * M - 1
+
+    # Bar 2 is missing while bar 3 (which would hit SL=98) arrives -> must stop at 2*M - 1
+    row = check(db, 4 * M, bar(3, 95, 101, 96))
+    assert row["status"] == "ACTIVE"
+    assert row["last_checked_ts"] == 2 * M - 1
+
+    # Once missing bar 2 (hitting TP=106) is healed, tracker processes bar 2 before bar 3
+    row = check(db, 4 * M, bar(2, 100.5, 107, 106.5))
+    assert row["status"] == "HIT_TP"
+    assert row["resolved_at_ms"] == 3 * M - 1

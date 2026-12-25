@@ -68,15 +68,16 @@ _BARS = """SELECT open_ts,close_ts,low,high,close,open FROM candles
 
 def _closed_bars(
     writer: DBWriter,
-    plan: sqlite3.Row,
+    plan: sqlite3.Row | dict[str, Any],
     now_ms: int,
     catch_up: bool,
 ) -> Iterator[sqlite3.Row]:
-    """Use native bars only for the pruned prefix. Never count overlapping bars twice."""
+    """Use native bars only for the pruned prefix. Stop strictly before any candle gap."""
     symbol = plan["symbol"]
     start = (
         plan["created_at_ms"] if plan["last_checked_ts"] is None else plan["last_checked_ts"] + 1
     )
+    expected_open: int | None = None if plan["last_checked_ts"] is None else start
     if catch_up and plan["tf"] != "5m":
         row = writer.fetchone(
             "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'",
@@ -88,9 +89,16 @@ def _closed_bars(
             # A native bar straddling the boundary would mask the retained 5m tail.
             until = min(boundary - 1, now_ms) if first is not None else now_ms
             for bar in writer.fetchall(_BARS, (symbol, plan["tf"], start, boundary, until)):
+                if expected_open is not None and bar["open_ts"] != expected_open:
+                    return
                 yield bar
+                expected_open = bar["close_ts"] + 1
                 start = bar["close_ts"] + 1
-    yield from writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms))
+    for bar in writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms)):
+        if expected_open is not None and bar["open_ts"] != expected_open:
+            return
+        yield bar
+        expected_open = bar["close_ts"] + 1
 
 
 def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
@@ -310,11 +318,19 @@ def _advance_closed(
         # Do not cancel across a possible fill while its 5m close is still in flight.
         if (state["last_checked_ts"] or 0) < end:
             if boundary["low"] <= state["entry_price"] <= boundary["high"] and bar is None:
-                return
+                later_5m = writer.fetchone(
+                    "SELECT 1 FROM candles WHERE symbol=? AND tf='5m' "
+                    "AND open_ts > ? AND close_ts <= ? LIMIT 1",
+                    (state["symbol"], end, now_ms),
+                )
+                if later_5m is None:
+                    return
             if boundary["open_ts"] >= state["created_at_ms"]:
                 if _advance(state, boundary, policy):
                     return
                 if state["status"] != "PENDING":
+                    bars = _closed_bars(writer, state, now_ms, catch_up)
+                    bar = next(bars, None)
                     break
         if checked.get(state["plan_id"], -1) >= end:
             continue

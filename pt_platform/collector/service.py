@@ -297,6 +297,9 @@ class CollectorService:
             return
         pair = (candle.symbol, candle.tf)
         prev_open = self._last_closed_open_ts.get(pair, -1)
+        if prev_open >= 0 and candle.open_ts > prev_open + TF_MS[candle.tf]:
+            self._disconnect_watermark.setdefault(pair, prev_open)
+            self._enqueue_heal([pair])
         if candle.open_ts > prev_open:
             self._last_closed_open_ts[pair] = candle.open_ts
         self._close_timing.received(candle, int(time.time() * 1000))

@@ -983,3 +983,36 @@ def test_ws_subscribe_error_clears_on_full_ack_preserving_counter_and_other_degr
         svc._ob_worker.close()
         svc._analysis.shutdown(cancel_futures=True)
         svc._writer.close()
+
+
+def test_live_ws_gap_enqueues_heal_and_blocks_series_evaluation(tmp_path: Path) -> None:
+    svc = _service(tmp_path)
+    svc._backfill_ready.set()
+    try:
+        bar1 = _test_backfill_bars("BTC/USDT:USDT", [1])[0]
+        bar3 = _test_backfill_bars("BTC/USDT:USDT", [3])[0]
+        svc._on_closed_candle(bar1)
+        assert ("BTC/USDT:USDT", "1h") not in svc._unhealed_series
+        assert svc._heal_queue.empty()
+
+        # Bar 2 skipped -> bar 3 must immediately trigger heal and block publication of the series
+        svc._on_closed_candle(bar3)
+        assert ("BTC/USDT:USDT", "1h") in svc._unhealed_series
+        assert svc._disconnect_watermark[("BTC/USDT:USDT", "1h")] == bar1.open_ts
+        assert not svc._heal_queue.empty()
+        assert svc._heal_queue.get_nowait() == [("BTC/USDT:USDT", "1h")]
+        assert "unhealed_series" in svc._telemetry.degraded_reasons
+
+        # Evaluation must park the unhealed series without writing traces/plans
+        svc._live_candles.clear()
+        svc._on_closed_candle(bar3)
+        import asyncio
+
+        asyncio.run(svc._flush_pending_writes())
+        plans, alerts, ok_bars, failed_bars = svc._eval_chunk_sync([bar3])
+        assert plans == 0 and alerts == 0 and ok_bars == [] and failed_bars == []
+        assert ("BTC/USDT:USDT", "1h") in svc._blocked_evals
+    finally:
+        svc._ob_worker.close()
+        svc._analysis.shutdown(cancel_futures=True)
+        svc._writer.close()
