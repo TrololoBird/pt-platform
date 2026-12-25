@@ -100,15 +100,15 @@ def parse_int_ts(raw: Any, default: int) -> int:
     return val if val > 0 else default
 
 
-def position_direction_and_side(
+def parse_position_state(
     pos_obj: dict[str, Any],
     *,
     hedged: bool,
-) -> tuple[Literal["LONG", "SHORT"] | None, str, float]:
-    """Normalize (direction, position_side, abs_amount) BEFORE taking abs() (P0.5 fix).
+) -> tuple[Literal["LONG", "SHORT"] | None, str, float | None]:
+    """Normalize `(direction, position_side, abs_amount_or_none)` BEFORE taking abs().
 
-    Reads signed `positionAmt` / `pa` in `info` first so BOTH short positions are never
-    misclassified as LONG.
+    Returns `None` for quantity when exchange payload omits or corrupts numeric size
+    (so corrupt/NaN payloads are never confused with a genuine 0.0 flat close).
     """
     raw_info = pos_obj.get("info")
     info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
@@ -132,7 +132,7 @@ def position_direction_and_side(
         signed_amt = parse_opt_finite_float(raw_contracts)
         if signed_amt is None and str(raw_contracts).strip() != "":
             LOGGER.warning("Ignoring invalid contracts value: %r", raw_contracts)
-    abs_amt = abs(signed_amt) if signed_amt is not None and math.isfinite(signed_amt) else 0.0
+    abs_amt = abs(signed_amt) if signed_amt is not None and math.isfinite(signed_amt) else None
 
     raw_ps = str(
         info.get("positionSide") or info.get("ps") or pos_obj.get("positionSide") or ""
@@ -156,6 +156,16 @@ def position_direction_and_side(
         pos_side = "BOTH"
 
     return direction, pos_side, abs_amt
+
+
+def position_direction_and_side(
+    pos_obj: dict[str, Any],
+    *,
+    hedged: bool,
+) -> tuple[Literal["LONG", "SHORT"] | None, str, float]:
+    """Normalize `(direction, position_side, abs_amount)` BEFORE taking abs() (P0.5 fix)."""
+    direction, pos_side, abs_amt = parse_position_state(pos_obj, hedged=hedged)
+    return direction, pos_side, abs_amt if abs_amt is not None else 0.0
 
 
 def infer_order_meta(

@@ -1,8 +1,11 @@
 """Profile execution policy tests using local SQLite and deterministic plans."""
 
 import asyncio
+import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -48,17 +51,21 @@ def _plan(tf: Timeframe = "1h") -> TradePlan:
 
 
 def _risk(plan: TradePlan, pct: float = 0.05) -> RiskEvaluation:
+    now = int(time.time() * 1000)
     return evaluate_pre_trade_risk(
         plan=plan,
-        quote=BingXQuote(100.2, 100.3, 100.25),
+        quote=BingXQuote(100.2, 100.3, 100.25, now, now),
         free_balance_usdt=1000,
         open_positions_count=0,
         open_exposure_usdt=0,
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5,
-        cfg=ExecutionConfig(risk_pct=pct),
+        cfg=ExecutionConfig(kill_switch=False, risk_pct=pct),
         tradable_on_bingx=True,
+        now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.1,
     )
 
@@ -84,21 +91,81 @@ def test_risk_scale_applied_once_with_absolute_cap(tf: Timeframe, budget: int) -
 def test_risk_usdt_caps_high_equity_and_risk_pct_caps_low_equity(
     equity: float, tf: Timeframe, expected_risk: float
 ) -> None:
+    now = 1_000_000
     result = evaluate_pre_trade_risk(
         plan=_plan(tf),
-        quote=BingXQuote(100.2, 100.3, 100.25),
+        quote=BingXQuote(100.2, 100.3, 100.25, now, now),
         free_balance_usdt=equity,
         open_positions_count=0,
         open_exposure_usdt=0.0,
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5.0,
-        cfg=ExecutionConfig(risk_usdt=25.0, risk_pct=0.01, max_exposure_usdt=10_000.0),
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=25.0, risk_pct=0.01, max_exposure_usdt=10_000.0
+        ),
         tradable_on_bingx=True,
+        now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.1,
     )
     assert result.approved
     assert result.risk_usdt == pytest.approx(expected_risk)
+
+
+@pytest.mark.parametrize(
+    ("direction", "entry_p", "sl_p", "tp_p", "bid", "ask", "mark", "expected_reason"),
+    [
+        ("LONG", 100.0, 98.0, 106.0, 100.2, 100.3, 98.0, "MARK_BEYOND_SL"),
+        ("LONG", 100.0, 98.0, 106.0, 100.2, 100.3, 97.5, "MARK_BEYOND_SL"),
+        ("LONG", 100.0, 98.0, 106.0, 100.2, 100.3, 106.0, "MARK_BEYOND_TP"),
+        ("LONG", 100.0, 98.0, 106.0, 100.2, 100.3, 106.5, "MARK_BEYOND_TP"),
+        ("SHORT", 100.0, 102.0, 94.0, 99.7, 99.8, 102.0, "MARK_BEYOND_SL"),
+        ("SHORT", 100.0, 102.0, 94.0, 99.7, 99.8, 102.5, "MARK_BEYOND_SL"),
+        ("SHORT", 100.0, 102.0, 94.0, 99.7, 99.8, 94.0, "MARK_BEYOND_TP"),
+        ("SHORT", 100.0, 102.0, 94.0, 99.7, 99.8, 93.5, "MARK_BEYOND_TP"),
+    ],
+)
+def test_mark_beyond_sl_or_tp_rejected_for_long_and_short(
+    direction: Literal["LONG", "SHORT"],
+    entry_p: float,
+    sl_p: float,
+    tp_p: float,
+    bid: float,
+    ask: float,
+    mark: float,
+    expected_reason: str,
+) -> None:
+    now = 1_000_000
+    base = _plan("1h")
+    meta = base.meta_json.replace("{", f'{{"volume_24h_usdt":30000000,"ticker_ts_ms":{now},')
+    plan = replace(
+        base,
+        direction=direction,
+        entry_price=entry_p,
+        sl_price=sl_p,
+        tp_price=tp_p,
+        meta_json=meta,
+    )
+    result = evaluate_pre_trade_risk(
+        plan=plan,
+        quote=BingXQuote(bid, ask, mark, now, now),
+        free_balance_usdt=1_000.0,
+        open_positions_count=0,
+        open_exposure_usdt=0.0,
+        has_symbol_position=False,
+        min_qty=0.01,
+        min_notional=5.0,
+        cfg=ExecutionConfig(kill_switch=False),
+        tradable_on_bingx=True,
+        now_ms=now,
+        live_volume_24h_usdt=30_000_000.0,
+        live_ticker_ts_ms=now,
+        tick_size=0.1,
+    )
+    assert not result.approved
+    assert result.reason == expected_reason
 
 
 @pytest.mark.parametrize(
@@ -205,18 +272,28 @@ def test_entry_on_another_symbol_during_quote_blocks_send(tmp_path: Path) -> Non
         assert writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is None
 
 
-def test_default_intraday_allows_multiple_symbols_concurrently(tmp_path: Path) -> None:
+def test_intraday_single_slot_toggle_controls_concurrent_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)
         gateway = BingXGateway(ExecutionConfig())
-        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        monkeypatch.setattr(gateway, "ensure_leverage", AsyncMock())
         other = replace(_plan("15m"), symbol="ETH/USDT:USDT", plan_id="other")
         _reserve(writer, other, gateway.account_id, "WORKING", 0)
 
         async def recheck() -> tuple[float, str]:
             return 1.0, "OK"
 
-        result = asyncio.run(oms.execute_plan(plan=_plan(), recheck_before_send=recheck))
+        oms_strict = OrderManagementSystem(
+            writer=writer, gateway=gateway, single_intraday_slot=True
+        )
+        assert asyncio.run(oms_strict.execute_plan(plan=_plan(), recheck_before_send=recheck)) == (
+            OrderStatus.REJECTED
+        )
+
+        oms_open = OrderManagementSystem(writer=writer, gateway=gateway, single_intraday_slot=False)
+        result = asyncio.run(oms_open.execute_plan(plan=_plan(), recheck_before_send=recheck))
         assert result != OrderStatus.REJECTED
         assert writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is not None
 
@@ -255,7 +332,24 @@ def test_oms_blocks_legacy_before_quote(tmp_path: Path) -> None:
 
 
 def test_exact_one_percent_stop_survives_tick_rounding() -> None:
-    assert _risk(replace(_plan(), entry_price=50, sl_price=49.5, tp_price=52)).approved
+    now = 1_000_000
+    res = evaluate_pre_trade_risk(
+        plan=replace(_plan(), entry_price=50, sl_price=49.5, tp_price=52),
+        quote=BingXQuote(50.1, 50.2, 50.15, now, now),
+        free_balance_usdt=1000,
+        open_positions_count=0,
+        open_exposure_usdt=0,
+        has_symbol_position=False,
+        min_qty=0.01,
+        min_notional=5,
+        cfg=ExecutionConfig(kill_switch=False, risk_pct=0.05),
+        tradable_on_bingx=True,
+        now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
+        tick_size=0.1,
+    )
+    assert res.approved
 
 
 def test_retry_released_claim_and_cancel_persistent_entry(tmp_path: Path) -> None:

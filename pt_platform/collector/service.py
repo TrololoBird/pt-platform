@@ -203,6 +203,7 @@ class CollectorService:
 
         self._policy = StrategyPolicy(
             max_stop_pct=config.execution.effective_max_stop_pct,
+            min_stop_pct=config.execution.min_stop_pct,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
         self._higher = HigherTimeframes(self._writer)

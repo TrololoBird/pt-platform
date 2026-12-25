@@ -56,6 +56,7 @@ def evaluate_pre_trade_risk(
     now_ms: int | None = None,
     live_volume_24h_usdt: float | None = None,
     live_ticker_ts_ms: int | None = None,
+    binance_mark: float | None = None,
     max_quote_age_ms: int = 15_000,
     step_size: float = 0.0,
     tick_size: float = 0.0,
@@ -79,6 +80,9 @@ def evaluate_pre_trade_risk(
         return RiskEvaluation(False, "INVALID_MARKET_RULES")
     if not all(math.isfinite(v) and v > 0 for v in (
         cfg.max_exposure_usdt, cfg.max_stop_pct, cfg.risk_usdt, cfg.risk_pct
+    )) or not all(math.isfinite(v) and v >= 0 for v in (
+        cfg.min_long_volume_24h_usdt, cfg.min_short_volume_24h_usdt,
+        cfg.min_stop_pct, cfg.max_basis_pct,
     )):
         return RiskEvaluation(False, "INVALID_RISK_BUDGET")
 
@@ -102,27 +106,44 @@ def evaluate_pre_trade_risk(
         if abs(quote.mark_ts_ms - quote.ts_ms) > 5000:
             return RiskEvaluation(False, "BINGX_QUOTE_CLOCK_SKEW")
 
+    if (
+        binance_mark is not None
+        and not isinstance(binance_mark, bool)
+        and math.isfinite(binance_mark)
+        and binance_mark > 0.0
+        and abs(quote.mark - binance_mark) / binance_mark > cfg.max_basis_pct
+    ):
+        return RiskEvaluation(False, "BINANCE_BINGX_BASIS_TOO_WIDE")
+
     if not all(math.isfinite(p) for p in (plan.entry_price, plan.sl_price, plan.tp_price)):
         return RiskEvaluation(False, "INVALID_PROFILE_PRICE")
 
-    if plan.direction == "SHORT":
-        # Timestamp and turnover must describe the same snapshot.
-        timestamp, volume = live_ticker_ts_ms, live_volume_24h_usdt
-        if timestamp is None and volume is None:
-            meta = loads(plan.meta_json)
-            timestamp, volume = meta.get("ticker_ts_ms"), meta.get("volume_24h_usdt")
-        now = now_ms if now_ms is not None else time.time_ns() // 1_000_000
-        if (
-            not isinstance(timestamp, int) or isinstance(timestamp, bool)
-            or timestamp <= 0 or not -1_000 <= now - timestamp <= 600_000
-        ):
-            return RiskEvaluation(False, "STALE_MARKET_DATA")
-        if (
-            not isinstance(volume, (int, float))
-            or not math.isfinite(volume)
-            or volume < max(25_000_000.0, cfg.min_short_volume_24h_usdt)
-        ):
-            return RiskEvaluation(False, "SHORT_LOW_VOLUME")
+    # Timestamp and turnover must describe the same snapshot for both LONG and SHORT.
+    timestamp, volume = live_ticker_ts_ms, live_volume_24h_usdt
+    if timestamp is None and volume is None:
+        meta = loads(plan.meta_json)
+        timestamp, volume = meta.get("ticker_ts_ms"), meta.get("volume_24h_usdt")
+    now = now_ms if now_ms is not None else time.time_ns() // 1_000_000
+    if (
+        not isinstance(timestamp, int) or isinstance(timestamp, bool)
+        or timestamp <= 0 or not -1_000 <= now - timestamp <= 600_000
+    ):
+        return RiskEvaluation(False, "STALE_MARKET_DATA")
+    min_volume = (
+        cfg.min_long_volume_24h_usdt
+        if plan.direction == "LONG"
+        else max(25_000_000.0, cfg.min_short_volume_24h_usdt)
+    )
+    if (
+        isinstance(volume, bool)
+        or not isinstance(volume, (int, float))
+        or not math.isfinite(volume)
+        or volume < min_volume
+    ):
+        return RiskEvaluation(
+            False,
+            "LONG_LOW_VOLUME" if plan.direction == "LONG" else "SHORT_LOW_VOLUME",
+        )
 
     eff_entry = round_tick(plan.entry_price, tick_size)
     eff_sl = round_tick(
@@ -144,6 +165,15 @@ def evaluate_pre_trade_risk(
     if plan.direction == "SHORT" and not (eff_tp < eff_entry < eff_sl):
         return RiskEvaluation(False, "INVALID_ROUNDED_GEOMETRY_SHORT")
 
+    if (plan.direction == "LONG" and quote.mark <= eff_sl) or (
+        plan.direction == "SHORT" and quote.mark >= eff_sl
+    ):
+        return RiskEvaluation(False, "MARK_BEYOND_SL")
+    if (plan.direction == "LONG" and quote.mark >= eff_tp) or (
+        plan.direction == "SHORT" and quote.mark <= eff_tp
+    ):
+        return RiskEvaluation(False, "MARK_BEYOND_TP")
+
     stop_dist = abs(eff_entry - eff_sl)
     if stop_too_few_ticks(stop_dist, tick_size):
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
@@ -152,6 +182,8 @@ def evaluate_pre_trade_risk(
     floor = 2.0 * (policy.maker_fee_rate + policy.taker_fee_rate + policy.spread_cost_rate)
     if stop_pct < floor and not math.isclose(stop_pct, floor, rel_tol=1e-12):
         return RiskEvaluation(False, "STOP_BELOW_FEE_FLOOR")
+    if stop_pct < cfg.min_stop_pct and not math.isclose(stop_pct, cfg.min_stop_pct, rel_tol=1e-12):
+        return RiskEvaluation(False, "STOP_TOO_TIGHT")
     if stop_pct > policy.max_stop_pct + 1e-12:
         return RiskEvaluation(False, "STOP_TOO_WIDE")
     if (

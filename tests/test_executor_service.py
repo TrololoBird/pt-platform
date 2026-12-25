@@ -40,9 +40,17 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Executo
     )
     with DBWriter(paths.market_db) as market:
         market.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
-    svc = ExecutorService(PlatformConfig(tmp_path, paths))
+    svc = ExecutorService(
+        PlatformConfig(
+            tmp_path,
+            paths,
+            execution=ExecutionConfig(kill_switch=False, min_plan_created_at_ms=1),
+        )
+    )
     svc._gw.position_mode_synced = True
     svc._oms.reconciled = True
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = True
     svc._free_balance_usdt = 1000
     svc._balance_updated_ms = _now()
     monkeypatch.setattr(svc._gw, "has_market", Mock(return_value=True))
@@ -68,16 +76,28 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Executo
         }
 
     monkeypatch.setattr(svc._gw, "fetch_quote", AsyncMock(side_effect=quote))
+    monkeypatch.setattr(svc._gw, "ensure_leverage", AsyncMock())
     monkeypatch.setattr(svc._gw, "create_entry_order", AsyncMock(side_effect=entry))
     try:
         yield svc
     finally:
-        asyncio.run(svc._gw.close())
-        svc._market_pool.close()
-        svc._writer.close()
+        try:
+            asyncio.run(svc._gw.close())
+        finally:
+            try:
+                svc._market_pool.close()
+            finally:
+                svc._writer.close()
 
 
-def _publish(svc: ExecutorService, plan: TradePlan, *, outcome: str = "PENDING") -> sqlite3.Row:
+def _publish(
+    svc: ExecutorService,
+    plan: TradePlan,
+    *,
+    outcome: str = "PENDING",
+    volume_24h_usdt: float = 10_000_000.0,
+    binance_mark: float | None = None,
+) -> sqlite3.Row:
     with DBWriter(svc._cfg.dbs.market_db) as market:
         market.execute(
             "INSERT INTO trade_plans VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -102,6 +122,11 @@ def _publish(svc: ExecutorService, plan: TradePlan, *, outcome: str = "PENDING")
                 outcome,
                 _now(),
             ),
+        )
+        market.execute(
+            """INSERT OR IGNORE INTO latest_quotes
+               (symbol,volume_24h_usdt,ts_ticker_ms,mark_price) VALUES (?,?,?,?)""",
+            (plan.symbol, volume_24h_usdt, _now(), binance_mark),
         )
         row = market.fetchone("SELECT * FROM trade_plans WHERE plan_id=?", (plan.plan_id,))
         assert row is not None
@@ -160,7 +185,10 @@ def test_transient_plan_retry(service: ExecutorService, restriction: str) -> Non
     _mock(gw.create_entry_order).assert_not_awaited()
     assert svc._writer.fetchone("SELECT 1 FROM orders WHERE plan_id='plan'") is None
     svc._writer.execute("DELETE FROM orders WHERE plan_id='busy'")
-    svc._cfg = replace(svc._cfg, execution=ExecutionConfig())
+    svc._cfg = replace(
+        svc._cfg,
+        execution=ExecutionConfig(kill_switch=False, min_plan_created_at_ms=1),
+    )
     svc._balance_updated_ms = _now()
     svc._oms.reconciled = True
     gw.fetch_quote = quote
@@ -172,19 +200,51 @@ def test_transient_plan_retry(service: ExecutorService, restriction: str) -> Non
     _mock(gw.create_entry_order).assert_awaited_once()
 
 
-@pytest.mark.parametrize("reason", ["STOP_TOO_WIDE", "SHORT_LOW_VOLUME", "STOP_BELOW_FEE_FLOOR"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "STOP_TOO_WIDE",
+        "STOP_TOO_TIGHT",
+        "SHORT_LOW_VOLUME",
+        "LONG_LOW_VOLUME",
+        "STOP_BELOW_FEE_FLOOR",
+        "BINANCE_BINGX_BASIS_TOO_WIDE",
+        "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE",
+    ],
+)
 def test_permanent_refusal_is_consumed_once(service: ExecutorService, reason: str) -> None:
     svc = service
     plan = replace(_plan(), expires_at_ms=0)
     if reason == "STOP_TOO_WIDE":
         plan = replace(plan, sl_price=80)
+    elif reason == "STOP_TOO_TIGHT":
+        plan = replace(plan, sl_price=99.6)
     elif reason == "STOP_BELOW_FEE_FLOOR":
         plan = replace(plan, sl_price=99.9)
+    elif reason == "LONG_LOW_VOLUME":
+        with DBWriter(svc._cfg.dbs.market_db) as market:
+            market.execute(
+                "INSERT OR REPLACE INTO latest_quotes(symbol,volume_24h_usdt,ts_ticker_ms) "
+                "VALUES (?,?,?)",
+                (plan.symbol, 2_000_000, _now()),
+            )
+    elif reason == "BINANCE_BINGX_BASIS_TOO_WIDE":
+        with DBWriter(svc._cfg.dbs.market_db) as market:
+            market.execute(
+                "INSERT OR REPLACE INTO latest_quotes"
+                "(symbol,volume_24h_usdt,ts_ticker_ms,mark_price) VALUES (?,?,?,?)",
+                (plan.symbol, 10_000_000, _now(), 95.0),
+            )
+    elif reason == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE":
+        svc._cfg = replace(
+            svc._cfg, execution=replace(svc._cfg.execution, max_exposure_usdt=100.0)
+        )
     else:
         plan = replace(plan, direction="SHORT", sl_price=102, tp_price=94)
         with DBWriter(svc._cfg.dbs.market_db) as market:
             market.execute(
-                "INSERT INTO latest_quotes(symbol,volume_24h_usdt,ts_ticker_ms) VALUES (?,?,?)",
+                "INSERT OR REPLACE INTO latest_quotes(symbol,volume_24h_usdt,ts_ticker_ms) "
+                "VALUES (?,?,?)",
                 (plan.symbol, 1_000_000, _now()),
             )
     row = _publish(svc, plan)
@@ -460,9 +520,9 @@ def test_gate_blocks_before_reading_any_plans(service: ExecutorService) -> None:
     assert svc._can_accept_new_entries(_now()) == (False, "KILL_SWITCH")
 
 
-def test_default_allows_multiple_intraday_symbols(service: ExecutorService) -> None:
+def test_intraday_slot_default_blocks_and_toggle_allows(service: ExecutorService) -> None:
     svc = service
-    assert svc._cfg.execution.single_intraday_slot is False
+    assert svc._cfg.execution.single_intraday_slot is True
     plan = replace(_plan("15m"), expires_at_ms=0)
     _reserve(
         svc._writer,
@@ -474,5 +534,232 @@ def test_default_allows_multiple_intraday_symbols(service: ExecutorService) -> N
     svc._writer.execute("UPDATE orders SET price=100")
     row = _publish(svc, plan)
     asyncio.run(svc._process_single_plan(row))
+    assert _consumed(svc) is None
+    assert plan.plan_id in svc._retry_at
+    _mock(svc._gw.create_entry_order).assert_not_awaited()
+
+    svc._retry_at.clear()
+    svc._cfg = replace(
+        svc._cfg, execution=replace(svc._cfg.execution, single_intraday_slot=False)
+    )
+    asyncio.run(svc._process_single_plan(row))
     assert _consumed(svc) == ("WORKING", "")
     _mock(svc._gw.create_entry_order).assert_awaited_once()
+
+
+def test_collector_staleness_blocks_entries_and_cancels_working_orders(
+    service: ExecutorService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = service
+    plan = replace(_plan("15m"), expires_at_ms=0)
+    asyncio.run(svc._process_single_plan(_publish(svc, plan)))
+    assert _consumed(svc) == ("WORKING", "")
+
+    with DBWriter(svc._cfg.dbs.market_db) as market:
+        market.execute(
+            """INSERT INTO collector_health(
+                   id,updated_at_ms,symbols_total,symbols_bingx,ws_shards_connected,
+                   ws_shards_total,candles_written,force_orders_written,oi_points_written,
+                   cpu_pct,loop_lag_p95_ms,backfill_complete
+               ) VALUES (1, ?, 1, 1, 1, 1, 1, 0, 0, 1.0, 1.0, 1)""",
+            (_now() - 150_000,),
+        )
+    assert svc._can_accept_new_entries(_now()) == (False, "COLLECTOR_STALE")
+    assert svc._cancelled_entry_plans() == frozenset({plan.plan_id})
+
+    cancel = AsyncMock(return_value={"id": "exchange-entry", "status": "canceled"})
+    fetch = AsyncMock(
+        side_effect=[
+            {"id": "exchange-entry", "symbol": plan.symbol, "status": "open", "filled": 0.0},
+            {"id": "exchange-entry", "symbol": plan.symbol, "status": "canceled", "filled": 0.0},
+        ]
+    )
+    monkeypatch.setattr(svc._gw, "cancel_order", cancel)
+    monkeypatch.setattr(svc._gw, "fetch_order", fetch)
+    monkeypatch.setattr(svc._oms, "process_protection_pending", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        svc._oms, "process_tp1", AsyncMock(side_effect=lambda: svc.request_stop())
+    )
+    asyncio.run(svc._protection_and_ttl_loop())
+    cancel.assert_awaited_once_with("exchange-entry", plan.symbol)
+
+
+def test_plan_poll_prioritizes_higher_tf_and_newer_plans(
+    service: ExecutorService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = service
+    plans = [
+        replace(
+            _plan("15m"),
+            plan_id="p_15m_old",
+            symbol="A/USDT:USDT",
+            created_at_ms=100,
+            expires_at_ms=0,
+        ),
+        replace(
+            _plan("1h"),
+            plan_id="p_1h_new",
+            symbol="B/USDT:USDT",
+            created_at_ms=300,
+            expires_at_ms=0,
+        ),
+        replace(
+            _plan("4h"),
+            plan_id="p_4h_old",
+            symbol="C/USDT:USDT",
+            created_at_ms=50,
+            expires_at_ms=0,
+        ),
+        replace(
+            _plan("4h"),
+            plan_id="p_4h_new",
+            symbol="D/USDT:USDT",
+            created_at_ms=400,
+            expires_at_ms=0,
+        ),
+        replace(
+            _plan("1d"),
+            plan_id="p_1d_old",
+            symbol="E/USDT:USDT",
+            created_at_ms=10,
+            expires_at_ms=0,
+        ),
+    ]
+    for p in plans:
+        _publish(svc, p)
+    svc._cfg = replace(
+        svc._cfg, execution=replace(svc._cfg.execution, single_intraday_slot=False)
+    )
+    seen: list[str] = []
+
+    async def record_plan(row: sqlite3.Row, **_kw: object) -> None:
+        seen.append(str(row["plan_id"]))
+
+    monkeypatch.setattr(svc, "_process_single_plan", record_plan)
+    assert asyncio.run(svc._consume_new_trade_plans())
+    assert seen == ["p_1d_old", "p_4h_new", "p_4h_old", "p_1h_new", "p_15m_old"]
+
+
+def test_empty_default_config_blocks_all_orders_fail_closed(tmp_path: Path) -> None:
+    paths = DatabasePaths(
+        tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db"
+    )
+    with DBWriter(paths.market_db) as market:
+        market.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    svc = ExecutorService(PlatformConfig(tmp_path, paths))
+    try:
+        svc._gw.position_mode_synced = True
+        svc._oms.reconciled = True
+        svc._ws_orders_ok = True
+        svc._ws_positions_ok = True
+        svc._balance_updated_ms = _now()
+        svc._gw.create_entry_order = AsyncMock()
+        _publish(svc, replace(_plan(), created_at_ms=_now(), expires_at_ms=0))
+        assert svc._can_accept_new_entries(_now()) == (False, "KILL_SWITCH")
+        assert asyncio.run(svc._consume_new_trade_plans()) is False
+        svc._gw.create_entry_order.assert_not_awaited()
+    finally:
+        asyncio.run(svc._gw.close())
+        svc._market_pool.close()
+        svc._writer.close()
+
+
+def test_ws_readiness_gate_requires_both_feeds_allows_silence_and_never_blocks_protection(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = service
+    svc._ws_orders_ok = False
+    svc._ws_positions_ok = True
+    assert svc._can_accept_new_entries(_now()) == (False, "WS_ORDERS_NOT_READY")
+
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = False
+    assert svc._can_accept_new_entries(_now()) == (False, "WS_POSITIONS_NOT_READY")
+
+    # Protection/TTL loop still runs even when private WS feeds are not ready
+    pending = AsyncMock(return_value=True)
+    poll = AsyncMock()
+    monkeypatch.setattr(svc._oms, "process_protection_pending", pending)
+    monkeypatch.setattr(svc._oms, "poll_and_expire_orders", poll)
+    monkeypatch.setattr(svc._oms, "process_tp1", AsyncMock(side_effect=lambda: svc.request_stop()))
+    asyncio.run(svc._protection_and_ttl_loop())
+    pending.assert_awaited_once()
+    poll.assert_awaited_once()
+
+    # Connected + subscribed WS feeds with zero events ("silence of trades") -> ready!
+    svc._stop_evt.clear()
+    svc._ws_orders_ok = False
+    svc._ws_positions_ok = False
+
+    class _FakeWsClient:
+        error = None
+        url = "wss://vst-open-api-ws.bingx.com/swap-market?listenKey=lk_test"
+
+        def __init__(self) -> None:
+            self.subscriptions = {"swap:private": True}
+            self.futures = {"swap:order": object(), "swap:positions": object()}
+            self.connected: asyncio.Future[bool] = asyncio.Future()
+            self.connected.set_result(True)
+
+        def closed(self) -> bool:
+            return False
+
+        async def close(self) -> None:
+            return None
+
+    async def _check_silence() -> None:
+        svc._gw._ex.options["listenKey"] = "lk_test"
+        svc._gw._ex.clients[_FakeWsClient.url] = _FakeWsClient()
+        try:
+            assert svc._can_accept_new_entries(_now()) == (True, "OK")
+        finally:
+            svc._gw._ex.clients.clear()
+
+    asyncio.run(_check_silence())
+
+
+def test_ws_disconnect_during_quote_abort_and_slow_rest_does_not_block_protection(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = service
+    plan = replace(_plan(), expires_at_ms=0)
+    row = _publish(svc, plan)
+
+    async def run() -> None:
+        quote_entered = asyncio.Event()
+        release_quote = asyncio.Event()
+        protection_done = asyncio.Event()
+
+        async def slow_quote(_sym: str) -> tuple[float, float, float, int, int]:
+            quote_entered.set()
+            await release_quote.wait()
+            now = _now()
+            return 101.0, 102.0, 101.5, now, now
+
+        monkeypatch.setattr(svc._gw, "fetch_quote", slow_quote)
+        plan_task = asyncio.create_task(svc._process_single_plan(row))
+        await quote_entered.wait()
+
+        # While slow REST quote is in flight, urgent protection verification runs unblocked!
+        async def urgent_protection() -> bool:
+            protection_done.set()
+            return True
+
+        monkeypatch.setattr(svc._oms, "process_protection_pending", urgent_protection)
+        monkeypatch.setattr(svc._oms, "poll_and_expire_orders", AsyncMock())
+        monkeypatch.setattr(
+            svc._oms, "process_tp1", AsyncMock(side_effect=lambda: svc.request_stop())
+        )
+        await asyncio.wait_for(svc._protection_and_ttl_loop(), timeout=2.0)
+        assert protection_done.is_set()
+
+        # Simulate WS disconnect during slow quote -> admission epoch increments & order aborted!
+        svc._invalidate_admission(orders_ok=False, reason="ws_disconnect_race")
+        release_quote.set()
+        await plan_task
+        _mock(svc._gw.create_entry_order).assert_not_awaited()
+        assert svc._writer.fetchone("SELECT 1 FROM orders WHERE plan_id=?", (plan.plan_id,)) is None
+
+    asyncio.run(run())

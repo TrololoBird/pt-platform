@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import email.utils
 import logging
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 from typing import Any, Literal
@@ -81,6 +84,8 @@ class BingXGateway:
         self._cfg = cfg
         self.hedged: bool = cfg.hedged
         self.position_mode_synced: bool = False
+        self._leverage_cache: dict[tuple[str, bool], int] = {}
+        self._ws_state_cb: Callable[[str], None] | None = None
         self.mode_label: Literal["VST", "LIVE"] = "VST" if cfg.vst_sandbox else "LIVE"
         self.account_id: str = (
             f"bingx_{self.mode_label.lower()}_{sha256(cfg.api_key.encode()).hexdigest()[:20]}"
@@ -95,6 +100,7 @@ class BingXGateway:
             },
         }
         self._ex: Any = ccxtpro.bingx(ex_cfg)
+        self._ex.clients = {}
         self._ex.newUpdates = True
         self._ex.streaming.update(
             {
@@ -116,6 +122,84 @@ class BingXGateway:
         else:
             LOGGER.warning("BingXGateway initialized in LIVE mode")
         self._install_listen_key_keepalive()
+        self._install_transport_hooks()
+
+    def set_ws_state_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._ws_state_cb = callback
+
+    def _install_transport_hooks(self) -> None:
+        ex = self._ex
+        for hook_name, event_name in (
+            ("on_connected", "connected"),
+            ("on_close", "closed"),
+            ("on_error", "error"),
+        ):
+            orig = getattr(ex, hook_name, None)
+            if callable(orig):
+                def _make_hook(orig_fn: Any, ev: str) -> Any:
+                    def _hook(client: Any, arg: Any = None) -> Any:
+                        try:
+                            return orig_fn(client, arg)
+                        finally:
+                            cb = self._ws_state_cb
+                            if cb is not None and "?listenKey=" in str(getattr(client, "url", "")):
+                                cb(ev)
+
+                    return _hook
+
+                setattr(ex, hook_name, _make_hook(orig, event_name))
+
+    def _private_ws_client(self) -> Any | None:
+        listen_key = self._ex.safe_string(self._ex.options, "listenKey")
+        ws_urls = (self._ex.urls.get("api") or {}).get("ws") or {}
+        base_url = self._ex.safe_string(ws_urls, "linear")
+        if not listen_key or not base_url:
+            return None
+        url = f"{base_url}?listenKey={listen_key}"
+        return (getattr(self._ex, "clients", None) or {}).get(url)
+
+    def private_ws_feed_ready(self, feed: Literal["orders", "positions"]) -> bool:
+        """Return True when the private WS socket is connected and subscribed for *feed*."""
+        client = self._private_ws_client()
+        if client is None:
+            return False
+        closed_fn = getattr(client, "closed", None)
+        if callable(closed_fn) and closed_fn():
+            return False
+        if getattr(client, "error", None) is not None:
+            return False
+        connected = getattr(client, "connected", None)
+        if (
+            connected is None
+            or not connected.done()
+            or connected.cancelled()
+            or connected.exception() is not None
+        ):
+            return False
+        subs = getattr(client, "subscriptions", None) or {}
+        if "swap:private" not in subs:
+            return False
+        futures = getattr(client, "futures", None) or {}
+        prefix = "swap:order" if feed == "orders" else "swap:positions"
+        return any(k == prefix or k.startswith(f"{prefix}:") for k in futures)
+
+    def private_ws_client_unhealthy(self) -> bool:
+        """Return True if an active private WS client is closed or errored."""
+        clients = getattr(self._ex, "clients", None) or {}
+        for url, client in list(clients.items()):
+            if "?listenKey=" not in str(url):
+                continue
+            closed_fn = getattr(client, "closed", None)
+            if callable(closed_fn) and closed_fn():
+                return True
+            if getattr(client, "error", None) is not None:
+                return True
+            connected = getattr(client, "connected", None)
+            if connected is not None and connected.done() and (
+                connected.cancelled() or connected.exception() is not None
+            ):
+                return True
+        return False
 
     def _install_listen_key_keepalive(self) -> None:
         """Prevent ccxt.pro.bingx from minting a fresh listenKey every refresh interval."""
@@ -176,6 +260,34 @@ class BingXGateway:
         self.position_mode_synced = True
         return current
 
+    async def ensure_leverage(self, symbol: str, leverage: int) -> None:
+        """Idempotently set per-symbol leverage on BingX before entry submission."""
+        if leverage < 1:
+            raise ValueError(f"leverage must be >= 1, got {leverage}")
+        cache_key = (symbol, self.hedged)
+        if self._leverage_cache.get(cache_key) == leverage:
+            return
+        sides: tuple[str, ...] = ("LONG", "SHORT") if self.hedged else ("BOTH",)
+        try:
+            for side in sides:
+                resp = await self._ex.set_leverage(leverage, symbol, {"side": side})
+                if isinstance(resp, dict):
+                    code = resp.get("code")
+                    if code is not None and str(code) not in ("0", ""):
+                        raise ccxt.ExchangeError(
+                            f"BingX set_leverage({symbol}, {leverage}x, {side}) failed: {resp}"
+                        )
+        except (ccxt.BaseError, OSError) as exc:
+            LOGGER.warning(
+                "BingX %s set_leverage(%s, %dx) failed: %s",
+                self.mode_label,
+                symbol,
+                leverage,
+                exc,
+            )
+            raise
+        self._leverage_cache[cache_key] = leverage
+
     def has_market(self, symbol: str) -> bool:
         m = (self._ex.markets or {}).get(symbol)
         if not isinstance(m, dict):
@@ -203,10 +315,10 @@ class BingXGateway:
     def format_price(self, symbol: str, price: float) -> float:
         return float(self._ex.price_to_precision(symbol, price))
 
-    def format_sl_price(
-        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    def _format_tick(
+        self, symbol: str, price: float, *, mode: Literal["floor", "ceil"]
     ) -> float:
-        """Format an SL price to tick precision outward without CCXT nearest-round drift."""
+        """Format a price to tick precision outward in the requested direction."""
         markets = getattr(self._ex, "markets", None)
         if (
             isinstance(markets, dict)
@@ -215,54 +327,76 @@ class BingXGateway:
         ):
             _, _, tick_size, _ = self.market_rules(symbol)
             if math.isfinite(tick_size) and tick_size > 0.0:
-                mode: Literal["floor", "ceil"] = "floor" if direction == "LONG" else "ceil"
                 return round_tick(price, tick_size, mode=mode)
         return self.format_price(symbol, price)
+
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        """Format an SL price to tick precision outward without CCXT nearest-round drift."""
+        return self._format_tick(symbol, price, mode="floor" if direction == "LONG" else "ceil")
+
+    def format_be_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        """Format a breakeven SL away from entry into profit so fee_floor stays covered."""
+        return self._format_tick(symbol, price, mode="ceil" if direction == "LONG" else "floor")
 
     def format_amount(self, symbol: str, amount: float) -> float:
         return float(self._ex.amount_to_precision(symbol, amount))
 
-    async def fetch_quote(self, symbol: str) -> tuple[float, float, float, int, int]:
-        """Fetch live BingX bid/ask from fetch_ticker AND markPrice from fetch_mark_price.
+    @staticmethod
+    def _parse_http_date_ms(hdrs: Any, symbol: str) -> int:
+        if not isinstance(hdrs, dict):
+            return 0
+        date_hdr = hdrs.get("Date") or hdrs.get("date")
+        if not isinstance(date_hdr, str) or not date_hdr.strip():
+            return 0
+        try:
+            dt = email.utils.parsedate_to_datetime(date_hdr.strip())
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.UTC)
+            return int(dt.timestamp() * 1000)
+        except (TypeError, ValueError, OverflowError):
+            LOGGER.warning("Invalid BingX Date header for %s: %r", symbol, date_hdr)
+            return 0
 
-        Returns `(bid, ask, mark, ts_ticker_ms, ts_mark_ms)`.
-        Never substitutes local wall-clock time when the exchange omits a timestamp.
-        """
+    async def fetch_quote_detail(self, symbol: str) -> QuoteSnapshot:
+        """Fetch live BBO + markPrice separating confirmed quote_ts_ms from HTTP Date."""
         t = await self._ex.fetch_ticker(symbol)
-        # Clear cached headers before fetch_mark_price so ticker Date never leaks into mark_ts.
-        self._ex.last_response_headers = None
-        mp = await self._ex.fetch_mark_price(symbol)
+        hdrs_holder: list[dict[str, Any]] = []
+        async with self._mark_hdr_lock:
+            self._ex.last_response_headers = None
+            token = _RESP_HDRS_VAR.set(hdrs_holder)
+            try:
+                mp = await self._ex.fetch_mark_price(symbol)
+            finally:
+                _RESP_HDRS_VAR.reset(token)
+            hdrs: Any = (
+                hdrs_holder[-1]
+                if hdrs_holder
+                else getattr(self._ex, "last_response_headers", None)
+            )
+        response_ts_ms = self._parse_http_date_ms(hdrs, symbol)
         raw_info = mp.get("info")
         if raw_info is not None and not isinstance(raw_info, dict):
             LOGGER.warning("Invalid raw BingX mark payload for %s", symbol)
-            return 0.0, 0.0, 0.0, 0, 0
+            return QuoteSnapshot(0.0, 0.0, 0.0, 0, 0, response_ts_ms)
         info = raw_info or {}
         mark_raw = mp.get("markPrice")
         mark_raw = info.get("markPrice") if mark_raw is None else mark_raw
         ts_mark_raw = mp.get("timestamp")
         ts_mark_raw = info.get("time") if ts_mark_raw is None else ts_mark_raw
-        if ts_mark_raw is None:
-            hdrs = getattr(self._ex, "last_response_headers", None)
-            if isinstance(hdrs, dict):
-                date_hdr = hdrs.get("Date") or hdrs.get("date")
-                if isinstance(date_hdr, str) and date_hdr.strip():
-                    try:
-                        dt = email.utils.parsedate_to_datetime(date_hdr.strip())
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=datetime.UTC)
-                        ts_mark_raw = int(dt.timestamp() * 1000)
-                    except (TypeError, ValueError, OverflowError):
-                        LOGGER.warning("Invalid BingX Date header for %s: %r", symbol, date_hdr)
         try:
             values = (t.get("bid"), t.get("ask"), mark_raw)
             timestamps = (t.get("timestamp"), ts_mark_raw)
             if any(isinstance(v, bool) for v in (*values, *timestamps)):
                 raise ValueError("Boolean quote field")
             bid, ask, mark = (float(v or 0.0) for v in values)
-            ts_ticker, ts_mark = (int(v or 0) for v in timestamps)
+            ts_ticker, quote_ts_ms = (int(v or 0) for v in timestamps)
         except (ValueError, TypeError, OverflowError):
             LOGGER.warning("Invalid numeric BingX quote fields for %s", symbol)
-            return 0.0, 0.0, 0.0, 0, 0
+            return QuoteSnapshot(0.0, 0.0, 0.0, 0, 0, response_ts_ms)
 
         if not (
             math.isfinite(bid)

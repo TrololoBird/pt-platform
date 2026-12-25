@@ -46,9 +46,18 @@ class _StubGateway:
         _ = direction
         return self.format_price(symbol, price)
 
+    def format_be_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        _ = direction
+        return self.format_price(symbol, price)
+
     def format_amount(self, symbol: str, amount: float) -> float:
         _ = symbol
         return round(amount, 4)
+
+    async def ensure_leverage(self, symbol: str, leverage: int) -> None:
+        _ = (symbol, leverage)
 
     async def create_entry_order(
         self,
@@ -637,7 +646,7 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
 ) -> None:
     from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
 
-    assert ExecutionConfig().enable_tp1_breakeven is False
+    assert ExecutionConfig().enable_tp1_breakeven is True
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)
         symbol = "ETH/USDT:USDT"
@@ -780,5 +789,270 @@ def test_tp1_incomplete_ack_does_not_mark_sent_without_order_id(tmp_path: Path) 
         gateway.emergency_close_position = incomplete
         with pytest.raises(ValueError, match="Missing"):
             asyncio.run(oms.process_tp1())
-        assert writer.fetchall("SELECT tp1_sent FROM orders WHERE role='ENTRY'")[0][0] == 0
-        assert not writer.fetchone("SELECT 1 FROM orders WHERE role='TP1'")
+        # Incomplete ack keeps IN_FLIGHT intent (tp1_sent=1, exchange_order_id=NULL) for reconcile.
+        assert writer.fetchall("SELECT tp1_sent FROM orders WHERE role='ENTRY'")[0][0] == 1
+        tp1_rows = writer.fetchall(
+            "SELECT status, exchange_order_id FROM orders WHERE role='TP1'"
+        )
+        assert [tuple(r) for r in tp1_rows] == [("IN_FLIGHT", None)]
+
+
+def test_repair_uses_format_sl_and_format_be_instead_of_nearest_round(tmp_path: Path) -> None:
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        symbol = "ETH/USDT:USDT"
+        writer.execute(
+            """INSERT INTO orders(client_order_id,exchange_order_id,account_id,mode,plan_id,
+               symbol,side,order_type,status,price,amount,filled,avg_price,sl_price,tp_price,
+               owner,role,created_at_ms,updated_at_ms,protection_pending)
+               VALUES ('entry','oid','test_acc','VST','p_round',?,'BUY','LIMIT','FILLED',
+                       100.0,1.0,1.0,100.0,99.006,110.0,'BOT','ENTRY',1,1,1)""",
+            (symbol,),
+        )
+        record_fill(
+            writer, fill_id="f1", client_order_id="entry", exchange_order_id="oid",
+            symbol=symbol, account_id="test_acc", mode="VST", side="BUY",
+            price=100.0, amount=1.0, fee=0.0, fee_currency="USDT", ts_ms=10,
+        )
+        gateway = ProtectionGateway()
+        gateway.tick_size = 0.01
+        gateway.positions = [{"symbol": symbol, "side": "long", "contracts": 1.0}]
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        assert asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=99.006,
+                tp_price=110.0,
+                plan_id="p_round",
+                entry_coid="entry",
+            )
+        )
+        # Normal SL uses outward floor (99.00), not nearest-round (99.01).
+        sl_order = next(o for o in gateway.open_orders if o["info"]["type"] == "STOP_MARKET")
+        assert sl_order["stopPrice"] == 99.00
+
+        # BE stop above avg_price uses format_be_price ceil (100.31), not nearest-round (100.30).
+        assert asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=100.304,
+                tp_price=110.0,
+                plan_id="p_round",
+                entry_coid="entry",
+            )
+        )
+        be_order = next(o for o in gateway.open_orders if o["info"]["type"] == "STOP_MARKET")
+        assert be_order["stopPrice"] == 100.31
+
+
+def test_incomplete_owned_sl_emergency_closes_while_foreign_untouched(tmp_path: Path) -> None:
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        gateway.positions = [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1.0}]
+        # Owned incomplete SL (qty=0.25 vs position=1.0)
+        gateway.open_orders = [
+            {
+                "id": "ex_owned_partial_sl",
+                "symbol": "ETH/USDT:USDT",
+                "side": "sell",
+                "type": "stop_market",
+                "status": "open",
+                "amount": 0.25,
+                "remaining": 0.25,
+                "stopPrice": 2900.0,
+                "reduceOnly": True,
+                "info": {
+                    "orderId": "ex_owned_partial_sl",
+                    "triggerOrderId": "oid",
+                    "type": "STOP_MARKET",
+                    "stopPrice": "2900.0",
+                    "positionSide": "BOTH",
+                    "reduceOnly": True,
+                },
+            }
+        ]
+        gateway.fail_sl = True
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+        ok = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol="ETH/USDT:USDT",
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok is False
+        assert "ex_owned_partial_sl" in gateway.cancelled
+        assert gateway.emergency_closed == [("ETH/USDT:USDT", "sell", 1.0)]
+
+        # Foreign SL order must NEVER be cancelled or touched
+        gateway2 = ProtectionGateway()
+        gateway2.positions = [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1.0}]
+        gateway2.open_orders = [
+            {
+                "id": "ex_foreign_sl",
+                "symbol": "ETH/USDT:USDT",
+                "side": "sell",
+                "type": "stop_market",
+                "status": "open",
+                "amount": 0.25,
+                "remaining": 0.25,
+                "stopPrice": 2900.0,
+                "reduceOnly": True,
+                "info": {
+                    "orderId": "ex_foreign_sl",
+                    "type": "STOP_MARKET",
+                    "stopPrice": "2900.0",
+                    "positionSide": "BOTH",
+                    "reduceOnly": True,
+                },
+            }
+        ]
+        oms2 = OrderManagementSystem(writer=writer, gateway=gateway2)
+        ok2 = asyncio.run(
+            oms2.verify_or_repair_protection(
+                symbol="ETH/USDT:USDT",
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok2 is False
+        assert gateway2.cancelled == []
+        assert gateway2.emergency_closed == []
+
+
+def test_manual_unfilled_order_reserves_full_notional_in_exposure(tmp_path: Path) -> None:
+    from pt_platform.storage.execution_store import upsert_order_conn
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        with writer.transaction() as conn:
+            upsert_order_conn(
+                conn,
+                {
+                    "id": "manual_open_1",
+                    "symbol": "SOL/USDT:USDT",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "amount": 10.0,
+                    "filled": 0.0,
+                    "remaining": None,
+                    "price": 100.0,
+                },
+                account_id="bingx_vst",
+                mode="VST",
+                now_ms=1_000,
+            )
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        known, slots, exp, conflict = oms.compute_reserved_risk(
+            symbol="BTC/USDT:USDT", target_pos_side="BOTH", quote_mark=50_000.0
+        )
+        assert (known, slots, exp, conflict) == (True, 1, 1000.0, False)
+
+
+def test_corrupt_nan_position_payload_preserves_position_and_blocks_admission(
+    tmp_path: Path,
+) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        gw = _StubGateway()
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        oms.reconciled = True
+        oms.handle_ws_positions(
+            [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "long",
+                    "contracts": 1.0,
+                    "entryPrice": 50_000.0,
+                    "markPrice": 50_100.0,
+                    "timestamp": 1_000,
+                }
+            ]
+        )
+        # Corrupt/NaN WS payload must NOT delete position or write close watermark
+        oms.handle_ws_positions(
+            [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "long",
+                    "contracts": "NaN",
+                    "timestamp": 2_000,
+                }
+            ]
+        )
+        row = writer.fetchone("SELECT amount FROM positions WHERE symbol='BTC/USDT:USDT'")
+        assert row is not None and float(row["amount"]) == 1.0
+        assert oms.reconciled is False
+
+        # Corrupt REST position during startup_reconciliation must preserve existing position
+        gw.positions = [{"symbol": "BTC/USDT:USDT", "side": "long", "contracts": None}]
+        assert asyncio.run(oms.startup_reconciliation()) is False
+        row2 = writer.fetchone("SELECT amount FROM positions WHERE symbol='BTC/USDT:USDT'")
+        assert row2 is not None and float(row2["amount"]) == 1.0
+        assert oms.reconciled is False
+
+
+def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) -> None:
+    from pt_platform.execution.position_sampling import record_snapshot
+    from pt_platform.storage.trade_journal import record_position_mark
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        oms.handle_ws_positions(
+            [
+                {
+                    "symbol": "ETH/USDT:USDT",
+                    "side": "long",
+                    "contracts": 2.0,
+                    "entryPrice": 100.0,
+                    "markPrice": 100.0,
+                    "timestamp": 1_000,
+                }
+            ]
+        )
+        assert oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )[2] == 200.0
+
+        with writer.transaction() as conn:
+            record_position_mark(
+                conn, "bingx_vst", "VST", "ETH/USDT:USDT", "BOTH", "LONG", 2_000, 150.0
+            )
+        assert oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )[2] == 300.0
+
+        record_snapshot(
+            writer,
+            [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 2.0, "markPrice": 160.0}],
+            account_id="bingx_vst",
+            mode="VST",
+            hedged=False,
+            observed_at_ms=3_000,
+        )
+        assert oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )[2] == 320.0
+
+

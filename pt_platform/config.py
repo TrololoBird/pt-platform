@@ -76,13 +76,18 @@ class ExecutionConfig:
     risk_usdt: float = 25.0
     risk_pct: float = 0.01
     max_open_positions: int = 5
-    max_exposure_usdt: float = 1500.0
+    max_exposure_usdt: float = 5_000.0
     max_stop_pct: float = 0.10
+    min_stop_pct: float = 0.005
     min_short_volume_24h_usdt: float = 25_000_000.0
+    min_long_volume_24h_usdt: float = 5_000_000.0
+    max_basis_pct: float = 0.015
+    max_collector_stale_s: float = 120.0
+    leverage: int = 5
     plan_poll_interval_s: float = 2.0
-    enable_tp1_breakeven: bool = False
-    kill_switch: bool = False
-    single_intraday_slot: bool = False
+    enable_tp1_breakeven: bool = True
+    kill_switch: bool = True
+    single_intraday_slot: bool = True
     min_plan_created_at_ms: int = 0
     listen_key_refresh_ms: int = 1_500_000
     ws_keep_alive_ms: int = 25_000
@@ -138,15 +143,42 @@ def _get_setting(
     return os.environ.get(key) or env_map.get(key) or default
 
 
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _lookup_env_setting(key: str, env_map: dict[str, str]) -> str | None:
+    if key in os.environ:
+        return os.environ[key]
+    if key in env_map:
+        return env_map[key]
+    return None
+
+
 def _parse_bool(raw: str) -> bool:
-    return raw.strip().lower() in ("1", "true", "yes")
+    norm = raw.strip().lower()
+    if norm in _BOOL_TRUE:
+        return True
+    if norm in _BOOL_FALSE:
+        return False
+    raise ValueError(f"Invalid boolean value: {raw!r}")
 
 
-def _parse_strict_flag(key: str, env_map: dict[str, str], toml_val: Any) -> bool:
-    env_raw = os.environ.get(key) or env_map.get(key)
-    if env_raw:
+def _parse_bool_setting(
+    key: str, env_map: dict[str, str], toml_val: Any, *, default: bool
+) -> bool:
+    env_raw = _lookup_env_setting(key, env_map)
+    if env_raw is not None:
         return _parse_bool(env_raw)
-    return toml_val is True
+    if toml_val is not None:
+        if isinstance(toml_val, bool):
+            return toml_val
+        if isinstance(toml_val, str):
+            return _parse_bool(toml_val)
+        raise ValueError(f"Invalid boolean config for {key}: {toml_val!r}")
+    return default
+
+
 
 
 def _parse_timeframes(env_raw: str | None, toml_val: Any) -> tuple[Timeframe, ...]:
@@ -334,8 +366,9 @@ def load_config(
     )
     ex_toml = toml_data.get("execution")
     ex_cfg = ex_toml if isinstance(ex_toml, dict) else {}
-    vst_raw = _get_setting("PT_BINGX_VST", env_map, str(ex_cfg.get("vst_sandbox", True)))
-    vst_sandbox = vst_raw.strip().lower() not in ("0", "false", "no")
+    vst_sandbox = _parse_bool_setting(
+        "PT_BINGX_VST", env_map, ex_cfg.get("vst_sandbox"), default=True
+    )
     if vst_sandbox:
         api_key = _get_setting("BINGX_VST_API_KEY", env_map, "")
         api_secret = _get_setting("BINGX_VST_API_SECRET", env_map, "")
@@ -346,21 +379,28 @@ def load_config(
         api_secret = _get_setting("BINGX_LIVE_API_SECRET", env_map, "") or _get_setting(
             "BINGX_API_SECRET", env_map, ""
         )
-    kill_raw = _get_setting("PT_KILL_SWITCH", env_map, str(ex_cfg.get("kill_switch", False)))
     min_plan_created_at_ms = int(
         _get_setting(
             "PT_MIN_PLAN_CREATED_AT_MS",
             env_map,
             str(ex_cfg.get("min_plan_created_at_ms", 0)),
         )
+    kill_switch = _parse_bool_setting(
+        "PT_KILL_SWITCH", env_map, ex_cfg.get("kill_switch"), default=True
     )
     if min_plan_created_at_ms < 0:
         raise ValueError(f"min_plan_created_at_ms must be >= 0, got {min_plan_created_at_ms}")
+    min_plan_created_at_ms = _parse_min_plan_cutoff_ms(
+        env_map, ex_cfg.get("min_plan_created_at_ms")
+    )
+    leverage = int(_get_setting("PT_LEVERAGE", env_map, str(ex_cfg.get("leverage", 5))))
+    if leverage < 1:
+        raise ValueError(f"leverage must be >= 1, got {leverage}")
     execution = ExecutionConfig(
         api_key=api_key,
         api_secret=api_secret,
         vst_sandbox=vst_sandbox,
-        hedged=_parse_bool(_get_setting("PT_HEDGED", env_map, str(ex_cfg.get("hedged", False)))),
+        hedged=_parse_bool_setting("PT_HEDGED", env_map, ex_cfg.get("hedged"), default=False),
         risk_usdt=float(_get_setting("PT_RISK_USDT", env_map, str(ex_cfg.get("risk_usdt", 25.0)))),
         risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
         max_open_positions=int(
@@ -370,11 +410,14 @@ def load_config(
             _get_setting(
                 "PT_MAX_EXPOSURE_USDT",
                 env_map,
-                str(ex_cfg.get("max_exposure_usdt", 1500.0)),
+                str(ex_cfg.get("max_exposure_usdt", 5_000.0)),
             )
         ),
         max_stop_pct=float(
             _get_setting("PT_MAX_STOP_PCT", env_map, str(ex_cfg.get("max_stop_pct", 0.10)))
+        ),
+        min_stop_pct=float(
+            _get_setting("PT_MIN_STOP_PCT", env_map, str(ex_cfg.get("min_stop_pct", 0.005)))
         ),
         min_short_volume_24h_usdt=float(
             _get_setting(
@@ -383,8 +426,26 @@ def load_config(
                 str(ex_cfg.get("min_short_volume_24h_usdt", 25_000_000.0)),
             )
         ),
-        enable_tp1_breakeven=_parse_strict_flag(
-            "PT_ENABLE_TP1_BREAKEVEN", env_map, ex_cfg.get("enable_tp1_breakeven")
+        min_long_volume_24h_usdt=float(
+            _get_setting(
+                "PT_MIN_LONG_VOLUME_24H_USDT",
+                env_map,
+                str(ex_cfg.get("min_long_volume_24h_usdt", 5_000_000.0)),
+            )
+        ),
+        max_basis_pct=float(
+            _get_setting("PT_MAX_BASIS_PCT", env_map, str(ex_cfg.get("max_basis_pct", 0.015)))
+        ),
+        max_collector_stale_s=float(
+            _get_setting(
+                "PT_MAX_COLLECTOR_STALE_S",
+                env_map,
+                str(ex_cfg.get("max_collector_stale_s", 120.0)),
+            )
+        ),
+        leverage=leverage,
+        enable_tp1_breakeven=_parse_bool_setting(
+            "PT_ENABLE_TP1_BREAKEVEN", env_map, ex_cfg.get("enable_tp1_breakeven"), default=True
         ),
         plan_poll_interval_s=max(
             float(
@@ -394,9 +455,9 @@ def load_config(
             ),
             0.25,
         ),
-        kill_switch=_parse_bool(kill_raw),
-        single_intraday_slot=_parse_strict_flag(
-            "PT_SINGLE_INTRADAY_SLOT", env_map, ex_cfg.get("single_intraday_slot")
+        kill_switch=kill_switch,
+        single_intraday_slot=_parse_bool_setting(
+            "PT_SINGLE_INTRADAY_SLOT", env_map, ex_cfg.get("single_intraday_slot"), default=True
         ),
         min_plan_created_at_ms=min_plan_created_at_ms,
         listen_key_refresh_ms=int(

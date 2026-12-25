@@ -419,7 +419,7 @@ def test_malformed_exchange_payloads_do_not_crash_oms_or_store(tmp_path: Path) -
 
 
 def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorService) -> None:
-    cfg = ExecutionConfig()
+    cfg = ExecutionConfig(kill_switch=False)
     long_plan = replace(_plan(), entry_price=1.05, sl_price=0.986, tp_price=1.30)
     now = _now()
     quote = BingXQuote(bid=1.06, ask=1.061, mark=1.0605, ts_ms=now, mark_ts_ms=now)
@@ -435,6 +435,8 @@ def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorServ
         cfg=cfg,
         tradable_on_bingx=True,
         now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.01,
         step_size=1.0,
     )
@@ -460,6 +462,8 @@ def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorServ
         cfg=replace(cfg, risk_usdt=1.04),
         tradable_on_bingx=True,
         now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.1,
         step_size=1e-6,
     )
@@ -469,6 +473,7 @@ def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorServ
     # Verify ExecutorService does not round SL inward via format_price
     service._gw.market_rules = Mock(return_value=(1.0, 1.0, 0.01, 5.0))
     service._gw.format_price = Mock(side_effect=lambda _s, p: round(p, 2))
+    service._gw.ensure_leverage = AsyncMock()
     service._gw.fetch_quote = AsyncMock(
         return_value=(1.06, 1.061, 1.0605, _now(), _now())
     )
@@ -669,3 +674,31 @@ def test_transient_exchange_error_and_kill_switch_do_not_permanently_consume_pla
     )
     asyncio.run(service._process_single_plan(row))
     assert service._writer.fetchone("SELECT 1 FROM consumed_plans WHERE plan_id='p_tmp'") is None
+
+
+def test_fetch_quote_detail_isolates_headers_across_concurrent_rest_calls() -> None:
+    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+
+    async def run() -> None:
+        try:
+            async def fake_ticker(_sym: str) -> dict[str, Any]:
+                return {"bid": 100.0, "ask": 101.0, "timestamp": 1_700_000_000_000}
+
+            async def slow_mark(_sym: str) -> dict[str, Any]:
+                gw._ex.on_rest_response(
+                    200, "OK", "mark", "GET",
+                    {"Date": "Wed, 15 Nov 2023 00:00:00 GMT"}, "{}", {}, None,
+                )
+                await asyncio.sleep(0.01)
+                gw._ex.last_response_headers = {"Date": "Thu, 16 Nov 2023 00:00:00 GMT"}
+                return {"markPrice": 100.5, "timestamp": 1_700_000_000_000, "info": {}}
+
+            gw._ex.fetch_ticker = AsyncMock(side_effect=fake_ticker)
+            gw._ex.fetch_mark_price = AsyncMock(side_effect=slow_mark)
+            snap = await gw.fetch_quote_detail("BTC/USDT:USDT")
+            assert snap.quote_ts_ms == 1_700_000_000_000
+            assert snap.response_ts_ms == 1_700_006_400_000
+        finally:
+            await gw.close()
+
+    asyncio.run(run())
