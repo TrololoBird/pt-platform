@@ -41,7 +41,7 @@ window.PTSignalStats = (() => {
         ? '<span class="tag-warn">Старый API: единицы MFE/MAE могут быть смешаны; значения не подтверждены</span> · '
         : s.closed_count > s.excursion_count
           ? `<span class="tag-warn">MFE/MAE: ${count(s.excursion_count)} закрытых в ценовых единицах; ${count(s.closed_count - s.excursion_count)} неподтверждённых исключено из среднего</span> · ` : "") +
-      `Спорные свечи ${count(s.same_bar_conflict_count)} · PF ${decimal(s.profit_factor_r)} · Статическая модель 100% (без TP1/БУ)</div>`;
+      `Спорные свечи ${count(s.same_bar_conflict_count)} · PF ${decimal(s.profit_factor_r)} · Модель: закрытие всей позиции, без TP1/БУ</div>`;
   }
 
   function groups(rows, title, trEnum, pf = true) {
