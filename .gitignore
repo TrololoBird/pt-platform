@@ -11,4 +11,5 @@ config.local.toml
 *.env
 *.log
 .DS_Store
+node_modules/
 
