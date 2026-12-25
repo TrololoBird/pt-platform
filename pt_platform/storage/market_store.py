@@ -1010,7 +1010,7 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
     """Return spot symbols with gaps or invalid alignment inside `[win_start, expected_open]`."""
     step = TF_MS["1d"]
     win_start = expected_open - max(limit - 1, 0) * step
-    win_rows = writer.fetchall(
+    win_rows = writer.fetchall_tuples(
         """
         SELECT symbol,
                SUM(CASE WHEN open_ts >= ? THEN 1 ELSE 0 END) AS n_win,
@@ -1029,13 +1029,13 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
         (win_start, win_start, win_start, win_start, step, step, expected_open),
     )
     gapped: set[str] = set()
-    for r in win_rows:
-        sym = str(r["symbol"])
-        n_win = int(r["n_win"])
-        first_open = int(r["first_open"])
-        last_open = int(r["last_open"])
-        valid_win = int(r["valid_win"])
-        leading_gap = bool(r["has_older"]) and first_open > win_start
+    for sym_raw, n_raw, first_raw, last_raw, older_raw, valid_raw in win_rows:
+        sym = str(sym_raw)
+        n_win = int(n_raw)
+        first_open = int(first_raw)
+        last_open = int(last_raw)
+        valid_win = int(valid_raw)
+        leading_gap = bool(older_raw) and first_open > win_start
         if leading_gap or n_win != valid_win or n_win != ((last_open - first_open) // step + 1):
             gapped.add(sym)
     return gapped

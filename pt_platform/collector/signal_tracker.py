@@ -89,16 +89,18 @@ def _closed_bars(
             # A native bar straddling the boundary would mask the retained 5m tail.
             until = min(boundary - 1, now_ms) if first is not None else now_ms
             for bar in writer.fetchall(_BARS, (symbol, plan["tf"], start, boundary, until)):
-                if expected_open is not None and bar["open_ts"] != expected_open:
+                open_ts, close_ts, *_ = bar
+                if expected_open is not None and open_ts != expected_open:
                     return
                 yield bar
-                expected_open = bar["close_ts"] + 1
-                start = bar["close_ts"] + 1
+                expected_open = close_ts + 1
+                start = close_ts + 1
     for bar in writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms)):
-        if expected_open is not None and bar["open_ts"] != expected_open:
+        open_ts, close_ts, *_ = bar
+        if expected_open is not None and open_ts != expected_open:
             return
         yield bar
-        expected_open = bar["close_ts"] + 1
+        expected_open = close_ts + 1
 
 
 def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
