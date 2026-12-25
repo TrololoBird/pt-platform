@@ -371,6 +371,7 @@ class CollectorTelemetryDto(BaseModel):
     last_close_arrival_ms: int = 0
     last_close_write_ms: int = 0
     sqlite_write_ms: int = 0
+    last_close_sqlite_write_ms: int = 0
     last_close_eval_p50_ms: int = 0
     last_close_eval_p95_ms: int = 0
     last_close_eval_max_ms: int = 0

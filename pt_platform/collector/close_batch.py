@@ -128,6 +128,7 @@ class CloseTiming:
             last_close_ts_ms=self.close,
             last_close_write_ms=self.write_ms,
             sqlite_write_ms=self.sqlite_write_ms,
+            last_close_sqlite_write_ms=self.sqlite_write_ms,
             last_close_arrival_ms=self.arrival_ms if self.last_received == self.close else 0,
             last_close_eval_count=len(samples),
             last_close_eval_p50_ms=samples[math.ceil(len(samples) * 0.5) - 1] if samples else 0,

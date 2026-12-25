@@ -86,6 +86,7 @@ def test_close_metrics_exclude_visual_scanners_and_track_commits() -> None:
     stats = timing.snapshot(0)
     assert stats["last_close_write_ms"] == 300
     assert stats["sqlite_write_ms"] == 60
+    assert stats["last_close_sqlite_write_ms"] == 60
     assert stats["last_close_eval_p95_ms"] == 500
     assert stats["last_close_eval_max_ms"] == 800
     assert stats["eval_queue_max"] == 9
@@ -96,6 +97,7 @@ def test_close_metrics_exclude_visual_scanners_and_track_commits() -> None:
     next_stats = timing.snapshot(2)
     assert next_stats["last_close_write_ms"] == 149
     assert next_stats["sqlite_write_ms"] == 25
+    assert next_stats["last_close_sqlite_write_ms"] == 25
 
 
 def test_live_flush_commits_force_orders_and_durable_keys_together(tmp_path: Path) -> None:
