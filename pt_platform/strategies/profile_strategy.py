@@ -12,7 +12,7 @@ import numpy as np
 from pt_platform.core.json_codec import dumps_str
 from pt_platform.core.types import TF_MS, Direction, Timeframe, TradePlan
 from pt_platform.indicators.accumulation import Accumulation
-from pt_platform.indicators.common import OHLCVArrays, atr_wilder, causal_pivot_confirmations
+from pt_platform.indicators.common import OHLCVArrays, atr_wilder
 from pt_platform.indicators.liquidity_detector import (
     LiquidityDetectorResult,
     LiquidityZone,
@@ -138,19 +138,10 @@ def _local_obstacles(
     box: Accumulation | None,
     sign: int,
 ) -> tuple[tuple[float, str], ...]:
-    """Confirmed local swings and still-unbroken nearby structural edges."""
+    """Still-unbroken nearby structural zone edges and current forming range boundary."""
     t = len(bars) - 1
     floor = max(0, t - 99)
-    highs, lows = causal_pivot_confirmations(bars.high, bars.low)
-    pivots = highs if sign > 0 else lows
     obstacles: list[tuple[float, str]] = []
-    for pivot in pivots[floor:]:
-        if pivot < floor:
-            continue
-        index = int(pivot)
-        level = float(bars.high[index] if sign > 0 else bars.low[index])
-        if not np.any(sign * (bars.close[index + 1 :] - level) > 0):
-            obstacles.append((level, "SWING"))
     for zone in zones:
         if (
             (zone.direction == "BEAR") != (sign > 0)
@@ -174,6 +165,35 @@ def _local_obstacles(
     return tuple(obstacles)
 
 
+def _htf_obstacles(
+    ctx: Context,
+    tf: str,
+    sign: int,
+    bar_close_ts: int | None,
+) -> tuple[tuple[float, str, str], ...]:
+    """Opposing active untouched HTF zones (`TF+2+` and any aged `TF+1`) in context."""
+    obstacles: list[tuple[float, str, str]] = []
+    for frame in ctx.frames:
+        if frame.tf == tf:
+            continue
+        step = 7 * TF_MS["1d"] if frame.tf == "1w" else TF_MS[cast(Timeframe, frame.tf)]
+        for z in frame.zones:
+            if (
+                z.kind == "WICK_REJECTION"
+                or z.construct == "PP_EARLY"
+                or z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                or (z.direction == "BEAR") != (sign > 0)
+                or not _untouched_target(z, sign)
+            ):
+                continue
+            if bar_close_ts is not None and bar_close_ts < z.confirmed_ts + step - 1:
+                continue
+            price = (z.bottom if sign > 0 else z.top) if z.kind == "PP" else z.poc
+            source = "PP" if z.kind == "PP" else "HTF_POC"
+            obstacles.append((price, source, frame.tf))
+    return tuple(obstacles)
+
+
 def structural_stop(z: LiquidityZone) -> float:
     bottom = min(z.bottom, z.structure_low if z.structure_low is not None else z.bottom)
     top = max(z.top, z.structure_high if z.structure_high is not None else z.top)
@@ -188,13 +208,16 @@ def _protected_zone(
     ctx: Context,
     price_precision: int,
     tick_size: float = 0.0,
+    *,
+    tf: str | None = None,
 ) -> tuple[LiquidityZone, str | None]:
-    """Keep the native POC and the external bounds of every enclosing structure."""
+    """Keep the native POC and external bounds of enclosing structures (<= 1d for intraday/4h)."""
     if zone.kind == "PP":
         return zone, None
     parents = [
         (frame.tf, other)
         for frame in ctx.frames
+        if frame.tf != "1w" or tf == "1d"
         for other in frame.zones
         if other.direction == zone.direction
         and other.kind in ("BASE", "MICRO_BASE", "RANGE")
@@ -204,7 +227,7 @@ def _protected_zone(
     ]
     if not parents:
         return zone, None
-    tf, nearest = min(parents, key=lambda pair: pair[1].top - pair[1].bottom)
+    parent_tf, nearest = min(parents, key=lambda pair: pair[1].top - pair[1].bottom)
     levels = [zone, *(level for _, level in parents)]
     return replace(
         zone,
@@ -219,13 +242,13 @@ def _protected_zone(
             max(level.top, level.structure_high if level.structure_high is not None else level.top)
             for level in levels
         ),
-    ), f"{tf} POC {nearest.poc:.{price_precision}f}"
+    ), f"{parent_tf} POC {nearest.poc:.{price_precision}f}"
 
 
 def _entry(z: LiquidityZone) -> float:
-    if z.kind == "PP":
-        return z.poc
     edge = z.top if z.direction == "BULL" else z.bottom
+    if z.kind == "PP":
+        return edge
     return z.poc + 0.05 * (edge - z.poc)
 
 
@@ -239,12 +262,8 @@ def intermediate_target(
     tick_size: float = 0,
 ) -> tuple[float | None, str | None]:
     """Only structural prices strictly between the market and the final objective."""
-    rounded_edge = round_tick(target.edge, tick_size)
-    levels = (
-        [(rounded_edge, target.zone_id)]
-        if abs(rounded_edge - target.price) >= 0.15 * abs(target.price - entry)
-        else []
-    )
+    min_tp_gap = 0.15 * abs(target.price - entry)
+    levels: list[tuple[float, str]] = [(target.edge, target.zone_id)]
     levels.extend(
         ((z.bottom if sign > 0 else z.top) if z.kind == "PP" else z.poc, z.zone_id)
         for z in lower
@@ -257,10 +276,13 @@ def intermediate_target(
     valid = [
         (p, key)
         for raw, key in levels
+        if math.isfinite(raw) and raw > 0
         for p in (round_tick(raw, tick_size),)
-        if sign * (p - entry) + tick_size * 1e-9 >= risk
+        if sign * (p - entry) > 0
+        and sign * (p - entry) + tick_size * 1e-9 >= risk
         and sign * (p - price) > 0
         and sign * (target.price - p) > 0
+        and abs(target.price - p) + 1e-12 * abs(target.price - entry) >= min_tp_gap
     ]
     if not valid:
         return None, None
@@ -375,7 +397,7 @@ def evaluate_profile_strategy_detailed(
         return best or current
 
     candidates.sort(key=lambda z: abs(price - _entry(z)))
-    obstacles: dict[int, tuple[tuple[float, str], ...]] = {}
+    obstacles: dict[int, tuple[tuple[float, str, str], ...]] = {}
     for z in candidates:
         direction: Direction = "LONG" if z.direction == "BULL" else "SHORT"
         sign = 1 if direction == "LONG" else -1
@@ -401,7 +423,19 @@ def evaluate_profile_strategy_detailed(
         fields: dict[str, Any] = dict(
             direction=direction, best_candidate_zone_id=z.zone_id, trigger_type=trigger
         )
-        if box and 0.2 < (entry - box.bottom) / (box.top - box.bottom) < 0.8:
+        exited_cleanly = (sign > 0 and price > z.top) or (sign < 0 and price < z.bottom)
+        if (
+            box
+            and 0.2 < (entry - box.bottom) / (box.top - box.bottom) < 0.8
+            and not (
+                exited_cleanly
+                and (
+                    z.kind == "PP"
+                    or z.confirmed_idx < box.start_idx
+                    or (z.top - z.bottom) < 0.8 * (box.top - box.bottom)
+                )
+            )
+        ):
             best = reject(
                 "RANGE_MIDDLE",
                 "Вход в середине незавершённого накопления",
@@ -413,10 +447,10 @@ def evaluate_profile_strategy_detailed(
                 **fields,
             )
             continue
-        if (sign > 0 and price <= z.top) or (sign < 0 and price >= z.bottom):
+        if not exited_cleanly:
             best = reject("INSIDE_STRUCTURE", "Нет выхода за границу структуры", **fields)
             continue
-        outer, parent = _protected_zone(z, ctx, price_precision, tick_size)
+        outer, parent = _protected_zone(z, ctx, price_precision, tick_size, tf=tf)
         if parent:
             fields["parent"] = parent
         if ctx.missing:
@@ -441,6 +475,16 @@ def evaluate_profile_strategy_detailed(
             )
             continue
         stop = risk / entry
+        if stop < pol.min_stop_pct - 1e-12:
+            best = reject(
+                "STOP_TOO_TIGHT",
+                f"Структурный SL {sl:.{price_precision}f} · {stop:.3%} < {pol.min_stop_pct:.2%}",
+                "REJECTED",
+                observed={"stop_pct": stop * 100, "entry": entry, "sl": sl},
+                threshold={"min_pct": pol.min_stop_pct * 100},
+                **fields,
+            )
+            continue
         if stop > pol.max_stop_pct + 1e-12:
             best = reject(
                 "STOP_TOO_WIDE",
@@ -490,17 +534,20 @@ def evaluate_profile_strategy_detailed(
             policy=pol,
         )
         if sign not in obstacles:
-            obstacles[sign] = _local_obstacles(bars, liq.zones, box, sign)
-        obstacle_price, obstacle_source = min(
+            native_obs = tuple(
+                (p, source, tf) for p, source in _local_obstacles(bars, liq.zones, box, sign)
+            )
+            obstacles[sign] = native_obs + _htf_obstacles(ctx, tf, sign, bar_close_ts)
+        obstacle_price, obstacle_source, obstacle_tf = min(
             (
-                (rounded, source)
-                for p, source in obstacles[sign]
+                (rounded, source, obs_tf)
+                for p, source, obs_tf in obstacles[sign]
                 if math.isfinite(p) and p > 0
                 for rounded in (round_tick(p, tick_size),)
                 if sign * (rounded - price) > 0 and sign * (target.price - rounded) > 0
             ),
             key=lambda item: abs(item[0] - price),
-            default=(target.price, target.source),
+            default=(target.price, target.source, target.tf),
         )
         obstacle_ok, _, obstacle_rr = check_stop_and_net_rr(
             direction=direction,
@@ -521,11 +568,11 @@ def evaluate_profile_strategy_detailed(
             target_zone_id=target.zone_id,
             nearest_obstacle_price=obstacle_price,
             nearest_obstacle_source=obstacle_source,
+            nearest_obstacle_tf=obstacle_tf,
             nearest_obstacle_r=obstacle_rr,
         )
         if not ok or not obstacle_ok:
             source = "ПП" if obstacle_source == "PP" else obstacle_source
-            obstacle_tf = tf if obstacle_price != target.price else target.tf
             best = reject(
                 "NEAR_OBSTACLE",
                 f"Ближайший встречный уровень "
@@ -570,6 +617,14 @@ def evaluate_profile_strategy_detailed(
             risk_scale=scale,
             zone_id=z.zone_id,
             kind=z.kind,
+            zone_kind=z.kind,
+            zone_bottom=z.bottom,
+            zone_top=z.top,
+            zone_poc=z.poc,
+            zone_val=z.val,
+            zone_vah=z.vah,
+            zone_structure_low=z.structure_low,
+            zone_structure_high=z.structure_high,
             structure=z.construct,
             structure_type=setup,
             state=z.state,

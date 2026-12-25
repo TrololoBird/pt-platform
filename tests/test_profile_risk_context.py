@@ -21,7 +21,7 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
     [
         ("15m", 99.96, "STOP_TOO_FEW_TICKS"),
         ("15m", 99.95, "STOP_BELOW_FEE_FLOOR"),
-        ("15m", 99.82, "MAX_EXPOSURE_EXCEEDED"),
+        ("15m", 99.82, "STOP_TOO_TIGHT"),
         ("15m", 99.0, "OK"),
         ("15m", 99.4, "OK"),
         ("15m", 99.45, "OK"),
@@ -38,17 +38,21 @@ from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
     ],
 )
 def test_rounded_profile_stop(tf: Timeframe, stop: float, reason: str) -> None:
+    now = 100_000
     result = evaluate_pre_trade_risk(
         plan=replace(_plan(tf), sl_price=stop, tp_price=125),
-        quote=BingXQuote(100.2, 100.3, 100.25),
+        quote=BingXQuote(100.2, 100.3, 100.25, now, now),
         free_balance_usdt=1000,
         open_positions_count=0,
         open_exposure_usdt=0,
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5,
-        cfg=ExecutionConfig(),
+        cfg=ExecutionConfig(kill_switch=False),
         tradable_on_bingx=True,
+        now_ms=now,
+        live_volume_24h_usdt=30_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.01,
     )
     assert result.reason.split("(")[0] == reason
@@ -165,7 +169,7 @@ def test_only_executor_checks_short_turnover(
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5,
-        cfg=ExecutionConfig(),
+        cfg=ExecutionConfig(kill_switch=False),
         tradable_on_bingx=True,
         tick_size=0.01,
     )

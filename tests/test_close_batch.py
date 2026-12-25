@@ -49,20 +49,21 @@ def test_prioritized_separate_writer_and_evaluation(tmp_path: Path) -> None:
             svc._live_candles.append(replace(bar, symbol=name))
         svc._live_candles.extend(
             [
-                replace(bar, tf="5m"),
+                replace(bar, tf="5m", open_ts=59_100_000, close_ts=59_399_999),
                 replace(bar, tf="30m"),
                 replace(bar, tf="1h"),
                 replace(bar, tf="4h"),
+                replace(bar, tf="1d"),
                 replace(bar, is_closed=False),
                 replace(bar, symbol="C"),
             ]
         )
         asyncio.run(svc._flush_pending_writes())
-        assert len(load_pending_evaluations(svc._writer)) == 7
+        assert len(load_pending_evaluations(svc._writer)) == 8
         assert not svc._tf_batch_state
-        items = [svc._eval_queue.get_nowait()[-1] for _ in range(7)]
-        assert [i[1] for i in items] == ["4h", "1h", "15m", "15m", "15m", "30m", "5m"]
-        assert [i[0] for i in items[2:5]] == ["C", "B", "A"]
+        items = [svc._eval_queue.get_nowait()[-1] for _ in range(8)]
+        assert [i[1] for i in items] == ["1d", "4h", "1h", "15m", "15m", "15m", "5m", "30m"]
+        assert [i[0] for i in items[3:6]] == ["C", "B", "A"]
         assert svc._eval_queue.empty()
     finally:
         svc._writer.close()
@@ -72,17 +73,31 @@ def test_close_metrics_exclude_visual_scanners_and_track_commits() -> None:
     timing = CloseTiming()
     bar = replace(_bars()[-1], tf="15m")
     end = bar.close_ts + 1
-    timing.written([bar], end + 100, 1)
-    timing.written([replace(bar, tf="5m")], end + 300, 9)
+    timing.written([bar], end + 100, 1, sqlite_write_ms=42)
+    timing.written([replace(bar, tf="5m")], end + 300, 9, sqlite_write_ms=18)
     timing.evaluated([bar] * 19, end + 500)
     timing.evaluated([bar], end + 800)
-    timing.written([replace(bar, tf="5m", close_ts=end + 299999)], end + 300200, 1)
+    timing.written(
+        [replace(bar, tf="5m", close_ts=end + 299999)],
+        end + 300200,
+        1,
+        sqlite_write_ms=9,
+    )
     stats = timing.snapshot(0)
     assert stats["last_close_write_ms"] == 300
+    assert stats["sqlite_write_ms"] == 60
+    assert stats["last_close_sqlite_write_ms"] == 60
     assert stats["last_close_eval_p95_ms"] == 500
     assert stats["last_close_eval_max_ms"] == 800
     assert stats["eval_queue_max"] == 9
     assert stats["eval_queue_depth"] == 0
+
+    next_bar = replace(bar, open_ts=bar.open_ts + 900_000, close_ts=bar.close_ts + 900_000)
+    timing.written([next_bar], next_bar.close_ts + 150, 2, sqlite_write_ms=25)
+    next_stats = timing.snapshot(2)
+    assert next_stats["last_close_write_ms"] == 149
+    assert next_stats["sqlite_write_ms"] == 25
+    assert next_stats["last_close_sqlite_write_ms"] == 25
 
 
 def test_live_flush_commits_force_orders_and_durable_keys_together(tmp_path: Path) -> None:

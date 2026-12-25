@@ -586,3 +586,503 @@ def test_startup_does_not_skip_history_hole_older_than_two_day_probe(
                 await rest.close()
 
     asyncio.run(run())
+
+
+def test_spot_1d_detects_internal_gap_and_keeps_ready_false_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from pt_platform.collector import service as svc_mod
+    from pt_platform.collector.backfill import BinanceSpotBackfill, run_spot_1d_backfill
+    from pt_platform.core.types import SpotInstrument
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.market_store import get_spot_1d_gaps, write_spot_candles_1d
+
+    step = TF_MS["1d"]
+    expected_open = 600 * step
+    # 500 daily candles spanning 501 days with 1 missing day inside (day 350 omitted)
+    gapped_days = [i for i in range(100, 601) if i != 350]
+    assert len(gapped_days) == 500
+    gapped_bars = [
+        Candle("GAP/USDT", "1d", d * step, (d + 1) * step - 1, 10, 11, 9, 10, 100, 1000, 500, 10)
+        for d in gapped_days
+    ]
+
+    async def run() -> None:
+        with DBWriter(tmp_path / "spot_gap.db") as writer:
+            writer.init_schema(MARKET_SCHEMA_SQL)
+            write_spot_candles_1d(writer, gapped_bars)
+            assert "GAP/USDT" in get_spot_1d_gaps(writer, expected_open, 500)
+
+            spot_rest = BinanceSpotBackfill()
+            try:
+                spot_inst = SpotInstrument(
+                    "GAP/USDT", "GAPUSDT", "GAP", "USDT", "GAP/USDT:USDT", True, 1
+                )
+                monkeypatch.setattr(
+                    spot_rest, "discover_spot_instruments", AsyncMock(return_value=[spot_inst])
+                )
+                monkeypatch.setattr(
+                    spot_rest, "exchange_time", AsyncMock(return_value=expected_open + step)
+                )
+                healed_bars = [
+                    Candle(
+                        "GAP/USDT",
+                        "1d",
+                        d * step,
+                        (d + 1) * step - 1,
+                        10,
+                        11,
+                        9,
+                        10,
+                        100,
+                        1000,
+                        500,
+                        10,
+                    )
+                    for d in range(101, 601)
+                ]
+                fetch_mock = AsyncMock(return_value=healed_bars)
+                monkeypatch.setattr(spot_rest, "fetch_spot_1d_klines", fetch_mock)
+                _, written, _ = await run_spot_1d_backfill(
+                    spot_rest=spot_rest,
+                    writer=writer,
+                    futures_instruments=[_futures_inst("GAP")],
+                    stop_evt=asyncio.Event(),
+                    limit=500,
+                )
+                assert fetch_mock.await_count == 1
+                assert written == 500
+                assert "GAP/USDT" not in get_spot_1d_gaps(writer, expected_open, 500)
+                assert spot_rest.last_failed_symbols == []
+            finally:
+                await spot_rest.close()
+
+        # Failed Spot 1D pair download keeps CollectorService._spot_1d_ready == False
+        svc = _service(tmp_path)
+        try:
+            async def fail_backfill(**kw: object) -> tuple[list[SpotInstrument], int, list[str]]:
+                svc._spot_rest.last_failed_symbols = ["FAIL/USDT"]
+                return (
+                    [SpotInstrument("FAIL/USDT", "FAILUSDT", "FAIL", "USDT", None, True, 1)],
+                    0,
+                    [],
+                )
+
+            monkeypatch.setattr(svc_mod, "run_spot_1d_backfill", fail_backfill)
+            monkeypatch.setattr(svc_mod.asyncio, "sleep", AsyncMock())
+            orig_wait_for = svc_mod.asyncio.wait_for
+
+            async def stop_after_one(coro: Any, **_kw: object) -> None:
+                if hasattr(coro, "close"):
+                    coro.close()
+                svc._stop_evt.set()
+                raise TimeoutError()
+
+            monkeypatch.setattr(svc_mod.asyncio, "wait_for", stop_after_one)
+            await svc._spot_1d_loop()
+            monkeypatch.setattr(svc_mod.asyncio, "wait_for", orig_wait_for)
+            assert svc._spot_1d_ready is False
+            assert "spot_1d_incomplete" in svc._telemetry.degraded_reasons
+        finally:
+            svc._ob_worker.close()
+            svc._analysis.shutdown(cancel_futures=True)
+            svc._writer.close()
+
+    asyncio.run(run())
+
+
+def test_flush_pending_writes_detaches_buffers_on_overflow_and_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from pt_platform.collector import service as svc_mod
+    from pt_platform.core.types import ForceOrderEvent
+
+    svc = _service(tmp_path)
+    svc._backfill_ready.set()
+    monkeypatch.setattr(svc_mod, "_MAX_PENDING_FORCE_ORDERS", 5)
+    monkeypatch.setattr(svc_mod, "_MAX_PENDING_CANDLES", 5)
+
+    async def run() -> None:
+        try:
+            # 1. Force orders: start flush on 1..5, during await item 6 arrives -> 6 MUST survive!
+            for idx in range(1, 6):
+                svc._on_force_order(
+                    ForceOrderEvent(
+                        "BTC/USDT:USDT", 1000 + idx, "SELL", 100.0 + idx, 1.0, 100.0 + idx, "FILLED"
+                    )
+                )
+            write_started = threading.Event()
+            allow_finish = threading.Event()
+            written_orders: list[ForceOrderEvent] = []
+            written_candles: list[Candle] = []
+
+            def blocking_write(
+                _writer: object,
+                candles: list[Candle],
+                *,
+                queue_evaluation: bool = False,
+                force_orders: list[ForceOrderEvent] | None = None,
+            ) -> int:
+                _ = queue_evaluation
+                if force_orders:
+                    written_orders.extend(force_orders)
+                if candles:
+                    written_candles.extend(candles)
+                write_started.set()
+                while not allow_finish.is_set():
+                    time.sleep(0.005)
+                return len(candles)
+
+            monkeypatch.setattr(svc_mod, "write_candles", blocking_write)
+            flush_task = asyncio.create_task(svc._flush_pending_writes())
+            await asyncio.to_thread(write_started.wait, 2.0)
+
+            # Event N+1 arrives during await + candle N+1 arrives during await
+            svc._on_force_order(
+                ForceOrderEvent("BTC/USDT:USDT", 2006, "SELL", 200.0, 1.0, 200.0, "FILLED")
+            )
+            svc._on_closed_candle(_test_backfill_bars("BTC/USDT:USDT", [20])[0])
+            allow_finish.set()
+            await flush_task
+
+            assert [fo.ts_ms for fo in written_orders] == [1001, 1002, 1003, 1004, 1005]
+            assert [fo.ts_ms for fo in svc._force_orders] == [2006]
+
+            # Flush again -> event N+1 and candle N+1 both commit (0 loss)!
+            write_started.clear()
+            await svc._flush_pending_writes()
+            assert [fo.ts_ms for fo in written_orders] == [1001, 1002, 1003, 1004, 1005, 2006]
+            assert len(written_candles) == 1
+
+            # 2. Candle overflow during await flush also preserves N+1
+            written_candles.clear()
+            for idx in range(1, 6):
+                svc._on_closed_candle(_test_backfill_bars("ETH/USDT:USDT", [idx])[0])
+            write_started.clear()
+            allow_finish.clear()
+            flush_task2 = asyncio.create_task(svc._flush_pending_writes())
+            await asyncio.to_thread(write_started.wait, 2.0)
+            svc._on_closed_candle(_test_backfill_bars("ETH/USDT:USDT", [6])[0])
+            allow_finish.set()
+            await flush_task2
+            assert len(written_candles) == 5
+            assert [c.open_ts for c in svc._live_candles] == [6 * TF_MS["1h"]]
+
+            # 3. SQLite write error restores batch ahead of newer items & tracks error separately
+            svc._live_candles.clear()
+            svc._force_orders.clear()
+            svc._on_closed_candle(_test_backfill_bars("SOL/USDT:USDT", [1])[0])
+            err_started = threading.Event()
+            err_release = threading.Event()
+
+            def failing_write(*_a: object, **_kw: object) -> int:
+                err_started.set()
+                while not err_release.is_set():
+                    time.sleep(0.005)
+                raise RuntimeError("sqlite disk busy")
+
+            monkeypatch.setattr(svc_mod, "write_candles", failing_write)
+            fail_task = asyncio.create_task(svc._flush_pending_writes())
+            await asyncio.to_thread(err_started.wait, 2.0)
+            svc._on_closed_candle(_test_backfill_bars("SOL/USDT:USDT", [2])[0])
+            err_release.set()
+            with pytest.raises(RuntimeError, match="sqlite disk busy"):
+                await fail_task
+            assert [c.open_ts for c in svc._live_candles] == [1 * TF_MS["1h"], 2 * TF_MS["1h"]]
+            assert svc._write_errors == 1
+            assert svc._telemetry.runtime_errors.get("candle_write") == 1
+            assert svc._candles_overflow_dropped == 0
+        finally:
+            svc._ob_worker.close()
+            svc._analysis.shutdown(cancel_futures=True)
+            svc._writer.close()
+
+    asyncio.run(run())
+
+
+def test_spot_1d_old_gap_outside_window_no_loop_and_failed_excluded_before_eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from pt_platform.collector import service as svc_mod
+    from pt_platform.collector.backfill import BinanceSpotBackfill, run_spot_1d_backfill
+    from pt_platform.core.types import SpotInstrument
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.market_store import get_spot_1d_gaps, write_spot_candles_1d
+
+    step = TF_MS["1d"]
+    expected_open = 600 * step
+    # Gap at day 50 (> 500 days old relative to expected_open=600, window=[101, 600])
+    old_gap_days = [i for i in range(10, 601) if i != 50]
+    old_gap_bars = [
+        Candle("OLDGAP/USDT", "1d", d * step, (d + 1) * step - 1, 10, 11, 9, 10, 100, 1000, 500, 10)
+        for d in old_gap_days
+    ]
+
+    async def run() -> None:
+        with DBWriter(Path(":memory:")) as writer:
+            writer.init_schema(MARKET_SCHEMA_SQL)
+            write_spot_candles_1d(writer, old_gap_bars)
+            assert "OLDGAP/USDT" not in get_spot_1d_gaps(writer, expected_open, 500)
+
+            spot_rest = BinanceSpotBackfill()
+            try:
+                old_inst = SpotInstrument(
+                    "OLDGAP/USDT", "OLDGAPUSDT", "OLDGAP", "USDT", "OLDGAP/USDT:USDT", True, 1
+                )
+                fail_inst = SpotInstrument(
+                    "BADGAP/USDT", "BADGAPUSDT", "BADGAP", "USDT", "BADGAP/USDT:USDT", True, 1
+                )
+                monkeypatch.setattr(
+                    spot_rest,
+                    "discover_spot_instruments",
+                    AsyncMock(return_value=[old_inst, fail_inst]),
+                )
+                monkeypatch.setattr(
+                    spot_rest, "exchange_time", AsyncMock(return_value=expected_open + step)
+                )
+                # Return gapped candles (missing day 550) for BADGAP/USDT only
+                bad_candles = [
+                    Candle(
+                        "BADGAP/USDT",
+                        "1d",
+                        d * step,
+                        (d + 1) * step - 1,
+                        10,
+                        11,
+                        9,
+                        10,
+                        100,
+                        1000,
+                        500,
+                        10,
+                    )
+                    for d in range(500, 601)
+                    if d != 550
+                ]
+                fetch_mock = AsyncMock(return_value=bad_candles)
+                monkeypatch.setattr(spot_rest, "fetch_spot_1d_klines", fetch_mock)
+
+                _, _, updated = await run_spot_1d_backfill(
+                    spot_rest=spot_rest,
+                    writer=writer,
+                    futures_instruments=[_futures_inst("OLDGAP"), _futures_inst("BADGAP")],
+                    stop_evt=asyncio.Event(),
+                    limit=500,
+                )
+                # OLDGAP/USDT was NOT re-fetched (fetch_mock called only once for BADGAP/USDT)
+                assert fetch_mock.await_count == 1
+                assert fetch_mock.await_args is not None
+                assert fetch_mock.await_args.kwargs["symbol"] == "BADGAP/USDT"
+                assert "BADGAP/USDT" in spot_rest.last_failed_symbols
+                assert "OLDGAP/USDT" not in spot_rest.last_failed_symbols
+                assert "BADGAP/USDT" not in updated
+            finally:
+                await spot_rest.close()
+
+        svc = _service(tmp_path)
+        try:
+            seen_states: list[tuple[bool, bool, list[str]]] = []
+
+            async def mixed_backfill(**kw: object) -> tuple[list[SpotInstrument], int, list[str]]:
+                svc._spot_rest.last_failed_symbols = ["FAIL/USDT"]
+                return (
+                    [
+                        SpotInstrument("OK/USDT", "OKUSDT", "OK", "USDT", None, True, 1),
+                        SpotInstrument("FAIL/USDT", "FAILUSDT", "FAIL", "USDT", None, True, 1),
+                    ],
+                    1,
+                    ["OK/USDT"],
+                )
+
+            def spy_eval(targets: list[str], *, alert_symbols: set[str]) -> int:
+                assert "FAIL/USDT" not in alert_symbols
+                seen_states.append(
+                    (
+                        svc._spot_1d_ready,
+                        "spot_1d_incomplete" in svc._telemetry.degraded_reasons,
+                        list(targets),
+                    )
+                )
+                return 0
+
+            monkeypatch.setattr(svc_mod, "run_spot_1d_backfill", mixed_backfill)
+            monkeypatch.setattr(svc, "_evaluate_spot_1d_alerts", spy_eval)
+            monkeypatch.setattr(svc_mod.asyncio, "sleep", AsyncMock())
+            orig_wait_for = svc_mod.asyncio.wait_for
+
+            async def stop_after_one(coro: Any, **_kw: object) -> None:
+                if hasattr(coro, "close"):
+                    coro.close()
+                svc._stop_evt.set()
+                raise TimeoutError()
+
+            monkeypatch.setattr(svc_mod.asyncio, "wait_for", stop_after_one)
+            await svc._spot_1d_loop()
+            monkeypatch.setattr(svc_mod.asyncio, "wait_for", orig_wait_for)
+            assert seen_states == [(False, True, ["OK/USDT"])]
+            assert svc._spot_1d_ready is False
+            assert "spot_1d_incomplete" in svc._telemetry.degraded_reasons
+        finally:
+            svc._ob_worker.close()
+            svc._analysis.shutdown(cancel_futures=True)
+            svc._writer.close()
+
+    asyncio.run(run())
+
+
+def test_ws_subscribe_error_clears_on_full_ack_preserving_counter_and_other_degraded(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+
+    svc = _service(tmp_path)
+    try:
+        ws = BinanceMarketWS(
+            ws_url="wss://example.invalid/stream",
+            exchange_id_to_symbol={"BTCUSDT": "BTC/USDT:USDT", "ETHUSDT": "ETH/USDT:USDT"},
+            timeframes=("15m",),
+            max_streams_per_shard=1,
+            on_closed_candle=svc._on_closed_candle,
+            on_ticker_update=svc._on_ticker_update,
+            on_force_order=svc._on_force_order,
+            on_shard_reconnected=svc._on_shard_reconnected,
+            on_shard_disconnected=svc._on_shard_disconnected,
+            on_subscribe_error=svc._on_subscribe_error,
+            on_all_shards_connected=svc._on_all_shards_connected,
+        )
+        assert ws.shards_total >= 2
+
+        # Subscribe error sets both historical counter and current degraded reason
+        ws._handle_subscribe_error(0, {"code": -1, "msg": "sub fail"})
+        svc._enqueue_heal([("BTC/USDT:USDT", "1h")])
+        assert svc._telemetry.runtime_errors["ws_subscribe"] == 1
+        assert svc._telemetry.degraded is True
+        assert "ws_subscribe_error" in svc._telemetry.degraded_reasons
+        assert "unhealed_series" in svc._telemetry.degraded_reasons
+
+        # Partial ACK (all but last shard) must NOT clear ws_subscribe_error
+        for sid in range(ws.shards_total - 1):
+            ws._mark_ack_ready(sid)
+        assert "ws_subscribe_error" in svc._telemetry.degraded_reasons
+
+        # Full ACK of all shards clears ws_subscribe_error while preserving counter & other reasons
+        ws._mark_ack_ready(ws.shards_total - 1)
+        assert "ws_subscribe_error" not in svc._telemetry.degraded_reasons
+        assert "unhealed_series" in svc._telemetry.degraded_reasons
+        assert svc._telemetry.runtime_errors["ws_subscribe"] == 1
+        assert svc._telemetry.degraded is True
+    finally:
+        svc._ob_worker.close()
+        svc._analysis.shutdown(cancel_futures=True)
+        svc._writer.close()
+
+
+def test_live_ws_gap_enqueues_heal_and_blocks_series_evaluation(tmp_path: Path) -> None:
+    svc = _service(tmp_path)
+    svc._backfill_ready.set()
+    try:
+        bar1 = _test_backfill_bars("BTC/USDT:USDT", [1])[0]
+        bar3 = _test_backfill_bars("BTC/USDT:USDT", [3])[0]
+        svc._on_closed_candle(bar1)
+        assert ("BTC/USDT:USDT", "1h") not in svc._unhealed_series
+        assert svc._heal_queue.empty()
+
+        # Bar 2 skipped -> bar 3 must immediately trigger heal and block publication of the series
+        svc._on_closed_candle(bar3)
+        assert ("BTC/USDT:USDT", "1h") in svc._unhealed_series
+        assert svc._disconnect_watermark[("BTC/USDT:USDT", "1h")] == bar1.open_ts
+        assert not svc._heal_queue.empty()
+        assert svc._heal_queue.get_nowait() == [("BTC/USDT:USDT", "1h")]
+        assert "unhealed_series" in svc._telemetry.degraded_reasons
+
+        # Evaluation must park the unhealed series without writing traces/plans
+        svc._live_candles.clear()
+        svc._on_closed_candle(bar3)
+        import asyncio
+
+        async def flush_and_drain() -> None:
+            await svc._flush_pending_writes()
+            await svc._drain_evaluations()
+
+        asyncio.run(flush_and_drain())
+        plans, alerts, ok_bars, failed_bars = svc._eval_chunk_sync(
+            [bar3], blocked=set(svc._unhealed_series)
+        )
+        assert plans == 0 and alerts == 0 and ok_bars == [] and failed_bars == []
+        assert ("BTC/USDT:USDT", "1h") in svc._blocked_evals
+    finally:
+        svc._ob_worker.close()
+        svc._analysis.shutdown(cancel_futures=True)
+        svc._writer.close()
+
+
+def test_spot_1d_gaps_catches_missing_window_start_only_when_older_history_exists(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.market_store import get_spot_1d_gaps, write_spot_candles_1d
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+
+    step = TF_MS["1d"]
+    expected_open = 600 * step
+    win_start = 101 * step  # limit=500 -> [101..600]
+    writer = DBWriter(tmp_path / "spot_leading_gap.db")
+    try:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        # Missing exact win_start (day 101) WITH older history (days 95..100)
+        lead_gap_days = [i for i in range(95, 601) if i != 101]
+        write_spot_candles_1d(
+            writer,
+            [
+                Candle(
+                    "LEADGAP/USDT",
+                    "1d",
+                    i * step,
+                    (i + 1) * step - 1,
+                    10.0,
+                    11.0,
+                    9.0,
+                    10.5,
+                    100.0,
+                    1000.0,
+                    500.0,
+                    10,
+                )
+                for i in lead_gap_days
+            ],
+        )
+        # Young listing (only days 481..600, no bars before win_start)
+        write_spot_candles_1d(
+            writer,
+            [
+                Candle(
+                    "YOUNG/USDT",
+                    "1d",
+                    i * step,
+                    (i + 1) * step - 1,
+                    5.0,
+                    6.0,
+                    4.0,
+                    5.5,
+                    50.0,
+                    500.0,
+                    250.0,
+                    10,
+                )
+                for i in range(481, 601)
+            ],
+        )
+        gaps = get_spot_1d_gaps(writer, expected_open, 500)
+        assert win_start == 101 * step
+        assert "LEADGAP/USDT" in gaps
+        assert "YOUNG/USDT" not in gaps
+    finally:
+        writer.close()

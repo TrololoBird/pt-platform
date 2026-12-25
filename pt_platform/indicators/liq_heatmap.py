@@ -22,6 +22,7 @@ from typing import Literal
 import numpy as np
 
 from pt_platform.indicators.common import (
+    OI_MAX_AGE_MS,
     FloatArr,
     IntArr,
     OHLCVArrays,
@@ -96,7 +97,7 @@ def _causal_tier(score: float, sorted_history: list[float]) -> HeatmapTier | Non
 def compute_liq_heatmap(
     ohlcv: OHLCVArrays,
     *,
-    force_orders: Sequence[tuple[int, float]] | None = None,
+    force_orders: Sequence[tuple[int, float, str]] | None = None,
     swing_left: int = 4,
     swing_right: int = 4,
     decay_half_life_bars: float = 160.0,
@@ -128,15 +129,28 @@ def compute_liq_heatmap(
     oi_arr_l: list[float] | None = (
         ohlcv.open_interest.tolist() if ohlcv.open_interest is not None else None
     )
+    oi_ts_l: list[int] | None = (
+        ohlcv.oi_ts_ms.tolist() if ohlcv.oi_ts_ms is not None else None
+    )
     oi_valid_l: list[bool] | None = (
         ohlcv.oi_valid.tolist() if ohlcv.oi_valid is not None else None
     )
-    bar_end_ts_l: list[int] = (
-        ohlcv.close_ts.tolist() if ohlcv.close_ts is not None else ohlcv.open_ts.tolist()
+    oi_prev_l: list[float] | None = (
+        ohlcv.oi_prev_value.tolist() if ohlcv.oi_prev_value is not None else None
     )
+    oi_prev_ts_l: list[int] | None = (
+        ohlcv.oi_prev_ts_ms.tolist() if ohlcv.oi_prev_ts_ms is not None else None
+    )
+    oi_prev_valid_l: list[bool] | None = (
+        ohlcv.oi_prev_valid.tolist() if ohlcv.oi_prev_valid is not None else None
+    )
+    close_ts_l: list[int] | None = (
+        ohlcv.close_ts.tolist() if ohlcv.close_ts is not None else None
+    )
+    bar_end_ts_l: list[int] = close_ts_l if close_ts_l is not None else ohlcv.open_ts.tolist()
     fo_ts_list = sorted(force_orders, key=lambda item: item[0]) if force_orders else []
     fo_cursor = 0
-    recent_fo_prices: list[tuple[int, float]] = []
+    recent_fo_prices: list[tuple[int, float, str]] = []
 
     bands: list[HeatmapBand] = []
     band_last_upd: list[int] = []
@@ -213,13 +227,47 @@ def compute_liq_heatmap(
                     if vol_ratio < 0.95:
                         continue
                     oi_boost = 0.0
-                    if oi_arr_l is not None and p_idx > 0:
+                    if (
+                        oi_arr_l is not None
+                        and oi_ts_l is not None
+                        and oi_valid_l is not None
+                        and close_ts_l is not None
+                        and p_idx > 0
+                    ):
                         oi_cur = oi_arr_l[p_idx]
-                        oi_prev = oi_arr_l[p_idx - 1]
+                        cur_ts = oi_ts_l[p_idx]
+                        cur_valid = oi_valid_l[p_idx]
+                        close_ts_p = close_ts_l[p_idx]
                         if (
-                            isfinite(oi_cur) and isfinite(oi_prev) and oi_prev > 0
-                            and (oi_valid_l is None or (oi_valid_l[p_idx] and oi_valid_l[p_idx-1]))
+                            oi_prev_l is not None
+                            and oi_prev_ts_l is not None
+                            and oi_prev_valid_l is not None
                         ):
+                            oi_prev = oi_prev_l[p_idx]
+                            prev_ts = oi_prev_ts_l[p_idx]
+                            prev_valid = oi_prev_valid_l[p_idx]
+                            oi_fresh = (
+                                cur_valid
+                                and prev_valid
+                                and prev_ts > 0
+                                and prev_ts < cur_ts <= close_ts_p
+                                and close_ts_p - prev_ts <= OI_MAX_AGE_MS
+                            )
+                        else:
+                            oi_prev = oi_arr_l[p_idx - 1]
+                            prev_ts = oi_ts_l[p_idx - 1]
+                            prev_valid = oi_valid_l[p_idx - 1]
+                            close_ts_prev = close_ts_l[p_idx - 1]
+                            oi_fresh = (
+                                cur_valid
+                                and prev_valid
+                                and prev_ts > 0
+                                and prev_ts < cur_ts <= close_ts_p
+                                and close_ts_p - cur_ts <= OI_MAX_AGE_MS
+                                and prev_ts <= close_ts_prev
+                                and close_ts_prev - prev_ts <= OI_MAX_AGE_MS
+                            )
+                        if oi_fresh and isfinite(oi_cur) and isfinite(oi_prev) and oi_prev > 0.0:
                             delta_oi = (oi_cur - oi_prev) / oi_prev
                             if isfinite(delta_oi) and delta_oi > 0.0:
                                 oi_boost = min(delta_oi * 25.0, 2.0)
@@ -245,10 +293,15 @@ def compute_liq_heatmap(
                         if already_swept:
                             continue
 
-                        # Proximity-aware forceOrder validation within 2 ATR
+                        # Proximity-aware forceOrder validation within 2 ATR and matching side
+                        expected_fo_side = "SELL" if side == "LONG_LIQ" else "BUY"
                         cascade_ok = False
-                        for _, fo_p in recent_fo_prices:
-                            if isfinite(fo_p) and abs(fo_p - liq_price) <= fo_rad:
+                        for _, fo_p, fo_side in recent_fo_prices:
+                            if (
+                                fo_side == expected_fo_side
+                                and isfinite(fo_p)
+                                and abs(fo_p - liq_price) <= fo_rad
+                            ):
                                 cascade_ok = True
                                 break
                         fo_boost = 0.25 if cascade_ok else 0.0

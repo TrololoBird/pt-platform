@@ -172,9 +172,11 @@ def test_risk_clock_and_metadata(skew: int, meta: str) -> None:
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5.0,
-        cfg=ExecutionConfig(),
+        cfg=ExecutionConfig(kill_switch=False),
         tradable_on_bingx=True,
         now_ms=now,
+        live_volume_24h_usdt=30_000_000.0,
+        live_ticker_ts_ms=now,
     )
     assert result.approved == (meta == "valid" and skew >= -1000)
     assert loads(dumps_str(result))["amount"] == result.amount

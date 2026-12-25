@@ -22,7 +22,8 @@ def test_unfinished_large_swing_is_not_a_range() -> None:
     highs = [110.0, 90.5] * 45
     lows = [109.5, 90.0] * 45
     assert find_accumulation(highs, lows, 90, 1.0, allow_wide=True) is None
-    assert find_accumulation(highs, lows, 90, 1.0, exit_close=112) is not None
+    assert find_accumulation(highs, lows, 90, 1.0, exit_close=112) is None
+    assert find_accumulation(highs, lows, 90, 4.0, exit_close=113) is not None
     assert find_accumulation(highs, lows, 90, float("nan"), allow_wide=True) is None
 
 

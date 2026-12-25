@@ -25,6 +25,7 @@ from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     get_candle_series_state,
     get_series_max_open_ts,
+    get_spot_1d_gaps,
     get_spot_1d_series_state,
     write_candles,
     write_oi_funding,
@@ -905,6 +906,7 @@ class BinanceSpotBackfill:
 
     def __init__(self, *, weight_per_sec: float = 16.0) -> None:
         self.full_history_checked: dict[str, tuple[int, int]] = {}
+        self.last_failed_symbols: list[str] = []
         self._exchange = ccxt_async.binance(
             {
                 "enableRateLimit": True,
@@ -1007,6 +1009,35 @@ class BinanceSpotBackfill:
 
         candles = _parse_raw_klines(symbol, "1d", raw, max_close_ts=strict_end_ms)
         by_open_ts = {c.open_ts: c for c in candles}
+        for prev_ts, next_ts in detect_candle_gaps(list(by_open_ts.keys()), tf_ms):
+            missing_bars = int((next_ts - prev_ts) // tf_ms) - 1
+            if missing_bars <= 0:
+                continue
+            heal_params: dict[str, Any] = {
+                "symbol": exchange_id,
+                "interval": "1d",
+                "limit": min(missing_bars + 2, _MAX_KLINE_LIMIT),
+                "startTime": prev_ts + tf_ms,
+                "endTime": next_ts - 1,
+            }
+            heal_raw: list[list[Any]] = []
+            for attempt in range(3):
+                await self._budget.acquire(_kline_weight(heal_params["limit"]))
+                try:
+                    spot_kline_fn: Any = self._exchange.publicGetKlines
+                    resp: Any = await spot_kline_fn(heal_params)
+                    heal_raw = resp if isinstance(resp, list) else []
+                    break
+                except (ccxt_async.RateLimitExceeded, ccxt_async.DDoSProtection) as exc:
+                    LOGGER.warning("Spot 1D heal rate limit for %s: %s", exchange_id, exc)
+                    await asyncio.sleep(2.0 * (attempt + 1))
+                except ccxt_async.NetworkError as exc:
+                    if attempt == 2:
+                        raise
+                    LOGGER.warning("Spot 1D heal network error for %s: %s", exchange_id, exc)
+                    await asyncio.sleep(1.0 * (attempt + 1))
+            for c in _parse_raw_klines(symbol, "1d", heal_raw, max_close_ts=strict_end_ms):
+                by_open_ts[c.open_ts] = c
         ordered = [by_open_ts[ts] for ts in sorted(by_open_ts)]
         if len(ordered) > limit:
             ordered = ordered[-limit:]
@@ -1014,10 +1045,15 @@ class BinanceSpotBackfill:
 
 
 def _spot_fetch_limit(
-    prev: tuple[int, int] | None, expected_open: int, limit: int, checked: tuple[int, int] | None,
+    prev: tuple[int, int] | None,
+    expected_open: int,
+    limit: int,
+    checked: tuple[int, int] | None,
+    *,
+    has_gap: bool = False,
 ) -> int:
     """Probe a short history at most once per daily close and requested limit."""
-    if prev is None:
+    if prev is None or has_gap:
         return limit
     count, last_open = prev
     missing = max((expected_open - last_open) // TF_MS["1d"], 0)
@@ -1040,6 +1076,7 @@ async def run_spot_1d_backfill(
 
     Returns `(spot_instruments, candles_written, updated_spot_symbols)`.
     """
+    spot_rest.last_failed_symbols = []
     spot_insts = await spot_rest.discover_spot_instruments(futures_instruments)
     if not spot_insts:
         return [], 0, []
@@ -1048,21 +1085,26 @@ async def run_spot_1d_backfill(
     existing = await asyncio.to_thread(get_spot_1d_series_state, writer)
     now_ms = await spot_rest.exchange_time()
     expected_open = last_closed_open_ts(now_ms, TF_MS["1d"])
+    gapped = await asyncio.to_thread(get_spot_1d_gaps, writer, expected_open, limit)
 
     jobs: list[tuple[SpotInstrument, int]] = []
     for si in spot_insts:
         fetch_limit = _spot_fetch_limit(
-            existing.get(si.symbol), expected_open, limit,
+            existing.get(si.symbol),
+            expected_open,
+            limit,
             spot_rest.full_history_checked.get(si.symbol),
+            has_gap=(si.symbol in gapped),
         )
         if fetch_limit:
             jobs.append((si, fetch_limit))
 
     LOGGER.info(
-        "Spot 1D backfill plan: %d pairs (%d up-to-date, %d to fetch)",
+        "Spot 1D backfill plan: %d pairs (%d up-to-date, %d to fetch, %d gapped)",
         len(spot_insts),
         len(spot_insts) - len(jobs),
         len(jobs),
+        len(gapped),
     )
 
     sem = asyncio.Semaphore(max(concurrency, 1))
@@ -1070,6 +1112,7 @@ async def run_spot_1d_backfill(
     pending_lock = asyncio.Lock()
     checked_symbols: dict[str, tuple[int, int]] = {}
     updated_symbols: list[str] = []
+    failed_symbols: list[str] = []
     written_total = 0
 
     async def _flush_locked() -> None:
@@ -1077,8 +1120,8 @@ async def run_spot_1d_backfill(
         if not pending:
             return
         batch = list(pending)
+        pending.clear()
         written = await asyncio.to_thread(write_spot_candles_1d, writer, batch)
-        del pending[: len(batch)]
         written_total += written
 
     async def _worker(si: SpotInstrument, lim: int) -> None:
@@ -1098,14 +1141,25 @@ async def run_spot_1d_backfill(
                 LOGGER.warning("Spot 1D fetch failed for %s: %s", si.symbol, exc)
                 if on_error is not None:
                     on_error("spot_1d_fetch")
+                failed_symbols.append(si.symbol)
                 return
-            if not candles:
-                return
+            series_ok = True
+            if not candles or candles[-1].open_ts < expected_open:
+                LOGGER.warning("Incomplete Spot 1D tail for %s", si.symbol)
+                failed_symbols.append(si.symbol)
+                series_ok = False
+                if not candles:
+                    return
+            elif detect_candle_gaps([c.open_ts for c in candles], TF_MS["1d"]):
+                LOGGER.warning("Spot 1D window still has gaps for %s", si.symbol)
+                failed_symbols.append(si.symbol)
+                series_ok = False
             async with pending_lock:
-                if lim == limit and candles[-1].open_ts >= expected_open:
+                if lim == limit and series_ok:
                     checked_symbols[si.symbol] = (expected_open, limit)
                 pending.extend(candles)
-                updated_symbols.append(si.symbol)
+                if series_ok:
+                    updated_symbols.append(si.symbol)
                 if len(pending) >= 2_500:
                     await _flush_locked()
 
@@ -1113,10 +1167,19 @@ async def run_spot_1d_backfill(
     async with pending_lock:
         await _flush_locked()
     spot_rest.full_history_checked.update(checked_symbols)
+    post_gaps = await asyncio.to_thread(get_spot_1d_gaps, writer, expected_open, limit)
+    for sym in post_gaps:
+        if sym not in failed_symbols:
+            failed_symbols.append(sym)
+    if post_gaps:
+        failed_set = set(failed_symbols)
+        updated_symbols = [sym for sym in updated_symbols if sym not in failed_set]
+    spot_rest.last_failed_symbols = failed_symbols
     LOGGER.info(
-        "Spot 1D backfill finished: pairs=%d written=%d updated=%d",
+        "Spot 1D backfill finished: pairs=%d written=%d updated=%d failed=%d",
         len(spot_insts),
         written_total,
         len(updated_symbols),
+        len(failed_symbols),
     )
     return spot_insts, written_total, updated_symbols

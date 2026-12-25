@@ -498,7 +498,8 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
     }
     assert.ok(root.innerHTML.includes("15m · &lt;b&gt;PURE_BASE&lt;/b&gt;"));
     assert.ok(root.innerHTML.includes("POC старшего ТФ"));
-    assert.ok(root.innerHTML.includes("BingX VST"));
+    assert.ok(root.innerHTML.includes("Предв. совместим с VST"));
+    assert.ok(root.innerHTML.includes("Модель: закрытие всей позиции, без TP1/БУ"));
     assert.ok(root.innerHTML.includes("Только Binance"));
     assert.ok(root.innerHTML.includes("Сжатие BB"));
     assert.ok(root.innerHTML.includes("Без сжатия"));
@@ -688,4 +689,203 @@ test("renderSignalsTab and planBadge propagate same_bar_conflict to desktop rows
   assert.match(els["signals-tbody"].children[0].innerHTML, /спорная свеча/);
   assert.match(els["signals-cards"].children[0].innerHTML, /спорная свеча/);
   assert.match(api.planBadge(state.tabData.signals[0]), /спорная свеча/);
+});
+
+test("ENUM_RU omits dead FALLBACK and renderTraceFactors renders numeric RSI(14) without duplicating facts", () => {
+  const appSrc = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const enumDecl = appSrc.match(/  const ENUM_RU = \{[\s\S]*?\n  \};/)[0];
+  const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
+  assert.equal(Object.hasOwn(ENUM_RU, "FALLBACK"), false);
+
+  const labels = [];
+  const api = terminalFunctions(["renderTraceFactors", "fmtNum"], {
+    document: { createElement: () => ({}) },
+  });
+  api.renderTraceFactors({ appendChild: el => labels.push(el.textContent) }, { rsi: 54.32 });
+  assert.deepEqual(labels, ["RSI(14) 54.32 · без трендовой"]);
+
+  labels.length = 0;
+  api.renderTraceFactors(
+    { appendChild: el => labels.push(el.textContent) },
+    { rsi: 54.32 },
+    [{ module: "RSI(14)", label: "54.32", detail: "без трендовой" }],
+  );
+  assert.deepEqual(labels, []);
+});
+
+test("recordBarClosedRefresh enforces TF allowlist and Map storage against prototype injection", () => {
+  const api = terminalFunctions(["recordBarClosedRefresh"], {
+    VALID_WS_TFS: new Set(["5m", "15m", "30m", "1h", "4h", "1d", "1w"]),
+  });
+  const closeMap = new Map();
+  for (const bad of ["__proto__", "constructor", "prototype", "toString", "2h", "", null, 123]) {
+    assert.equal(api.recordBarClosedRefresh(closeMap, bad, 1000), false);
+  }
+  assert.equal(closeMap.size, 0);
+  assert.equal(({}).polluted, undefined);
+
+  assert.equal(api.recordBarClosedRefresh(closeMap, "1h", 1700000000000), true);
+  assert.equal(api.recordBarClosedRefresh(closeMap, "1h", 1700000000000), false);
+  assert.equal(api.recordBarClosedRefresh(closeMap, "1h", 1700003600000), true);
+  assert.equal(closeMap.get("1h"), "1h:1700003600000");
+});
+
+test("D2-17/P1-UI1 autoscale excludes distant indicators & off-range plans and shows plan badge", () => {
+  const { planAutoscale, offscreenPlanBadge } = window.PTPrimitives;
+  const info = { priceRange: { minValue: 98, maxValue: 102 }, margins: { above: 2, below: 2 } };
+  // Distant Neon/Peak extras never compress visible candles
+  assert.deepEqual(planAutoscale(info, null, false, [200, 40]).priceRange, { minValue: 98, maxValue: 102 });
+  // Distant Entry/SL or out-of-range plan waits for expand=true
+  const farPlan = { entry_price: 55, sl_price: 45, tp_price: 180 };
+  assert.deepEqual(planAutoscale(info, farPlan, false, []).priceRange, { minValue: 98, maxValue: 102 });
+  assert.deepEqual(planAutoscale(info, farPlan, true, []).priceRange, { minValue: 45, maxValue: 180 });
+  const nearPlan = { entry_price: 100, sl_price: 96, tp_price: 180 };
+  assert.deepEqual(planAutoscale(info, nearPlan, false, [], { planInRange: false }).priceRange, { minValue: 98, maxValue: 102 });
+
+  const planBadge = offscreenPlanBadge(farPlan, { entryY: 380, slY: 420, tpY: 120 }, 300, String, 100);
+  assert.deepEqual(planBadge, { side: "bottom", kind: "plan", label: "План Entry ↘ 55 (-45.00%)" });
+
+  const btn = { style: {}, hidden: true };
+  const state = { expandPlanTarget: false, planLines: { planId: "p1" } };
+  const appSrc = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const fnMatch = appSrc.match(/  let lastTpEdgeSide = "top";[\s\S]*?\n  }/)[0];
+  const setBadge = require("node:vm").runInNewContext(fnMatch + "\nsetTargetEdgeBadge", { state, tpEdgeButton: btn });
+  setBadge(planBadge, 300);
+  assert.equal(btn.hidden, false);
+  assert.match(btn.textContent, /Показать план/);
+});
+
+test("D2-18/D2-20 active zone band starts at confirmed_time and heatmap pools match sidebar order", () => {
+  const { LiquidityDetectorPrimitive, HeatmapPrimitive, selectActiveHeatmapPools } = window.PTPrimitives;
+  const p = new LiquidityDetectorPrimitive();
+  const rects = [];
+  p.attached({
+    series: { priceToCoordinate: v => 200 - v, priceFormatter: () => ({ format: String }) },
+    chart: { timeScale: () => ({ timeToCoordinate: t => ({ 10: 10, 20: 25, 35: 60 }[t] ?? null) }) },
+  });
+  p.setData([{
+    kind: "BASE", structure: "PURE_BASE", direction: "BULL", state: "ACTIVE",
+    start_time: 10, end_time: 20, confirmed_time: 35, top: 105, bottom: 95, poc: 100, val: 98, vah: 102,
+  }], true, [], false, false);
+  const ctx = new Proxy({ measureText: () => ({ width: 40 }) }, {
+    get: (o, k) => o[k] || ((...args) => { if (k === "fillRect") rects.push(args); }),
+  });
+  p.paneViews()[0].renderer().draw({ useBitmapCoordinateSpace: fn => fn({
+    context: ctx, horizontalPixelRatio: 1, verticalPixelRatio: 1,
+    mediaSize: { width: 300, height: 200 }, bitmapSize: { width: 300, height: 200 },
+  }) });
+  assert.ok(rects.some(([x, , w]) => x === 60 && w === 240));
+
+  const bands = Array.from({ length: 14 }, (_, i) => ({
+    state: "ACTIVE", price: 100 + i * 10, price_low: 99 + i * 10, price_high: 101 + i * 10,
+    start_time: 100, tier: "MED", leverage: 25, intensity: i === 13 ? 999 : 10,
+  }));
+  const picked = selectActiveHeatmapPools(bands, 105, 12);
+  assert.equal(picked.length, 12);
+  assert.equal(picked[0].price, 100);
+  const hm = new HeatmapPrimitive();
+  hm.setData(bands, true, 105);
+  assert.deepEqual(hm._bands.map(b => b.price), picked.map(b => b.price));
+});
+
+test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, fullscreen height, provisional volume", () => {
+  const fs = require("node:fs");
+  const appSrc = fs.readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
+  const cssSrc = fs.readFileSync(require.resolve("../pt_platform/delivery/static/styles.css"), "utf8");
+  const enumDecl = appSrc.match(/  const ENUM_RU = \{[\s\S]*?\n  \};/)[0];
+  const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
+  assert.equal(ENUM_RU.BULL, "Лонг");
+  assert.equal(ENUM_RU.BEAR, "Шорт");
+
+  const calls = [];
+  const state = {
+    symbol: "BTC/USDT:USDT", tf: "1h", marketMode: "futures", prevFuturesTf: "1h",
+    layers: { divergences: false, peak_dump: false, liquidity: true },
+    layersByMarket: { futures: { divergences: false, peak_dump: false, liquidity: true }, spot: {} },
+    historicalPlanId: null, historicalBarTs: null, planTimelineId: null, chartSeq: 0,
+    tabData: {
+      divergences: [{ symbol: "ETH/USDT:USDT", tf: "1h", kind: "BULL", metric: "RSI", price1: 100, price2: 95, strength: 1.5, confirmed_time: 1700 }],
+      peakdump: [{ symbol: "SOL/USDT:USDT", tf: "15m", side: "PEAK", grade: "DIAMOND", z_dev: 3.1, rsi7: 82, v_spike: 2.5, price: 20, time: 1800 }],
+      zones: [{ kind: "BASE", structure: "PURE_BASE", direction: "BULL", state: "ACTIVE", bottom: 90, top: 100, poc: 95, touches: 0, confirmed_time: 1700 }],
+    },
+    filters: { side: "ALL", grade: "ALL", search: "", activeOnly: false, minTier: "ALL", kind: "ALL" },
+    mobileLimit: { divergences: 20, peakdump: 20, zones: 20 },
+  };
+  const mkNode = () => ({ children: [], className: "", innerHTML: "", hidden: false, textContent: "", value: "",
+    appendChild(c) { this.children.push(c); },
+    addEventListener(ev, fn) { if (ev === "click") this.onClick = fn; },
+  });
+  const nodes = {
+    "div-tbody": mkNode(), "div-cards": mkNode(), "pd-tbody": mkNode(), "pd-cards": mkNode(),
+    "zones-tbody": mkNode(), "zones-cards": mkNode(), "history-missing": mkNode(),
+  };
+  const selectViewDecl = appSrc.match(/  function selectView\(\{[\s\S]*?\n  \}\r?\n/)[0];
+  const api = terminalFunctions(["renderDivergencesTab", "renderPeakDumpTab", "renderZonesTab", "trEnum"], {
+    state, ENUM_RU, document: {
+      getElementById: id => nodes[id] || mkNode(),
+      createElement: () => mkNode(),
+      querySelectorAll: () => [],
+    },
+    window: { innerWidth: 1024 },
+    searchInput: mkNode(),
+    candleSeries: { priceFormatter: () => ({ format: String }) },
+    escapeHtml: String,
+    safeFixed: v => String(v),
+    tickerHtml: s => s,
+    signalPrice: (_, v) => String(v),
+    fmtTs: String,
+    appendLoadMoreButton() {},
+    renderScannerMeta() {},
+    sortItems: rows => rows,
+    updateSortHeaders() {},
+    isVstSymbol: () => true,
+    MOBILE_PAGE_SIZE: 20,
+    savePrefs() { calls.push(["savePrefs"]); },
+    syncLayerCheckboxes() { calls.push(["syncLayers"]); },
+    syncPresetHighlight() {},
+    clearPlanLines() {},
+    clearChartScene() {},
+    loadChart: (...a) => { calls.push(["loadChart", a]); return Promise.resolve(); },
+    loadDecisionTrace: (s, tf, opts) => { calls.push(["trace", s, tf, opts]); return Promise.resolve(); },
+    loadDivergencesTab() {},
+    loadPeakDumpTab() {},
+    centerOnTime() {},
+    selectView: require("node:vm").runInNewContext(selectViewDecl + "\nselectView", {
+      state,
+      document: { getElementById: id => nodes[id] || mkNode(), querySelectorAll: () => [] },
+      window: { innerWidth: 1024 },
+      searchInput: mkNode(),
+      shortTicker: s => s,
+      savePrefs() { calls.push(["savePrefs"]); },
+      syncLayerCheckboxes() { calls.push(["syncLayers"]); },
+      syncPresetHighlight() {},
+      clearPlanLines() {},
+      clearChartScene() {},
+      loadChart: (...a) => { calls.push(["loadChart", a]); return Promise.resolve(); },
+      loadDecisionTrace: (s, tf, opts) => { calls.push(["trace", s, tf, opts]); return Promise.resolve(); },
+      loadDivergencesTab() {},
+      loadPeakDumpTab() {},
+    }),
+  });
+
+  api.renderDivergencesTab();
+  nodes["div-cards"].children[0].onClick();
+  assert.equal(state.layers.divergences, true);
+  assert.equal(state.layers.liquidity, true);
+  assert.equal(calls.find(c => c[0] === "trace")[3].barTs, 1700000);
+
+  calls.length = 0;
+  api.renderPeakDumpTab();
+  nodes["pd-tbody"].children[0].onClick();
+  assert.equal(state.layers.peak_dump, true);
+  assert.equal(state.layers.liquidity, true);
+  assert.equal(calls.find(c => c[0] === "trace")[3].barTs, 1800000);
+
+  api.renderZonesTab();
+  assert.match(nodes["zones-cards"].children[0].innerHTML, /Лонг/);
+  assert.doesNotMatch(nodes["zones-cards"].children[0].innerHTML, />BULL</);
+  assert.match(cssSrc, /\.app-shell\.chart-fullscreen #chart-container\s*\{[^}]*height:\s*100% !important/);
+  assert.match(appSrc, /new ResizeObserver\(/);
+  assert.match(appSrc, /!bar\.provisional\) volSeries\?\.update/);
+  assert.match(appSrc, /bar\.provisional \? "V —"/);
 });

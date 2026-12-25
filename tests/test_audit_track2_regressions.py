@@ -40,7 +40,7 @@ from tests.test_wave4_oms_hardening import _seed_entry, _StubGateway
 _ = service  # pytest fixture import
 
 
-def test_fetch_quote_uses_http_date_header_when_mark_timestamp_absent() -> None:
+def test_fetch_quote_separates_http_date_from_mark_timestamp() -> None:
     gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
 
     async def run() -> None:
@@ -59,19 +59,47 @@ def test_fetch_quote_uses_http_date_header_when_mark_timestamp_absent() -> None:
 
             gw._ex.fetch_ticker = AsyncMock(side_effect=fake_ticker)
             gw._ex.fetch_mark_price = AsyncMock(side_effect=fake_mark_with_hdr)
+            detail = await gw.fetch_quote_detail("BTC/USDT:USDT")
+            assert (
+                detail.bid,
+                detail.ask,
+                detail.mark,
+                detail.ts_ms,
+                detail.quote_ts_ms,
+                detail.response_ts_ms,
+            ) == (101.0, 102.0, 101.5, 1_700_000_000_000, 0, 1_700_000_000_000)
+
             bid, ask, mark, ts, mark_ts = await gw.fetch_quote("BTC/USDT:USDT")
             assert (bid, ask, mark, ts, mark_ts) == (
-                101.0, 102.0, 101.5, 1_700_000_000_000, 1_700_000_000_000
+                101.0, 102.0, 101.5, 1_700_000_000_000, 0
             )
+            # Entry admission rejects missing source mark timestamp even with fresh HTTP Date.
+            ev = evaluate_pre_trade_risk(
+                plan=_plan(),
+                quote=BingXQuote(bid, ask, mark, ts, mark_ts),
+                free_balance_usdt=1000.0,
+                open_positions_count=0,
+                open_exposure_usdt=0.0,
+                has_symbol_position=False,
+                min_qty=0.01,
+                min_notional=5.0,
+                cfg=ExecutionConfig(kill_switch=False),
+                tradable_on_bingx=True,
+                now_ms=1_700_000_000_000,
+                live_volume_24h_usdt=10_000_000.0,
+                live_ticker_ts_ms=1_700_000_000_000,
+            )
+            assert not ev.approved and ev.reason == "MISSING_BINGX_MARK_TIMESTAMP"
 
             # When fetch_mark_price returns NO headers, prior ticker Date header must NOT leak
             async def fake_mark_no_hdr(_sym: str) -> dict[str, Any]:
                 return {"markPrice": 101.5, "info": {}}
 
             gw._ex.fetch_mark_price = AsyncMock(side_effect=fake_mark_no_hdr)
-            _, _, _, ts2, mark_ts2 = await gw.fetch_quote("BTC/USDT:USDT")
-            assert ts2 == 1_700_000_000_000
-            assert mark_ts2 == 0
+            detail2 = await gw.fetch_quote_detail("BTC/USDT:USDT")
+            assert detail2.ts_ms == 1_700_000_000_000
+            assert detail2.quote_ts_ms == 0
+            assert detail2.response_ts_ms == 0
         finally:
             await gw.close()
 
@@ -236,7 +264,7 @@ def test_process_tp1_recovers_fill_without_client_order_id_and_falls_back_on_be_
         orig_place = gw.place_protection_order
 
         async def reject_be(**kw: Any) -> dict[str, Any]:
-            if kw["kind"] == "STOP_MARKET" and kw["trigger_price"] == 3003.6:
+            if kw["kind"] == "STOP_MARKET" and kw["trigger_price"] == 3009.0:
                 raise RuntimeError("would trigger immediately")
             return await orig_place(**kw)
 
@@ -419,7 +447,7 @@ def test_malformed_exchange_payloads_do_not_crash_oms_or_store(tmp_path: Path) -
 
 
 def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorService) -> None:
-    cfg = ExecutionConfig()
+    cfg = ExecutionConfig(kill_switch=False)
     long_plan = replace(_plan(), entry_price=1.05, sl_price=0.986, tp_price=1.30)
     now = _now()
     quote = BingXQuote(bid=1.06, ask=1.061, mark=1.0605, ts_ms=now, mark_ts_ms=now)
@@ -435,6 +463,8 @@ def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorServ
         cfg=cfg,
         tradable_on_bingx=True,
         now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.01,
         step_size=1.0,
     )
@@ -460,6 +490,8 @@ def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorServ
         cfg=replace(cfg, risk_usdt=1.04),
         tradable_on_bingx=True,
         now_ms=now,
+        live_volume_24h_usdt=10_000_000.0,
+        live_ticker_ts_ms=now,
         tick_size=0.1,
         step_size=1e-6,
     )
@@ -469,6 +501,7 @@ def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorServ
     # Verify ExecutorService does not round SL inward via format_price
     service._gw.market_rules = Mock(return_value=(1.0, 1.0, 0.01, 5.0))
     service._gw.format_price = Mock(side_effect=lambda _s, p: round(p, 2))
+    service._gw.ensure_leverage = AsyncMock()
     service._gw.fetch_quote = AsyncMock(
         return_value=(1.06, 1.061, 1.0605, _now(), _now())
     )
@@ -669,3 +702,31 @@ def test_transient_exchange_error_and_kill_switch_do_not_permanently_consume_pla
     )
     asyncio.run(service._process_single_plan(row))
     assert service._writer.fetchone("SELECT 1 FROM consumed_plans WHERE plan_id='p_tmp'") is None
+
+
+def test_fetch_quote_detail_isolates_headers_across_concurrent_rest_calls() -> None:
+    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+
+    async def run() -> None:
+        try:
+            async def fake_ticker(_sym: str) -> dict[str, Any]:
+                return {"bid": 100.0, "ask": 101.0, "timestamp": 1_700_000_000_000}
+
+            async def slow_mark(_sym: str) -> dict[str, Any]:
+                gw._ex.on_rest_response(
+                    200, "OK", "mark", "GET",
+                    {"Date": "Wed, 15 Nov 2023 00:00:00 GMT"}, "{}", {}, None,
+                )
+                await asyncio.sleep(0.01)
+                gw._ex.last_response_headers = {"Date": "Thu, 16 Nov 2023 00:00:00 GMT"}
+                return {"markPrice": 100.5, "timestamp": 1_700_000_000_000, "info": {}}
+
+            gw._ex.fetch_ticker = AsyncMock(side_effect=fake_ticker)
+            gw._ex.fetch_mark_price = AsyncMock(side_effect=slow_mark)
+            snap = await gw.fetch_quote_detail("BTC/USDT:USDT")
+            assert snap.quote_ts_ms == 1_700_000_000_000
+            assert snap.response_ts_ms == 1_700_006_400_000
+        finally:
+            await gw.close()
+
+    asyncio.run(run())

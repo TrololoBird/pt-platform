@@ -163,11 +163,13 @@ def test_pre_trade_risk_gate_rules() -> None:
     )
     plan = _make_plan(direction="LONG", entry_mode="POST_ONLY", entry_price=100.0, sl_price=97.0)
 
+    now = 1_700_000_002_000
+
     # 1. Valid maker plan when BingX ask=100.5 > entry=100.0
     ok = evaluate_pre_trade_risk(
         plan=plan,
         tradable_on_bingx=True,
-        quote=BingXQuote(bid=100.4, ask=100.5, mark=100.45),
+        quote=BingXQuote(bid=100.4, ask=100.5, mark=100.45, ts_ms=now, mark_ts_ms=now),
         free_balance_usdt=3000.0,
         open_positions_count=0,
         open_exposure_usdt=0.0,
@@ -175,6 +177,9 @@ def test_pre_trade_risk_gate_rules() -> None:
         min_qty=0.01,
         min_notional=5.0,
         cfg=cfg,
+        now_ms=now,
+        live_volume_24h_usdt=30_000_000.0,
+        live_ticker_ts_ms=now,
     )
     assert ok.approved is True
     assert ok.amount > 0.0
@@ -183,7 +188,7 @@ def test_pre_trade_risk_gate_rules() -> None:
     crossed = evaluate_pre_trade_risk(
         plan=plan,
         tradable_on_bingx=True,
-        quote=BingXQuote(bid=99.8, ask=99.9, mark=99.85),
+        quote=BingXQuote(bid=99.8, ask=99.9, mark=99.85, ts_ms=now, mark_ts_ms=now),
         free_balance_usdt=3000.0,
         open_positions_count=0,
         open_exposure_usdt=0.0,
@@ -191,6 +196,9 @@ def test_pre_trade_risk_gate_rules() -> None:
         min_qty=0.01,
         min_notional=5.0,
         cfg=cfg,
+        now_ms=now,
+        live_volume_24h_usdt=30_000_000.0,
+        live_ticker_ts_ms=now,
     )
     assert crossed.approved is False
     assert crossed.reason == "LIMIT_ENTRY_ALREADY_CROSSED_ASK"
@@ -199,7 +207,7 @@ def test_pre_trade_risk_gate_rules() -> None:
     killed = evaluate_pre_trade_risk(
         plan=plan,
         tradable_on_bingx=True,
-        quote=BingXQuote(bid=100.4, ask=100.5, mark=100.45),
+        quote=BingXQuote(bid=100.4, ask=100.5, mark=100.45, ts_ms=now, mark_ts_ms=now),
         free_balance_usdt=3000.0,
         open_positions_count=0,
         open_exposure_usdt=0.0,
@@ -207,6 +215,9 @@ def test_pre_trade_risk_gate_rules() -> None:
         min_qty=0.01,
         min_notional=5.0,
         cfg=ExecutionConfig(kill_switch=True),
+        now_ms=now,
+        live_volume_24h_usdt=30_000_000.0,
+        live_ticker_ts_ms=now,
     )
     assert killed.approved is False
     assert killed.reason == "KILL_SWITCH_ACTIVE"

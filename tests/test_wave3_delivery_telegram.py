@@ -232,7 +232,7 @@ def test_t2_alert_chart_uses_only_event_bar_data(tmp_path: Path) -> None:
         key = dict(market="futures", symbol="BTC", tf="1h", bar_open_ms=3600000, plan_id="plan")
         req = _load_chart_request(rt, dumps_str(key), "signals")
         assert req.ohlcv.open_ts.tolist() == [3600000]
-        assert req.force_orders == ((3600001, 10.0),)
+        assert req.force_orders == ((3600001, 10.0, "BUY"),)
         assert (req.entry_price, req.sl_price, req.tp_price) == (10, 9, 12)
         with pytest.raises(ValueError, match="coordinates"):
             _load_chart_request(rt, dumps_str(key | {"tf": "oops"}), "signals")

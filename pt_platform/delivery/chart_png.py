@@ -48,7 +48,7 @@ class ChartRenderRequest:
     title: str
     ohlcv: OHLCVArrays
     market: str = "futures"
-    force_orders: tuple[tuple[int, float], ...] = ()
+    force_orders: tuple[tuple[int, float, str], ...] = ()
     theme: str = "light"
     show_liquidity: bool = True
     show_heatmap: bool = True
@@ -62,6 +62,7 @@ class ChartRenderRequest:
     entry_price: float | None = None
     sl_price: float | None = None
     tp_price: float | None = None
+    tp1_price: float | None = None
 
 
 def _slice_tail(ohlcv: OHLCVArrays, max_bars: int) -> OHLCVArrays:
@@ -121,6 +122,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     layer_set = set(req.layers) if req.layers is not None else None
     is_spot = req.market == "spot"
     show_liq = ("liquidity" in layer_set) if layer_set is not None else req.show_liquidity
+    show_early_pp = ("early_pp" in layer_set) if layer_set is not None else False
     show_hm = (
         ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
     ) and not is_spot
@@ -204,21 +206,21 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 )
             )
 
-        # 2. PT Liquidity Detector
+        # 2. PT Liquidity Detector (matches web_api.py + UI-01 PP_EARLY toggle)
         if ld_res is not None:
             for z in ld_res.zones:
-                if z.state in ("CHOPPED", "INVALIDATED"):
+                if (
+                    z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                    or z.first_touch_idx is not None
+                ):
                     continue
-                if z.state == "MITIGATED" and (z.swept_idx or 0) < start_off:
+                is_early_pp = z.construct == "PP_EARLY"
+                if is_early_pp and not show_early_pp:
                     continue
                 z_start = max(z.start_idx - start_off, 0)
-                z_end = (
-                    min(z.swept_idx - start_off, n - 1)
-                    if z.state == "MITIGATED" and z.swept_idx is not None
-                    else n - 1
-                )
+                z_end = n - 1
                 w = max(z_end - z_start + 1, 1)
-                if z.state == "MITIGATED":
+                if is_early_pp:
                     col, alpha = "#64748b", 0.08
                 elif z.direction == "BULL":
                     col, alpha = "#149e63", 0.18
@@ -231,6 +233,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                         max(z.top - z.bottom, p_span * 0.002),
                         facecolor=col,
                         edgecolor=col,
+                        linestyle="--" if is_early_pp else "-",
                         alpha=alpha,
                         linewidth=0.8,
                         zorder=2,
@@ -240,13 +243,13 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     [z_start, z_end],
                     [z.poc, z.poc],
                     color=col,
-                    linestyle="--" if z.kind == "PP" else "-",
+                    linestyle="--" if (z.kind == "PP" or is_early_pp) else "-",
                     linewidth=1.2,
-                    alpha=0.85,
+                    alpha=0.55 if is_early_pp else 0.85,
                     zorder=3,
                 )
 
-        # 3. PT Heatmap (clipped strictly to visible candle price scale)
+        # 3. PT Heatmap (matches primitives.js palette & clipped to visible price scale)
         if hm_res is not None:
             for b in hm_res.bands:
                 if b.state == "SUPERSEDED" or b.price < y_lo or b.price > y_hi:
@@ -260,8 +263,8 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 if b_end < 0:
                     continue
                 b_end = min(b_end, n - 1)
-                col = "#ef4444" if b.tier == "HIGH" else "#a855f7"
-                alpha = 0.25 if b.state == "SWEPT" else 0.72
+                col = "#ef4444" if b.side == "LONG_LIQ" else "#10b981"
+                alpha = 0.14 if b.state == "SWEPT" else (0.48 if b.tier == "HIGH" else 0.30)
                 ax.hlines(
                     b.price,
                     b_start,
@@ -303,11 +306,13 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     mcol = "#16a34a" if is_dump else "#dc2626"
                 ax.scatter([vi], [ev.price], marker=marker, color=mcol, s=55, zorder=5)
 
-        # 6. TradePlan levels (Entry / SL / TP); clip very distant TP so candles stay legible
+        # 6. TradePlan levels (Entry / SL / TP1 / TP); clip very distant TP so candles stay legible
         base_lo, base_hi = y_lo, y_hi
+        used_right_ys: list[float] = []
         for lvl, label, col, ls in (
             (req.entry_price, "ENTRY", "#0ea5e9", "-"),
             (req.sl_price, "SL", "#ef4444", "--"),
+            (req.tp1_price, "TP1", "#149e63", ":"),
             (req.tp_price, "TP", "#16a34a", "--"),
         ):
             if lvl is None or not np.isfinite(lvl) or lvl <= 0.0:
@@ -324,6 +329,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     va="center",
                     zorder=7,
                 )
+                used_right_ys.append(edge_y)
                 continue
             y_lo = min(y_lo, lvl - 0.04 * p_span)
             y_hi = max(y_hi, lvl + 0.04 * p_span)
@@ -338,14 +344,66 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 va="center",
                 zorder=7,
             )
+            used_right_ys.append(float(lvl))
 
-        # 6b. Spot 1D Macro Floor overlay
+        # 6a. Peak & Dump dynamic threshold lines/labels within visible price range
+        if pd_res is not None:
+            min_label_gap = 0.055 * max(y_hi - y_lo, p_span)
+            for lvl, label, col in (
+                (pd_res.threshold_star_high, "Порог ★", "#f59e0b"),
+                (pd_res.overheat_zone, "Перегрев", "#d13b4c"),
+                (pd_res.interest_zone, "Интерес", "#14b8a6"),
+                (pd_res.threshold_star_low, "Порог ★", "#f59e0b"),
+            ):
+                if not np.isfinite(lvl) or lvl <= 0.0 or lvl < y_lo or lvl > y_hi:
+                    continue
+                ax.axhline(lvl, color=col, linestyle=":", linewidth=0.9, alpha=0.55, zorder=2)
+                if all(abs(lvl - py) >= min_label_gap for py in used_right_ys):
+                    ax.text(
+                        n - 0.5,
+                        lvl,
+                        f" {label}",
+                        color=col,
+                        fontsize=7.0,
+                        fontweight="bold",
+                        va="center",
+                        alpha=0.9,
+                        zorder=7,
+                    )
+                    used_right_ys.append(float(lvl))
+
+        # 6b. Spot 1D Macro Floor, accumulation bars & touch dots overlay
+        acc_idx = np.empty(0, dtype=np.intp)
         if rv_res is not None:
             fl = rv_res.macro_floor[start_off:]
             ax.plot(x, fl, color="#f59e0b", linewidth=1.4, linestyle="-", alpha=0.9, zorder=5)
             fl_ok = fl[np.isfinite(fl)]
             if fl_ok.size > 0:
                 y_lo = min(y_lo, float(np.min(fl_ok)) - 0.04 * p_span)
+            acc_idx = np.nonzero(rv_res.accumulation_bar[start_off:] & np.isfinite(fl))[0]
+            if acc_idx.size > 0:
+                bar_depth = 0.07 * p_span
+                ax.vlines(
+                    acc_idx,
+                    fl[acc_idx] - bar_depth,
+                    fl[acc_idx],
+                    colors="#10b981",
+                    linewidth=2.4,
+                    alpha=0.85,
+                    zorder=4,
+                )
+                y_lo = min(y_lo, float(np.min(fl[acc_idx])) - bar_depth - 0.02 * p_span)
+            touch_idx = np.nonzero(rv_res.touch_signal[start_off:] & np.isfinite(fl))[0]
+            if touch_idx.size > 0:
+                ax.scatter(
+                    touch_idx,
+                    fl[touch_idx] + 0.012 * p_span,
+                    marker="o",
+                    color="#f43f5e",
+                    s=24,
+                    linewidths=0.0,
+                    zorder=6,
+                )
 
         # 7. PT Disbalance Zones or Spot Capitulation lower subplot
         if has_subpane and ax_sub is not None and dz_res is not None:
@@ -387,6 +445,8 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
             cap_ema = rv_res.capitulation_ema[start_off:]
             ax_sub.set_facecolor(bg)
             ax_sub.tick_params(colors=fg)
+            if acc_idx.size > 0:
+                ax_sub.bar(acc_idx, 105.0, width=0.9, color="#14b8a6", alpha=0.18, zorder=1)
             ax_sub.plot(x, cap_arr, color="#f59e0b", linewidth=1.2, zorder=3)
             ax_sub.plot(x, cap_ema, color="#38bdf8", linewidth=1.0, linestyle="--", zorder=2)
             ax_sub.axhline(55.0, color="#ef4444", linestyle=":", linewidth=0.8)

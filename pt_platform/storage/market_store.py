@@ -805,10 +805,10 @@ def write_collector_health(
                 wal_busy, wal_log, wal_checkpointed,
                 runtime_errors_json, channel_ages_json, orderbook_status_json,
                 spot_1d_ready, spot_symbols_total, tf_last_close_json, tf_batch_state_json,
-                close_metrics_json
+                close_metrics_json, build_info_json
             ) VALUES (
                 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             );
             """,
             (
@@ -843,6 +843,7 @@ def write_collector_health(
                 dumps_str(health.get("tf_last_close_ms", {})),
                 dumps_str(health.get("tf_batch_state", {})),
                 dumps_str(health.get("close_metrics", {})),
+                dumps_str(health.get("build_info", {})),
             ),
         )
 
@@ -867,24 +868,46 @@ def prune_auxiliary_tables(
     writer: DBWriter,
     now_ms: int,
 ) -> tuple[int, tuple[int, int, int]]:
-    """Trim old auxiliary rows and return `(deleted_rows, (busy, log, checkpointed))`."""
-    ticker_cutoff = now_ms - 1_800_000          # 30m of ticker-only rows
-    oi_cutoff = now_ms - 7 * 86_400_000         # 7d of OI/funding & force_orders
-    alerts_cutoff = now_ms - 14 * 86_400_000    # 14d of alerts & decision_traces
+    """Trim old auxiliary rows while keeping 1 daily causal OI point per UTC day up to 500d."""
+    ticker_cutoff = now_ms - 1_800_000           # 30m of ticker-only rows
+    oi_cutoff = now_ms - 7 * 86_400_000          # 7d of high-freq OI/funding & force_orders
+    daily_oi_cutoff = now_ms - 500 * 86_400_000  # 500d of 1 daily OI point for 1D history
+    alerts_cutoff = now_ms - 14 * 86_400_000     # 14d of alerts & decision_traces
     deleted = 0
     with writer.transaction() as conn:
-        for sql, param in (
+        for sql, params in (
             (
                 "DELETE FROM market_context WHERE open_interest IS NULL AND ts_ms < ?;",
-                ticker_cutoff,
+                (ticker_cutoff,),
             ),
-            ("DELETE FROM market_context WHERE ts_ms < ?;", oi_cutoff),
-            ("DELETE FROM force_orders WHERE ts_ms < ?;", oi_cutoff),
-            ("DELETE FROM htf_cache WHERE close_ms < ?", alerts_cutoff),
-            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", alerts_cutoff),
-            ("DELETE FROM alerts WHERE created_at_ms < ?;", alerts_cutoff),
+            ("DELETE FROM market_context WHERE ts_ms < ?;", (daily_oi_cutoff,)),
+            (
+                """
+                DELETE FROM market_context
+                WHERE ts_ms < ?
+                  AND (
+                      open_interest IS NULL
+                      OR open_interest <= 0
+                      OR ts_ms < (
+                          SELECT MAX(m2.ts_ms)
+                          FROM market_context m2
+                          WHERE m2.symbol = market_context.symbol
+                            AND m2.ts_ms >= (market_context.ts_ms / 86400000) * 86400000
+                            AND m2.ts_ms < ((market_context.ts_ms / 86400000) + 1) * 86400000
+                            AND m2.ts_ms < ?
+                            AND m2.open_interest IS NOT NULL
+                            AND m2.open_interest > 0
+                      )
+                  );
+                """,
+                (oi_cutoff, oi_cutoff),
+            ),
+            ("DELETE FROM force_orders WHERE ts_ms < ?;", (oi_cutoff,)),
+            ("DELETE FROM htf_cache WHERE close_ms < ?", (alerts_cutoff,)),
+            ("DELETE FROM decision_traces WHERE evaluated_at_ms < ?;", (alerts_cutoff,)),
+            ("DELETE FROM alerts WHERE created_at_ms < ?;", (alerts_cutoff,)),
         ):
-            cur = conn.execute(sql, (param,))
+            cur = conn.execute(sql, params)
             if cur.rowcount > 0:
                 deleted += cur.rowcount
     ckpt = writer.wal_checkpoint_passive()
@@ -981,6 +1004,41 @@ def get_spot_1d_series_state(writer: DBWriter) -> dict[str, tuple[int, int]]:
         for r in rows
         if r["max_ts"] is not None
     }
+
+
+def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[str]:
+    """Return spot symbols with gaps or invalid alignment inside `[win_start, expected_open]`."""
+    step = TF_MS["1d"]
+    win_start = expected_open - max(limit - 1, 0) * step
+    win_rows = writer.fetchall_tuples(
+        """
+        SELECT symbol,
+               SUM(CASE WHEN open_ts >= ? THEN 1 ELSE 0 END) AS n_win,
+               MIN(CASE WHEN open_ts >= ? THEN open_ts END) AS first_open,
+               MAX(open_ts) AS last_open,
+               MAX(CASE WHEN open_ts < ? THEN 1 ELSE 0 END) AS has_older,
+               COUNT(
+                   CASE WHEN open_ts >= ? AND close_ts = open_ts + ? - 1 AND open_ts % ? = 0
+                        THEN 1 END
+               ) AS valid_win
+        FROM spot_candles_1d
+        WHERE open_ts <= ?
+        GROUP BY symbol
+        HAVING n_win > 0;
+        """,
+        (win_start, win_start, win_start, win_start, step, step, expected_open),
+    )
+    gapped: set[str] = set()
+    for sym_raw, n_raw, first_raw, last_raw, older_raw, valid_raw in win_rows:
+        sym = str(sym_raw)
+        n_win = int(n_raw)
+        first_open = int(first_raw)
+        last_open = int(last_raw)
+        valid_win = int(valid_raw)
+        leading_gap = bool(older_raw) and first_open > win_start
+        if leading_gap or n_win != valid_win or n_win != ((last_open - first_open) // step + 1):
+            gapped.add(sym)
+    return gapped
 
 
 def resolve_spot_symbol(
@@ -1088,6 +1146,24 @@ def load_spot_market_snapshot(
         force_orders=[],
         closed_through_ms=int(close_ts[-1]),
         version=version,
+    )
+
+
+def load_force_order_points(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    first_open_ts: int,
+    last_close_ts: int,
+) -> list[tuple[int, float, str]]:
+    """Fetch `(ts_ms, price, side)` via covering index without ForceOrderEvent hydration."""
+    return db.fetchall_tuples(
+        """
+        SELECT ts_ms, price, side
+        FROM force_orders
+        WHERE symbol = ? AND ts_ms >= ? AND ts_ms <= ?
+        ORDER BY ts_ms ASC;
+        """,
+        (symbol, first_open_ts, last_close_ts),
     )
 
 

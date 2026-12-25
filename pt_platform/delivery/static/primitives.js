@@ -222,7 +222,11 @@ class LiquidityDetectorPrimitive {
         }
 
         if (["ACTIVE", "DOUBLE_TRAP", "TRAP"].includes(z.state)) {
-          const bandStartPx = Math.max(x2Px, 0);
+          const confRaw = Number.isFinite(z.confirmed_time)
+            ? toX(this._chart, this._series, z.confirmed_time, widthCss)
+            : null;
+          const confPx = confRaw !== null ? confRaw * hpr : x2Px;
+          const bandStartPx = Math.max(confPx, 0);
           if (rightPx > bandStartPx) {
             ctx.fillStyle = fill;
             ctx.fillRect(bandStartPx, topPx, rightPx - bandStartPx, boxH);
@@ -315,16 +319,15 @@ class HeatmapPrimitive {
   }
   attached(param) { this._chart = param.chart; this._series = param.series; this._requestUpdate = param.requestUpdate; }
   detached() { this._chart = null; this._series = null; this._requestUpdate = null; }
-  setData(bands, visible) {
+  setData(bands, visible, refPrice = 0) {
     const raw = Array.isArray(bands) ? bands : [];
-    const activeBands = raw.filter((b) => b.state === "ACTIVE");
-    const sweptBands = raw.filter((b) => b.state === "SWEPT").slice(-8);
+    const sweptBands = raw.filter((b) => b && b.state === "SWEPT").slice(-8);
     this._bands = [
-      ...activeBands.sort((a, b) => b.intensity - a.intensity).slice(0, 12),
+      ...selectActiveHeatmapPools(raw, refPrice, 12),
       ...sweptBands,
     ];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -399,7 +402,7 @@ class DivergenceRayPrimitive {
     this._channelVisible = channelVisible;
     this._signals = Array.isArray(signals) ? signals : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -503,7 +506,7 @@ class NeonChannelPrimitive {
   setData(points, visible) {
     this._points = Array.isArray(points) ? points : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -580,7 +583,7 @@ class PeakDumpPrimitive {
       ? data.events.slice().sort((a, b) => a.time - b.time)
       : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   setReservedPrices(prices) {
     this._reservedPrices = Array.isArray(prices) ? prices.filter((p) => Number.isFinite(p) && p > 0) : [];
@@ -714,7 +717,7 @@ class ReversalOverlayPrimitive {
   setData(points, visible) {
     this._points = Array.isArray(points) ? points : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -780,7 +783,7 @@ class DisbalanceMarkerPrimitive {
   setData(markers, visible) {
     this._markers = Array.isArray(markers) ? markers : [];
     this._visible = Boolean(visible);
-    if (this._requestUpdate) this._requestUpdate();
+    this._requestUpdate?.();
   }
   updateAllViews() {}
   paneViews() { return this._visible ? [this._paneView] : []; }
@@ -905,26 +908,55 @@ function mapText(trace, translate, price) {
   return peak + "Карта СТФ · " + level(htf.map.above, "↑") + " · " + level(htf.map.below, "↓");
 }
 
-// Keep trade levels detached from other indicators' scale. TP may be intentionally offscreen.
-function planAutoscale(info, plan, expand = false, extras = []) {
+function selectActiveHeatmapPools(bands, refPrice = 0, limit = 12) {
+  const activeBands = (Array.isArray(bands) ? bands : []).filter((b) => b && b.state === "ACTIVE");
+  if (Number.isFinite(refPrice) && refPrice > 0) {
+    activeBands.sort(
+      (a, b) =>
+        Math.abs((a.price ?? 0) - refPrice) - Math.abs((b.price ?? 0) - refPrice) ||
+        (b.intensity ?? 0) - (a.intensity ?? 0)
+    );
+  } else {
+    activeBands.sort((a, b) => (b.intensity ?? 0) - (a.intensity ?? 0));
+  }
+  return activeBands.slice(0, limit);
+}
+
+// Keep trade levels detached from other indicators' scale. Distant levels wait for expand.
+function planAutoscale(info, plan, expand = false, extras = [], options = {}) {
   if (!info?.priceRange) return info;
   let {minValue, maxValue} = info.priceRange;
+  const baseMin = minValue, baseMax = maxValue;
+  const baseSpan = Math.max(baseMax - baseMin, Math.abs(baseMax) * 1e-8);
+  const nearBase = price => Number.isFinite(price) && price > 0 &&
+    Math.max(baseMax, price) - Math.min(baseMin, price) <= 1.8 * baseSpan;
   const include = (price) => {
     if (Number.isFinite(price) && price > 0) {
       minValue = Math.min(minValue, price);
       maxValue = Math.max(maxValue, price);
     }
   };
-  if (!plan) extras.forEach(include);
-  else {
-    include(plan.entry_price);
-    include(plan.sl_price);
-    const min = minValue, max = maxValue;
-    const span = Math.max(max - min, Math.abs(max) * 1e-8);
-    const near = price => Number.isFinite(price) &&
-      Math.max(max,price) - Math.min(min,price) <= 1.8 * span;
-    for (const price of [...extras, plan.tp_price, plan.meta?.tp1_price]) {
-      if (near(price) || (expand && price === plan.tp_price)) include(price);
+  const planInRange = options?.planInRange !== false;
+  if (plan) {
+    if (expand) {
+      include(plan.entry_price);
+      include(plan.sl_price);
+      include(plan.tp_price);
+    } else if (planInRange) {
+      if (nearBase(plan.entry_price)) include(plan.entry_price);
+      if (nearBase(plan.sl_price)) include(plan.sl_price);
+    }
+  }
+  const min = minValue, max = maxValue;
+  const span = Math.max(max - min, Math.abs(max) * 1e-8);
+  const near = price => Number.isFinite(price) && price > 0 &&
+    Math.max(max, price) - Math.min(min, price) <= 1.8 * span;
+  for (const price of extras) {
+    if (near(price)) include(price);
+  }
+  if (plan && !expand && planInRange) {
+    for (const price of [plan.tp_price, plan.meta?.tp1_price]) {
+      if (near(price)) include(price);
     }
   }
   return {...info, priceRange:{minValue,maxValue}};
@@ -969,6 +1001,24 @@ function offscreenTarget(plan, y, height, format = String) {
   const distance = 100*(plan.tp_price-plan.entry_price)/plan.entry_price;
   const pct = (distance>=0?"+":"") + distance.toFixed(2) + "%";
   return {side,label:"TP " + (side==="top"?"↗":"↘") + " " + format(plan.tp_price) + " (" + pct + ")"};
+}
+
+function offscreenPlanBadge(plan, coords, height, format = String, refPrice = 0) {
+  if (!plan || !(height > 0)) return null;
+  const entryOff = Number.isFinite(coords?.entryY) && (coords.entryY < 0 || coords.entryY > height);
+  const slOff = Number.isFinite(coords?.slY) && (coords.slY < 0 || coords.slY > height);
+  if ((entryOff || slOff) && Number.isFinite(plan.entry_price) && plan.entry_price > 0) {
+    const offY = entryOff ? coords.entryY : coords.slY;
+    const targetPrice = entryOff ? plan.entry_price : plan.sl_price;
+    const side = offY < 0 ? "top" : "bottom";
+    const pct = refPrice > 0
+      ? " (" + (((targetPrice - refPrice) / refPrice) >= 0 ? "+" : "") + ((100 * (targetPrice - refPrice)) / refPrice).toFixed(2) + "%)"
+      : "";
+    const tag = entryOff ? "Entry" : "SL";
+    return { side, kind: "plan", label: "План " + tag + " " + (side === "top" ? "↗" : "↘") + " " + format(targetPrice) + pct };
+  }
+  const tpBadge = offscreenTarget(plan, coords?.tpY, height, format);
+  return tpBadge ? { ...tpBadge, kind: "tp" } : null;
 }
 
 class PlanOverlayPrimitive {
@@ -1017,8 +1067,16 @@ class PlanOverlayPrimitive {
     target.useBitmapCoordinateSpace(scope=>{
       const {context:ctx,horizontalPixelRatio:hp,verticalPixelRatio:vp,bitmapSize:bm,mediaSize}=scope;
       const format=v=>this.series.priceFormatter?.().format(v) ?? String(v);
-      const targetY=this.series.priceToCoordinate(this.plan.tp_price);
-      this.onTargetVisibility(offscreenTarget(this.plan,targetY,mediaSize.height??bm.height/vp,format),mediaSize.height??bm.height/vp);
+      const h = mediaSize.height ?? bm.height / vp;
+      const targetY = this.series.priceToCoordinate(this.plan.tp_price);
+      const entryY = this.series.priceToCoordinate(this.plan.entry_price);
+      const slY = this.series.priceToCoordinate(this.plan.sl_price);
+      const data = this.series.data ? this.series.data() : [];
+      const refPrice = data.length ? Number(data[data.length - 1].close || 0) : 0;
+      this.onTargetVisibility(
+        offscreenPlanBadge(this.plan, { tpY: targetY, entryY, slY }, h, format, refPrice),
+        h
+      );
       ctx.save();ctx.font="600 "+Math.round(11*vp)+"px sans-serif";
       ctx.textAlign="left";ctx.textBaseline="middle";
       const occupied=[];
@@ -1059,7 +1117,8 @@ class PlanOverlayPrimitive {
 }
 
 window.PTPrimitives = {
-  toX, spreadLabels, mapText, planAutoscale, planEvents, offscreenTarget, PlanOverlayPrimitive,
+  toX, spreadLabels, mapText, planAutoscale, planEvents, offscreenTarget, offscreenPlanBadge,
+  selectActiveHeatmapPools, PlanOverlayPrimitive,
   zoneDistancePct,
   VisibleVolumeProfile,
   LiquidityDetectorPrimitive,

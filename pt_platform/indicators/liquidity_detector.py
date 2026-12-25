@@ -69,6 +69,8 @@ class LiquidityZone:
     wick_poke_idx: int | None = None
     deepest_contact: float | None = None
     double_trap_idx: int | None = None
+    original_structure_low: float | None = None
+    original_structure_high: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,10 +165,12 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
             zone,
             construct=construct,
             structure_low=min(
-                old.structure_low if old.structure_low is not None else old.bottom, zone.bottom
+                old.structure_low if old.structure_low is not None else old.bottom,
+                zone.structure_low if zone.structure_low is not None else zone.bottom,
             ),
             structure_high=max(
-                old.structure_high if old.structure_high is not None else old.top, zone.top
+                old.structure_high if old.structure_high is not None else old.top,
+                zone.structure_high if zone.structure_high is not None else zone.top,
             ),
         )
     return zone
@@ -266,17 +270,26 @@ def _advance(
         return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
     crossed = o >= top and c < bottom if bull else o <= bottom and c > top
     impulsive = crossed and abs(o - c) >= 0.5 * atr
-    # A full body beyond the far value edge cancels the old polarity.
-    # A gap without a traded crossing invalidates, but cannot prove a trap.
+    # A full body beyond the far value edge flips polarity as a trap after
+    # traded traversal, whereas an untraded gap invalidates the old polarity.
     far = (
         (zone.val if zone.val is not None else bottom)
         if bull
         else (zone.vah if zone.vah is not None else top)
     )
     held = max(o, c) < far if bull else min(o, c) > far
-    if held and not impulsive:
+    prev_c = closes[t - 1] if t > 0 else o
+    traded_cross = (
+        (h >= top and low < far if bull else low <= bottom and h > far)
+        or (
+            zone.deepest_contact is not None
+            and (zone.deepest_contact <= far if bull else zone.deepest_contact >= far)
+            and ((prev_c <= far or h >= bottom) if bull else (prev_c >= far or low <= top))
+        )
+    )
+    if held and not impulsive and not traded_cross:
         return replace(zone, state="INVALIDATED", swept_idx=t, swept_ts=ts), None
-    if impulsive:
+    if impulsive or (held and traded_cross):
         flipped: ZoneDirection = "BEAR" if bull else "BULL"
         return replace(
             zone,
@@ -288,9 +301,19 @@ def _advance(
             first_touch_idx=None,
             deepest_contact=None,
             original_direction=zone.direction,
-            impulsive_break=impulsive,
+            impulsive_break=True,
             structure_low=None,
             structure_high=None,
+            original_structure_low=(
+                zone.original_structure_low
+                if zone.original_structure_low is not None
+                else zone.structure_low
+            ),
+            original_structure_high=(
+                zone.original_structure_high
+                if zone.original_structure_high is not None
+                else zone.structure_high
+            ),
         ), None
 
     if t >= max(zone.confirmed_idx, zone.trap_idx or 0, zone.double_trap_idx or 0) + 3:
@@ -341,6 +364,41 @@ def _advance(
     if reaction:
         zone = replace(zone, state="MITIGATED", swept_idx=t, swept_ts=ts)
     return zone, event
+
+
+def advance_zone_across_bars(
+    zone: LiquidityZone, ohlcv: OHLCVArrays, *, after_ts_ms: int
+) -> LiquidityZone:
+    """Advance an immutable zone across closed bars strictly after `after_ts_ms`."""
+    n = len(ohlcv)
+    if n == 0 or ohlcv.close_ts is None:
+        return zone
+    atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close).tolist()
+    ts_l = ohlcv.open_ts.tolist()
+    close_ts_l = ohlcv.close_ts.tolist()
+    opens_l = ohlcv.open.tolist()
+    highs_l = ohlcv.high.tolist()
+    lows_l = ohlcv.low.tolist()
+    closes_l = ohlcv.close.tolist()
+    confirmed_idx = -1
+    for i, cts in enumerate(close_ts_l):
+        if cts <= after_ts_ms:
+            confirmed_idx = i
+        else:
+            break
+    orig_dir = zone.direction
+    cur = replace(zone, confirmed_idx=confirmed_idx)
+    for t in range(confirmed_idx + 1, n):
+        if cur.first_touch_idx is None and (
+            lows_l[t] > cur.top if cur.direction == "BULL" else highs_l[t] < cur.bottom
+        ):
+            continue
+        cur, _ = _advance(
+            cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t], closes_l, atr[t]
+        )
+        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED") or cur.direction != orig_dir:
+            break
+    return cur
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,6 +533,10 @@ def compute_liquidity_detector(
                     double_trap_idx=t,
                     first_touch_idx=None,
                     deepest_contact=None,
+                    structure_low=z.original_structure_low if squeezes[idx] else z.structure_low,
+                    structure_high=z.original_structure_high if squeezes[idx] else z.structure_high,
+                    original_structure_low=None,
+                    original_structure_high=None,
                 )
                 event = None
             elif z.first_touch_idx is None and (
@@ -548,8 +610,21 @@ def compute_liquidity_detector(
             for confirmed in (macro, box):
                 if confirmed is None or (profile := fixed_range_profile(ohlcv, confirmed)) is None:
                     continue
-                boundary = body_box if confirmed is box and body_box is not None else confirmed
+                is_body_box = confirmed is box and body_box is not None
+                boundary = body_box if is_body_box and body_box is not None else confirmed
                 start = confirmed.start_idx
+                zone_bottom, zone_top = confirmed.bottom, confirmed.top
+                stop_low: float | None = None
+                stop_high: float | None = None
+                if is_body_box:
+                    body_min = min(*opens[start:t], *closes[start:t])
+                    body_max = max(*opens[start:t], *closes[start:t])
+                    zone_bottom = min(body_min, profile.val)
+                    zone_top = max(body_max, profile.vah)
+                    if zone_bottom <= c <= zone_top:
+                        continue
+                    stop_low = confirmed.bottom
+                    stop_high = confirmed.top
                 kind: ZoneKind = (
                     "RANGE"
                     if confirmed.top - confirmed.bottom > 2.5 * atr[t]
@@ -570,10 +645,12 @@ def compute_liquidity_detector(
                     ts[start],
                     ts[t - 1],
                     ts[t],
-                    confirmed.top,
-                    confirmed.bottom,
+                    zone_top,
+                    zone_bottom,
                     profile.poc,
                     confirmed.touches,
+                    structure_low=stop_low,
+                    structure_high=stop_high,
                     val=profile.val,
                     vah=profile.vah,
                     original_direction=direction,

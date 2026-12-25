@@ -126,7 +126,7 @@ def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
             ("s2", "1h", "TRAP", 0, 98.5, "HIT_SL", -1.0,
              '{"target_source":"HTF_POC","bb_squeeze":false,"htf_1d_bb_squeeze":true}'),
             ("s3", "4h", "PP", 1, 97.0, "HIT_TP", 3.0,
-             '{"target_source":"PP","bb_squeeze":null,"htf_1d_bb_squeeze":null}'),
+             '{"tp_source":"PP","bb_squeeze":null,"htf_1d_bb_squeeze":null}'),
             ("s4", "1d", "RANGE", 0, 94.0, "HIT_SL", -1.0,
              '{"target_source":"HEATMAP"}'),
             ("s5", "5m", "BASE_IN_BASE", 1, 99.5, "PENDING", None,
@@ -152,6 +152,7 @@ def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
     with ReadOnlyPool(path) as pool:
         page = load_signal_stats(pool, since_ms=0, tf="all", vst_only=False, limit=50)
         assert [g.key for g in page.by_stop] == ["<1%", "1\u20132%", "2\u20134%", ">4%"]
+        assert [g.key for g in page.by_tf] == ["5m", "15m", "1h", "4h", "1d"]
         assert [g.key for g in page.by_tf_structure] == [
             "15m|PURE_BASE",
             "1h|TRAP",

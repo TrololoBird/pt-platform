@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 FloatArr = NDArray[np.float64]
 IntArr = NDArray[np.int64]
 BoolArr = NDArray[np.bool_]
+OI_MAX_AGE_MS = 600_000
 
 
 @dataclass(frozen=True, slots=True)

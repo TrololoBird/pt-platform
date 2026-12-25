@@ -18,6 +18,7 @@ from pt_platform.storage.execution_store import (
     position_direction_and_side,
     record_fill,
 )
+from pt_platform.strategies.common import round_tick
 
 
 class _StubGateway:
@@ -34,15 +35,37 @@ class _StubGateway:
         self.emergency_closed: list[tuple[str, str, float]] = []
         self.fail_tp: bool = False
         self.fail_sl: bool = False
+        self.tick_size: float = 0.0
         self._seq = 0
 
     def format_price(self, symbol: str, price: float) -> float:
         _ = symbol
+        if self.tick_size > 0.0:
+            return round_tick(price, self.tick_size, mode="nearest")
         return round(price, 4)
+
+    def format_sl_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        if self.tick_size > 0.0:
+            mode: Literal["floor", "ceil"] = "floor" if direction == "LONG" else "ceil"
+            return round_tick(price, self.tick_size, mode=mode)
+        return self.format_price(symbol, price)
+
+    def format_be_price(
+        self, symbol: str, price: float, *, direction: Literal["LONG", "SHORT"]
+    ) -> float:
+        if self.tick_size > 0.0:
+            mode: Literal["floor", "ceil"] = "ceil" if direction == "LONG" else "floor"
+            return round_tick(price, self.tick_size, mode=mode)
+        return self.format_price(symbol, price)
 
     def format_amount(self, symbol: str, amount: float) -> float:
         _ = symbol
         return round(amount, 4)
+
+    async def ensure_leverage(self, symbol: str, leverage: int) -> None:
+        _ = (symbol, leverage)
 
     async def create_entry_order(self, **_kw: Any) -> dict[str, Any]:
         return {}
@@ -382,7 +405,7 @@ def test_e4_missing_timestamp_quote_rejected() -> None:
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5.0,
-        cfg=ExecutionConfig(),
+        cfg=ExecutionConfig(kill_switch=False),
         now_ms=1_700_000_005_000,
     )
     assert ev.approved is False

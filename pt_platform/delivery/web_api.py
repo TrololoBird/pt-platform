@@ -25,6 +25,7 @@ from pt_platform.delivery.decision_trace import (
 from pt_platform.delivery.runtime import DeliveryRuntime, update_forming_bar
 from pt_platform.delivery.schemas import (
     API_BUILD,
+    BuildInfoDto,
     CandleBar,
     CandlesResponse,
     DecisionTraceResponse,
@@ -397,6 +398,7 @@ def create_app(
             return HealthResponse(
                 status="ok",
                 api_build=API_BUILD,
+                build_info=BuildInfoDto(**rt.build_info),
                 market_symbols=syms_cnt,
                 market_candles=cans_cnt,
                 last_bar_age_ms=rt.load_last_bar_age_ms(),

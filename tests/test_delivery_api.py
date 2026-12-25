@@ -166,12 +166,73 @@ def test_delivery_api_read_only_and_endpoints(
                     h = await r.json()
                     assert h["status"] == "ok"
                     assert h["api_build"] == "v3.1"
+                    assert h["build_info"]["git_sha"]
+                    assert isinstance(h["build_info"]["git_dirty"], bool)
+                    assert h["build_info"]["started_at_ms"] > 0
                     assert h["market_symbols"] == 1
                     assert h["market_candles"] == 120
                     assert h["db_modes"] == {
                         "market": "ro",
                         "execution": "absent",
                         "delivery": "rw",
+                    }
+
+                assert h["collector"]["build_info"]["started_at_ms"] == 0
+                from pt_platform.storage.db import DBWriter
+                from pt_platform.storage.market_store import write_collector_health
+                from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+
+                cw = DBWriter(dbs.market_db)
+                try:
+                    cw.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+                    write_collector_health(
+                        cw,
+                        {
+                            "symbols_total": 1,
+                            "symbols_bingx": 1,
+                            "symbols_bingx_vst": 1,
+                            "ws_shards_connected": 1,
+                            "ws_shards_total": 1,
+                            "ws_reconnects": 0,
+                            "candles_written": 1,
+                            "force_orders_written": 0,
+                            "force_orders_dropped": 0,
+                            "oi_points_written": 0,
+                            "oi_errors": 0,
+                            "cpu_pct": 1.0,
+                            "loop_lag_p95_ms": 0.5,
+                            "loop_lag_max_ms": 1.0,
+                            "gc_pause_max_ms": 0.2,
+                            "last_exchange_event_ms": 1,
+                            "backfill_complete": True,
+                            "degraded": False,
+                            "degraded_reasons": [],
+                            "wal_busy": 0,
+                            "wal_log": 0,
+                            "wal_checkpointed": 0,
+                            "runtime_errors": {},
+                            "channel_ages_ms": {},
+                            "orderbook_status": {},
+                            "spot_1d_ready": True,
+                            "spot_symbols_total": 1,
+                            "tf_last_close_ms": {},
+                            "build_info": {
+                                "git_sha": "abc123456789",
+                                "git_dirty": False,
+                                "started_at_ms": 1700000000000,
+                            },
+                        },
+                        updated_at_ms=1700000001000,
+                    )
+                finally:
+                    cw.close()
+                async with session.get(f"{base_url}/api/health") as r2:
+                    assert r2.status == 200
+                    h2 = await r2.json()
+                    assert h2["collector"]["build_info"] == {
+                        "git_sha": "abc123456789",
+                        "git_dirty": False,
+                        "started_at_ms": 1700000000000,
                     }
 
                 async with session.get(f"{base_url}/api/instruments?q=BTC&bingx_only=true") as r:
@@ -318,6 +379,79 @@ def test_delivery_api_read_only_and_endpoints(
         assert ro_check_after.data_version() == dv_before
 
 
+def test_fetch_forming_bar_sanitizes_crlf_and_rejects_malformed_exchange_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    from pt_platform.config import PlatformConfig
+    from pt_platform.delivery.runtime import DeliveryRuntime, _sanitize_log_text
+    from pt_platform.storage.schemas import migrate_market_schema
+
+    assert "\r" not in _sanitize_log_text("BTC\r\nFAKE LOG\tLINE")
+    assert "\n" not in _sanitize_log_text("BTC\r\nFAKE LOG\tLINE")
+
+    dbs = DatabasePaths(
+        market_db=tmp_path / "market.db",
+        execution_db=tmp_path / "execution.db",
+        delivery_db=tmp_path / "delivery.db",
+    )
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    rt = DeliveryRuntime(cfg)
+    try:
+        # 1. Malformed exchange_id containing CRLF is rejected and sanitized in warning log
+        monkeypatch.setattr(
+            rt,
+            "_forming_source",
+            lambda _s, _t, _m: {
+                "exchange_id": "BTCUSDT\r\nFAKE_ADMIN_EVENT",
+                "close_ts": 0,
+                "close": 100.0,
+                "last_price": None,
+                "ts_ticker_ms": None,
+            },
+        )
+        with caplog.at_level(logging.DEBUG, logger="pt_platform.delivery.runtime"):
+            res = asyncio.run(rt.fetch_forming_bar("BTC/USDT:USDT", "1h", "futures"))
+        assert res is None
+        assert any("invalid exchange_id" in rec.getMessage() for rec in caplog.records)
+        assert all(
+            "\r" not in rec.getMessage() and "\n" not in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # 2. Valid exchange_id with CRLF inside exception text is sanitized in debug log
+        caplog.clear()
+        monkeypatch.setattr(
+            rt,
+            "_forming_source",
+            lambda _s, _t, _m: {
+                "exchange_id": "BTCUSDT",
+                "close_ts": 0,
+                "close": 100.0,
+                "last_price": None,
+                "ts_ticker_ms": None,
+            },
+        )
+
+        async def _boom(_ex_id: str, _tf: str, _mkt: str) -> list[object]:
+            raise ValueError("bad upstream\r\nINJECTED_LINE")
+
+        monkeypatch.setattr(rt, "_request_kline", _boom)
+        with caplog.at_level(logging.DEBUG, logger="pt_platform.delivery.runtime"):
+            res2 = asyncio.run(rt.fetch_forming_bar("BTC/USDT:USDT", "1h", "futures"))
+        assert res2 is None
+        assert any("Live kline unavailable" in rec.getMessage() for rec in caplog.records)
+        assert all(
+            "\r" not in rec.getMessage() and "\n" not in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        rt.close()
+
+
 def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) -> None:
     dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
     with DBWriter(dbs.market_db) as writer:
@@ -346,5 +480,80 @@ def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) 
         all_hits = rt.scanner_page("peak_dump", "1h", 10)
         assert len(all_hits["items"]) == 6
         assert {item["symbol"] for item in all_hits["items"]} == {"LIVE", "OTHER"}
+    finally:
+        rt.close()
+
+
+def test_indicator_cache_invalidates_on_late_oi_or_force_orders_and_provisional_forming_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pt_platform.storage.schemas import migrate_market_schema
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        last_row = writer.fetchone(
+            "SELECT open_ts, close_ts, close FROM candles WHERE symbol='BTC/USDT:USDT' AND tf='1h' "
+            "ORDER BY open_ts DESC LIMIT 1"
+        )
+        assert last_row is not None
+        last_open, last_close, last_px = (
+            int(last_row["open_ts"]),
+            int(last_row["close_ts"]),
+            float(last_row["close"]),
+        )
+        with writer.transaction() as conn:
+            conn.execute(
+                "INSERT INTO market_context (symbol, ts_ms, open_interest, open_interest_usdt) "
+                "VALUES (?, ?, ?, ?)",
+                ("BTC/USDT:USDT", last_close - 60_000, 1000.0, 1000.0 * last_px),
+            )
+
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        b1 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b1.oi_available is True
+
+        # Late OI point inside the same closed bar window must invalidate cached IndicatorBundle
+        with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+            conn.execute(
+                "INSERT INTO market_context (symbol, ts_ms, open_interest, open_interest_usdt) "
+                "VALUES (?, ?, ?, ?)",
+                ("BTC/USDT:USDT", last_close, 1500.0, 1500.0 * last_px),
+            )
+        b2 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b2 is not b1
+
+        # Late forceOrder arrival inside the window must also invalidate cached IndicatorBundle
+        with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+            conn.execute(
+                "INSERT INTO force_orders VALUES (NULL, ?, ?, 'SELL', ?, 5.0, ?, 'FILLED')",
+                ("BTC/USDT:USDT", last_open + 1_000, last_px, 5.0 * last_px),
+            )
+        b3 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b3 is not b2
+
+        # Synthetic fallback forming bar must set provisional=True
+        now_ms = int(time.time() * 1000)
+        opened = now_ms // TF_MS["1h"] * TF_MS["1h"]
+        monkeypatch.setattr(
+            rt,
+            "_forming_source",
+            lambda _s, _t, _m: {
+                "exchange_id": "BTCUSDT",
+                "close_ts": opened - 1,
+                "close": 100.0,
+                "last_price": 101.0,
+                "ts_ticker_ms": now_ms,
+            },
+        )
+
+        async def _fail_rest(_ex_id: str, _tf: str, _mkt: str) -> list[object]:
+            raise TimeoutError("rest down")
+
+        monkeypatch.setattr(rt, "_request_kline", _fail_rest)
+        prov = asyncio.run(rt.fetch_forming_bar("BTC/USDT:USDT", "1h", "futures"))
+        assert prov is not None and prov.provisional is True and prov.volume == 0.0
     finally:
         rt.close()

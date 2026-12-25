@@ -31,6 +31,7 @@ class CandleBar(BaseModel):
     low: float
     close: float
     volume: float
+    provisional: bool = False
     quote_volume: float
     taker_buy_quote_volume: float
 
@@ -45,6 +46,7 @@ class FormingBarDto(BaseModel):
     low: float
     close: float
     volume: float
+    provisional: bool = False
 
 
 class CandlesResponse(BaseModel):
@@ -348,6 +350,12 @@ class LiveSignalsResponse(BaseModel):
     items: list[LiveSignalDto]
 
 
+class BuildInfoDto(BaseModel):
+    git_sha: str = ""
+    git_dirty: bool = False
+    started_at_ms: int = 0
+
+
 class CollectorTelemetryDto(BaseModel):
     clock_skew_ms: int | None = None
     updated_at_ms: int = 0
@@ -370,6 +378,8 @@ class CollectorTelemetryDto(BaseModel):
     eval_queue_max: int = 0
     last_close_arrival_ms: int = 0
     last_close_write_ms: int = 0
+    sqlite_write_ms: int = 0
+    last_close_sqlite_write_ms: int = 0
     last_close_eval_p50_ms: int = 0
     last_close_eval_p95_ms: int = 0
     last_close_eval_max_ms: int = 0
@@ -377,6 +387,7 @@ class CollectorTelemetryDto(BaseModel):
     last_close_eval_count: int = 0
     tf_batch_state: dict[str, dict[str, int]] = {}
     orderbook_status: dict[str, Any] = {}
+    build_info: BuildInfoDto = BuildInfoDto()
 
 
 class ExecutorTelemetryDto(BaseModel):
@@ -400,6 +411,7 @@ class ExecutorTelemetryDto(BaseModel):
 class HealthResponse(BaseModel):
     status: str
     api_build: str = API_BUILD
+    build_info: BuildInfoDto = BuildInfoDto()
     market_symbols: int
     market_candles: int
     last_bar_age_ms: int = 0

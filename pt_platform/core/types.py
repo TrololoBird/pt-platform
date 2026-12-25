@@ -352,3 +352,4 @@ class CollectorHealthDict(TypedDict):
     tf_last_close_ms: dict[str, int]
     close_metrics: NotRequired[dict[str, int]]
     tf_batch_state: NotRequired[dict[str, dict[str, int]]]
+    build_info: NotRequired[dict[str, Any]]

@@ -15,11 +15,12 @@ from pt_platform.storage.db import DBWriter
 from pt_platform.storage.market_store import (
     finish_evaluations,
     insert_decision_trace_conn,
+    load_force_order_points,
     load_market_snapshot,
 )
 
-PRIORITY = {"4h": 0, "1h": 1, "15m": 2, "1d": 3, "30m": 4, "5m": 5}
-QueueItem = tuple[int, int, bool, float, tuple[str, str, int]]
+PRIORITY = {"1d": 0, "4h": 1, "1h": 2, "15m": 3, "30m": 4, "5m": 5}
+QueueItem = tuple[bool, int, int, bool, float, tuple[str, str, int]]
 
 
 @dataclass
@@ -29,7 +30,7 @@ class Analysis:
     heatmap: HeatmapResult | None
 
 
-def analyze_closed(bars: OHLCVArrays, orders: list[tuple[int, float]] | None) -> Analysis:
+def analyze_closed(bars: OHLCVArrays, orders: list[tuple[int, float, str]] | None) -> Analysis:
     """CPU worker receives closed arrays only. No DB connection or trading state."""
     return Analysis(
         compute_divergences(bars, confirmations_from=len(bars) - 35),
@@ -54,11 +55,17 @@ class CloseBatch:
     def prepare(self, writer: DBWriter, pool: ProcessPoolExecutor, bar: Candle) -> None:
         trading = bar.tf not in ("5m", "30m")
         snap = load_market_snapshot(
-            writer, bar.symbol, bar.tf, include_force_orders=trading, as_of_open_ts=bar.open_ts
+            writer, bar.symbol, bar.tf, include_force_orders=False, as_of_open_ts=bar.open_ts
         )
         if snap is None or int(snap.open_ts[-1]) != bar.open_ts:
             raise ValueError(f"Missing live bar {bar.symbol} {bar.tf} {bar.open_ts}")
-        orders = [(fo.ts_ms, fo.price) for fo in snap.force_orders] if trading else None
+        orders = (
+            load_force_order_points(
+                writer, bar.symbol, int(snap.open_ts[0]), int(snap.close_ts[-1])
+            )
+            if trading
+            else None
+        )
         job = pool.submit(analyze_closed, OHLCVArrays.from_snapshot(snap), orders)
         self.pending[bar.symbol, bar.tf, bar.open_ts] = (snap, job)
 
@@ -75,6 +82,7 @@ class CloseBatch:
 class CloseTiming:
     close: int = 0
     write_ms: int = 0
+    sqlite_write_ms: int = 0
     last_received: int = 0
     arrival_ms: int = 0
     elapsed: list[int] = field(default_factory=list)
@@ -85,7 +93,14 @@ class CloseTiming:
             self.last_received = bar.close_ts
             self.arrival_ms = max(0, now - self.last_received - 1)
 
-    def written(self, bars: Sequence[Candle], now: int, depth: int) -> None:
+    def written(
+        self,
+        bars: Sequence[Candle],
+        now: int,
+        depth: int,
+        *,
+        sqlite_write_ms: int = 0,
+    ) -> None:
         for bar in bars:
             if not bar.is_closed or bar.tf not in ("4h", "1h", "15m"):
                 continue
@@ -93,9 +108,11 @@ class CloseTiming:
                 self.close = bar.close_ts
                 self.elapsed.clear()
                 self.write_ms = 0
+                self.sqlite_write_ms = 0
                 self.maximum = 0
         if self.close and any(b.close_ts == self.close for b in bars):
             self.write_ms = max(self.write_ms, now - self.close - 1)
+            self.sqlite_write_ms += max(0, sqlite_write_ms)
         self.maximum = max(self.maximum, depth)
 
     def evaluated(self, bars: Sequence[Candle], now: int) -> None:
@@ -110,6 +127,8 @@ class CloseTiming:
             eval_queue_max=self.maximum,
             last_close_ts_ms=self.close,
             last_close_write_ms=self.write_ms,
+            sqlite_write_ms=self.sqlite_write_ms,
+            last_close_sqlite_write_ms=self.sqlite_write_ms,
             last_close_arrival_ms=self.arrival_ms if self.last_received == self.close else 0,
             last_close_eval_count=len(samples),
             last_close_eval_p50_ms=samples[math.ceil(len(samples) * 0.5) - 1] if samples else 0,

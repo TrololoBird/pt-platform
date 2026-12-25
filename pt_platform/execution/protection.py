@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pt_platform.storage.execution_store import infer_order_meta, parse_positive_float
+from pt_platform.storage.execution_store import (
+    infer_order_meta,
+    parse_opt_finite_float,
+    parse_positive_float,
+)
 
 Kind = Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"]
 
@@ -36,6 +41,8 @@ def inspect_coverage(
     qty: float,
     known_ids: set[str],
     entry_ids: set[str],
+    working_type: str | None = "MARK_PRICE",
+    require_working_type: bool = False,
 ) -> Coverage:
     owned: list[str] = []
     valid = False
@@ -90,11 +97,35 @@ def inspect_coverage(
             None,
         )
         remaining = order.get("remaining")
-        amount = parse_positive_float(
-            remaining
-            if remaining is not None
-            else info.get("origQty") or info.get("quantity") or order.get("amount") or 0
-        )
+        if remaining is not None:
+            amount = parse_positive_float(remaining)
+        else:
+            orig = parse_positive_float(
+                info.get("origQty") or info.get("quantity") or order.get("amount")
+            )
+            raw_filled = (
+                order.get("filled")
+                if order.get("filled") is not None
+                else info.get("executedQty")
+            )
+            filled = parse_opt_finite_float(raw_filled)
+            if orig is not None and filled is not None and filled >= 0.0:
+                rem = orig - filled
+                amount = rem if math.isfinite(rem) and rem > 0.0 else None
+            else:
+                amount = None
+        raw_wt = info.get("workingType")
+        if raw_wt is None:
+            raw_wt = order.get("workingType")
+        if working_type is not None:
+            if raw_wt is None:
+                wt_ok = not require_working_type
+            elif isinstance(raw_wt, str):
+                wt_ok = raw_wt.strip().upper() == working_type.upper()
+            else:
+                wt_ok = False
+        else:
+            wt_ok = True
         raw_status = order.get("status")
         status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
         valid = (
@@ -102,5 +133,6 @@ def inspect_coverage(
             and stop == price
             and amount == qty
             and status == "open"
+            and wt_ok
         )
     return Coverage(len(owned) == 1 and valid, tuple(owned), foreign)

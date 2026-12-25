@@ -169,7 +169,7 @@ def compute_reversal_zones(
         & (ohlcv.low <= 1.03 * macro_floor)
         & (drawdown_pct >= 25.0)
     )
-    warmup = 20
+    warmup = max(floor_ema_period, floor_atr_period)
 
     # Strict episode deduplication: re-arms only when price exits floor zone without touching
     touch_signal = np.zeros(n, dtype=np.bool_)

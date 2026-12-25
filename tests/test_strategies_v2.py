@@ -262,3 +262,35 @@ def test_micro_price_metrics_preserve_precision_and_filter_nan(status: str, tone
     assert metrics["neon_mid"] == 4.5e-7
     assert metrics["macd"] is None and metrics["macd_signal"] is None
     assert "NaN" not in dumps_str(metrics)
+
+
+def test_rsi_fact_always_present_when_finite_and_15m_trendline() -> None:
+    from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
+    from pt_platform.indicators.divergences import compute_divergences
+    from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
+    from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+    from pt_platform.indicators.neon_channel import compute_neon_channel
+    from pt_platform.indicators.peak_dump import compute_peak_dump
+    from pt_platform.strategies.common import build_indicator_facts_and_metrics
+    from tests.test_structures import bars
+
+    seq = [(100.0 + i * 0.2, 100.5 + i * 0.2, 99.5 + i * 0.2, 100.1 + i * 0.2) for i in range(40)]
+    data = bars(seq)
+    div = compute_divergences(data)
+    facts, metrics = build_indicator_facts_and_metrics(
+        ohlcv=data,
+        liq=compute_liquidity_detector(data),
+        hm=compute_liq_heatmap(data),
+        neon=compute_neon_channel(data),
+        disb=compute_disbalance_zones(data),
+        div=div,
+        pd_res=compute_peak_dump(data),
+        oi_valid_last=False,
+        tf="15m",
+    )
+    rsi_facts = [f for f in facts if f["module"] == "RSI(14)"]
+    assert len(rsi_facts) == 1
+    assert f"{metrics['rsi']:.2f}" in f"{rsi_facts[0]['label']} {rsi_facts[0]['detail']}"
+    assert metrics["rsi_trendline"] is not None
+    assert metrics["rsi_trendline"]["rsi_value"] == pytest.approx(float(div.rsi[-1]))
+    assert StrategyPolicy().min_stop_pct == 0.005

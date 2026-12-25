@@ -32,7 +32,7 @@ def reconstruct_trades_pnl_from_fills(
     mode: str = "VST",
 ) -> int:
     """Atomically rebuild FIFO closed-trade PnL strictly scoped to (account_id, mode, symbol)."""
-    rows = writer.fetchall(
+    rows = writer.fetchall_tuples(
         """
         SELECT f.fill_id, f.position_side, f.side, f.price, f.amount,
                f.fee, f.fee_currency, f.ts_ms,
@@ -77,22 +77,35 @@ def reconstruct_trades_pnl_from_fills(
         tuple[str, str | None, str, str, float, float, float, float, str, bool, str, int, int]
     ] = []
 
-    for r in rows:
-        fill_id = str(r["fill_id"])
-        ps = str(r["position_side"] or "BOTH")
-        side_raw = str(r["side"] or "").upper()
+    for (
+        raw_fill_id,
+        raw_ps,
+        raw_side,
+        raw_price,
+        raw_amount,
+        raw_fee,
+        raw_fee_ccy,
+        raw_ts_ms,
+        raw_plan_id,
+        raw_owner,
+        raw_role,
+    ) in rows:
+        fill_id = str(raw_fill_id)
+        ps = str(raw_ps or "BOTH")
+        side_raw = str(raw_side or "").upper()
         if side_raw not in ("BUY", "SELL"):
             LOGGER.warning("Skipping fill %s on %s with invalid side %r", fill_id, symbol, side_raw)
             continue
         fill_dir = "LONG" if side_raw == "BUY" else "SHORT"
-        qty = float(r["amount"])
-        price = float(r["price"])
-        fee = float(r["fee"])
-        raw_ccy = str(r["fee_currency"] or "").strip().upper()
+        qty = float(raw_amount)
+        price = float(raw_price)
+        fee_missing = raw_fee is None
+        fee = 0.0 if fee_missing else float(raw_fee)
+        raw_ccy = str(raw_fee_ccy or "").strip().upper()
         fee_ccy = raw_ccy if raw_ccy else "UNKNOWN"
-        ts_ms = int(r["ts_ms"])
-        plan_id = str(r["plan_id"]) if r["plan_id"] is not None else None
-        is_bot = str(r["owner"]) == "BOT"
+        ts_ms = int(raw_ts_ms)
+        plan_id = str(raw_plan_id) if raw_plan_id is not None else None
+        is_bot = str(raw_owner) == "BOT"
         if (
             not math.isfinite(qty)
             or not math.isfinite(price)
@@ -106,12 +119,13 @@ def reconstruct_trades_pnl_from_fills(
                 symbol,
                 qty,
                 price,
-                fee,
+                raw_fee,
             )
             continue
-        fee_in_quote = fee_ccy in valid_fee_ccys
+        fee_in_quote = (not fee_missing) and (fee_ccy in valid_fee_ccys)
         fee_per_unit = (fee / qty) if fee_in_quote else 0.0
-        fee_incomplete = (fee != 0.0) and (not fee_in_quote)
+        # Exact zero-fee sentinel from raw exchange fill (not a computed float equality).
+        fee_incomplete = fee_missing or ((fee != 0.0) and (not fee_in_quote))  # NOSONAR
         lots = lots_by_ps.setdefault(ps, deque())
 
         # Consume every lot in FIFO order, but report only bot entries.
@@ -159,7 +173,7 @@ def reconstruct_trades_pnl_from_fills(
             lots.append(
                 _OpenLot(
                     side=fill_dir,
-                    bot_entry=is_bot and r["role"] == "ENTRY",
+                    bot_entry=is_bot and raw_role == "ENTRY",
                     qty=remaining,
                     price=price,
                     fee_per_unit=fee_per_unit,

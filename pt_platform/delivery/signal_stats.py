@@ -145,9 +145,14 @@ def load_signal_stats(
                        CASE WHEN o.tradable_on_bingx_vst = 1 THEN 'VST'
                             ELSE 'BINANCE_ONLY' END AS vst_bucket,
                        CASE WHEN p.meta_json IS NOT NULL AND json_valid(p.meta_json)
-                                 AND json_extract(p.meta_json, '$.target_source')
-                                     IN ('SAME_TF_POC', 'HTF_POC', 'PP')
-                            THEN json_extract(p.meta_json, '$.target_source')
+                                 AND coalesce(
+                                     json_extract(p.meta_json, '$.target_source'),
+                                     json_extract(p.meta_json, '$.tp_source')
+                                 ) IN ('SAME_TF_POC', 'HTF_POC', 'PP')
+                            THEN coalesce(
+                                json_extract(p.meta_json, '$.target_source'),
+                                json_extract(p.meta_json, '$.tp_source')
+                            )
                             ELSE 'UNKNOWN' END AS target_source,
                        CASE WHEN p.meta_json IS NOT NULL AND json_valid(p.meta_json) THEN
                             CASE json_extract(p.meta_json, '$.bb_squeeze')
@@ -260,7 +265,7 @@ def load_signal_stats(
         top_losers=[g for g in ranked if g.total_net_r < 0][:5],
         top_winners=[g for g in reversed(ranked) if g.total_net_r > 0][:5],
         summary=total.summary(),
-        by_tf=breakdown("tf"),
+        by_tf=breakdown("tf", _TF_ORDER),
         by_direction=breakdown("direction"),
         by_structure=breakdown("structure_type"),
         by_tf_structure=by_tf_structure,
