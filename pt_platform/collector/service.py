@@ -235,8 +235,12 @@ class CollectorService:
         )
 
         self._candles_written = 0
+        self._candles_overflow_dropped = 0
         self._force_orders_written = 0
         self._force_orders_dropped = 0
+        self._write_errors = 0
+        self._write_dropped_candles = 0
+        self._write_dropped_force_orders = 0
         self._oi_points_written = 0
         self._oi_errors = 0
 
@@ -306,8 +310,10 @@ class CollectorService:
         else:
             self._live_candles.append(candle)
             if len(self._live_candles) > _MAX_PENDING_CANDLES:
-                dropped = self._live_candles[:-_MAX_PENDING_CANDLES]
-                del self._live_candles[:-_MAX_PENDING_CANDLES]
+                excess = len(self._live_candles) - _MAX_PENDING_CANDLES
+                dropped = self._live_candles[:excess]
+                del self._live_candles[:excess]
+                self._candles_overflow_dropped += excess
                 self._telemetry.record_error("candle_buffer_overflow")
                 self._enqueue_heal(list({(c.symbol, c.tf) for c in dropped}))
 
@@ -320,6 +326,7 @@ class CollectorService:
             excess = len(self._force_orders) - _MAX_PENDING_FORCE_ORDERS
             del self._force_orders[:excess]
             self._force_orders_dropped += excess
+            self._telemetry.record_error("force_order_buffer_overflow")
 
     def _on_subscribe_error(self, shard_id: int, _err: Any) -> None:
         self._telemetry.record_error("ws_subscribe")
@@ -709,11 +716,38 @@ class CollectorService:
             await asyncio.sleep(interval)
             await self._flush_pending_writes()
 
+    def _requeue_failed_flush(
+        self, batch: list[Candle], orders: list[ForceOrderEvent]
+    ) -> None:
+        """Restore failed flush batch ahead of newer events without exceeding memory limits."""
+        if batch:
+            combined_c = [*batch, *self._live_candles]
+            if len(combined_c) > _MAX_PENDING_CANDLES:
+                evicted = combined_c[:-_MAX_PENDING_CANDLES]
+                self._live_candles = combined_c[-_MAX_PENDING_CANDLES:]
+                self._write_dropped_candles += len(evicted)
+                self._telemetry.record_error("candle_write_dropped")
+                self._enqueue_heal(list({(c.symbol, c.tf) for c in evicted}))
+            else:
+                self._live_candles = combined_c
+        if orders:
+            combined_o = [*orders, *self._force_orders]
+            if len(combined_o) > _MAX_PENDING_FORCE_ORDERS:
+                evicted_o = len(combined_o) - _MAX_PENDING_FORCE_ORDERS
+                self._force_orders = combined_o[-_MAX_PENDING_FORCE_ORDERS:]
+                self._write_dropped_force_orders += evicted_o
+                self._telemetry.record_error("force_order_write_dropped")
+            else:
+                self._force_orders = combined_o
+
     async def _flush_pending_writes(self) -> None:
-        """Commit both buffers and durable evaluation keys before notifying analytics."""
+        """Atomically detach buffers before SQLite write so overflow never loses newer items."""
         if not self._live_candles and not self._force_orders:
             return
-        batch, orders = list(self._live_candles), list(self._force_orders)
+        batch = self._live_candles
+        orders = self._force_orders
+        self._live_candles = []
+        self._force_orders = []
         try:
             written = await asyncio.to_thread(
                 write_candles, self._writer, batch, queue_evaluation=True, force_orders=orders
@@ -721,11 +755,15 @@ class CollectorService:
         except Exception:
             self._telemetry.add_degraded("candle_write")
             self._telemetry.record_error("candle_write")
-            LOGGER.exception("Failed to commit %d candles to market.db", len(batch))
+            self._write_errors += 1
+            LOGGER.exception(
+                "Failed to commit %d candles and %d force orders to market.db",
+                len(batch),
+                len(orders),
+            )
+            self._requeue_failed_flush(batch, orders)
             raise
         committed = int(time.time() * 1000)
-        del self._live_candles[: len(batch)]
-        del self._force_orders[: len(orders)]
         self._candles_written += written
         self._force_orders_written += len(orders)
         self._telemetry.clear_degraded("candle_write")
@@ -1118,10 +1156,22 @@ class CollectorService:
                         await asyncio.to_thread(
                             self._evaluate_spot_1d_alerts, targets, alert_symbols=set(updated_syms)
                         )
-                    self._spot_1d_ready = True
+                    if self._spot_rest.last_failed_symbols:
+                        self._spot_1d_ready = False
+                        self._telemetry.add_degraded("spot_1d_incomplete")
+                        self._telemetry.record_error("spot_1d_incomplete")
+                    else:
+                        self._telemetry.clear_degraded("spot_1d_incomplete")
+                        self._spot_1d_ready = True
+                else:
+                    self._spot_1d_ready = False
+                    self._telemetry.add_degraded("spot_1d_incomplete")
+                    self._telemetry.record_error("spot_1d_incomplete")
             except asyncio.CancelledError:
                 raise
             except (ccxt_async.BaseError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+                self._spot_1d_ready = False
+                self._telemetry.add_degraded("spot_1d_incomplete")
                 self._telemetry.record_error("spot_1d_loop")
                 LOGGER.warning("Spot 1D refresh loop error: %s", exc)
             # Re-check every 10 minutes (picks up 00:00 UTC daily close promptly)

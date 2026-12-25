@@ -139,20 +139,96 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
     return enqueued
 
 
-def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> None:
+def _is_unresolved_oms_p0(pool: object, row: sqlite3.Row) -> bool:
+    """Return True when an older OMS P0 event still has active unresolved DB evidence."""
+    from pt_platform.storage.db import ReadOnlyPool
+
+    if not isinstance(pool, ReadOnlyPool):
+        return False
+    event_type = str(row["event_type"] or "")
+    sym = str(row["symbol"] or "")
+    created_ms = int(row["created_at_ms"] or 0)
+
+    hb = pool.fetchone(
+        "SELECT auth_locked, reconciled, last_reconcile_ms FROM executor_heartbeat WHERE id = 1;"
+    )
+    if hb is not None:
+        auth_locked = bool(hb["auth_locked"])
+        reconciled = bool(hb["reconciled"])
+        last_rec_ms = int(hb["last_reconcile_ms"] or 0)
+        if auth_locked and event_type == "AUTH_P0":
+            return True
+        if not reconciled and (last_rec_ms == 0 or last_rec_ms <= created_ms):
+            return True
+
+    if (
+        pool.fetchone(
+            """SELECT 1 FROM orders
+               WHERE owner='BOT'
+                 AND (protection_pending = 1 OR status IN ('IN_FLIGHT', 'QUEUED'))
+                 AND (? = '' OR symbol = ?)
+               LIMIT 1;""",
+            (sym, sym),
+        )
+        is not None
+    ):
+        return True
+
+    return (
+        pool.fetchone(
+            """SELECT 1 FROM positions
+               WHERE amount > 0 AND origin = 'UNKNOWN'
+                 AND (? = '' OR symbol = ?)
+               LIMIT 1;""",
+            (sym, sym),
+        )
+        is not None
+    )
+
+
+def _format_oms_event_text(row: sqlite3.Row) -> str:
+    sev = str(row["severity"])
+    sym = str(row["symbol"] or "")
+    header = f"{sev} {row['event_type']}" + (f" | {sym}" if sym else "")
+    return truncate_safe_html(header, str(row["message"]), max_len=3500)
+
+
+def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
     pool = runtime.execution_pool
     if pool is None:
-        return
+        return 0
     raw = tg.get_state("last_oms_event_id")
     if raw is None:
         cutoff_ms = int(time.time() * 1000) - 120_000
+        recovered = 0
+        old_p0_rows = pool.fetchall(
+            """
+            SELECT id, severity, event_type, symbol, message, created_at_ms
+            FROM oms_events
+            WHERE created_at_ms < ? AND severity = 'P0'
+            ORDER BY id ASC;
+            """,
+            (cutoff_ms,),
+        )
+        for r in old_p0_rows:
+            if not _is_unresolved_oms_p0(pool, r):
+                continue
+            eid = int(r["id"])
+            created_ms = int(r["created_at_ms"] or 0)
+            if tg.enqueue(
+                topic="system",
+                text=_format_oms_event_text(r),
+                priority=PRIORITY_P0,
+                dedup_key=f"oms_event_{eid}_{created_ms}",
+            ):
+                recovered += 1
         row = pool.fetchone(
             "SELECT COALESCE(MAX(id), 0) FROM oms_events WHERE created_at_ms < ?;",
             (cutoff_ms,),
         )
         if row is not None:
             tg.init_cursor_if_missing("last_oms_event_id", str(row[0]))
-        return
+        return recovered
     mx_row = pool.fetchone("SELECT COALESCE(MAX(id), 0) FROM oms_events;")
     mx = int(mx_row[0]) if mx_row is not None else 0
     try:
@@ -162,6 +238,7 @@ def _init_oms_cursor_safe(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> N
     if cur > mx:
         LOGGER.warning("OMS event cursor %s ahead of max id %d; resetting to 0", raw, mx)
         tg.set_state("last_oms_event_id", "0")
+    return 0
 
 
 def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> int:
@@ -171,13 +248,12 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
         runtime.tg_worker_status["oms_events_error"] = ""
         return 0
     try:
-        _init_oms_cursor_safe(runtime, tg)
+        enqueued = _init_oms_cursor_safe(runtime, tg)
     except sqlite3.Error as exc:
         LOGGER.warning("OMS cursor init failed: %s", exc)
         runtime.tg_worker_status["oms_events_error"] = str(exc)
         return 0
     cursor = int(tg.get_state("last_oms_event_id") or "0")
-    enqueued = 0
     while True:
         try:
             rows = runtime.execution_pool.fetchall(
@@ -209,9 +285,7 @@ def _drain_oms_p0_events(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
                 tg.set_state("last_oms_event_id", str(pending_skip_eid))
                 pending_skip_eid = None
             prio = _SEVERITY_MAP[sev]
-            sym = str(r["symbol"] or "")
-            header = f"{sev} {r['event_type']}" + (f" | {sym}" if sym else "")
-            text = truncate_safe_html(header, str(r["message"]), max_len=3500)
+            text = _format_oms_event_text(r)
             created_ms = int(r["created_at_ms"] or 0)
             if tg.enqueue(
                 topic="system",

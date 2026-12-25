@@ -424,3 +424,166 @@ def test_chart_png_hides_early_pp_and_mitigated_by_default(monkeypatch: pytest.M
     )
     assert default_liq_png == base_png
     assert early_png != base_png
+
+
+def test_chart_png_renders_peak_dump_thresholds_and_reversal_markers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pt_platform.delivery.chart_png as chart_png_mod
+    from pt_platform.indicators.peak_dump import PeakDumpResult
+    from pt_platform.indicators.reversal_zones import ReversalZonesResult
+
+    ohlcv = _ohlcv(40, base=100.0, amp=2.0)
+    n = len(ohlcv)
+    z_f = np.zeros(n, dtype=np.float64)
+    z_i = np.zeros(n, dtype=np.int64)
+
+    pd_empty = PeakDumpResult(
+        events=(),
+        grade_code=z_i,
+        z_dev=z_f,
+        v_spike=z_f,
+        threshold_star_high=0.0,
+        overheat_zone=0.0,
+        interest_zone=0.0,
+        threshold_star_low=0.0,
+        status="Нейтрально",
+    )
+    pd_levels = PeakDumpResult(
+        events=(),
+        grade_code=z_i,
+        z_dev=z_f,
+        v_spike=z_f,
+        threshold_star_high=102.5,
+        overheat_zone=101.5,
+        interest_zone=98.5,
+        threshold_star_low=97.5,
+        status="Нейтрально",
+    )
+    monkeypatch.setattr(chart_png_mod, "compute_peak_dump", lambda *_a, **_kw: pd_empty)
+    pd_none_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT",
+            tf="1h",
+            title="PD",
+            ohlcv=ohlcv,
+            layers=("peak_dump",),
+            entry_price=100.0,
+            sl_price=98.5,
+            tp_price=104.0,
+        )
+    )
+    monkeypatch.setattr(chart_png_mod, "compute_peak_dump", lambda *_a, **_kw: pd_levels)
+    pd_with_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT",
+            tf="1h",
+            title="PD",
+            ohlcv=ohlcv,
+            layers=("peak_dump",),
+            entry_price=100.0,
+            sl_price=98.5,
+            tp_price=104.0,
+        )
+    )
+    assert pd_none_png.startswith(b"\x89PNG")
+    assert pd_with_png.startswith(b"\x89PNG")
+    assert pd_with_png != pd_none_png
+
+    floor = np.full(n, 97.0, dtype=np.float64)
+    cap = np.full(n, 40.0, dtype=np.float64)
+    dd = np.full(n, 30.0, dtype=np.float64)
+    dist = np.full(n, 0.5, dtype=np.float64)
+    false_arr = np.zeros(n, dtype=bool)
+    touch_arr = false_arr.copy()
+    touch_arr[-5] = True
+    acc_arr = false_arr.copy()
+    acc_arr[-3] = True
+
+    rv_plain = ReversalZonesResult(
+        macro_floor=floor,
+        capitulation_index=cap,
+        capitulation_ema=cap,
+        touch_signal=false_arr,
+        accumulation_bar=false_arr,
+        drawdown_pct=dd,
+        distance_atr=dist,
+        regime="NEAR_FLOOR",
+        status="У динамического Macro Floor",
+    )
+    rv_marked = ReversalZonesResult(
+        macro_floor=floor,
+        capitulation_index=cap,
+        capitulation_ema=cap,
+        touch_signal=touch_arr,
+        accumulation_bar=acc_arr,
+        drawdown_pct=dd,
+        distance_atr=dist,
+        regime="NEAR_FLOOR",
+        status="Зона набора дна",
+    )
+    monkeypatch.setattr(chart_png_mod, "compute_reversal_zones", lambda *_a, **_kw: rv_plain)
+    rv_plain_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="UNI/USDT", tf="1d", title="RV", ohlcv=ohlcv, market="spot", layers=("reversal",)
+        )
+    )
+    monkeypatch.setattr(chart_png_mod, "compute_reversal_zones", lambda *_a, **_kw: rv_marked)
+    rv_marked_png = render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="UNI/USDT", tf="1d", title="RV", ohlcv=ohlcv, market="spot", layers=("reversal",)
+        )
+    )
+    assert rv_plain_png.startswith(b"\x89PNG")
+    assert rv_marked_png.startswith(b"\x89PNG")
+    assert rv_marked_png != rv_plain_png
+
+
+def test_oms_cursor_init_recovers_unresolved_old_p0_without_spamming_old_info(
+    tmp_path: Path,
+) -> None:
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    now_ms = int(time.time() * 1000)
+    with DBWriter(dbs.market_db) as mw:
+        mw.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    with DBWriter(dbs.execution_db) as ew:
+        ew.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
+        # Old normal INFO events (> 120s) + one unresolved P0 aged 121s
+        ew.execute(
+            """INSERT INTO oms_events (severity, event_type, symbol, message, created_at_ms)
+               VALUES ('INFO', 'SL_ATTEMPT', 'ETH/USDT:USDT', 'old info 1', ?)""",
+            (now_ms - 200_000,),
+        )
+        ew.execute(
+            """INSERT INTO oms_events (severity, event_type, symbol, message, created_at_ms)
+               VALUES ('P0', 'PROTECTION_REPAIR_FAILED', 'BTC/USDT:USDT',
+                       'unresolved 121s P0', ?)""",
+            (now_ms - 121_000,),
+        )
+        ew.execute(
+            """INSERT INTO oms_events (severity, event_type, symbol, message, created_at_ms)
+               VALUES ('INFO', 'TP_ATTEMPT', 'SOL/USDT:USDT', 'old info 2', ?)""",
+            (now_ms - 150_000,),
+        )
+        ew.execute(
+            """INSERT INTO orders (client_order_id, account_id, mode, symbol, side, order_type,
+               status, amount, created_at_ms, updated_at_ms, owner, role, protection_pending)
+               VALUES ('c_pend', 'acc', 'VST', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
+                       'FILLED', 1.0, ?, ?, 'BOT', 'ENTRY', 1)""",
+            (now_ms - 125_000, now_ms - 121_000),
+        )
+
+    cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    rt = DeliveryRuntime(cfg)
+    try:
+        tg = TelegramDispatcher(rt.delivery_writer, TelegramConfig(bot_token="t", chat_id="1"))
+        assert _drain_oms_p0_events(rt, tg) == 1
+        assert tg.get_state("last_oms_event_id") == "3"
+        outbox = tg.fetch_due_outbox(min_priority=PRIORITY_P0, max_priority=PRIORITY_P0)
+        assert len(outbox) == 1
+        assert "unresolved 121s P0" in outbox[0].text
+        # Subsequent drain/restart produces 0 duplicates
+        assert _drain_oms_p0_events(rt, tg) == 0
+        assert len(tg.fetch_due_outbox(min_priority=PRIORITY_P0, max_priority=PRIORITY_P0)) == 1
+    finally:
+        rt.close()
