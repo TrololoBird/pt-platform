@@ -403,3 +403,49 @@ def test_signal_tracker_stops_strictly_before_5m_gap_and_resumes_after_heal(db: 
     row = check(db, 4 * M, bar(2, 100.5, 107, 106.5))
     assert row["status"] == "HIT_TP"
     assert row["resolved_at_ms"] == 3 * M - 1
+
+
+def test_signal_tracker_stops_before_missing_first_5m_bar_when_last_checked_is_none(
+    db: DBWriter,
+) -> None:
+    from pt_platform.storage.market_store import seed_signal_outcomes
+
+    # Plan published at close of bar 0 -> first eligible 5m bar is bar 1 (open_ts == M).
+    created = M - 1
+    db.execute("UPDATE trade_plans SET created_at_ms=?, expires_at_ms=?", (created, 10 * M))
+    with db.transaction() as conn:
+        seed_signal_outcomes(conn, created)
+    # Skip first bar (bar 1); bar 2 arrives first (would fill + hit SL if processed out of order).
+    row = check(db, 3 * M, bar(2, 97, 101, 97.5))
+    assert row["status"] == "PENDING"
+    assert row["last_checked_ts"] is None
+
+    # Healing bar 1 lets tracker fill on bar 1 first, then resolve SL on bar 2.
+    row = check(db, 3 * M, bar(1, 99.5, 102, 101))
+    assert row["status"] == "HIT_SL"
+    assert row["filled_bar_ts"] == M
+    assert row["resolved_at_ms"] == 3 * M - 1
+
+
+def test_signal_tracker_catch_up_stops_before_missing_first_bar_with_prior_history(
+    db: DBWriter,
+) -> None:
+    created = 2 * M - 1
+    db.execute("UPDATE trade_plans SET created_at_ms=?, expires_at_ms=?", (created, 10 * M))
+    # Earlier 5m history (bars 0..1) exists; bar 2 (first after created) is missing.
+    row = check(
+        db,
+        4 * M,
+        bar(0, 102, 104, 103),
+        bar(1, 102, 104, 103),
+        bar(3, 97, 101, 97.5),
+        catch_up=True,
+    )
+    assert row["status"] == "PENDING"
+    assert row["last_checked_ts"] is None
+
+    # Once bar 2 heals, catch-up fills on bar 2 first and resolves SL on bar 3.
+    row = check(db, 4 * M, bar(2, 99.5, 102, 101), catch_up=True)
+    assert row["status"] == "HIT_SL"
+    assert row["filled_bar_ts"] == 2 * M
+    assert row["resolved_at_ms"] == 4 * M - 1

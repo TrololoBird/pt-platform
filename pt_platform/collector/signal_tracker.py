@@ -74,25 +74,49 @@ def _closed_bars(
 ) -> Iterator[sqlite3.Row]:
     """Use native bars only for the pruned prefix. Stop strictly before any candle gap."""
     symbol = plan["symbol"]
-    start = (
-        plan["created_at_ms"] if plan["last_checked_ts"] is None else plan["last_checked_ts"] + 1
-    )
-    expected_open: int | None = None if plan["last_checked_ts"] is None else start
-    if catch_up and plan["tf"] != "5m":
+    last_checked = plan["last_checked_ts"]
+    start = int(plan["created_at_ms"]) if last_checked is None else int(last_checked) + 1
+    first_5m_expected = ((start + _STEP - 1) // _STEP) * _STEP
+    first_5m: int | None = None
+    if catch_up:
         row = writer.fetchone(
             "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'",
             (symbol,),
         )
-        first = row[0] if row else None
-        boundary = first if first is not None else now_ms
-        if boundary > ((start + _STEP - 1) // _STEP) * _STEP:
+        first_5m = int(row[0]) if row is not None and row[0] is not None else None
+    if last_checked is not None:
+        expected_open: int | None = start
+    elif not catch_up or (first_5m is not None and first_5m <= first_5m_expected):
+        expected_open = first_5m_expected
+    else:
+        expected_open = None
+    if catch_up and plan["tf"] != "5m":
+        boundary = first_5m if first_5m is not None else now_ms
+        if boundary > first_5m_expected:
             # A native bar straddling the boundary would mask the retained 5m tail.
-            until = min(boundary - 1, now_ms) if first is not None else now_ms
+            until = min(boundary - 1, now_ms) if first_5m is not None else now_ms
+            tf_step = TF_MS[plan["tf"]]
+            first_native_expected = ((start + tf_step - 1) // tf_step) * tf_step
+            native_row = writer.fetchone(
+                "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf=?",
+                (symbol, plan["tf"]),
+            )
+            first_native = (
+                int(native_row[0])
+                if native_row is not None and native_row[0] is not None
+                else None
+            )
+            native_expected: int | None = (
+                first_native_expected
+                if first_native is not None and first_native <= first_native_expected
+                else None
+            )
             for bar in writer.fetchall(_BARS, (symbol, plan["tf"], start, boundary, until)):
                 open_ts, close_ts, *_ = bar
-                if expected_open is not None and open_ts != expected_open:
+                if native_expected is not None and open_ts != native_expected:
                     return
                 yield bar
+                native_expected = close_ts + 1
                 expected_open = close_ts + 1
                 start = close_ts + 1
     for bar in writer.fetchall(_BARS, (symbol, "5m", start, now_ms, now_ms)):
