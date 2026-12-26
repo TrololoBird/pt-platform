@@ -452,9 +452,9 @@ class OrderManagementSystem:
                     """
                     INSERT INTO positions (
                         account_id, mode, symbol, position_side, side, amount, entry_price,
-                        mark_price, unrealized_pnl, leverage, origin,
+                        mark_price, mark_updated_at_ms, unrealized_pnl, leverage, origin,
                         opened_at_ms, event_ts_ms, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         self.account_id,
@@ -465,6 +465,7 @@ class OrderManagementSystem:
                         contracts,
                         parse_finite_float(pos.get("entryPrice"), 0.0),
                         mark_val,
+                        observed_ms if mark_val is not None else 0,
                         parse_finite_float(pos.get("unrealizedPnl"), 0.0),
                         parse_positive_float(pos.get("leverage")) or 1.0,
                         origin,
@@ -1567,14 +1568,20 @@ class OrderManagementSystem:
                     """
                     INSERT INTO positions (
                         account_id, mode, symbol, position_side, side, amount, entry_price,
-                        mark_price, unrealized_pnl, leverage, origin,
+                        mark_price, mark_updated_at_ms, unrealized_pnl, leverage, origin,
                         opened_at_ms, event_ts_ms, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(account_id, mode, symbol, position_side) DO UPDATE SET
                         side = excluded.side,
                         amount = excluded.amount,
                         entry_price = excluded.entry_price,
-                        mark_price = COALESCE(excluded.mark_price, positions.mark_price),
+                        mark_price = CASE
+                            WHEN excluded.mark_price IS NOT NULL
+                             AND excluded.mark_updated_at_ms >= positions.mark_updated_at_ms
+                            THEN excluded.mark_price ELSE positions.mark_price END,
+                        mark_updated_at_ms = MAX(
+                            positions.mark_updated_at_ms, excluded.mark_updated_at_ms
+                        ),
                         unrealized_pnl = excluded.unrealized_pnl,
                         event_ts_ms = MAX(positions.event_ts_ms, excluded.event_ts_ms),
                         updated_at_ms = excluded.updated_at_ms;
@@ -1588,6 +1595,7 @@ class OrderManagementSystem:
                         amt,
                         parse_finite_float(pos.get("entryPrice"), 0.0),
                         mark_val,
+                        ev_ts if mark_val is not None else 0,
                         parse_finite_float(pos.get("unrealizedPnl"), 0.0),
                         parse_positive_float(pos.get("leverage")) or 1.0,
                         origin,
@@ -1680,7 +1688,8 @@ class OrderManagementSystem:
         """
         pos_rows = self._writer.fetchall(
             """
-            SELECT symbol, position_side, amount, entry_price, mark_price, opened_at_ms, event_ts_ms
+            SELECT symbol, position_side, amount, entry_price, mark_price,
+                   mark_updated_at_ms
             FROM positions
             WHERE account_id = ? AND mode = ? AND amount > 0;
             """,
@@ -1724,10 +1733,10 @@ class OrderManagementSystem:
             occupied_slots.add(slot_key)
             amt = abs(float(r["amount"]))
             pos_qty_by_key[slot_key] = pos_qty_by_key.get(slot_key, 0.0) + amt
-            pos_ts = int(r["event_ts_ms"] or 0)
+            pos_mark_ts = int(r["mark_updated_at_ms"])
             pos_mark = (
                 parse_positive_float(r["mark_price"])
-                if pos_ts > 0 and now_ms - pos_ts <= max_mark_age_ms
+                if pos_mark_ts > 0 and -1_000 <= now_ms - pos_mark_ts <= max_mark_age_ms
                 else None
             )
             sampled_row = self._writer.fetchone(
@@ -1740,8 +1749,8 @@ class OrderManagementSystem:
             sampled_mark = (
                 parse_positive_float(sampled_row["mark_price"])
                 if sampled_row is not None
-                and sampled_ts >= pos_ts
-                and now_ms - sampled_ts <= max_mark_age_ms
+                and (pos_mark is None or sampled_ts >= pos_mark_ts)
+                and -1_000 <= now_ms - sampled_ts <= max_mark_age_ms
                 else None
             )
             px = (
@@ -1792,21 +1801,9 @@ class OrderManagementSystem:
     def compute_portfolio_risk(self, *, now_ms: int) -> tuple[float, float]:
         """Compute non-BE concurrent risk USDT and 7-day realized loss USDT from execution.db."""
         pos_rows = self._writer.fetchall(
-            """SELECT p.symbol, p.position_side, p.side, p.amount, p.entry_price,
-                      COALESCE(
-                          NULLIF(p.sl_price, 0),
-                          (
-                              SELECT o.price FROM orders o
-                              WHERE o.account_id = p.account_id AND o.mode = p.mode
-                                AND o.symbol = p.symbol AND o.position_side = p.position_side
-                                AND o.role = 'SL'
-                                AND o.status IN ('WORKING', 'SUBMITTED')
-                                AND o.price > 0
-                              ORDER BY o.updated_at_ms DESC LIMIT 1
-                          )
-                      ) AS sl_price
-               FROM positions p
-               WHERE p.account_id = ? AND p.mode = ? AND p.amount > 0;""",
+            """SELECT symbol, position_side, side, amount, entry_price, sl_price
+               FROM positions
+               WHERE account_id = ? AND mode = ? AND amount > 0;""",
             (self.account_id, self.mode),
         )
         ord_rows = self._writer.fetchall(
@@ -1831,20 +1828,49 @@ class OrderManagementSystem:
         open_risk = 0.0
         pos_qty_remaining: dict[tuple[str, str], float] = {}
         for r in pos_rows:
+            sym = str(r["symbol"])
+            ps = str(r["position_side"] or "BOTH")
             amt = abs(float(r["amount"]))
-            key = (str(r["symbol"]), str(r["position_side"] or "BOTH"))
+            key = (sym, ps)
             pos_qty_remaining[key] = pos_qty_remaining.get(key, 0.0) + amt
             entry = parse_positive_float(r["entry_price"])
             if entry is None:
                 continue
-            sl = parse_positive_float(r["sl_price"])
             side = str(r["side"] or "").upper()
-            if sl is None:
+            if side not in ("LONG", "SHORT"):
                 open_risk += amt * entry
                 continue
-            in_be = (side == "LONG" and sl >= entry) or (side == "SHORT" and sl <= entry)
-            if not in_be:
-                open_risk += amt * abs(entry - sl)
+            sl = parse_positive_float(r["sl_price"])
+            covered = amt
+            if sl is None:
+                origin, meta = self._prove_position_ownership(
+                    symbol=sym, position_side=ps,
+                    direction="LONG" if side == "LONG" else "SHORT", contracts=amt,
+                )
+                if origin != "INTERNAL" or meta is None:
+                    open_risk += amt * entry
+                    continue
+                close_side = "SELL" if side == "LONG" else "BUY"
+                stops = self._writer.fetchone(
+                    """SELECT SUM(remaining) AS qty, MIN(trigger_px) AS lowest,
+                              MAX(trigger_px) AS highest
+                       FROM (
+                           SELECT MAX(amount - filled, 0.0) AS remaining,
+                                  COALESCE(NULLIF(sl_price, 0), NULLIF(price, 0)) AS trigger_px
+                           FROM orders
+                           WHERE account_id = ? AND mode = ? AND symbol = ? AND position_side = ?
+                             AND owner = 'BOT' AND role = 'SL' AND reduce_only = 1
+                             AND side = ? AND plan_id = ? AND status IN ('WORKING', 'SUBMITTED')
+                       ) WHERE remaining > 0 AND trigger_px > 0;""",
+                    (self.account_id, self.mode, sym, ps, close_side, meta[0]),
+                )
+                if stops is None or stops["qty"] is None:
+                    open_risk += amt * entry
+                    continue
+                covered = min(amt, float(stops["qty"]))
+                sl = float(stops["lowest" if side == "LONG" else "highest"])
+            loss = entry - sl if side == "LONG" else sl - entry
+            open_risk += covered * max(loss, 0.0) + (amt - covered) * entry
         non_term_statuses = frozenset(
             {"QUEUED", "IN_FLIGHT", "SUBMITTED", "WORKING", "PARTIALLY_FILLED"}
         )

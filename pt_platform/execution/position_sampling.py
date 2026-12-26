@@ -38,10 +38,20 @@ def record_snapshot(
                 conn, account_id, mode, symbol, ps, direction, observed_at_ms, mark
             )
             conn.execute(
-                """UPDATE positions SET mark_price = ?
+                """UPDATE positions
+                   SET mark_price = ?,
+                       mark_updated_at_ms = ?
                    WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
-                     AND amount > 0 AND event_ts_ms <= ?""",
-                (mark, account_id, mode, symbol, ps, observed_at_ms),
+                     AND amount > 0 AND mark_updated_at_ms <= ?""",
+                (
+                    mark,
+                    observed_at_ms,
+                    account_id,
+                    mode,
+                    symbol,
+                    ps,
+                    observed_at_ms,
+                ),
             )
 
 

@@ -138,6 +138,13 @@ def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
     construct = _VALID_CONSTRUCTS.get(str(vals["construct"]), "PURE_BASE")
     state = _VALID_STATES.get(str(vals["state"]), "ACTIVE")
     direction: ZoneDirection = "BULL" if str(vals["direction"]) == "BULL" else "BEAR"
+    ft_ts = _opt_int(vals["first_touch_ts"])
+    tr_ts = _opt_int(vals["trap_ts"])
+    dt_ts = _opt_int(vals["double_trap_ts"])
+    epoch_ts = dt_ts if state == "DOUBLE_TRAP" else (tr_ts if state == "TRAP" else None)
+    first_touch_idx = (
+        -10 if (ft_ts is not None and (epoch_ts is None or ft_ts >= epoch_ts)) else None
+    )
     zone = LiquidityZone(
         zone_id=str(vals["zone_id"]),
         kind=kind,
@@ -161,7 +168,7 @@ def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
         flipped_direction=_opt_dir(vals["flipped_direction"]),
         structure_low=_opt_float(vals["structure_low"]),
         structure_high=_opt_float(vals["structure_high"]),
-        first_touch_idx=-10 if _opt_int(vals["first_touch_ts"]) is not None else None,
+        first_touch_idx=first_touch_idx,
         impulsive_break=bool(vals["impulsive_break"]),
         val=_opt_float(vals["val"]),
         vah=_opt_float(vals["vah"]),
@@ -195,6 +202,17 @@ def _zone_row(
     first_touch_ts = _idx_to_ts(zone.first_touch_idx, open_ts_list)
     if first_touch_ts is None:
         first_touch_ts = preserved_first_touch_ts
+    orig_dir = zone.original_direction or (zone.direction if zone.state == "ACTIVE" else None)
+    orig_sl = (
+        zone.original_structure_low
+        if zone.original_structure_low is not None
+        else (zone.structure_low if zone.state == "ACTIVE" else None)
+    )
+    orig_sh = (
+        zone.original_structure_high
+        if zone.original_structure_high is not None
+        else (zone.structure_high if zone.state == "ACTIVE" else None)
+    )
     return (
         symbol,
         tf,
@@ -218,10 +236,10 @@ def _zone_row(
         double_trap_ts,
         first_touch_ts,
         zone.touches,
-        zone.original_direction,
+        orig_dir,
         zone.flipped_direction,
-        zone.original_structure_low,
-        zone.original_structure_high,
+        orig_sl,
+        orig_sh,
         1 if zone.impulsive_break else 0,
         zone.deepest_contact,
         zone.volume_source_tf,
@@ -247,6 +265,50 @@ def upsert_structural_zones(
         conn.executemany(_UPSERT_SQL, rows)
 
 
+def _reconstruct_zone_at(
+    zone: LiquidityZone,
+    *,
+    updated: int,
+    as_of_ms: int,
+    ft_ts: int | None,
+    tr_ts: int | None,
+    dt_ts: int | None,
+    sw_ts: int | None,
+) -> tuple[LiquidityZone, int, int | None, int | None, int | None] | None:
+    """Deterministically reconstruct a structural zone strictly as of `as_of_ms`."""
+    if sw_ts is not None and sw_ts <= as_of_ms:
+        return None
+    original = zone.original_direction or zone.direction
+    if dt_ts is not None and dt_ts > as_of_ms:
+        dt_ts = None
+    if tr_ts is not None and tr_ts > as_of_ms:
+        tr_ts = None
+    epoch = dt_ts if dt_ts is not None else tr_ts
+    if ft_ts is not None and (ft_ts > as_of_ms or (epoch is not None and ft_ts < epoch)):
+        ft_ts = None
+    state: ZoneState = "DOUBLE_TRAP" if dt_ts is not None else (
+        "TRAP" if tr_ts is not None else "ACTIVE"
+    )
+    flipped: ZoneDirection = "BEAR" if original == "BULL" else "BULL"
+    low = zone.original_structure_low
+    high = zone.original_structure_high
+    zone = replace(
+        zone,
+        state=state,
+        direction=flipped if state == "TRAP" else original,
+        flipped_direction=flipped if state == "TRAP" else None,
+        impulsive_break=state == "TRAP",
+        structure_low=None if state == "TRAP" else (low if low is not None else zone.structure_low),
+        structure_high=None if state == "TRAP" else (
+            high if high is not None else zone.structure_high
+        ),
+        swept_ts=None,
+        first_touch_idx=-10 if ft_ts is not None else None,
+        deepest_contact=zone.deepest_contact if updated <= as_of_ms else None,
+    )
+    return zone, min(updated, as_of_ms), tr_ts, dt_ts, ft_ts
+
+
 def load_active_structural_zones(
     db: DBWriter | ReadOnlyPool,
     symbol: str,
@@ -267,13 +329,18 @@ def load_active_structural_zones(
             (symbol, tf, before_open_ts, before_open_ts, max_confirmed_ts, max_confirmed_ts),
         )
     else:
+        eff_max_confirmed = (
+            min(max_confirmed_ts, max_updated_ts)
+            if max_confirmed_ts is not None
+            else max_updated_ts
+        )
         raw_rows = db.fetchall(
             """SELECT * FROM structural_zones
                WHERE symbol=? AND tf=?
                  AND (? IS NULL OR start_ts < ?)
-                 AND (? IS NULL OR confirmed_ts <= ?)
+                 AND confirmed_ts <= ?
                ORDER BY confirmed_ts ASC""",
-            (symbol, tf, before_open_ts, before_open_ts, max_confirmed_ts, max_confirmed_ts),
+            (symbol, tf, before_open_ts, before_open_ts, eff_max_confirmed),
         )
     out: list[tuple[LiquidityZone, int, int | None, int | None, int | None]] = []
     for row in raw_rows:
@@ -284,32 +351,20 @@ def load_active_structural_zones(
         dt_ts = _opt_int(vals["double_trap_ts"])
         sw_ts = _opt_int(vals["swept_ts"])
         if max_updated_ts is not None:
-            events = [t for t in (ft_ts, tr_ts, dt_ts, sw_ts) if t is not None]
-            first_event = min(events) if events else None
-            if updated <= max_updated_ts:
-                if zone.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
-                    continue
-            elif first_event is None and zone.state == "ACTIVE":
-                pass
-            elif first_event is not None and first_event > max_updated_ts:
-                # Reconstruct proven pre-transition ACTIVE state at historical cutoff.
-                zone = replace(
-                    zone,
-                    state="ACTIVE",
-                    direction=zone.original_direction or zone.direction,
-                    flipped_direction=None,
-                    impulsive_break=False,
-                    first_touch_idx=None,
-                    swept_ts=None,
-                    deepest_contact=None,
-                    structure_low=zone.original_structure_low or zone.structure_low,
-                    structure_high=zone.original_structure_high or zone.structure_high,
-                )
-                ft_ts = tr_ts = dt_ts = None
-                updated = min(updated, max_updated_ts)
-            else:
+            rebuilt = _reconstruct_zone_at(
+                zone,
+                updated=updated,
+                as_of_ms=max_updated_ts,
+                ft_ts=ft_ts,
+                tr_ts=tr_ts,
+                dt_ts=dt_ts,
+                sw_ts=sw_ts,
+            )
+            if rebuilt is None:
                 continue
-        out.append((zone, updated, tr_ts, dt_ts, ft_ts))
+            out.append(rebuilt)
+        else:
+            out.append((zone, updated, tr_ts, dt_ts, ft_ts))
     return out
 
 

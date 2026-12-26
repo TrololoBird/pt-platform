@@ -19,7 +19,7 @@ _MIN_POOL_DROP_RATIO = 0.20
 
 
 def _spot_support_candidates(
-    ohlcv: OHLCVArrays, *, symbol: str, last_close: float, macro_floor: float
+    ohlcv: OHLCVArrays, *, symbol: str, last_close: float
 ) -> list[tuple[float, str]]:
     """Collect real untested bullish 1D/1W structural supports strictly below current price."""
     candidates: list[tuple[float, str]] = []
@@ -49,8 +49,6 @@ def _spot_support_candidates(
                 lvl = z.poc if z.kind != "PP" else z.top
                 if math.isfinite(lvl) and 0.0 < lvl < last_close:
                     candidates.append((lvl, f"1W_{z.kind}"))
-    if math.isfinite(macro_floor) and 0.0 < macro_floor < last_close:
-        candidates.append((macro_floor, "MACRO_FLOOR"))
     candidates.sort(key=lambda item: -item[0])
     return candidates
 
@@ -121,9 +119,7 @@ def build_spot_pool_plans(
                 and drawdown < 25.0
             ):
                 continue
-            supports = _spot_support_candidates(
-                ohlcv, symbol=sym, last_close=last_close, macro_floor=macro_floor
-            )
+            supports = _spot_support_candidates(ohlcv, symbol=sym, last_close=last_close)
             targets = _select_spaced_pool_targets(supports, len(pool_weights))
             if not targets:
                 continue

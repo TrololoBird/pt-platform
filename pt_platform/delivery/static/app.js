@@ -1937,7 +1937,7 @@
     if (!panel) return;
     const data = state.tabData.spotPlans;
     if (!data || !Array.isArray(data.items) || data.items.length === 0) {
-      panel.innerHTML = '<div class="spot-plans-empty">Спот-пулы (1D / 1W / Macro Floor, шаг ≥ 20%): нет реальных подтверждённых уровней</div>';
+      panel.innerHTML = '<div class="spot-plans-empty">Спот-пулы (1D / 1W уровни · шаг ≥ 20%): нет реальных подтверждённых уровней</div>';
       return;
     }
     const items = data.items.filter((it) => !state.filters.bingxOnly || isBingxSymbol(it.futures_symbol));
@@ -1964,7 +1964,7 @@
         <div class="spot-plan-meta">X2 (1-й вход): <strong>${escapeHtml(x2)}</strong> · Кэш-резерв: <strong>${escapeHtml(reservePct)}</strong></div>
       </div>`;
     }).join("");
-    panel.innerHTML = `<div class="spot-plans-head">Спот-пулы (1D / 1W / Macro Floor · шаг ≥ 20% · без синтетических шагов)</div><div class="spot-plans-grid">${cards}</div>`;
+    panel.innerHTML = `<div class="spot-plans-head">Спот-пулы (1D / 1W уровни · шаг ≥ 20%)</div><div class="spot-plans-grid">${cards}</div>`;
     panel.querySelectorAll("[data-spot-sym]").forEach((el) => {
       el.addEventListener("click", () => selectView({ symbol: el.dataset.spotSym, tf: "1d", market: "spot" }));
     });
