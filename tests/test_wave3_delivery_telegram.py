@@ -1,4 +1,4 @@
-"""Wave 3 tests: T1 Telegram cursor/EXPIRED, T2 Spot 1D PNG, W6 batch status & E1 v1 schema."""
+"""Wave 3 tests: T1 Telegram cursor/EXPIRED, T2 Spot 1D PNG, W6 batch status & E1 initial schema."""
 
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ def test_e1_v1_execution_db_reports_schema_version_and_batch_statuses(tmp_path: 
     )
     with DBWriter(dbs.market_db) as mw:
         mw.init_schema(MARKET_SCHEMA_SQL)
-    # Create legacy v1 execution.db (user_version=1, no executor_heartbeat)
+    # Create historical initial execution.db (user_version=1, no executor_heartbeat)
     with DBWriter(dbs.execution_db) as ew, ew.transaction() as conn:
         conn.execute("PRAGMA user_version = 1;")
         conn.execute(

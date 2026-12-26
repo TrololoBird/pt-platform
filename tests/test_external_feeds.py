@@ -15,7 +15,6 @@ from pt_platform.collector.external_feeds import (
     cme_market_schedule,
     fetch_cryptocap_snapshot,
     refresh_external_feeds,
-    resolve_mcap_ticker,
 )
 from pt_platform.core.json_codec import dumps_bytes, loads
 from pt_platform.storage.db import DBWriter
@@ -43,7 +42,7 @@ def test_cme_schedule_5day_vs_7day_modes() -> None:
     fri_daily = _ts_ct(2026, 6, 5, 16, 1)
     assert cme_market_schedule(fri_daily, session_mode="7-day")["is_closed"] is True
 
-    # 5-day legacy mode: Sat 12:00 CT is closed, far from open -> no urgent cancel yet;
+    # 5-day historical mode: Sat 12:00 CT is closed, far from open -> no urgent cancel yet;
     # Sun 14:30 CT (2.5h before 17:00 CT open) triggers cancel_weekend_orders with cutoff 3h.
     s5_sat = cme_market_schedule(
         sat_noon, session_mode="5-day", weekend_cancel_before_open_hours=3.0
@@ -59,25 +58,23 @@ def test_cme_schedule_5day_vs_7day_modes() -> None:
     assert s5_urgent["cancel_weekend_orders"] is True
 
 
-def test_cryptocap_dominance_supply_stability_and_mcap_ticker_map() -> None:
+def test_cryptocap_dominance_stable_mcap_delta() -> None:
     snap = analyze_cryptocap_snapshot(
         total_market_cap_usd=2_000_000_000_000.0,
         btc_dominance_pct=55.0,
         stable_market_cap_usd=160_000_000_000.0,
-        stable_supply_prev_usd=159_000_000_000.0,
+        prev_stable_mcap_usd=159_000_000_000.0,
     )
     assert snap["stable_dominance_pct"] == pytest.approx(8.0)
-    assert snap["supply_stable"] is True
+    assert snap["stable_mcap_delta_pct"] == pytest.approx(0.6289)
 
-    minted = analyze_cryptocap_snapshot(
+    decreased = analyze_cryptocap_snapshot(
         total_market_cap_usd=2_020_000_000_000.0,
         btc_dominance_pct=54.5,
-        stable_market_cap_usd=175_000_000_000.0,
-        stable_supply_prev_usd=160_000_000_000.0,  # +9.375% supply mint -> unstable!
+        stable_market_cap_usd=145_000_000_000.0,
+        prev_stable_mcap_usd=160_000_000_000.0,
     )
-    assert minted["supply_stable"] is False
-    assert resolve_mcap_ticker("HYPE/USDT:USDT", {"HYPE": "HYPEH", "LIT": "LITL"}) == "HYPEH"
-    assert resolve_mcap_ticker("BTC/USDT:USDT", {"HYPE": "HYPEH"}) == "BTC"
+    assert decreased["stable_mcap_delta_pct"] == pytest.approx(-9.375)
 
 
 def test_refresh_external_feeds_persists_to_market_db(tmp_path: Path) -> None:
@@ -144,6 +141,7 @@ def test_refresh_external_feeds_persists_to_market_db(tmp_path: Path) -> None:
         cme = loads(row_cme[1])
         assert row_cme[0] == "cme_schedule"
         assert cap["btc_dominance_pct"] == pytest.approx(56.2)
+        assert cap["stable_mcap_delta_pct"] is None
         assert cap["stable_dominance_pct"] == pytest.approx(6.6)
         assert cme["session_mode"] == "7-day"
         assert cme["is_closed"] is False
@@ -189,11 +187,15 @@ def test_external_feeds_rejects_malformed_json_and_preserves_last_good_snapshot(
         )
         assert res is None
 
-    # Valid global + empty or all-malformed stablecoins must also return None
+    # Missing basket members would create a spurious change in capitalization.
     valid_global = (
         b'{"data":{"total_market_cap":{"usd":2.5e12},"market_cap_percentage":{"btc":55}}}'
     )
-    for bad_stables in (b"[]", b'[{"id":"tether","market_cap":"bad"}]'):
+    for bad_stables in (
+        b"[]",
+        b'[{"id":"tether","market_cap":100}]',
+        b'[{"id":"tether","market_cap":"bad"}]',
+    ):
         res = asyncio.run(
             fetch_cryptocap_snapshot(
                 _RawSession({"global": valid_global, "coins/markets": bad_stables})
@@ -205,10 +207,10 @@ def test_external_feeds_rejects_malformed_json_and_preserves_last_good_snapshot(
         total_market_cap_usd=100.0,
         btc_dominance_pct=50.0,
         stable_market_cap_usd=float("nan"),
-        stable_supply_prev_usd=90.0,
+        prev_stable_mcap_usd=90.0,
     )
     assert nan_cap["stable_market_cap_usd"] == 0.0
-    assert nan_cap["supply_stable"] is False
+    assert nan_cap["stable_mcap_delta_pct"] is None
 
     # Persisted valid CRYPTOCAP row must NOT be overwritten on malformed payload
     with DBWriter(tmp_path / "keep_good.db") as writer:

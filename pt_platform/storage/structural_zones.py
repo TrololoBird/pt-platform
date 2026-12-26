@@ -1,0 +1,343 @@
+"""Persistent structural zone registry lifting the 500-bar rolling-window horizon."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any
+
+from pt_platform.core.types import TF_MS, Timeframe
+from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityDetectorResult,
+    LiquidityZone,
+    ZoneConstruct,
+    ZoneDirection,
+    ZoneKind,
+    ZoneState,
+    advance_zone_across_bars,
+)
+from pt_platform.storage.db import DBWriter, ReadOnlyPool
+
+_VALID_KINDS: dict[str, ZoneKind] = {
+    "BASE": "BASE",
+    "MICRO_BASE": "MICRO_BASE",
+    "RANGE": "RANGE",
+    "PP": "PP",
+    "WICK_REJECTION": "WICK_REJECTION",
+}
+_VALID_CONSTRUCTS: dict[str, ZoneConstruct] = {
+    "PURE_BASE": "PURE_BASE",
+    "BASE_IN_BASE": "BASE_IN_BASE",
+    "BASE_PLUS_BASE": "BASE_PLUS_BASE",
+    "BASE_ON_BASE": "BASE_ON_BASE",
+    "RANGE_BOX": "RANGE_BOX",
+    "PP_TRUE": "PP_TRUE",
+    "PP_EARLY": "PP_EARLY",
+    "WICK_REJECTION": "WICK_REJECTION",
+}
+_VALID_STATES: dict[str, ZoneState] = {
+    "ACTIVE": "ACTIVE",
+    "MITIGATED": "MITIGATED",
+    "TRAP": "TRAP",
+    "DOUBLE_TRAP": "DOUBLE_TRAP",
+    "CHOPPED": "CHOPPED",
+    "INVALIDATED": "INVALIDATED",
+}
+
+_UPSERT_SQL = """
+INSERT INTO structural_zones (
+    symbol, tf, zone_id, kind, construct, direction, state,
+    bottom, top, poc, val, vah, structure_low, structure_high,
+    start_ts, end_ts, confirmed_ts, swept_ts,
+    trap_ts, double_trap_ts, first_touch_ts, touches,
+    original_direction, flipped_direction,
+    original_structure_low, original_structure_high,
+    impulsive_break, deepest_contact, volume_source_tf, updated_at_ms
+) VALUES (
+    ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?,
+    ?, ?, ?, ?,
+    ?, ?,
+    ?, ?,
+    ?, ?, ?, ?
+)
+ON CONFLICT(symbol, tf, zone_id) DO UPDATE SET
+    kind = excluded.kind,
+    construct = excluded.construct,
+    direction = excluded.direction,
+    state = excluded.state,
+    bottom = excluded.bottom,
+    top = excluded.top,
+    poc = excluded.poc,
+    val = excluded.val,
+    vah = excluded.vah,
+    structure_low = excluded.structure_low,
+    structure_high = excluded.structure_high,
+    end_ts = excluded.end_ts,
+    swept_ts = excluded.swept_ts,
+    trap_ts = COALESCE(excluded.trap_ts, structural_zones.trap_ts),
+    double_trap_ts = COALESCE(excluded.double_trap_ts, structural_zones.double_trap_ts),
+    first_touch_ts = COALESCE(excluded.first_touch_ts, structural_zones.first_touch_ts),
+    touches = excluded.touches,
+    original_direction = excluded.original_direction,
+    flipped_direction = excluded.flipped_direction,
+    original_structure_low = excluded.original_structure_low,
+    original_structure_high = excluded.original_structure_high,
+    impulsive_break = excluded.impulsive_break,
+    deepest_contact = excluded.deepest_contact,
+    volume_source_tf = excluded.volume_source_tf,
+    updated_at_ms = excluded.updated_at_ms
+WHERE excluded.updated_at_ms >= structural_zones.updated_at_ms;
+"""
+
+
+def _idx_to_ts(idx: int | None, open_ts_list: list[int]) -> int | None:
+    if idx is None or idx < 0 or idx >= len(open_ts_list):
+        return None
+    return open_ts_list[idx]
+
+
+def _opt_float(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _opt_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return None
+
+
+def _opt_dir(value: object) -> ZoneDirection | None:
+    if value == "BULL":
+        return "BULL"
+    if value == "BEAR":
+        return "BEAR"
+    return None
+
+
+def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
+    vals: dict[str, Any] = dict(row)
+    kind = _VALID_KINDS.get(str(vals["kind"]), "BASE")
+    construct = _VALID_CONSTRUCTS.get(str(vals["construct"]), "PURE_BASE")
+    state = _VALID_STATES.get(str(vals["state"]), "ACTIVE")
+    direction: ZoneDirection = "BULL" if str(vals["direction"]) == "BULL" else "BEAR"
+    zone = LiquidityZone(
+        zone_id=str(vals["zone_id"]),
+        kind=kind,
+        construct=construct,
+        direction=direction,
+        state=state,
+        start_idx=0,
+        end_idx=0,
+        confirmed_idx=0,
+        start_ts=int(vals["start_ts"]),
+        end_ts=int(vals["end_ts"]),
+        confirmed_ts=int(vals["confirmed_ts"]),
+        top=float(vals["top"]),
+        bottom=float(vals["bottom"]),
+        poc=float(vals["poc"]),
+        touches=int(vals["touches"]),
+        swept_idx=None,
+        swept_ts=_opt_int(vals["swept_ts"]),
+        trap_idx=None,
+        original_direction=_opt_dir(vals["original_direction"]),
+        flipped_direction=_opt_dir(vals["flipped_direction"]),
+        structure_low=_opt_float(vals["structure_low"]),
+        structure_high=_opt_float(vals["structure_high"]),
+        first_touch_idx=0 if _opt_int(vals["first_touch_ts"]) is not None else None,
+        impulsive_break=bool(vals["impulsive_break"]),
+        val=_opt_float(vals["val"]),
+        vah=_opt_float(vals["vah"]),
+        wick_poke_idx=None,
+        deepest_contact=_opt_float(vals["deepest_contact"]),
+        double_trap_idx=None,
+        original_structure_low=_opt_float(vals["original_structure_low"]),
+        original_structure_high=_opt_float(vals["original_structure_high"]),
+        volume_source_tf=str(vals["volume_source_tf"] or ""),
+    )
+    return zone, int(vals["updated_at_ms"])
+
+
+def _zone_row(
+    symbol: str,
+    tf: Timeframe,
+    zone: LiquidityZone,
+    open_ts_list: list[int],
+    updated_at_ms: int,
+    *,
+    preserved_trap_ts: int | None = None,
+    preserved_double_trap_ts: int | None = None,
+    preserved_first_touch_ts: int | None = None,
+) -> tuple[object, ...]:
+    trap_ts = _idx_to_ts(zone.trap_idx, open_ts_list)
+    if trap_ts is None:
+        trap_ts = preserved_trap_ts
+    double_trap_ts = _idx_to_ts(zone.double_trap_idx, open_ts_list)
+    if double_trap_ts is None:
+        double_trap_ts = preserved_double_trap_ts
+    first_touch_ts = _idx_to_ts(zone.first_touch_idx, open_ts_list)
+    if first_touch_ts is None:
+        first_touch_ts = preserved_first_touch_ts
+    return (
+        symbol,
+        tf,
+        zone.zone_id,
+        zone.kind,
+        zone.construct,
+        zone.direction,
+        zone.state,
+        zone.bottom,
+        zone.top,
+        zone.poc,
+        zone.val,
+        zone.vah,
+        zone.structure_low,
+        zone.structure_high,
+        zone.start_ts,
+        zone.end_ts,
+        zone.confirmed_ts,
+        zone.swept_ts,
+        trap_ts,
+        double_trap_ts,
+        first_touch_ts,
+        zone.touches,
+        zone.original_direction,
+        zone.flipped_direction,
+        zone.original_structure_low,
+        zone.original_structure_high,
+        1 if zone.impulsive_break else 0,
+        zone.deepest_contact,
+        zone.volume_source_tf,
+        updated_at_ms,
+    )
+
+
+def upsert_structural_zones(
+    writer: DBWriter,
+    symbol: str,
+    tf: Timeframe,
+    zones: Sequence[LiquidityZone],
+    open_ts_arr: Sequence[int],
+    *,
+    as_of_close_ms: int,
+) -> None:
+    """Persist current-window detected zones idempotently."""
+    if not zones:
+        return
+    ts_list = [int(x) for x in open_ts_arr]
+    rows = [_zone_row(symbol, tf, z, ts_list, as_of_close_ms) for z in zones]
+    with writer.transaction(defer_checkpoint=True) as conn:
+        conn.executemany(_UPSERT_SQL, rows)
+
+
+def load_active_structural_zones(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    tf: Timeframe,
+    *,
+    before_open_ts: int | None = None,
+) -> list[tuple[LiquidityZone, int, int | None, int | None, int | None]]:
+    """Load persisted active/trap zones (optionally strictly older than `before_open_ts`)."""
+    if before_open_ts is None:
+        raw_rows = db.fetchall(
+            """SELECT * FROM structural_zones
+               WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
+               ORDER BY confirmed_ts ASC""",
+            (symbol, tf),
+        )
+    else:
+        raw_rows = db.fetchall(
+            """SELECT * FROM structural_zones
+               WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
+                 AND start_ts < ?
+               ORDER BY confirmed_ts ASC""",
+            (symbol, tf, before_open_ts),
+        )
+    out: list[tuple[LiquidityZone, int, int | None, int | None, int | None]] = []
+    for row in raw_rows:
+        vals: dict[str, Any] = dict(row)
+        zone, updated = _row_to_zone(row)
+        out.append(
+            (
+                zone,
+                updated,
+                _opt_int(vals["trap_ts"]),
+                _opt_int(vals["double_trap_ts"]),
+                _opt_int(vals["first_touch_ts"]),
+            )
+        )
+    return out
+
+
+def sync_structural_zones(
+    writer: DBWriter,
+    symbol: str,
+    tf: Timeframe,
+    liq: LiquidityDetectorResult,
+    ohlcv: OHLCVArrays,
+    *,
+    now_ms: int,
+) -> tuple[LiquidityZone, ...]:
+    """Persist new zones and incrementally advance aged zones beyond the 500-bar window."""
+    if len(ohlcv) == 0:
+        return ()
+    ts_list = [int(x) for x in ohlcv.open_ts.tolist()]
+    last_close_ts = (
+        int(ohlcv.close_ts[-1])
+        if ohlcv.close_ts is not None
+        else ts_list[-1] + TF_MS[tf] - 1
+    )
+    as_of_ms = max(last_close_ts, 0)
+    del now_ms
+    current_ids = {z.zone_id for z in liq.zones}
+    upsert_structural_zones(writer, symbol, tf, liq.zones, ts_list, as_of_close_ms=as_of_ms)
+
+    aged_entries = load_active_structural_zones(writer, symbol, tf, before_open_ts=ts_list[0])
+    if not aged_entries:
+        return ()
+
+    restored: list[LiquidityZone] = []
+    updated_rows: list[tuple[object, ...]] = []
+    for zone, updated_ms, trap_ts, dt_ts, ft_ts in aged_entries:
+        if zone.zone_id in current_ids:
+            continue
+        advance_after = max(zone.confirmed_ts, updated_ms)
+        current = zone
+        prev_state = zone.state
+        if last_close_ts > advance_after:
+            advanced = advance_zone_across_bars(
+                zone, ohlcv, after_ts_ms=advance_after, stop_on_flip=False
+            )
+            updated_rows.append(
+                _zone_row(
+                    symbol,
+                    tf,
+                    advanced,
+                    ts_list,
+                    as_of_ms,
+                    preserved_trap_ts=trap_ts,
+                    preserved_double_trap_ts=dt_ts,
+                    preserved_first_touch_ts=ft_ts,
+                )
+            )
+            current = advanced
+        if current.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") or (
+            prev_state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and current.state == "MITIGATED"
+        ):
+            restored.append(replace(current, confirmed_idx=-1))
+
+    if updated_rows:
+        with writer.transaction(defer_checkpoint=True) as conn:
+            conn.executemany(_UPSERT_SQL, updated_rows)
+    return tuple(restored)

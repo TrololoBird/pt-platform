@@ -13,7 +13,7 @@ from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
 from pt_platform.strategies.higher_timeframes import HigherTimeframes
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
 from tests.test_profile_execution import _plan
-from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+from tests.test_strategies import _context, _make_base_breakout_and_retest
 
 
 @pytest.mark.parametrize(

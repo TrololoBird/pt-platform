@@ -114,6 +114,22 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def test_indicator_cache_evicts_only_least_recently_used(tmp_path: Path) -> None:
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        first, second, *_ = [
+            rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=n) for n in range(56, 120)
+        ]
+        assert rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=56) is first
+        rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=120)
+        assert rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=56) is first
+        assert rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=57) is not second
+    finally:
+        rt.close()
+
+
 def test_indicator_cache_invalidates_on_older_candle_heal_p1_d1(tmp_path: Path) -> None:
     dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
     _seed_market_db(dbs.market_db)
@@ -188,7 +204,7 @@ def test_delivery_api_read_only_and_endpoints(
                     assert r.status == 200
                     h = await r.json()
                     assert h["status"] == "ok"
-                    assert h["api_build"] == "v3.1"
+                    assert h["api_build"] == "canonical"
                     assert h["build_info"]["git_sha"]
                     assert isinstance(h["build_info"]["git_dirty"], bool)
                     assert h["build_info"]["started_at_ms"] > 0

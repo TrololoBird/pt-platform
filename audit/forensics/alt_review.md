@@ -31,7 +31,7 @@ JELLYJELLY | 0 | 42.52 | -65.82 | 169462326.02 | 14785805.75 | 11.46 | 325.28 | 
 
 Для каждой монеты указаны исходы по когортам и две частые причины Profile на 15m. В последнем столбце приведены все зоны по состояниям и последняя база с POC.
 
-Монета | Profile | Legacy | Решения | Зоны и последняя база
+Монета | Profile | «Прочие планы» | Решения | Зоны и последняя база
 --- | --- | --- | --- | ---
 HYPE | EXPIRED_NO_FILL ×1 | EXPIRED_NO_FILL ×12, HIT_SL ×4 | CHOPPED ×37, ZONE_TOO_FAR ×36 | CHOPPED ×15, MITIGATED ×11 · PURE_BASE CHOPPED 10 бар., POC 66.48616406
 DOGE | EXPIRED_NO_FILL ×2, HIT_SL ×1 | EXPIRED_NO_FILL ×9, HIT_SL ×3 | ZONE_TOO_FAR ×73, WATCH_REACTION ×17 | MITIGATED ×15, CHOPPED ×6, ACTIVE ×3, TRAP ×1 · PURE_BASE MITIGATED 10 бар., POC 0.04938523

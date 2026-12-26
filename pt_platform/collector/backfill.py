@@ -6,11 +6,12 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
 import ccxt.async_support as ccxt_async
 
+from pt_platform.config import is_symbol_in_monitoring_denylist
 from pt_platform.core.types import (
     TF_MS,
     Candle,
@@ -262,7 +263,11 @@ class BinanceRestBackfill:
         await self._exchange.close()
 
     async def discover_instruments(
-        self, cached_catalog: Mapping[str, tuple[bool, int]], *, refresh: bool = True,
+        self,
+        cached_catalog: Mapping[str, tuple[bool, int]],
+        *,
+        refresh: bool = True,
+        monitoring_denylist: Collection[str] = (),
     ) -> list[Instrument]:
         """Discover all active Binance USD-M USDT perpetuals and mark BingX LIVE flags."""
         live_syms: set[str] | None = None
@@ -303,6 +308,9 @@ class BinanceRestBackfill:
                 continue
 
             symbol = str(market["symbol"])
+            if is_symbol_in_monitoring_denylist(symbol, monitoring_denylist):
+                LOGGER.info("Skipping monitoring-denylisted instrument %s", symbol)
+                continue
             exchange_id = str(market["id"])
             base = str(market["base"])
             quote = str(market["quote"])

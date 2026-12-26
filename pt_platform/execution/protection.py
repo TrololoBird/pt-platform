@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Literal, cast
 
+from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import (
     infer_order_meta,
     parse_opt_finite_float,
@@ -31,6 +34,7 @@ class Coverage:
     valid: bool
     owned: tuple[str, ...]
     foreign: bool
+    verified_price: float | None = None
 
 
 def inspect_coverage(
@@ -48,7 +52,7 @@ def inspect_coverage(
     require_working_type: bool = True,
 ) -> Coverage:
     owned: list[str] = []
-    valid = False
+    verified_price = None
     foreign = False
     for order in orders:
         raw_info: object = order.get("info")
@@ -128,11 +132,83 @@ def inspect_coverage(
             wt_ok = True
         raw_status = order.get("status")
         status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
-        valid = (
-            reducing
-            and stop == price
-            and amount == qty
-            and status == "open"
-            and wt_ok
+        if reducing and amount == qty and status == "open" and wt_ok:
+            verified_price = stop
+    if len(owned) != 1:
+        verified_price = None
+    return Coverage(verified_price == price, tuple(owned), foreign, verified_price)
+
+
+@dataclass
+class StopRisk:
+    """Bound adverse price movement in quote currency for one owned position cycle."""
+
+    writer: DBWriter
+    scope: tuple[str, str, str, str, str]
+    entry: float
+    qty: float
+    sign: int
+    ceiling: Decimal
+
+    def money(self, stop: float) -> Decimal:
+        if parse_positive_float(stop) is None:
+            raise ValueError("Invalid stop price")
+        adverse = (Decimal(str(self.entry)) - Decimal(str(stop))) * self.sign
+        return max(Decimal(0), adverse) * Decimal(str(self.qty))
+
+    def confirm(self, stop: float) -> None:
+        risk = self.money(stop)
+        if risk > self.ceiling:
+            raise ValueError("R-46: stop would increase confirmed monetary risk")
+        base_pid = self.scope[4].split(":leg", 1)[0]
+        cursor = self.writer.execute(
+            """UPDATE orders SET confirmed_money_risk=?,sl_price=?
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                 AND (plan_id=? OR plan_id LIKE ?)
+                 AND role='ENTRY' AND owner='BOT'""",
+            (str(risk), stop, *self.scope[:4], base_pid, f"{base_pid}:leg%"),
         )
-    return Coverage(len(owned) == 1 and valid, tuple(owned), foreign)
+        if not cursor.rowcount:
+            raise ValueError("Missing BOT entry for confirmed stop")
+        self.ceiling = risk
+
+
+def load_stop_risk(
+    writer: DBWriter,
+    scope: tuple[str, str, str, str, str],
+    position_entry: float | None,
+    qty: float,
+    sign: int,
+    format_stop: Callable[[float, float], float],
+) -> StopRisk:
+    base_pid = scope[4].split(":leg", 1)[0]
+    rows = writer.fetchall(
+        """SELECT o.confirmed_money_risk, o.sl_price, o.avg_price,
+                  SUM(f.price * f.amount) / SUM(f.amount) AS fill_avg
+           FROM orders o JOIN fills f USING(account_id, mode, symbol, position_side)
+           WHERE o.account_id=? AND o.mode=? AND o.symbol=? AND o.position_side=?
+             AND (o.plan_id=? OR o.plan_id LIKE ?) AND o.role='ENTRY' AND o.owner='BOT'
+             AND (o.exchange_order_id=f.exchange_order_id OR
+                  ((f.exchange_order_id IS NULL OR o.exchange_order_id IS NULL)
+                   AND o.client_order_id=f.client_order_id))
+           GROUP BY o.client_order_id""",
+        (*scope[:4], base_pid, f"{base_pid}:leg%"),
+    )
+    if not rows:
+        raise ValueError("Missing linked entry fills for stop risk")
+    entry = position_entry or parse_positive_float(rows[0]["avg_price"])
+    if entry is None:
+        entry = parse_positive_float(rows[0]["fill_avg"])
+    if entry is None or parse_positive_float(qty) is None:
+        raise ValueError("Missing position basis for stop risk")
+    guard = StopRisk(writer, scope, entry, qty, sign, Decimal(0))
+    limits = [
+        Decimal(str(row["confirmed_money_risk"])) for row in rows
+        if row["confirmed_money_risk"] is not None
+    ]
+    if any(not limit.is_finite() or limit < 0 for limit in limits):
+        raise ValueError("Invalid confirmed stop risk")
+    guard.ceiling = (
+        min(limits) if limits else guard.money(format_stop(float(rows[0]["sl_price"]), entry))
+    )
+    return guard

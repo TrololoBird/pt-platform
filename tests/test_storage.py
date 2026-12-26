@@ -366,7 +366,7 @@ def test_defer_checkpoint_only_during_one_commit(tmp_path: Path) -> None:
         assert writer.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 37
 
 
-def test_alert_expiry_backfill_is_only_for_legacy_versions(tmp_path: Path) -> None:
+def test_alert_expiry_backfill_runs_only_on_older_schemas(tmp_path: Path) -> None:
     from pt_platform.storage.schemas import migrate_market_schema
 
     with DBWriter(tmp_path / "market.db") as writer:

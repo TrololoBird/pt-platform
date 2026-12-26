@@ -357,7 +357,7 @@ def test_spot_to_futures_1000_prefix_lookup_in_market_context(tmp_path: Path) ->
         assert ctx.volume_24h_usdt == 5e8
 
 
-def test_legacy_market_migration_without_meta_json_and_legacy_execution_with_nulls(
+def test_market_migration_without_meta_json_and_execution_with_nulls(
     tmp_path: Path,
 ) -> None:
     mkt = tmp_path / "market.db"
@@ -418,7 +418,7 @@ def test_hot_queries_use_indexes_zero_scan(tmp_path: Path) -> None:
             for r in w.fetchall(
                 "EXPLAIN QUERY PLAN SELECT * FROM orders WHERE account_id=? AND mode=? "
                 "AND plan_id=?",
-                ("a", "VST", "p"),
+                ("a", "OTHER", "p"),
             )
         ]
         assert any("SEARCH " in s for s in steps), steps

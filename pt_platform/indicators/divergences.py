@@ -79,13 +79,13 @@ def _is_ray_clean_list(
     span = p2 - p1
     if span <= 1:
         return True
-    v1 = series[p1]
-    scale = max(abs(v1), abs(series[p2]))
+    start_value = series[p1]
+    scale = max(abs(start_value), abs(series[p2]))
     tol = min(tol, scale * 1e-6) if scale > 0 else 0.0
-    slope = (series[p2] - v1) / float(span)
+    slope = (series[p2] - start_value) / float(span)
     if is_upper:
-        return all(series[p1 + k] <= v1 + slope * k + tol for k in range(1, span))
-    return all(series[p1 + k] >= v1 + slope * k - tol for k in range(1, span))
+        return all(series[p1 + k] <= start_value + slope * k + tol for k in range(1, span))
+    return all(series[p1 + k] >= start_value + slope * k - tol for k in range(1, span))
 
 
 def _check_osc_and_emit(

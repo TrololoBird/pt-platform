@@ -1,4 +1,4 @@
-"""Wave 4 tests: E1 v1->v3 migration, E2 ownership/watermark, E3 TP-fail/SL-intact, E4 quote, E5."""
+"""Wave 4 tests: E1 schema migration, E2 ownership/watermark, E3 TP-fail/SL-intact, E4 quote, E5."""
 
 from __future__ import annotations
 
@@ -63,6 +63,10 @@ class _StubGateway:
     def format_amount(self, symbol: str, amount: float) -> float:
         _ = symbol
         return round(amount, 4)
+
+    def market_rules(self, symbol: str) -> tuple[float, float, float, float]:
+        _ = symbol
+        return (0.001, 0.001, self.tick_size or 0.01, 5.0)
 
     async def ensure_leverage(self, symbol: str, leverage: int) -> None:
         _ = (symbol, leverage)
@@ -862,3 +866,80 @@ def test_missing_order_keeps_reservation_with_fill_or_history_gap(tmp_path: Path
         asyncio.run(oms.resolve_non_terminal_orders())
         assert symbol not in oms.fill_gaps
         assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"
+
+
+def test_stop_risk_survives_restart_and_allows_proportional_reduction(tmp_path: Path) -> None:
+    symbol = "ETH/USDT:USDT"
+    gw = _StubGateway()
+    gw.positions = [{"symbol": symbol, "side": "long", "contracts": 1}]
+
+    def verify(oms: OrderManagementSystem, stop: float) -> bool:
+        return asyncio.run(oms.verify_or_repair_protection(
+            symbol=symbol, direction="LONG", expected_qty=1, sl_price=stop,
+            tp_price=3300, plan_id="plan_eth_1", entry_coid="entry",
+        ))
+
+    path = tmp_path / "execution.db"
+    with DBWriter(path) as w:
+        ensure_execution_schema(w)
+        _seed_entry(w)
+        oms = OrderManagementSystem(writer=w, gateway=gw)
+        assert not verify(oms, 2899)
+        assert not gw.open_orders
+        assert verify(oms, 2950)
+        assert not verify(oms, 2949)
+        assert not gw.cancelled
+    gw.open_orders.clear()
+    with DBWriter(path) as w:
+        ensure_execution_schema(w)
+        oms = OrderManagementSystem(writer=w, gateway=gw)
+        w.execute("UPDATE orders SET sl_price=2900 WHERE role='ENTRY'")
+        assert not verify(oms, 2900)
+        assert not gw.open_orders
+        assert verify(oms, 2950)
+        gw.positions[0]["contracts"] = 0.5
+        record_fill(
+            w, fill_id="partial", client_order_id=None, exchange_order_id="reduce",
+            symbol=symbol, account_id="test_acc", mode="LIVE", side="SELL", price=3100,
+            amount=0.5, fee=0, fee_currency="USDT", ts_ms=11,
+        )
+        assert not verify(oms, 2899)
+        assert not gw.cancelled
+        assert verify(oms, 2900)
+        assert verify(oms, 3001)
+        assert not verify(oms, 2999)
+
+
+def test_short_tighter_exchange_stop_and_unsafe_fallback(tmp_path: Path) -> None:
+    symbol = "ETH/USDT:USDT"
+    gw = _StubGateway()
+    gw.positions = [{"symbol": symbol, "side": "short", "contracts": 1}]
+    with DBWriter(tmp_path / "execution.db") as w:
+        ensure_execution_schema(w)
+        _seed_entry(w)
+        w.execute("UPDATE orders SET side='SELL',sl_price=3100,tp_price=2700")
+        w.execute("UPDATE fills SET side='SELL'")
+        oms = OrderManagementSystem(writer=w, gateway=gw)
+
+        def verify(stop: float, fallback: float | None = None) -> bool:
+            return asyncio.run(oms.verify_or_repair_protection(
+                symbol=symbol, direction="SHORT", expected_qty=1, sl_price=stop,
+                tp_price=2700, plan_id="plan_eth_1", entry_coid="entry",
+                fallback_sl_price=fallback,
+            ))
+
+        assert verify(3100)
+        sl = next(o for o in gw.open_orders if o["info"]["type"] == "STOP_MARKET")
+        sl["stopPrice"] = sl["triggerPrice"] = sl["info"]["stopPrice"] = 3050
+        assert not verify(3100)
+        assert not gw.cancelled
+        attempts: list[float] = []
+
+        async def reject(**kwargs: Any) -> dict[str, Any]:
+            attempts.append(kwargs["trigger_price"])
+            raise RuntimeError("Stop rejected")
+
+        gw.place_protection_order = reject
+        assert not verify(2999, fallback=3100)
+        assert attempts == [2999]
+        assert gw.emergency_closed == [(symbol, "buy", 1)]

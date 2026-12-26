@@ -38,7 +38,7 @@ from pt_platform.strategies.profile_strategy import (
     structural_stop,
 )
 from tests.test_delivery_api import _free_port, _seed_market_db
-from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+from tests.test_strategies import _context, _make_base_breakout_and_retest
 from tests.test_structures import BASE, BREAK, Bar, bars
 
 M5 = TF_MS["5m"]

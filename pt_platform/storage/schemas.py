@@ -267,7 +267,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_zone ON trade_plans(
 CREATE TABLE IF NOT EXISTS signal_outcomes (
     cancel_reason TEXT,
     entry_mode TEXT NOT NULL DEFAULT 'AUTO_LIMIT',
-    engine_cohort TEXT NOT NULL DEFAULT 'legacy' CHECK(engine_cohort IN ('profile_2026','legacy')),
+    engine_cohort TEXT NOT NULL DEFAULT 'unclassified'
+        CHECK(engine_cohort IN ('profile_2026','unclassified')),
     resolution_tf TEXT,
     liquidity_class TEXT NOT NULL DEFAULT 'unknown',
     plan_id TEXT PRIMARY KEY REFERENCES trade_plans(plan_id) ON DELETE CASCADE,
@@ -302,7 +303,7 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     oms_be_hit INTEGER NOT NULL DEFAULT 0,
     mfe_r REAL,
     mae_r REAL,
-    excursion_formula TEXT NOT NULL DEFAULT 'price_risk_v2',
+    excursion_formula TEXT NOT NULL DEFAULT 'price_risk',
     last_checked_ts INTEGER,
     updated_at_ms INTEGER NOT NULL
 );
@@ -372,6 +373,43 @@ CREATE TABLE IF NOT EXISTS spot_candles_1d (
     trades_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (symbol, open_ts)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS structural_zones (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    construct TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    state TEXT NOT NULL,
+    bottom REAL NOT NULL,
+    top REAL NOT NULL,
+    poc REAL NOT NULL,
+    val REAL,
+    vah REAL,
+    structure_low REAL,
+    structure_high REAL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    confirmed_ts INTEGER NOT NULL,
+    swept_ts INTEGER,
+    trap_ts INTEGER,
+    double_trap_ts INTEGER,
+    first_touch_ts INTEGER,
+    touches INTEGER NOT NULL,
+    original_direction TEXT,
+    flipped_direction TEXT,
+    original_structure_low REAL,
+    original_structure_high REAL,
+    impulsive_break INTEGER NOT NULL DEFAULT 0,
+    deepest_contact REAL,
+    volume_source_tf TEXT NOT NULL DEFAULT '',
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (symbol, tf, zone_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_structural_zones_active
+    ON structural_zones (symbol, tf, state);
 """
 
 EXECUTION_SCHEMA_SQL = (
@@ -398,6 +436,7 @@ CREATE TABLE IF NOT EXISTS orders (
     tp1_price REAL,
     tp1_sent INTEGER NOT NULL DEFAULT 0,
     recovery_be_sent INTEGER NOT NULL DEFAULT 0,
+    confirmed_money_risk TEXT,
     plan_id TEXT,
     symbol TEXT NOT NULL,
     side TEXT NOT NULL,
@@ -613,10 +652,17 @@ def _copy_rows(
     select_exprs: list[str] = []
     for name in ordered:
         notnull, dflt = target_info.get(name, (0, None))
+        expr = f'"{name}"'
+        if target == "signal_outcomes" and name == "engine_cohort":
+            expr = "CASE engine_cohort WHEN 'legacy' THEN 'unclassified' ELSE engine_cohort END"
+        elif target == "signal_outcomes" and name == "excursion_formula":
+            expr = (
+                "CASE excursion_formula WHEN 'legacy_fee_denom' THEN 'fee_denom' "
+                "WHEN 'price_risk_v2' THEN 'price_risk' ELSE excursion_formula END"
+            )
         if notnull and dflt is not None:
-            select_exprs.append(f'COALESCE("{name}", {dflt})')
-        else:
-            select_exprs.append(f'"{name}"')
+            expr = f"COALESCE({expr}, {dflt})"
+        select_exprs.append(expr)
     statement = " ".join((
         "INSERT INTO", f'"{target}"', f"({dest_names})", "SELECT", ", ".join(select_exprs),
         "FROM", f'"{source}"',
@@ -655,6 +701,49 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS structural_zones (
+            symbol TEXT NOT NULL,
+            tf TEXT NOT NULL,
+            zone_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            construct TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            state TEXT NOT NULL,
+            bottom REAL NOT NULL,
+            top REAL NOT NULL,
+            poc REAL NOT NULL,
+            val REAL,
+            vah REAL,
+            structure_low REAL,
+            structure_high REAL,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL,
+            confirmed_ts INTEGER NOT NULL,
+            swept_ts INTEGER,
+            trap_ts INTEGER,
+            double_trap_ts INTEGER,
+            first_touch_ts INTEGER,
+            touches INTEGER NOT NULL,
+            original_direction TEXT,
+            flipped_direction TEXT,
+            original_structure_low REAL,
+            original_structure_high REAL,
+            impulsive_break INTEGER NOT NULL DEFAULT 0,
+            deepest_contact REAL,
+            volume_source_tf TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (symbol, tf, zone_id)
+        ) WITHOUT ROWID;
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_structural_zones_active
+            ON structural_zones (symbol, tf, state);
+        """
+    )
+    conn.execute(
+        """
         DELETE FROM force_orders
         WHERE id NOT IN (
             SELECT MIN(id) FROM force_orders GROUP BY symbol, ts_ms, side, price, qty
@@ -667,6 +756,17 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             ON force_orders (symbol, ts_ms, side, price, qty);
         """
     )
+    # Demo eligibility is not evidence of live trading availability.
+    _add_column_if_missing(
+        conn, "signal_outcomes", "tradable_on_bingx", "INTEGER NOT NULL DEFAULT 0"
+    )
+    for table, column in (
+        ("instruments", "tradable_on_bingx_vst"),
+        ("collector_health", "symbols_bingx_vst"),
+        ("signal_outcomes", "tradable_on_bingx_vst"),
+    ):
+        if column in _table_columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
@@ -675,7 +775,8 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         for name, definition in (
             (
                 "engine_cohort",
-                "TEXT NOT NULL DEFAULT 'legacy' CHECK(engine_cohort IN ('profile_2026','legacy'))",
+                "TEXT NOT NULL DEFAULT 'unclassified' "
+                "CHECK(engine_cohort IN ('profile_2026','unclassified'))",
             ),
             ("resolution_tf", "TEXT"),
             ("liquidity_class", "TEXT NOT NULL DEFAULT 'unknown'"),
@@ -686,13 +787,14 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     if migrate_excursions:
         _add_column_if_missing(
             conn, "signal_outcomes", "excursion_formula",
-            "TEXT NOT NULL DEFAULT 'price_risk_v2'",
+            "TEXT NOT NULL DEFAULT 'price_risk'",
         )
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='signal_outcomes'").fetchone()[0]
     if (
         "CANCELLED_BEFORE_FILL" not in ddl
         or "'INCOMPLETE'" not in ddl
-        or "tradable_on_bingx_vst" in ddl
+        or "'unclassified'" not in ddl
+        or "'price_risk'" not in ddl
     ):
         conn.execute("ALTER TABLE signal_outcomes RENAME TO old_outcomes")
         start = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS signal_outcomes")
@@ -702,13 +804,6 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         old_cols = _table_columns(conn, "old_outcomes")
         columns = _table_columns(conn, "signal_outcomes") & old_cols
         _copy_rows(conn, "old_outcomes", "signal_outcomes", columns)
-        if "tradable_on_bingx_vst" in old_cols and "tradable_on_bingx" not in old_cols:
-            conn.execute(
-                """UPDATE signal_outcomes SET tradable_on_bingx = COALESCE(
-                    (SELECT o.tradable_on_bingx_vst FROM old_outcomes o
-                     WHERE o.plan_id = signal_outcomes.plan_id), 0
-                )"""
-            )
         conn.execute("DROP TABLE old_outcomes")
         for index in indexes:
             conn.execute(index)
@@ -781,6 +876,49 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             failed_at_ms INTEGER NOT NULL,
             PRIMARY KEY (symbol, tf, open_ts)
         ) WITHOUT ROWID;
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS structural_zones (
+            symbol TEXT NOT NULL,
+            tf TEXT NOT NULL,
+            zone_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            construct TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            state TEXT NOT NULL,
+            bottom REAL NOT NULL,
+            top REAL NOT NULL,
+            poc REAL NOT NULL,
+            val REAL,
+            vah REAL,
+            structure_low REAL,
+            structure_high REAL,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL,
+            confirmed_ts INTEGER NOT NULL,
+            swept_ts INTEGER,
+            trap_ts INTEGER,
+            double_trap_ts INTEGER,
+            first_touch_ts INTEGER,
+            touches INTEGER NOT NULL,
+            original_direction TEXT,
+            flipped_direction TEXT,
+            original_structure_low REAL,
+            original_structure_high REAL,
+            impulsive_break INTEGER NOT NULL DEFAULT 0,
+            deepest_contact REAL,
+            volume_source_tf TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (symbol, tf, zone_id)
+        ) WITHOUT ROWID;
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_structural_zones_active
+            ON structural_zones (symbol, tf, state);
         """
     )
     conn.execute(
@@ -904,7 +1042,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
 
     alert_cols = _table_columns(conn, "alerts")
     if "seq_id" not in alert_cols:
-        conn.execute("ALTER TABLE alerts RENAME TO alerts_v1;")
+        conn.execute("ALTER TABLE alerts RENAME TO alerts_before_migration;")
         conn.execute(
             """
             CREATE TABLE alerts (
@@ -932,17 +1070,17 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             )
             SELECT alert_id, NULL, symbol, tf, module, severity, title, body,
                    payload_json, bar_ts, 0, created_at_ms
-            FROM alerts_v1
+            FROM alerts_before_migration
             ORDER BY created_at_ms ASC, rowid ASC;
             """
         )
-        conn.execute("DROP TABLE alerts_v1;")
+        conn.execute("DROP TABLE alerts_before_migration;")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at_ms DESC);"
         )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_seq ON alerts (seq_id ASC);")
     if version < 7:
-        # Backfill plan_id & expires_at_ms on legacy alerts so Telegram skips expired archive
+        # Backfill plan_id & expires_at_ms on archived alerts so Telegram skips expired archive
         conn.execute(
             """
             UPDATE alerts
@@ -994,8 +1132,8 @@ def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str
 
 
 def migrate_execution_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently migrate existing execution.db tables to v5 with nullable journal evidence."""
-    # Reuse the canonical DDL so legacy primary keys and defaults are replaced atomically.
+    """Idempotently migrate existing execution.db tables with nullable journal evidence."""
+    # Reuse the canonical DDL so outdated primary keys and defaults are replaced atomically.
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version > 5:
         raise RuntimeError(f"Unsupported execution schema v{version}")
@@ -1037,7 +1175,7 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         "WHERE exchange_order_id IS NOT NULL AND exchange_order_id <> ''"
     )
 
-    # Recreate v3 composite indexes if legacy v1/v2 indexes exist without account_id prefix
+    # Recreate composite indexes that lack the account_id prefix.
     if not _index_starts_with(conn, "idx_orders_symbol_status", "account_id"):
         conn.execute("DROP INDEX IF EXISTS idx_orders_symbol_status;")
     conn.execute(
@@ -1061,7 +1199,7 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
 
 
 def migrate_delivery_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently migrate existing delivery.db tables to v2 columns."""
+    """Add missing delivery.db columns idempotently."""
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     if version > 2:
         raise RuntimeError(f"Unsupported delivery schema v{version}")

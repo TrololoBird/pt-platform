@@ -64,7 +64,7 @@ def profile_rejection(plan: TradePlan) -> str:
 def intraday_occupied(writer: DBWriter, *, account_id: str, mode: str) -> bool:
     """Count unresolved BOT entries even between fill and position snapshots.
 
-    Legacy orders without a journal cannot prove a higher timeframe. Keep them
+    Historical orders without a journal cannot prove a higher timeframe. Keep them
     reserved until cancellation without fills or complete FIFO close evidence.
     """
     scope = (account_id, mode)

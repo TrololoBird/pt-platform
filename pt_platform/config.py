@@ -8,14 +8,14 @@ import os
 import subprocess
 import time
 import tomllib
+from collections.abc import Collection
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from pt_platform.core.json_codec import JSONDecodeError, loads
 from pt_platform.core.types import (
     COLLECTOR_TFS,
-    DEFAULT_MCAP_SYMBOL_MAP,
     CmeSessionMode,
     GridWeightingMode,
     Timeframe,
@@ -72,7 +72,6 @@ class CollectorConfig:
     external_feeds_enabled: bool = True
     external_feeds_poll_interval_s: float = 300.0
     cme_session_mode: CmeSessionMode = "7-day"
-    mcap_symbol_map: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_MCAP_SYMBOL_MAP))
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +80,42 @@ class DeliveryConfig:
 
     host: str = "127.0.0.1"
     port: int = 8765
+
+
+DEFAULT_MONITORING_DENYLIST: tuple[str, ...] = (
+    "BB",
+    "JOE",
+    "MANTRA",
+    "RVN",
+    "SAGA",
+    "STRAX",
+    "TNSR",
+    "WAXP",
+)
+DEFAULT_MONITORING_DENYLIST_UPDATED_AT = "2026-12-24"
+
+
+def is_symbol_in_monitoring_denylist(symbol: str, denylist: Collection[str]) -> bool:
+    """Return True when symbol or its base asset matches the monitoring denylist."""
+    if not denylist:
+        return False
+    norm = symbol.strip().upper()
+    base = norm.split("/", 1)[0].split(":", 1)[0]
+    denied = {item.strip().upper() for item in denylist if item.strip()}
+    return norm in denied or base in denied
+
+
+def monitoring_denylist_age_days(updated_at: str, *, today: date | None = None) -> int | None:
+    """Return age in whole days of the ISO YYYY-MM-DD monitoring denylist snapshot."""
+    raw = updated_at.strip()
+    if not raw:
+        return None
+    try:
+        snap_date = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    ref = today if today is not None else datetime.now(UTC).date()
+    return max((ref - snap_date).days, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,22 +147,24 @@ class ExecutionConfig:
     max_concurrent_risk_pct: float = 0.02
     max_weekly_loss_pct: float = 0.05
     delisting_filter_enabled: bool = True
+    monitoring_denylist: tuple[str, ...] = DEFAULT_MONITORING_DENYLIST
+    monitoring_denylist_updated_at: str = DEFAULT_MONITORING_DENYLIST_UPDATED_AT
     leverage_mmr: float = 0.005
     liquidation_safety_margin: float = 0.02
     enable_setup2_range: bool = False
     setup2_min_rr: float = 3.0
     enable_pp_early: bool = False
+    enable_mtf_retest_entry: bool = False
     enable_multi_order_grid: bool = True
     grid_weighting_mode: GridWeightingMode = "notional_asymmetric"
     cancel_unfilled_grid_on_be: bool = True
     weekend_cancel_before_open_hours: float = 3.0
     enable_hedge_on_be: bool = True
-    enable_mtf_defensive_sl: bool = True
     spot_pool_weights: tuple[float, float, float] = (0.333, 0.333, 0.334)
 
     @property
     def effective_max_stop_pct(self) -> float:
-        """Canonical V1 stop ceiling shared across collector publication and execution."""
+        """Canonical stop ceiling shared across collector publication and execution."""
         return min(0.10, self.max_stop_pct)
 
 
@@ -259,32 +296,31 @@ def _parse_grid_weighting_mode(env_map: dict[str, str], toml_val: Any) -> GridWe
     )
 
 
-def _parse_mcap_symbol_map(env_map: dict[str, str], toml_val: Any) -> dict[str, str]:
-    merged = dict(DEFAULT_MCAP_SYMBOL_MAP)
-    env_raw = _lookup_env_setting("PT_MCAP_SYMBOL_MAP", env_map)
-    source: Any = None
-    if env_raw is not None:
-        if not env_raw.strip():
-            return merged
-        try:
-            source = loads(env_raw)
-        except JSONDecodeError as exc:
-            raise ValueError(f"Invalid PT_MCAP_SYMBOL_MAP JSON: {env_raw!r}") from exc
-    elif toml_val is not None:
-        source = toml_val
-    if source is not None:
-        if not isinstance(source, dict):
-            raise ValueError("mcap_symbol_map must be a JSON object or TOML table")
-        for k, v in source.items():
-            merged[str(k).strip().upper()] = str(v).strip().upper()
-    return merged
-
-
 def _finite_float(raw: str, *, name: str) -> float:
     val = float(raw)
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {raw!r}")
     return val
+
+
+def _parse_monitoring_denylist(
+    env_map: dict[str, str], toml_val: Any
+) -> tuple[str, ...]:
+    env_raw = _lookup_env_setting("PT_MONITORING_DENYLIST", env_map)
+    items: list[str]
+    if env_raw is not None:
+        items = [p.strip().upper() for p in env_raw.split(",") if p.strip()]
+    elif toml_val is not None:
+        if not isinstance(toml_val, (list, tuple)):
+            raise ValueError("monitoring_denylist must be a list of symbols")
+        items = [str(x).strip().upper() for x in toml_val if str(x).strip()]
+    else:
+        return DEFAULT_MONITORING_DENYLIST
+    seen: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.append(item)
+    return tuple(seen)
 
 
 def _parse_spot_pool_weights(
@@ -502,7 +538,6 @@ def load_config(
             10.0,
         ),
         cme_session_mode=_parse_cme_session_mode(env_map, col_cfg.get("cme_session_mode")),
-        mcap_symbol_map=_parse_mcap_symbol_map(env_map, col_cfg.get("mcap_symbol_map")),
     )
 
     log_level = _get_setting("PT_LOG_LEVEL", env_map, str(toml_data.get("log_level", "INFO")))
@@ -635,6 +670,19 @@ def load_config(
             ex_cfg.get("delisting_filter_enabled"),
             default=True,
         ),
+        monitoring_denylist=_parse_monitoring_denylist(
+            env_map, ex_cfg.get("monitoring_denylist")
+        ),
+        monitoring_denylist_updated_at=_get_setting(
+            "PT_MONITORING_DENYLIST_UPDATED_AT",
+            env_map,
+            str(
+                ex_cfg.get(
+                    "monitoring_denylist_updated_at",
+                    DEFAULT_MONITORING_DENYLIST_UPDATED_AT,
+                )
+            ),
+        ).strip(),
         leverage_mmr=float(
             _get_setting(
                 "PT_LEVERAGE_MMR",
@@ -661,6 +709,12 @@ def load_config(
         ),
         enable_pp_early=_parse_bool_setting(
             "PT_ENABLE_PP_EARLY", env_map, ex_cfg.get("enable_pp_early"), default=False
+        ),
+        enable_mtf_retest_entry=_parse_bool_setting(
+            "PT_ENABLE_MTF_RETEST_ENTRY",
+            env_map,
+            ex_cfg.get("enable_mtf_retest_entry"),
+            default=False,
         ),
         enable_multi_order_grid=_parse_bool_setting(
             "PT_ENABLE_MULTI_ORDER_GRID",
@@ -690,12 +744,6 @@ def load_config(
         ),
         enable_hedge_on_be=_parse_bool_setting(
             "PT_ENABLE_HEDGE_ON_BE", env_map, ex_cfg.get("enable_hedge_on_be"), default=True
-        ),
-        enable_mtf_defensive_sl=_parse_bool_setting(
-            "PT_ENABLE_MTF_DEFENSIVE_SL",
-            env_map,
-            ex_cfg.get("enable_mtf_defensive_sl"),
-            default=True,
         ),
         spot_pool_weights=_parse_spot_pool_weights(env_map, ex_cfg.get("spot_pool_weights")),
     )

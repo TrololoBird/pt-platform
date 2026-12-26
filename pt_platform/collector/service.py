@@ -36,7 +36,11 @@ from pt_platform.collector.external_feeds import refresh_external_feeds
 from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_spot, refresh_futures
 from pt_platform.collector.signal_tracker import track_signals
-from pt_platform.config import PlatformConfig, capture_build_info
+from pt_platform.config import (
+    PlatformConfig,
+    capture_build_info,
+    is_symbol_in_monitoring_denylist,
+)
 from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import (
     TF_MS,
@@ -212,7 +216,7 @@ class CollectorService:
             enable_setup2_range=config.execution.enable_setup2_range,
             setup2_min_rr=config.execution.setup2_min_rr,
             enable_pp_early=config.execution.enable_pp_early,
-            enable_mtf_defensive_sl=config.execution.enable_mtf_defensive_sl,
+            enable_mtf_retest_entry=config.execution.enable_mtf_retest_entry,
             enable_multi_order_grid=config.execution.enable_multi_order_grid,
             grid_weighting_mode=config.execution.grid_weighting_mode,
         )
@@ -395,7 +399,13 @@ class CollectorService:
         try:
             catalog = await asyncio.to_thread(cached_bingx_catalog, self._writer)
             self._instruments = await self._rest.discover_instruments(
-                catalog, refresh=os.environ.get("PT_BINGX_CATALOG_OFFLINE") != "1"
+                catalog,
+                refresh=os.environ.get("PT_BINGX_CATALOG_OFFLINE") != "1",
+                monitoring_denylist=(
+                    self._cfg.execution.monitoring_denylist
+                    if self._cfg.execution.delisting_filter_enabled
+                    else ()
+                ),
             )
             self._inst_map = {inst.symbol: inst for inst in self._instruments}
             self._ex_id_to_inst = {inst.exchange_id.upper(): inst for inst in self._instruments}
@@ -1158,20 +1168,73 @@ class CollectorService:
         metrics["candidate_stats"] = bar_funnel.counts
         chosen = prof_eval.plan
         metrics["ticker_age_ms"] = ticker_age
-        if chosen:
-            meta = loads(chosen.meta_json)
-            if "ma_confluence" in meta:
-                metrics["ma_confluence"] = meta["ma_confluence"]
-            else:
-                LOGGER.warning(
-                    "Plan %s (%s %s) missing ma_confluence metadata",
-                    chosen.plan_id,
-                    c.symbol,
-                    c.tf,
+        pre_pub_reject: dict[str, Any] | None = None
+        if chosen is not None:
+            min_vol = (
+                self._cfg.execution.min_long_volume_24h_usdt
+                if chosen.direction == "LONG"
+                else max(25_000_000.0, self._cfg.execution.min_short_volume_24h_usdt)
+            )
+            if (
+                self._cfg.execution.delisting_filter_enabled
+                and is_symbol_in_monitoring_denylist(
+                    c.symbol, self._cfg.execution.monitoring_denylist
                 )
-                metrics["ma_confluence"] = []
-            metrics["risk_scale"] = chosen.risk_scale
-        reasons: list[dict[str, Any]] = [prof_eval.to_reason_dict()]
+            ):
+                pre_pub_reject = {
+                    "strategy": prof_eval.strategy,
+                    "status": "REJECTED",
+                    "direction": chosen.direction,
+                    "reason_code": "MONITORING_TAG",
+                    "detail": f"{c.symbol} заблокирован списком Monitoring/Delisting",
+                    "observed": {"symbol": c.symbol},
+                    "threshold": {"delisting_filter_enabled": True},
+                }
+                chosen = None
+            elif inst is None or not inst.tradable_on_bingx:
+                pre_pub_reject = {
+                    "strategy": prof_eval.strategy,
+                    "status": "REJECTED",
+                    "direction": chosen.direction,
+                    "reason_code": "NOT_ON_BINGX",
+                    "detail": f"{c.symbol} недоступен для LIVE торговли на BingX",
+                    "observed": {"tradable_on_bingx": bool(inst and inst.tradable_on_bingx)},
+                    "threshold": {"tradable_on_bingx": True},
+                }
+                chosen = None
+            elif vol_24h < min_vol:
+                pre_pub_reject = {
+                    "strategy": prof_eval.strategy,
+                    "status": "REJECTED",
+                    "direction": chosen.direction,
+                    "reason_code": "LOW_VOLUME",
+                    "detail": (
+                        f"Оборот 24ч {vol_24h:,.0f} USDT ниже минимума "
+                        f"{min_vol:,.0f} USDT для {chosen.direction}"
+                    ),
+                    "observed": {"volume_24h_usdt": vol_24h},
+                    "threshold": {"min_volume_24h_usdt": min_vol},
+                }
+                chosen = None
+        if pre_pub_reject is not None:
+            rcode = str(pre_pub_reject["reason_code"])
+            self._funnel.counts[rcode] = self._funnel.counts.get(rcode, 0) + 1
+            reasons = [pre_pub_reject]
+        else:
+            if chosen:
+                meta = loads(chosen.meta_json)
+                if "ma_confluence" in meta:
+                    metrics["ma_confluence"] = meta["ma_confluence"]
+                else:
+                    LOGGER.warning(
+                        "Plan %s (%s %s) missing ma_confluence metadata",
+                        chosen.plan_id,
+                        c.symbol,
+                        c.tf,
+                    )
+                    metrics["ma_confluence"] = []
+                metrics["risk_scale"] = chosen.risk_scale
+            reasons = [prof_eval.to_reason_dict()]
         trace_id = DecisionTraceRecord.make_trace_id(
             symbol=c.symbol, market="futures", tf=c.tf, bar_open_ts=bar_open_ts
         )
@@ -1206,7 +1269,9 @@ class CollectorService:
                 alerts_written += 1
         else:
             verdict: DecisionVerdict
-            if prof_eval.status == "WATCH" or prof_eval.linked_plan_id:
+            if pre_pub_reject is not None:
+                verdict = "REJECTED"
+            elif prof_eval.status == "WATCH" or prof_eval.linked_plan_id:
                 verdict = "WATCH"
             elif bar_funnel.counts:
                 verdict = "REJECTED"
@@ -1311,7 +1376,7 @@ class CollectorService:
                 await asyncio.wait_for(self._stop_evt.wait(), timeout=600.0)
 
     async def _external_feeds_loop(self) -> None:
-        """Poll CRYPTOCAP dominance/supply and CME schedule/basis via aiohttp."""
+        """Poll CRYPTOCAP dominance/market cap and CME schedule via aiohttp."""
         if not self._cfg.collector.external_feeds_enabled:
             return
         import aiohttp

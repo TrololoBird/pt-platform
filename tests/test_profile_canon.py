@@ -5,7 +5,7 @@ from dataclasses import replace
 from pt_platform.core.json_codec import loads
 from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
-from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+from tests.test_strategies import _context, _make_base_breakout_and_retest
 
 
 def test_tight_stop_keeps_structural_price() -> None:
@@ -110,7 +110,7 @@ def test_last_closed_4h_bar_is_current_through_next_close_and_grace() -> None:
 
 def test_same_symbol_impulse_projection_has_four_distinct_native_frames() -> None:
     from pt_platform.strategies.higher_timeframes import Context, frame
-    from tests.test_indicators_v2 import _make_rich_ohlcv
+    from tests.test_indicators import _make_rich_ohlcv
 
     bars = _make_rich_ohlcv(90)
     bars.open[-3:] = [115, 125, 135]

@@ -18,7 +18,7 @@ def plan_metadata(raw: str) -> dict[str, Any]:
 def engine_cohort(strategy: str, version: object) -> str:
     if strategy == "profile_strategy" and version == "profile-2026":
         return "profile_2026"
-    return "legacy"
+    return "unclassified"
 
 
 def liquidity_class(symbol: str, volume: object) -> str:
@@ -55,8 +55,8 @@ def backfill_outcomes(conn: sqlite3.Connection) -> None:
     )
 
 
-PRICE_RISK_FORMULA = "price_risk_v2"
-LEGACY_EXCURSION_FORMULA = "legacy_fee_denom"
+PRICE_RISK_FORMULA = "price_risk"
+FEE_DENOM_FORMULA = "fee_denom"
 _FIVE = TF_MS["5m"]
 type ExcursionBar = tuple[int, float, float, float]
 
@@ -134,11 +134,11 @@ def _reconstruct_excursions(
 
 
 def backfill_excursions(conn: sqlite3.Connection) -> None:
-    """Only the collector migration writes statistics; incomplete legacy values stay tagged."""
+    """Only the collector migration writes statistics; incomplete historical values stay tagged."""
     conn.execute(
         """UPDATE signal_outcomes SET excursion_formula=?
            WHERE status IN ('ACTIVE','HIT_TP','HIT_SL','EXPIRED_OPEN')""",
-        (LEGACY_EXCURSION_FORMULA,),
+        (FEE_DENOM_FORMULA,),
     )
     updates = []
     for pid, symbol, tf, direction, entry, sl, start, fill, end, resolution in conn.execute(
@@ -147,7 +147,7 @@ def backfill_excursions(conn: sqlite3.Connection) -> None:
                   resolution_tf
            FROM signal_outcomes WHERE excursion_formula=?
              AND filled_bar_ts IS NOT NULL AND filled_at_ms IS NOT NULL""",
-        (LEGACY_EXCURSION_FORMULA,),
+        (FEE_DENOM_FORMULA,),
     ):
         if end is None:
             continue

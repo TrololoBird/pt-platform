@@ -13,9 +13,9 @@ from pt_platform.indicators.liquidity_detector import (
 from pt_platform.strategies.common import StrategyPolicy
 from pt_platform.strategies.higher_timeframes import Context, Frame
 from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
-from tests.test_indicators_v2 import _make_rich_ohlcv
+from tests.test_indicators import _make_rich_ohlcv
 from tests.test_profile_execution import _plan, _risk
-from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+from tests.test_strategies import _context, _make_base_breakout_and_retest
 from tests.test_structures import BASE, BREAK, bars
 
 

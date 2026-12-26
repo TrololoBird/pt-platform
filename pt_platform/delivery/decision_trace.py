@@ -134,7 +134,7 @@ def _persisted_target(meta: dict[str, Any], created_ms: int) -> TargetZoneDto | 
 
 
 def _recover_target(pool: ReadOnlyPool, plan: LiveSignalDto) -> TargetZoneDto | None:
-    """For legacy plans, resolve the exact ID and price only using closed bars at publication."""
+    """Resolve the exact historical ID and price only using closed bars at publication."""
     if plan.target_zone is not None:
         return plan.target_zone
     tf, source, zone_id = (
@@ -360,15 +360,15 @@ def _build_strategy_summaries(
     """Translate structured per-strategy collector decisions into human-readable cards."""
     out: list[StrategyDecisionDto] = []
     by_strategy: dict[str, dict[str, Any]] = {}
-    legacy_codes: list[str] = []
+    general_codes: list[str] = []
     for r in reasons:
         strat = r.get("strategy")
         if isinstance(strat, str) and strat:
             by_strategy[strat] = r
         elif r.get("code"):
-            legacy_codes.append(str(r["code"]))
+            general_codes.append(str(r["code"]))
     fallback_code = "NO_SETUP" if verdict == "NO_SETUP" else "WATCH"
-    legacy_top = legacy_codes[0] if legacy_codes else fallback_code
+    general_reason = general_codes[0] if general_codes else fallback_code
 
     for strat_key, label, allowed in (
         ("profile_strategy", "Профиль рынка", ("15m", "1h", "4h", "1d")),
@@ -454,9 +454,9 @@ def _build_strategy_summaries(
                     strategy=strat_key,
                     label=label,
                     status=verdict if verdict in ("REJECTED", "CONFLICT") else "WATCH",
-                    reason_code=legacy_top,
+                    reason_code=general_reason,
                     reason_text=_REASON_LABELS.get(
-                        legacy_top, _VERDICT_LABELS.get(verdict, verdict)
+                        general_reason, _VERDICT_LABELS.get(verdict, verdict)
                     ),
                 )
             )
@@ -557,7 +557,7 @@ def build_decision_trace(
             evaluated_at_ms = int(trace_row["evaluated_at_ms"])
             calc_window = int(trace_row["calc_window"])
         else:
-            # Legacy historical plan persisted before decision_traces table existed
+            # Historical historical plan persisted before decision_traces table existed
             facts = []
             metrics = {}
             try:
@@ -691,7 +691,7 @@ def build_decision_trace(
         reasons = _parse_reasons(str(trace_row["reasons_json"]), mctx.price_precision)
         metrics = _parse_metrics(str(trace_row["metrics_json"]))
         if "bb_percentile" not in metrics:
-            # Preserve the recorded verdict. Enrich legacy bars from closed data as of that bar.
+            # Preserve the recorded verdict. Enrich historical bars from closed data as of that bar.
             metrics = {**metrics, **bundle_metrics}
             facts = bundle_facts
             metrics["higher_timeframes"] = cached_summary(

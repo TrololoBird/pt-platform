@@ -7,7 +7,7 @@ import numpy as np
 from pt_platform.core.types import TF_MS
 from pt_platform.indicators.divergences import compute_divergences
 from pt_platform.indicators.profile_context import closed_weeks, course_factors
-from tests.test_indicators_v2 import _make_rich_ohlcv
+from tests.test_indicators import _make_rich_ohlcv
 
 
 def test_factors_and_macd_are_prefix_invariant() -> None:
@@ -65,7 +65,7 @@ def test_outer_stops_and_range_middle() -> None:
         evaluate_profile_strategy_detailed,
         structural_stop,
     )
-    from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+    from tests.test_strategies import _context, _make_base_breakout_and_retest
 
     zone = LiquidityZone(
         "x",

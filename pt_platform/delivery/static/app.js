@@ -1,5 +1,5 @@
 (() => {
-  const EXPECTED_API_BUILD = "v3.1";
+  const EXPECTED_API_BUILD = "canonical";
   const MOBILE_PAGE_SIZE = 20;
 
   const LS = {
@@ -2286,8 +2286,10 @@
         parts.push(`BTC.D ${escapeHtml(cap.btc_dominance_pct.toFixed(1))}%`);
       }
       if (cap && Number.isFinite(cap.stable_dominance_pct)) {
-        const warn = cap.supply_stable === false ? "!" : "";
-        parts.push(`STABLE ${escapeHtml(cap.stable_dominance_pct.toFixed(1))}%${warn}`);
+        parts.push(`STABLE.D ${escapeHtml(cap.stable_dominance_pct.toFixed(1))}%`);
+      }
+      if (cap && Number.isFinite(cap.stable_mcap_delta_pct)) {
+        parts.push(`Δ кап. USDT+USDC+DAI ${escapeHtml(cap.stable_mcap_delta_pct.toFixed(2))}%`);
       }
       if (cme && cme.session_mode) {
         const cmeState = cme.is_closed ? "закр." : "откр.";

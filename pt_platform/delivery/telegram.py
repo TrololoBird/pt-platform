@@ -70,7 +70,7 @@ def truncate_safe_html(title: str, body: str, *, max_len: int = 1000) -> str:
 def _bounded_message(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
-    # Oversized legacy outbox messages can contain multiple formatted blocks.
+    # Oversized historical outbox messages can contain multiple formatted blocks.
     return _escaped_prefix(html.unescape(text.replace("<b>", "").replace("</b>", "")), limit)
 
 

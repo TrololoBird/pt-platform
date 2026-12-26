@@ -102,7 +102,97 @@ def _plan(db: DBWriter, meta: str) -> None:
     )
 
 
-def test_market_v4_to_v8(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_live_outcome", [False, True])
+def test_market_removes_demo_columns_without_promoting_demo_eligibility(
+    tmp_path: Path, has_live_outcome: bool,
+) -> None:
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        _plan(db, "{}")
+        with db.transaction() as conn:
+            assert seed_signal_outcomes(conn, 1) == 1
+        db.execute(
+            """INSERT INTO instruments (
+                symbol, exchange_id, base, quote, tick_size, step_size, min_qty, min_notional,
+                price_precision, amount_precision, tradable_on_bingx, tradable_on_bingx_live,
+                updated_at_ms
+            ) VALUES ('ALT/USDT','ALTUSDT','ALT','USDT',1,1,1,1,0,0,1,1,42)"""
+        )
+        db.execute(
+            """INSERT INTO collector_health (
+                id, updated_at_ms, symbols_total, symbols_bingx, ws_shards_connected,
+                ws_shards_total, candles_written, force_orders_written, oi_points_written,
+                cpu_pct, loop_lag_p95_ms, backfill_complete
+            ) VALUES (1,42,5,3,1,1,0,0,0,0,0,1)"""
+        )
+        obsolete = {
+            "instruments": "tradable_on_bingx_vst",
+            "collector_health": "symbols_bingx_vst",
+            "signal_outcomes": "tradable_on_bingx_vst",
+        }
+        for table, column in obsolete.items():
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 1")
+        if has_live_outcome:
+            db.execute("UPDATE signal_outcomes SET tradable_on_bingx=1, tradable_on_bingx_vst=0")
+        else:
+            db.execute("ALTER TABLE signal_outcomes DROP COLUMN tradable_on_bingx")
+        for _ in range(2):
+            db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+            _check_integrity(db, 8)
+            outcome = db.execute(
+                "SELECT plan_id, tradable_on_bingx FROM signal_outcomes"
+            ).fetchone()
+            assert tuple(outcome) == ("p", int(has_live_outcome))
+            for table, column in obsolete.items():
+                assert column not in {r[1] for r in db.fetchall(f"PRAGMA table_info({table})")}
+            instrument = db.execute(
+                "SELECT tradable_on_bingx, tradable_on_bingx_live, updated_at_ms FROM instruments"
+            ).fetchone()
+            assert tuple(instrument) == (1, 1, 42)
+            health = db.execute(
+                "SELECT symbols_bingx, updated_at_ms FROM collector_health"
+            ).fetchone()
+            assert tuple(health) == (3, 42)
+
+
+def test_market_preserves_stored_statistics_when_renaming_units(tmp_path: Path) -> None:
+    schema = MARKET_SCHEMA_SQL.replace("'unclassified'", "'legacy'").replace(
+        "'price_risk'", "'price_risk_v2'"
+    )
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(schema)
+        for pid, cohort, formula in (
+            ("a", "legacy", "legacy_fee_denom"),
+            ("b", "profile_2026", "price_risk_v2"),
+        ):
+            db.execute(
+                """INSERT INTO trade_plans VALUES
+                   (?,?,'1h','profile_strategy',1,'LONG','POST_ONLY',
+                    100,90,130,1,2,0.5,'reason','{}')""",
+                (pid, pid),
+            )
+            db.execute(
+                """INSERT INTO signal_outcomes(
+                    plan_id, symbol, tf, direction, strategy, structure_type, entry_price,
+                    sl_price, tp_price, created_at_ms, expires_at_ms, updated_at_ms,
+                    engine_cohort, excursion_formula, mfe_r, mae_r, result_r
+                ) VALUES (?,?,'1h','LONG','profile_strategy','POC',100,90,130,1,2,1,?,?,2,1,0.5)""",
+                (pid, pid, cohort, formula),
+            )
+        for _ in range(2):
+            db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+            _check_integrity(db, 8)
+            rows = db.fetchall(
+                """SELECT plan_id, engine_cohort, excursion_formula, mfe_r, mae_r, result_r
+                   FROM signal_outcomes ORDER BY plan_id"""
+            )
+            assert [tuple(row) for row in rows] == [
+                ("a", "unclassified", "fee_denom", 2, 1, 0.5),
+                ("b", "profile_2026", "price_risk", 2, 1, 0.5),
+            ]
+
+
+def test_market_migrates_outcome_context(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "market.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL.replace("'CANCELLED_BEFORE_FILL',", ""))
         _plan(db, '{"policy_version":"profile-2026","volume_24h_usdt":25000000}')
@@ -139,7 +229,7 @@ def test_market_v4_to_v8(tmp_path: Path) -> None:
         )
 
 
-def test_execution_v1_to_v5(tmp_path: Path) -> None:
+def test_execution_migrates_account_keys(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "execution.db") as db:
         db.init_schema("""
             PRAGMA user_version=1;
@@ -183,7 +273,7 @@ def test_execution_v1_to_v5(tmp_path: Path) -> None:
         assert intraday_occupied(db, account_id="default", mode="LIVE")
 
 
-def test_delivery_v1_to_v2(tmp_path: Path) -> None:
+def test_delivery_migrates_missing_columns(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "delivery.db") as db:
         db.init_schema(DELIVERY_SCHEMA_SQL)
         db.execute("ALTER TABLE tg_outbox DROP COLUMN expires_at_ms")
@@ -269,8 +359,8 @@ def test_readonly_pool_rolls_back_lingering_transaction_so_wal_truncates(tmp_pat
 
 def test_publication_context_boundaries() -> None:
     assert engine_cohort("profile_strategy", "profile-2026") == "profile_2026"
-    assert engine_cohort("profile_strategy", None) == "legacy"
-    assert engine_cohort("other", "profile-2026") == "legacy"
+    assert engine_cohort("profile_strategy", None) == "unclassified"
+    assert engine_cohort("other", "profile-2026") == "unclassified"
     for value in (None, 0.0, -1.0, float("inf"), float("nan"), "", True):
         assert liquidity_class("BTC/USDT", value) == "unknown"
     assert liquidity_class("BTC/USDT", 1.0) == "major"

@@ -43,7 +43,7 @@ class StrategyPolicy:
     enable_setup2_range: bool = False
     setup2_min_rr: float = 3.0
     enable_pp_early: bool = False
-    enable_mtf_defensive_sl: bool = True
+    enable_mtf_retest_entry: bool = False
     enable_multi_order_grid: bool = True
     grid_weighting_mode: GridWeightingMode = "notional_asymmetric"
 
