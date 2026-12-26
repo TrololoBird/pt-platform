@@ -602,3 +602,77 @@ def test_missing_prefix_marks_incomplete_d2_13(db: DBWriter) -> None:
     assert row["cancel_reason"] == "MISSING_PREFIX_BARS"
     assert row["filled_at_ms"] is None
     assert row["result_r"] is None
+
+
+def test_zone_retired_passes_tick_size_and_lower_tf_volume_bars(
+    db: DBWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    import pt_platform.collector.signal_tracker as st_mod
+    from pt_platform.core.types import TF_MS
+    from pt_platform.indicators.common import OHLCVArrays
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+
+    step = TF_MS["1h"]
+    ts_list = [1_700_000_000_000 + i * step for i in range(30)]
+    for t in ts_list:
+        db.execute(
+            """INSERT OR REPLACE INTO candles(
+                symbol,tf,open_ts,close_ts,open,high,low,close,volume,quote_volume,
+                taker_buy_quote_volume
+            ) VALUES ('BTC/USDT:USDT','1h',?,?,100,101,99,100,10,1000,500)""",
+            (t, t + step - 1),
+        )
+    # Seed 5m lower-TF candles spanning the 1h window so load_frvp_source_bars resolves '5m'.
+    step5 = TF_MS["5m"]
+    for t5 in range(ts_list[0], ts_list[-1] + step, step5):
+        db.execute(
+            """INSERT OR REPLACE INTO candles(
+                symbol,tf,open_ts,close_ts,open,high,low,close,volume,quote_volume,
+                taker_buy_quote_volume
+            ) VALUES ('BTC/USDT:USDT','5m',?,?,100,101,99,100,2,200,100)""",
+            (t5, t5 + step5 - 1),
+        )
+    db.execute(
+        """INSERT OR REPLACE INTO instruments(symbol,exchange_id,base,quote,tick_size,step_size,
+           min_qty,min_notional,price_precision,amount_precision,volume_24h_usdt,tradable_on_bingx,
+           is_active,updated_at_ms)
+           VALUES ('BTC/USDT:USDT','binanceusdm','BTC','USDT',0.25,0.001,0.001,5.0,2,3,1e8,1,1,1)"""
+    )
+    captured: dict[str, object] = {}
+
+    def fake_detect(
+        ohlcv: OHLCVArrays,
+        *,
+        symbol: str = "",
+        tf: str = "",
+        tick_size: float = 0.0,
+        volume_bars: OHLCVArrays | None = None,
+        volume_source_tf: str = "",
+    ) -> LiquidityDetectorResult:
+        _ = (symbol, tf)
+        captured["tick_size"] = tick_size
+        captured["volume_source_tf"] = volume_source_tf
+        captured["has_volume_bars"] = volume_bars is not None and len(volume_bars) > 0
+        n = len(ohlcv)
+        z = np.zeros(n, dtype=np.int64)
+        return LiquidityDetectorResult(
+            (), z, z, z, z, z, np.zeros(n, dtype=np.bool_), z
+        )
+
+    monkeypatch.setattr(st_mod, "compute_liquidity_detector", fake_detect)
+    state: dict[str, object] = {
+        "symbol": "BTC/USDT:USDT",
+        "tf": "1h",
+        "zone_id": f"futures:BTC/USDT:USDT:1h:BASE:{ts_list[1]}:{ts_list[5]}",
+        "direction": "LONG",
+        "created_at_ms": ts_list[-1] + step - 1,
+        "meta_json": "{}",
+    }
+    st_mod._zone_retired(db, state, ts_list[-1] + step - 1, {})
+    assert captured == {
+        "tick_size": 0.25,
+        "volume_source_tf": "5m",
+        "has_volume_bars": True,
+    }

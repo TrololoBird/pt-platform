@@ -37,7 +37,7 @@ from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_spot, refresh_futures
 from pt_platform.collector.signal_tracker import track_signals
 from pt_platform.config import PlatformConfig, capture_build_info
-from pt_platform.core.json_codec import dumps_str, loads
+from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import (
     TF_MS,
     Candle,
@@ -1007,11 +1007,22 @@ class CollectorService:
             if any(s == c.symbol and TF_MS[h] > TF_MS[c.tf] for s, h in blocked):
                 effective_blocked.add((c.symbol, c.tf))
         self._batch = CloseBatch()
+        recoverable_errors = (
+            ValueError,
+            KeyError,
+            TypeError,
+            ArithmeticError,
+            IndexError,
+            LookupError,
+            JSONDecodeError,
+            sqlite3.IntegrityError,
+            sqlite3.DataError,
+        )
         for c in chunk:
             if (c.symbol, c.tf) not in effective_blocked:
                 try:
                     self._batch.prepare(self._writer, self._analysis, c)
-                except Exception as exc:
+                except recoverable_errors as exc:
                     LOGGER.exception(
                         "Cannot prepare %s %s open_ts=%d", c.symbol, c.tf, c.open_ts
                     )
@@ -1028,7 +1039,7 @@ class CollectorService:
                     plans_written += p_w
                     alerts_written += a_w
                     ok_bars.append(c)
-                except Exception as exc:
+                except recoverable_errors as exc:
                     del self._batch.traces[before:]
                     effective_blocked.add((c.symbol, c.tf))
                     LOGGER.exception(

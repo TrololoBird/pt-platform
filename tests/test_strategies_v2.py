@@ -726,3 +726,54 @@ def test_breaker_setup2_requires_confirmed_range_and_respects_htf_obstacles() ->
     assert res_no_split.plan is not None
     assert loads(res_no_split.plan.meta_json)["pp_split_with_true"] is False
     assert res_no_split.plan.risk_scale == pytest.approx(0.5)
+
+
+def test_setup2_zone_id_is_invariant_under_window_shift() -> None:
+    from pt_platform.indicators.accumulation import Accumulation
+    from pt_platform.strategies.profile_strategy import _evaluate_setup2_range
+
+    n = 41
+    ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * TF_MS["1h"]
+    full = OHLCVArrays(
+        open_ts=ts,
+        open=np.full(n, 102.0),
+        high=np.full(n, 110.0),
+        low=np.full(n, 100.0),
+        close=np.full(n, 100.5),
+        volume=np.full(n, 1000.0),
+        quote_volume=np.full(n, 1000.0),
+        taker_buy_quote_volume=np.full(n, 500.0),
+        close_ts=ts + TF_MS["1h"] - 1,
+    )
+    shifted = OHLCVArrays(
+        open_ts=ts[1:],
+        open=full.open[1:],
+        high=full.high[1:],
+        low=full.low[1:],
+        close=full.close[1:],
+        volume=full.volume[1:],
+        quote_volume=full.quote_volume[1:],
+        taker_buy_quote_volume=full.taker_buy_quote_volume[1:],
+        close_ts=ts[1:] + TF_MS["1h"] - 1,
+    )
+    box_full = Accumulation(start_idx=5, end_idx=39, bottom=100.0, top=110.0, touches=4)
+    box_shift = Accumulation(start_idx=4, end_idx=38, bottom=100.0, top=110.0, touches=4)
+    ev1 = _evaluate_setup2_range(
+        symbol="BTC/USDT:USDT", tf="1h", bars=full, box=box_full, zones=(),
+        price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+        bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=Context(()),
+        tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+        now_ms=int(ts[-1]) + TF_MS["1h"],
+    )
+    ev2 = _evaluate_setup2_range(
+        symbol="BTC/USDT:USDT", tf="1h", bars=shifted, box=box_shift, zones=(),
+        price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+        bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=Context(()),
+        tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+        now_ms=int(ts[-1]) + TF_MS["1h"],
+    )
+    assert ev1 is not None and ev1.plan is not None
+    assert ev2 is not None and ev2.plan is not None
+    z1 = loads(ev1.plan.meta_json)["zone_id"]
+    z2 = loads(ev2.plan.meta_json)["zone_id"]
+    assert z1 == z2 == f"futures:BTC/USDT:USDT:1h:SETUP2:{int(ts[5])}"

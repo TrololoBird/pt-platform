@@ -249,3 +249,33 @@ def test_telegram_rate_limiter_paces_non_p0_at_1_per_sec() -> None:
     assert lim.wait_time_s(priority=PRIORITY_P1, now_s=10.2) == pytest.approx(0.8)
     assert lim.wait_time_s(priority=PRIORITY_P1, now_s=11.0) == 0.0
     assert lim.wait_time_s(priority=PRIORITY_P0, now_s=10.2) == 0.0
+
+
+def test_fifo_same_timestamp_entry_and_sl_records_closed_loss(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        for coid, ex_id, pid, side, role in [
+            ("e1", "10", "p1", "BUY", "ENTRY"),
+            ("x1", "11", "p1", "SELL", "SL"),
+        ]:
+            writer.execute(
+                """INSERT INTO orders(client_order_id,exchange_order_id,account_id,mode,plan_id,
+                   symbol,side,order_type,owner,role,status,amount,created_at_ms,updated_at_ms)
+                   VALUES (?,?,'A','LIVE',?, ?,?,'LIMIT','BOT',?,'FILLED',1,1,1)""",
+                (coid, ex_id, pid, SYMBOL, side, role),
+            )
+        # Same-ms ENTRY and protective SL with NO prior open lot -> ENTRY must open before SL.
+        for fid, coid, ex_id, side, px, ts in [
+            ("f_sl", "x1", "11", "SELL", 98.0, 1000),
+            ("f_en", "e1", "10", "BUY", 100.0, 1000),
+        ]:
+            writer.execute(
+                """INSERT INTO fills(fill_id,account_id,mode,client_order_id,exchange_order_id,
+                   symbol,side,price,amount,fee,fee_currency,ts_ms)
+                   VALUES (?,'A','LIVE',?,?,?, ?,?,1.0,0.0,'USDT',?)""",
+                (fid, coid, ex_id, SYMBOL, side, px, ts),
+            )
+        assert reconstruct_trades_pnl_from_fills(writer, SYMBOL, account_id="A", mode="LIVE") == 1
+        row = writer.fetchone("SELECT plan_id, entry_price, exit_price, net_pnl FROM trades_pnl")
+        assert row is not None
+        assert tuple(row) == ("p1", 100.0, 98.0, -2.0)

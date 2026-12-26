@@ -393,7 +393,7 @@ def _evaluate_setup2_range(
     if direction in occupied:
         return None
     start_ts = int(bars.open_ts[box.start_idx])
-    zone_id = f"futures:{symbol}:{tf}:SETUP2:{box.start_idx}:{start_ts}"
+    zone_id = f"futures:{symbol}:{tf}:SETUP2:{start_ts}"
     if registered and (zone_id, direction) in registered:
         return None
     entry = round_tick(box.bottom if direction == "LONG" else box.top, tick_size)

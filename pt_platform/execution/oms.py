@@ -1711,7 +1711,7 @@ class OrderManagementSystem:
     def compute_portfolio_risk(self, *, now_ms: int) -> tuple[float, float]:
         """Compute non-BE concurrent risk USDT and 7-day realized loss USDT from execution.db."""
         pos_rows = self._writer.fetchall(
-            """SELECT p.symbol, p.side, p.amount, p.entry_price,
+            """SELECT p.symbol, p.position_side, p.side, p.amount, p.entry_price,
                       COALESCE(
                           NULLIF(p.sl_price, 0),
                           (
@@ -1737,17 +1737,30 @@ class OrderManagementSystem:
             (self.account_id, self.mode),
         )
         ord_rows = self._writer.fetchall(
-            """SELECT amount, filled, price, sl_price
-               FROM orders
-               WHERE account_id = ? AND mode = ? AND role = 'ENTRY'
-                 AND status IN (
-                     'QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED'
+            """SELECT o.symbol, o.position_side, o.plan_id, o.status,
+                      o.amount, o.filled, o.price, o.sl_price,
+                      COALESCE(
+                          (
+                              SELECT SUM(t.amount) FROM trades_pnl t
+                              WHERE t.account_id = o.account_id AND t.mode = o.mode
+                                AND t.symbol = o.symbol AND t.position_side = o.position_side
+                                AND t.plan_id = o.plan_id
+                          ),
+                          0.0
+                      ) AS closed_qty
+               FROM orders o
+               WHERE o.account_id = ? AND o.mode = ? AND o.role = 'ENTRY'
+                 AND o.status IN (
+                     'QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED', 'FILLED'
                  );""",
             (self.account_id, self.mode),
         )
         open_risk = 0.0
+        pos_qty_remaining: dict[tuple[str, str], float] = {}
         for r in pos_rows:
             amt = abs(float(r["amount"]))
+            key = (str(r["symbol"]), str(r["position_side"] or "BOTH"))
+            pos_qty_remaining[key] = pos_qty_remaining.get(key, 0.0) + amt
             entry = parse_positive_float(r["entry_price"])
             if entry is None:
                 continue
@@ -1759,15 +1772,34 @@ class OrderManagementSystem:
             in_be = (side == "LONG" and sl >= entry) or (side == "SHORT" and sl <= entry)
             if not in_be:
                 open_risk += amt * abs(entry - sl)
+        non_term_statuses = frozenset(
+            {"QUEUED", "IN_FLIGHT", "SUBMITTED", "WORKING", "PARTIALLY_FILLED"}
+        )
         for r in ord_rows:
+            status_str = str(r["status"] or "").upper()
             amt_val = parse_finite_float(r["amount"], 0.0)
             filled_val = parse_finite_float(r["filled"], 0.0)
-            rem = max(amt_val - filled_val, 0.0)
+            closed_val = parse_finite_float(r["closed_qty"], 0.0)
             px = parse_positive_float(r["price"])
-            if rem <= 0.0 or px is None:
+            if px is None:
                 continue
             sl = parse_positive_float(r["sl_price"])
-            open_risk += rem * (abs(px - sl) if sl is not None else px)
+            risk_per_unit = abs(px - sl) if sl is not None else px
+            if status_str in non_term_statuses:
+                rem = max(amt_val - filled_val, 0.0)
+                if rem > 0.0:
+                    open_risk += rem * risk_per_unit
+            # Carry filled risk not yet reflected in positions snapshot (subtracting closed qty).
+            eff_filled = max(filled_val, amt_val) if status_str == "FILLED" else filled_val
+            net_filled = max(eff_filled - closed_val, 0.0)
+            if net_filled > 0.0:
+                key = (str(r["symbol"]), str(r["position_side"] or "BOTH"))
+                avail_pos = pos_qty_remaining.get(key, 0.0)
+                covered = min(net_filled, avail_pos)
+                pos_qty_remaining[key] = max(avail_pos - covered, 0.0)
+                unreflected = max(net_filled - covered, 0.0)
+                if unreflected > 0.0:
+                    open_risk += unreflected * risk_per_unit
 
         week_ago_ms = max(now_ms - 7 * 86_400_000, 0)
         pnl_row = self._writer.fetchone(

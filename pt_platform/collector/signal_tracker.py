@@ -17,7 +17,11 @@ from pt_platform.indicators.liquidity_detector import (
     compute_liquidity_detector,
 )
 from pt_platform.storage.db import DBWriter
-from pt_platform.storage.market_store import load_market_snapshot, seed_signal_outcomes
+from pt_platform.storage.market_store import (
+    load_frvp_source_bars,
+    load_market_snapshot,
+    seed_signal_outcomes,
+)
 from pt_platform.storage.outcome_context import (
     LEGACY_EXCURSION_FORMULA,
     PRICE_RISK_FORMULA,
@@ -295,7 +299,30 @@ def _zone_retired(
         if snap is None or int(snap.close_ts[-1]) != end:
             return None
         bars = OHLCVArrays.from_snapshot(snap, include_oi=False)
-        result = compute_liquidity_detector(bars, symbol=symbol, tf=tf)
+        inst_row = writer.fetchone("SELECT tick_size FROM instruments WHERE symbol=?", (symbol,))
+        tick_size = (
+            float(inst_row[0])
+            if inst_row is not None and inst_row[0] is not None and float(inst_row[0]) > 0.0
+            else 0.0
+        )
+        vol_bars: OHLCVArrays | None = None
+        vol_tf = ""
+        if tf in ("15m", "1h", "4h", "1d") and len(bars) > 0 and bars.close_ts is not None:
+            vol_bars, vol_tf = load_frvp_source_bars(
+                writer,
+                symbol,
+                tf,
+                min_open_ts=int(bars.open_ts[0]),
+                max_close_ts=int(bars.close_ts[-1]),
+            )
+        result = compute_liquidity_detector(
+            bars,
+            symbol=symbol,
+            tf=tf,
+            tick_size=tick_size,
+            volume_bars=vol_bars,
+            volume_source_tf=vol_tf,
+        )
         cache[key] = int(snap.open_ts[0]), {z.zone_id: z for z in result.zones}, bars
     first, zones, snap_bars = cache[key]
     zone = zones.get(state["zone_id"])

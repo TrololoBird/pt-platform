@@ -1635,3 +1635,56 @@ def test_emergency_close_empty_position_snapshot_and_working_row_block_retry(
         )
         assert ok_w is False
         assert emg_calls == 0
+
+
+def test_compute_portfolio_risk_preserves_filled_risk_before_position_snapshot(
+    tmp_path: Path,
+) -> None:
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=ProtectionGateway())
+        # amount=10, entry=100, sl=99 -> total risk = 10.0 USDT even before positions arrives.
+        writer.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, plan_id, symbol, side, order_type,
+                owner, role, position_side, status, price, sl_price, amount, filled,
+                created_at_ms, updated_at_ms
+            ) VALUES ('e_pf', ?, ?, 'plan_pf', 'ETH/USDT:USDT', 'BUY', 'LIMIT',
+                      'BOT', 'ENTRY', 'BOTH', 'PARTIALLY_FILLED', 100.0, 99.0, 10.0, 6.0, 1, 1)""",
+            (oms.account_id, oms.mode),
+        )
+        risk_partial, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_partial == pytest.approx(10.0)
+
+        writer.execute(
+            "UPDATE orders SET status='FILLED', filled=10.0 WHERE client_order_id='e_pf'"
+        )
+        risk_filled_no_pos, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_filled_no_pos == pytest.approx(10.0)
+
+        # Once position snapshot catches up, risk remains 10.0 (no double counting).
+        writer.execute(
+            """INSERT INTO positions (
+                account_id, mode, symbol, position_side, side, amount, entry_price, sl_price,
+                origin, event_ts_ms, updated_at_ms
+            ) VALUES (?, ?, 'ETH/USDT:USDT', 'BOTH', 'LONG', 10.0, 100.0, 99.0, 'BOT', 2, 2)""",
+            (oms.account_id, oms.mode),
+        )
+        risk_with_pos, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_with_pos == pytest.approx(10.0)
+
+        # Once position is closed via trades_pnl, risk drops to 0.0.
+        writer.execute("UPDATE positions SET amount=0.0 WHERE symbol='ETH/USDT:USDT'")
+        writer.execute(
+            """INSERT INTO trades_pnl (
+                trade_id, account_id, mode, plan_id, symbol, position_side, side,
+                entry_price, exit_price, amount, gross_pnl, fee_total, net_pnl, fee_currency,
+                opened_at_ms, closed_at_ms
+            ) VALUES ('t_pf', ?, ?, 'plan_pf', 'ETH/USDT:USDT', 'BOTH', 'LONG',
+                      100.0, 101.0, 10.0, 10.0, 0.0, 10.0, 'USDT', 1, 5_000)""",
+            (oms.account_id, oms.mode),
+        )
+        risk_closed, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_closed == pytest.approx(0.0)

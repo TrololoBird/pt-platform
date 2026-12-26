@@ -123,6 +123,23 @@ def test_poison_pill_bar_isolated_and_quarantined(
         assert "signal_eval_errors" in snap["degraded_reasons"]
         assert snap.get("worker_errors", 0) >= 3
         assert snap.get("dead_letter_count", 0) == 1
+
+        # Systemic failures (e.g. MemoryError) must propagate, never quarantine valid bars.
+        bar_sys = replace(_bars()[-1], symbol="SYS/USDT:USDT", tf="15m")
+        write_candles(svc._writer, [bar_sys], queue_evaluation=True)
+
+        def fail_oom(c, now_ms):
+            raise MemoryError("simulated OOM")
+
+        monkeypatch.setattr(svc, "_evaluate_single_bar_sync", fail_oom)
+        with pytest.raises(MemoryError):
+            svc._eval_chunk_sync([bar_sys], set())
+        assert (
+            svc._writer.fetchone(
+                "SELECT 1 FROM eval_dead_letters WHERE symbol='SYS/USDT:USDT'"
+            )
+            is None
+        )
     finally:
         svc._writer.close()
 
