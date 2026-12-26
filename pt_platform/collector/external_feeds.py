@@ -7,7 +7,7 @@ import logging
 import math
 import time
 from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import aiohttp
 
@@ -24,6 +24,7 @@ _COINGECKO_STABLES_URL = (
 )
 
 
+@runtime_checkable
 class HttpSessionLike(Protocol):
     """Minimal aiohttp ClientSession subset for typed testing without mocks of aiohttp."""
 
