@@ -554,32 +554,10 @@ def test_p0_1_grid_rechecks_gate_per_leg_and_breaks_on_sl_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P0-1: pre_send_gate runs before every leg; SL failure on leg1 aborts leg2/leg3."""
-    with DBWriter(tmp_path / "exec.db") as writer:
-        ensure_execution_schema(writer)
-        gw = _StubGateway()
-        sent_coids: list[str] = []
 
-        async def fake_entry(**kwargs: Any) -> dict[str, Any]:
-            coid = str(kwargs["client_order_id"])
-            sent_coids.append(coid)
-            return {
-                "id": f"ex_{len(sent_coids)}",
-                "clientOrderId": coid,
-                "symbol": kwargs["symbol"],
-                "side": kwargs["side"],
-                "type": "limit",
-                "status": "open",
-                "price": kwargs["price"],
-                "amount": kwargs["amount"],
-                "filled": 0.0,
-                "remaining": kwargs["amount"],
-                "info": {"positionSide": "BOTH"},
-            }
-
-        monkeypatch.setattr(gw, "create_entry_order", fake_entry)
-        oms = OrderManagementSystem(writer=writer, gateway=gw, enable_multi_order_grid=True)
-        plan = TradePlan(
-            plan_id="grid_gate_1",
+    def _grid_plan(pid: str) -> TradePlan:
+        return TradePlan(
+            plan_id=pid,
             symbol="BTC/USDT:USDT",
             tf="4h",
             strategy="profile_strategy",
@@ -608,6 +586,32 @@ def test_p0_1_grid_rechecks_gate_per_leg_and_breaks_on_sl_failure(
                 }
             ),
         )
+
+    with DBWriter(tmp_path / "exec.db") as writer:
+        ensure_execution_schema(writer)
+        gw = _StubGateway()
+        sent_coids: list[str] = []
+
+        async def fake_entry(**kwargs: Any) -> dict[str, Any]:
+            coid = str(kwargs["client_order_id"])
+            sent_coids.append(coid)
+            return {
+                "id": f"ex_{len(sent_coids)}",
+                "clientOrderId": coid,
+                "symbol": kwargs["symbol"],
+                "side": kwargs["side"],
+                "type": "limit",
+                "status": "open",
+                "price": kwargs["price"],
+                "amount": kwargs["amount"],
+                "filled": 0.0,
+                "remaining": kwargs["amount"],
+                "info": {"positionSide": "BOTH"},
+            }
+
+        monkeypatch.setattr(gw, "create_entry_order", fake_entry)
+        oms = OrderManagementSystem(writer=writer, gateway=gw, enable_multi_order_grid=True)
+        plan = _grid_plan("grid_gate_1")
         gate_calls = 0
 
         def gate() -> str | None:
@@ -659,36 +663,7 @@ def test_p0_1_grid_rechecks_gate_per_leg_and_breaks_on_sl_failure(
         monkeypatch.setattr(gw2, "create_entry_order", fake_entry_filled)
         oms2 = OrderManagementSystem(writer=writer2, gateway=gw2, enable_multi_order_grid=True)
         monkeypatch.setattr(oms2, "verify_or_repair_protection", AsyncMock(return_value=False))
-        plan2 = TradePlan(
-            plan_id="grid_sl_fail",
-            symbol="BTC/USDT:USDT",
-            tf="4h",
-            strategy="profile_strategy",
-            strategy_bar_ts=1_700_000_000_000,
-            direction="LONG",
-            entry_mode="POST_ONLY",
-            entry_price=100.0,
-            sl_price=95.0,
-            tp_price=115.0,
-            created_at_ms=1_700_000_000_000,
-            expires_at_ms=0,
-            risk_scale=1.0,
-            reason="grid",
-            meta_json=dumps_str(
-                {
-                    "policy_version": "profile-2026",
-                    "setup_class": "AUTO_LIMIT",
-                    "entry_origin": "FRVP_POC",
-                    "setup_type": "PURE_BASE",
-                    "target_source": "HTF_POC",
-                    "risk_scale": 1.0,
-                    "grid_legs": [
-                        {"leg": 1, "price": 100.0, "weight": 0.3},
-                        {"leg": 2, "price": 98.0, "weight": 0.7},
-                    ],
-                }
-            ),
-        )
+        plan2 = _grid_plan("grid_sl_fail")
         async def recheck_ok2() -> tuple[float, str]:
             return 1.0, "OK"
 

@@ -846,6 +846,35 @@ class OrderManagementSystem:
                 raise ValueError(f"Unlinked {role} blocks replacement")
             attempt = _make_unique_coid(plan_id, role.lower())
             attempt_now = int(time.time() * 1000)
+
+            def _persist_in_flight(coid: str, trig_price: float, ts_ms: int) -> None:
+                self.persist_queued_order(
+                    OrderState(
+                        client_order_id=coid,
+                        exchange_order_id=None,
+                        plan_id=plan_id,
+                        symbol=symbol,
+                        side="BUY" if close_side == "buy" else "SELL",
+                        order_type=kind,
+                        status=OrderStatus.IN_FLIGHT,
+                        price=trig_price,
+                        amount=amount,
+                        filled=0.0,
+                        avg_price=None,
+                        sl_price=trig_price if role == "SL" else None,
+                        tp_price=trig_price if role == "TP" else None,
+                        created_at_ms=ts_ms,
+                        updated_at_ms=ts_ms,
+                        owner="BOT",
+                        role=role,
+                        reduce_only=True,
+                        position_side=ps,
+                        expires_at_ms=None,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                    )
+                )
+
             record_oms_event(
                 self._writer,
                 account_id=self.account_id,
@@ -868,32 +897,7 @@ class OrderManagementSystem:
                              AND exchange_order_id=? AND owner='BOT' AND role=?""",
                         (int(time.time() * 1000), *scope, oid, role),
                     )
-                self.persist_queued_order(
-                    OrderState(
-                        client_order_id=attempt,
-                        exchange_order_id=None,
-                        plan_id=plan_id,
-                        symbol=symbol,
-                        side="BUY" if close_side == "buy" else "SELL",
-                        order_type=kind,
-                        status=OrderStatus.IN_FLIGHT,
-                        price=price,
-                        amount=amount,
-                        filled=0.0,
-                        avg_price=None,
-                        sl_price=price if role == "SL" else None,
-                        tp_price=price if role == "TP" else None,
-                        created_at_ms=attempt_now,
-                        updated_at_ms=attempt_now,
-                        owner="BOT",
-                        role=role,
-                        reduce_only=True,
-                        position_side=ps,
-                        expires_at_ms=None,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                    )
-                )
+                _persist_in_flight(attempt, price, attempt_now)
                 response = await self._gw.place_protection_order(
                     symbol=symbol,
                     close_side=close_side,
@@ -932,33 +936,7 @@ class OrderManagementSystem:
                             fb,
                         )
                         fb_attempt = _make_unique_coid(plan_id, "slfb")
-                        fb_now = int(time.time() * 1000)
-                        self.persist_queued_order(
-                            OrderState(
-                                client_order_id=fb_attempt,
-                                exchange_order_id=None,
-                                plan_id=plan_id,
-                                symbol=symbol,
-                                side="BUY" if close_side == "buy" else "SELL",
-                                order_type=kind,
-                                status=OrderStatus.IN_FLIGHT,
-                                price=fb,
-                                amount=amount,
-                                filled=0.0,
-                                avg_price=None,
-                                sl_price=fb,
-                                tp_price=None,
-                                created_at_ms=fb_now,
-                                updated_at_ms=fb_now,
-                                owner="BOT",
-                                role=role,
-                                reduce_only=True,
-                                position_side=ps,
-                                expires_at_ms=None,
-                                account_id=self.account_id,
-                                mode=self.mode,
-                            )
-                        )
+                        _persist_in_flight(fb_attempt, fb, int(time.time() * 1000))
                         try:
                             fb_resp = await self._gw.place_protection_order(
                                 symbol=symbol,
