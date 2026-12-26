@@ -261,7 +261,7 @@ def test_spot_1d_requests_full_window_once_for_young_assets() -> None:
 def _futures_inst(base: str, *, active: bool = True) -> Instrument:
     return Instrument(
         f"{base}/USDT:USDT", f"{base}USDT", base, "USDT", 1, 1, 1, 1, 1, 1, 1,
-        True, active, 100, True, True, 99,
+        True, active, 100, True, 99,
     )
 
 
@@ -303,7 +303,7 @@ def test_bingx_catalog_loss_preserves_stored_eligibility(
                 assert len(refreshed) == 1
                 assert refreshed[0].volume_24h_usdt == 0
                 write_instruments(writer, refreshed)
-                assert backfill.cached_bingx_catalog(writer) == {old.symbol: (True, True, 99)}
+                assert backfill.cached_bingx_catalog(writer) == {old.symbol: (True, 99)}
                 cached = await rest.discover_instruments(
                     backfill.cached_bingx_catalog(writer), refresh=False,
                 )
@@ -611,7 +611,13 @@ def test_spot_1d_detects_internal_gap_and_keeps_ready_false_on_failure(
 
     async def run() -> None:
         with DBWriter(tmp_path / "spot_gap.db") as writer:
+            from pt_platform.storage.market_store import write_spot_instruments
+
             writer.init_schema(MARKET_SCHEMA_SQL)
+            write_spot_instruments(
+                writer,
+                [SpotInstrument("GAP/USDT", "GAPUSDT", "GAP", "USDT", "GAP/USDT:USDT", True, 1)],
+            )
             write_spot_candles_1d(writer, gapped_bars)
             assert "GAP/USDT" in get_spot_1d_gaps(writer, expected_open, 500)
 
@@ -1037,6 +1043,16 @@ def test_spot_1d_gaps_catches_missing_window_start_only_when_older_history_exist
     writer = DBWriter(tmp_path / "spot_leading_gap.db")
     try:
         writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        from pt_platform.core.types import SpotInstrument
+        from pt_platform.storage.market_store import write_spot_instruments
+
+        write_spot_instruments(
+            writer,
+            [
+                SpotInstrument("LEADGAP/USDT", "LEADGAPUSDT", "LEADGAP", "USDT", None, True, 1),
+                SpotInstrument("YOUNG/USDT", "YOUNGUSDT", "YOUNG", "USDT", None, True, 1),
+            ],
+        )
         # Missing exact win_start (day 101) WITH older history (days 95..100)
         lead_gap_days = [i for i in range(95, 601) if i != 101]
         write_spot_candles_1d(

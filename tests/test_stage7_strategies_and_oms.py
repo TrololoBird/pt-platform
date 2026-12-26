@@ -1,4 +1,4 @@
-"""Unit tests for Stage 7: strategies, Pre-Trade Risk Gate, OMS persistence, and BingX VST."""
+"""Unit tests for Stage 7: strategies, Pre-Trade Risk Gate, OMS persistence, and BingX LIVE."""
 
 from __future__ import annotations
 
@@ -229,7 +229,7 @@ def test_oms_persistence_ws_updates_and_gateway_error_classification(tmp_path: P
     assert classify_ccxt_error(ccxt.RateLimitExceeded("429")) == GatewayErrorKind.RATE_LIMIT
     assert classify_ccxt_error(ccxt.InvalidOrder("bad qty")) == GatewayErrorKind.REJECT
 
-    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+    gw = BingXGateway(ExecutionConfig())
     with DBWriter(tmp_path / "execution.db") as writer:
         writer.init_schema(EXECUTION_SCHEMA_SQL)
         oms = OrderManagementSystem(writer=writer, gateway=gw)

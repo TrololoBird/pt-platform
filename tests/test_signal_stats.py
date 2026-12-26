@@ -38,7 +38,7 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(
             )
             conn.execute(
                 """INSERT INTO signal_outcomes (
-                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx_vst,
+                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
                 entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,tp1_hit,
                 same_bar_conflict,result_r,mfe_r,mae_r,updated_at_ms)
                 VALUES (?, 'BTC', ?, 'LONG', 'profile_strategy', 'BASE', ?,
@@ -50,7 +50,7 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(
             (floating, floating),
         )
     with ReadOnlyPool(path) as pool:
-        page = load_signal_stats(pool, since_ms=0, tf="all", vst_only=False, limit=1)
+        page = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=1)
         s = page.summary
         assert (s.total_signals, s.filled_count, s.closed_count, s.active_count) == (6, 4, 3, 1)
         assert (s.total_net_r, s.avg_net_r, s.profit_factor_r) == (1.5, 0.5, 2)
@@ -59,7 +59,7 @@ def test_summary_excludes_floating_returns_and_filters_before_limit(
         assert [g.filled for g in page.by_tf] == [3, 1]
         assert page.by_direction[0].closed == page.by_structure[0].closed == 3
         assert len(page.items) == 1 and page.items[0].result_r == (floating or 0)
-        subset = load_signal_stats(pool, since_ms=2, tf="1h", vst_only=True, limit=10)
+        subset = load_signal_stats(pool, since_ms=2, tf="1h", bingx_only=True, limit=10)
         assert subset.summary.total_signals == 1 and subset.items[0].status == "HIT_SL"
         assert page.by_stop[0].filled == page.by_liquidity[0].filled == 4
         assert page.top_winners[0].total_net_r == 1.5 and not page.top_losers
@@ -69,8 +69,8 @@ def test_cached_catalog_and_closed_range(tmp_path: Path) -> None:
     dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
     _seed_market_db(dbs.market_db)
     with DBWriter(dbs.market_db) as writer:
-        writer.execute("UPDATE instruments SET tradable_on_bingx_vst=1, bingx_checked_ms=123")
-        assert cached_bingx_catalog(writer)["BTC/USDT:USDT"] == (False, True, 123)
+        writer.execute("UPDATE instruments SET tradable_on_bingx_live=1, bingx_checked_ms=123")
+        assert cached_bingx_catalog(writer)["BTC/USDT:USDT"] == (True, 123)
         writer.execute("""INSERT INTO decision_traces
             (trace_id,symbol,tf,bar_open_ts,bar_close_ts,evaluated_at_ms,verdict,reasons_json)
             SELECT 'trace',symbol,tf,open_ts,close_ts,close_ts,'WATCH',
@@ -120,7 +120,7 @@ def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
     _seed_market_db(path)
     with DBWriter(path) as writer, writer.transaction() as conn:
         rows = [
-            # (id, tf, structure, vst, sl, status, result, meta_json)
+            # (id, tf, structure, bx, sl, status, result, meta_json)
             ("s1", "15m", "PURE_BASE", 1, 99.5, "HIT_TP", 2.0,
              '{"target_source":"SAME_TF_POC","bb_squeeze":true,"htf_1d_bb_squeeze":false}'),
             ("s2", "1h", "TRAP", 0, 98.5, "HIT_SL", -1.0,
@@ -132,7 +132,7 @@ def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
             ("s5", "5m", "BASE_IN_BASE", 1, 99.5, "PENDING", None,
              '{"target_source":"PP","bb_squeeze":true}'),
         ]
-        for pid, tf, structure, vst, sl, status, result, meta in rows:
+        for pid, tf, structure, bx, sl, status, result, meta in rows:
             conn.execute(
                 """INSERT INTO trade_plans VALUES
                 (?, 'BTC', ?, 'profile_strategy', 12, 'LONG', 'LIMIT', 100, ?, 105,
@@ -141,16 +141,16 @@ def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
             )
             conn.execute(
                 """INSERT INTO signal_outcomes (
-                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx_vst,
+                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
                 entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,tp1_hit,
                 same_bar_conflict,result_r,mfe_r,mae_r,updated_at_ms)
                 VALUES (?, 'BTC', ?, 'LONG', 'profile_strategy', ?, ?,
                 100,?,105,1,12,?,0,0,?,1,1,12)""",
-                (pid, tf, structure, vst, sl, status, result),
+                (pid, tf, structure, bx, sl, status, result),
             )
 
     with ReadOnlyPool(path) as pool:
-        page = load_signal_stats(pool, since_ms=0, tf="all", vst_only=False, limit=50)
+        page = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=50)
         assert [g.key for g in page.by_stop] == ["<1%", "1\u20132%", "2\u20134%", ">4%"]
         assert [g.key for g in page.by_tf] == ["5m", "15m", "1h", "4h", "1d"]
         assert [g.key for g in page.by_tf_structure] == [
@@ -166,6 +166,62 @@ def test_signal_stats_stop_order_and_diagnostic_slices(tmp_path: Path) -> None:
             "PP",
             "UNKNOWN",
         ]
-        assert [g.key for g in page.by_vst] == ["VST", "BINANCE_ONLY"]
+        assert [g.key for g in page.by_exchange] == ["BINGX", "BINANCE_ONLY"]
         assert [g.key for g in page.by_bb_squeeze] == ["SQUEEZE", "NO_SQUEEZE", "UNKNOWN"]
         assert [g.key for g in page.by_htf_1d_bb_squeeze] == ["SQUEEZE", "NO_SQUEEZE", "UNKNOWN"]
+
+
+def test_signal_stats_exposes_oms_tp1_be_parity_metrics(tmp_path: Path) -> None:
+    path = tmp_path / "market.db"
+    _seed_market_db(path)
+    with DBWriter(path) as writer, writer.transaction() as conn:
+        for pid, status, res_r, oms_r, be_hit in [
+            ("o1", "HIT_SL", -1.0, 0.8, 1),
+            ("o2", "HIT_TP", 3.0, 2.2, 0),
+            ("o3", "ACTIVE", 0.5, 0.5, 0),
+        ]:
+            conn.execute(
+                """INSERT INTO trade_plans VALUES
+                (?, 'BTC', '1h', 'profile_strategy', 12, 'LONG', 'LIMIT', 100, 98, 106,
+                1, 12, 1, '', '{}')""",
+                (pid,),
+            )
+            conn.execute(
+                """INSERT INTO signal_outcomes (
+                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
+                entry_price,sl_price,tp1_price,tp_price,created_at_ms,expires_at_ms,status,
+                tp1_hit,same_bar_conflict,result_r,oms_result_r,oms_be_hit,mfe_r,mae_r,updated_at_ms)
+                VALUES (?, 'BTC', '1h', 'LONG', 'profile_strategy', 'BASE', 1,
+                100,98,103,106,1,12,?,1,0,?,?,?,2,0.5,12)""",
+                (pid, status, res_r, oms_r, be_hit),
+            )
+    with ReadOnlyPool(path) as pool:
+        page = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=10)
+        assert page.summary.total_net_r == pytest.approx(2.0)
+        assert page.summary.oms_total_net_r == pytest.approx(3.0)
+        assert page.summary.oms_avg_net_r == pytest.approx(1.5)
+        assert page.summary.oms_be_saved_count == 1
+        assert page.items[0].oms_result_r is not None
+
+
+def test_signal_stats_handles_incomplete_status_without_crashing(tmp_path: Path) -> None:
+    path = tmp_path / "market.db"
+    _seed_market_db(path)
+    with DBWriter(path) as writer, writer.transaction() as conn:
+        conn.execute(
+            """INSERT INTO trade_plans VALUES
+            ('inc1', 'BTC', '1h', 'profile_strategy', 12, 'LONG', 'LIMIT', 100, 98, 106,
+            1, 12, 1, '', '{}')"""
+        )
+        conn.execute(
+            """INSERT INTO signal_outcomes (
+            plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
+            entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,
+            cancel_reason,updated_at_ms)
+            VALUES ('inc1', 'BTC', '1h', 'LONG', 'profile_strategy', 'BASE', 1,
+            100,98,106,1,12,'INCOMPLETE','MISSING_PREFIX_BARS',12)"""
+        )
+    with ReadOnlyPool(path) as pool:
+        page = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=10)
+        assert page.summary.total_signals >= 1
+        assert page.summary.expired_no_fill_count >= 1

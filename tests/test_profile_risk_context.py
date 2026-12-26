@@ -253,7 +253,7 @@ def test_daily_tick_geometry_published_to_stats(tmp_path: Path) -> None:
         )
         writer.execute("UPDATE signal_outcomes SET status='CANCELLED_BEFORE_FILL'")
     with ReadOnlyPool(path) as pool:
-        stats = load_signal_stats(pool, since_ms=0, tf="1d", vst_only=False, limit=10)
+        stats = load_signal_stats(pool, since_ms=0, tf="1d", bingx_only=False, limit=10)
         assert stats.by_tf[0].key == "1d"
         assert stats.summary.cancelled_before_fill_count == 1
         assert stats.summary.expired_no_fill_count == stats.summary.filled_count == 0

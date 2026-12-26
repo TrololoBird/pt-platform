@@ -61,7 +61,7 @@ def test_journal_is_scoped_to_lot_and_survives_rebuild(
             '{"setup_type":"bounce","target_source":"zone","entry_origin":"retest",'
             '"policy_version":"profile-2026"}',
         )
-        record_entry_plan(writer, plan, account_id="A", mode="VST")
+        record_entry_plan(writer, plan, account_id="A", mode="LIVE")
         entry, close = ("BUY", "SELL") if side == "LONG" else ("SELL", "BUY")
         writer.execute(
             """INSERT INTO orders(client_order_id,account_id,plan_id,symbol,side,
@@ -77,11 +77,11 @@ def test_journal_is_scoped_to_lot_and_survives_rebuild(
             )
         with writer.transaction() as conn:
             for ts, price in [(9, 80), (21, 106), (25, 97), (31, 150), (25, 97), (15, None)]:
-                record_position_mark(conn, "A", "VST", SYMBOL, "BOTH", side, ts, price)
+                record_position_mark(conn, "A", "LIVE", SYMBOL, "BOTH", side, ts, price)
             for account, mode, ps in [
-                ("B", "VST", "BOTH"),
-                ("A", "LIVE", "BOTH"),
-                ("A", "VST", "LONG"),
+                ("B", "LIVE", "BOTH"),
+                ("A", "SANDBOX", "BOTH"),
+                ("A", "LIVE", "LONG"),
             ]:
                 record_position_mark(conn, account, mode, SYMBOL, ps, side, 15, 130)
         for _ in range(2):
@@ -89,7 +89,7 @@ def test_journal_is_scoped_to_lot_and_survives_rebuild(
         write_executor_heartbeat(
             writer,
             account_id="A",
-            mode="VST",
+            mode="LIVE",
             updated_at_ms=30,
             reconciled=True,
             last_reconcile_ms=30,
@@ -145,12 +145,12 @@ def test_snapshot_uses_receipt_time_and_skips_zero_or_ambiguous_positions(tmp_pa
                 },
             ],
             account_id="A",
-            mode="VST",
+            mode="LIVE",
             hedged=False,
             observed_at_ms=42,
         )
         assert [tuple(r) for r in writer.fetchall("SELECT * FROM position_marks")] == [
-            ("A", "VST", SYMBOL, "BOTH", "SHORT", 42, 97)
+            ("A", "LIVE", SYMBOL, "BOTH", "SHORT", 42, 97)
         ]
 
 
@@ -165,7 +165,7 @@ def test_trades_summary_aggregates_fifo_fragments_per_cycle_without_splitting_me
         writer.execute(
             """INSERT INTO orders(client_order_id,account_id,mode,plan_id,symbol,side,
                order_type,owner,role,status,amount,created_at_ms,updated_at_ms)
-               VALUES ('e_cyc','A','VST','p_cyc',?,'BUY','LIMIT','BOT','ENTRY','FILLED',
+               VALUES ('e_cyc','A','LIVE','p_cyc',?,'BUY','LIMIT','BOT','ENTRY','FILLED',
                        2.0,1,10)""",
             (SYMBOL,),
         )
@@ -178,14 +178,14 @@ def test_trades_summary_aggregates_fifo_fragments_per_cycle_without_splitting_me
             writer.execute(
                 """INSERT INTO fills(fill_id,account_id,mode,client_order_id,symbol,
                    side,price,amount,fee,fee_currency,ts_ms)
-                   VALUES (?,'A','VST',?,?, ?,?,?,0.0,'USDT',?)""",
+                   VALUES (?,'A','LIVE',?,?, ?,?,?,0.0,'USDT',?)""",
                 (fid, "e_cyc" if fid == "f_in" else None, SYMBOL, direction, px, qty, ts),
             )
-        assert reconstruct_trades_pnl_from_fills(writer, SYMBOL, account_id="A", mode="VST") == 2
+        assert reconstruct_trades_pnl_from_fills(writer, SYMBOL, account_id="A", mode="LIVE") == 2
         write_executor_heartbeat(
             writer,
             account_id="A",
-            mode="VST",
+            mode="LIVE",
             updated_at_ms=30,
             reconciled=True,
             last_reconcile_ms=30,
@@ -207,3 +207,45 @@ def test_trades_summary_aggregates_fifo_fragments_per_cycle_without_splitting_me
         assert summary.trades[0].amount == 2.0
     finally:
         runtime.close()
+
+
+def test_fifo_same_timestamp_exit_before_entry(tmp_path: Path) -> None:
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        for coid, ex_id, pid, side, role in [
+            ("e1", "10", "p1", "BUY", "ENTRY"),
+            ("x1", "11", "p1", "SELL", "SL"),
+            ("e2", "12", "p2", "BUY", "ENTRY"),
+        ]:
+            writer.execute(
+                """INSERT INTO orders(client_order_id,exchange_order_id,account_id,mode,plan_id,
+                   symbol,side,order_type,owner,role,status,amount,created_at_ms,updated_at_ms)
+                   VALUES (?,?,'A','LIVE',?, ?,?,'LIMIT','BOT',?,'FILLED',1,1,1)""",
+                (coid, ex_id, pid, SYMBOL, side, role),
+            )
+        # First entry at ts=10; SL exit and new entry BOTH at ts=20.
+        for fid, coid, ex_id, side, px, ts in [
+            ("f1", "e1", "10", "BUY", 100.0, 10),
+            ("f2", "e2", "12", "BUY", 105.0, 20),
+            ("f3", "x1", "11", "SELL", 98.0, 20),
+        ]:
+            writer.execute(
+                """INSERT INTO fills(fill_id,account_id,mode,client_order_id,exchange_order_id,
+                   symbol,side,price,amount,fee,fee_currency,ts_ms)
+                   VALUES (?,'A','LIVE',?,?,?, ?,?,1.0,0.0,'USDT',?)""",
+                (fid, coid, ex_id, SYMBOL, side, px, ts),
+            )
+        assert reconstruct_trades_pnl_from_fills(writer, SYMBOL, account_id="A", mode="LIVE") == 1
+        row = writer.fetchone("SELECT plan_id, entry_price, exit_price, net_pnl FROM trades_pnl")
+        assert row is not None
+        assert tuple(row) == ("p1", 100.0, 98.0, -2.0)
+
+
+def test_telegram_rate_limiter_paces_non_p0_at_1_per_sec() -> None:
+    from pt_platform.delivery.telegram import PRIORITY_P0, PRIORITY_P1, SlidingWindowRateLimiter
+
+    lim = SlidingWindowRateLimiter(max_per_window=16, window_s=60.0, p0_reserve=3)
+    lim.record_send(now_s=10.0)
+    assert lim.wait_time_s(priority=PRIORITY_P1, now_s=10.2) == pytest.approx(0.8)
+    assert lim.wait_time_s(priority=PRIORITY_P1, now_s=11.0) == 0.0
+    assert lim.wait_time_s(priority=PRIORITY_P0, now_s=10.2) == 0.0

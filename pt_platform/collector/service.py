@@ -32,6 +32,7 @@ from pt_platform.collector.backfill import (
 )
 from pt_platform.collector.binance_ws import BinanceMarketWS
 from pt_platform.collector.close_batch import PRIORITY, CloseBatch, CloseTiming, QueueItem
+from pt_platform.collector.external_feeds import refresh_external_feeds
 from pt_platform.collector.orderbook_worker import OrderBookWorker
 from pt_platform.collector.scanners import publish_spot, refresh_futures
 from pt_platform.collector.signal_tracker import track_signals
@@ -61,6 +62,7 @@ from pt_platform.storage.market_store import (
     load_spot_market_snapshot,
     prune_auxiliary_tables,
     prune_candles_for_tf,
+    record_eval_failure,
     registered_zones,
     write_alert,
     write_candles,
@@ -88,6 +90,9 @@ _MAX_PENDING_FORCE_ORDERS = 10_000
 _HEAL_RETRY_S = 15.0
 _MAX_HEAL_QUEUE = 64
 _SIGNAL_CHUNK_SIZE = 24
+_MAX_EVAL_ATTEMPTS = 3
+_STALL_PENDING_THRESHOLD = 50
+_STALL_DURATION_S = 120.0
 
 
 def _alert_id(module: str, symbol: str, tf: str, bar_ts: int, tag: str) -> str:
@@ -204,6 +209,12 @@ class CollectorService:
         self._policy = StrategyPolicy(
             max_stop_pct=config.execution.effective_max_stop_pct,
             min_stop_pct=config.execution.min_stop_pct,
+            enable_setup2_range=config.execution.enable_setup2_range,
+            setup2_min_rr=config.execution.setup2_min_rr,
+            enable_pp_early=config.execution.enable_pp_early,
+            enable_mtf_defensive_sl=config.execution.enable_mtf_defensive_sl,
+            enable_multi_order_grid=config.execution.enable_multi_order_grid,
+            grid_weighting_mode=config.execution.grid_weighting_mode,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
         self._higher = HigherTimeframes(self._writer)
@@ -244,6 +255,14 @@ class CollectorService:
         self._write_dropped_force_orders = 0
         self._oi_points_written = 0
         self._oi_errors = 0
+        self._worker_errors = 0
+        self._dead_letter_count = 0
+        self._last_chunk_failures = 0
+        self._eval_stall_since_s = 0.0
+        self._last_pending_count = 0
+        self._last_completed_evals = 0
+        self._eval_error_streak = 0
+        self._eval_inflight_task: asyncio.Task[Any] | None = None
 
     def health_snapshot(self) -> CollectorHealthDict:
         now_ms = int(time.time() * 1000)
@@ -251,7 +270,6 @@ class CollectorService:
         return CollectorHealthDict(
             symbols_total=len(self._instruments),
             symbols_bingx=sum(1 for inst in self._instruments if inst.tradable_on_bingx),
-            symbols_bingx_vst=sum(1 for inst in self._instruments if inst.tradable_on_bingx_vst),
             ws_shards_connected=self._ws.shards_connected if self._ws is not None else 0,
             ws_shards_total=self._ws.shards_total if self._ws is not None else 0,
             ws_reconnects=self._ws.reconnect_count if self._ws is not None else 0,
@@ -280,6 +298,9 @@ class CollectorService:
             close_metrics=self._close_timing.snapshot(len(self._incomplete_eval_bars)),
             tf_batch_state={k: dict(v) for k, v in self._tf_batch_state.items()},
             build_info=dict(self._build_info),
+            worker_errors=self._worker_errors,
+            dead_letter_count=self._dead_letter_count,
+            pending_evaluations=len(self._incomplete_eval_bars),
         )
 
     def _enqueue_heal(self, series: list[tuple[str, Timeframe]]) -> None:
@@ -398,6 +419,7 @@ class CollectorService:
                 on_shard_disconnected=self._on_shard_disconnected,
                 on_subscribe_error=self._on_subscribe_error,
                 on_all_shards_connected=self._on_all_shards_connected,
+                on_invalid_candle=lambda sym, tf: self._enqueue_heal([(sym, tf)]),
             )
 
             await self._ws.start()
@@ -430,6 +452,7 @@ class CollectorService:
                 asyncio.create_task(self._layer_b_focus_loop(), name="layer-b-focus"),
                 asyncio.create_task(self._reconnect_heal_loop(), name="reconnect-heal"),
                 asyncio.create_task(self._spot_1d_loop(), name="spot-1d-loop"),
+                asyncio.create_task(self._external_feeds_loop(), name="external-feeds"),
             ]
             if duration_s is not None and duration_s > 0:
                 bg_tasks.append(
@@ -516,6 +539,8 @@ class CollectorService:
                 task.cancel()
             if bg_tasks:
                 await asyncio.gather(*bg_tasks, return_exceptions=True)
+            if self._eval_inflight_task is not None and not self._eval_inflight_task.done():
+                await asyncio.gather(self._eval_inflight_task, return_exceptions=True)
             if self._ws is not None:
                 await self._ws.stop()
             self._ob_worker.close()
@@ -813,7 +838,7 @@ class CollectorService:
                     c.tf in ("5m", "30m"),
                     c.close_ts,
                     PRIORITY[c.tf],
-                    not (inst and inst.tradable_on_bingx_vst),
+                    not (inst and inst.tradable_on_bingx),
                     -(
                         self._fresh_volume_24h(c.symbol, now, 600_000)
                         or (inst.volume_24h_usdt if inst else 0.0)
@@ -860,6 +885,30 @@ class CollectorService:
             if self._incomplete_eval_bars:
                 await asyncio.sleep(1)
 
+    def _update_eval_stall_health(
+        self, completed_count: int, failed_count: int = 0
+    ) -> None:
+        pending = len(self._incomplete_eval_bars)
+        now_s = time.monotonic()
+        if failed_count > 0:
+            self._telemetry.add_degraded("signal_eval_errors")
+        if completed_count > 0:
+            self._last_completed_evals += completed_count
+            self._eval_stall_since_s = 0.0
+            if failed_count == 0:
+                self._eval_error_streak = 0
+                self._telemetry.clear_degraded("signal_eval_errors")
+            self._telemetry.clear_degraded("pending_eval_stalled")
+        elif pending >= _STALL_PENDING_THRESHOLD:
+            if self._eval_stall_since_s <= 0.0:
+                self._eval_stall_since_s = now_s
+            elif (now_s - self._eval_stall_since_s) >= _STALL_DURATION_S:
+                self._telemetry.add_degraded("pending_eval_stalled")
+        else:
+            self._eval_stall_since_s = 0.0
+            self._telemetry.clear_degraded("pending_eval_stalled")
+        self._last_pending_count = pending
+
     async def _drain_evaluations(self) -> None:
         self._release_blocked_evals()
         blocked = set(self._unhealed_series)
@@ -873,11 +922,20 @@ class CollectorService:
                 items.append(item)
             chunk = [self._incomplete_eval_bars[it[-1]] for it in items]
             try:
-                plans, alerts, completed, _ = await asyncio.to_thread(
-                    self._eval_chunk_sync, chunk, blocked
+                task = asyncio.create_task(
+                    asyncio.to_thread(self._eval_chunk_sync, chunk, blocked)
                 )
+                self._eval_inflight_task = task
+                try:
+                    plans, alerts, completed, quarantined = await asyncio.shield(task)
+                finally:
+                    if task.done():
+                        self._eval_inflight_task = None
             except Exception:
+                self._worker_errors += 1
+                self._eval_error_streak += 1
                 self._telemetry.record_error("signal_engine")
+                self._telemetry.add_degraded("signal_eval_errors")
                 LOGGER.exception("Failed to publish chunk, retrying durable pending closes")
                 retry.extend(items)
                 break
@@ -885,6 +943,9 @@ class CollectorService:
                 self._incomplete_eval_bars.pop((c.symbol, c.tf, c.open_ts), None)
                 if c.tf in ("15m", "1h", "4h"):
                     self._prepare_next.add((c.symbol, c.tf))
+            for c in quarantined:
+                self._incomplete_eval_bars.pop((c.symbol, c.tf, c.open_ts), None)
+            self._update_eval_stall_health(len(completed), self._last_chunk_failures)
             retry_items = [it for it in items if it[-1] in self._incomplete_eval_bars]
             for it in retry_items:
                 bar = self._incomplete_eval_bars[it[-1]]
@@ -939,7 +1000,8 @@ class CollectorService:
         plans_written = 0
         alerts_written = 0
         ok_bars: list[Candle] = []
-        failed_bars: list[Candle] = []
+        quarantined_bars: list[Candle] = []
+        failures: list[tuple[Candle, str, str, str]] = []
         effective_blocked = set(blocked)
         for c in chunk:
             if any(s == c.symbol and TF_MS[h] > TF_MS[c.tf] for s, h in blocked):
@@ -949,11 +1011,12 @@ class CollectorService:
             if (c.symbol, c.tf) not in effective_blocked:
                 try:
                     self._batch.prepare(self._writer, self._analysis, c)
-                except (sqlite3.Error, ValueError, RuntimeError) as exc:
-                    self._telemetry.record_error("snapshot_load")
-                    LOGGER.warning("Cannot prepare %s %s: %s", c.symbol, c.tf, exc)
+                except Exception as exc:
+                    LOGGER.exception(
+                        "Cannot prepare %s %s open_ts=%d", c.symbol, c.tf, c.open_ts
+                    )
                     effective_blocked.add((c.symbol, c.tf))
-                    failed_bars.append(c)
+                    failures.append((c, "snapshot_load", type(exc).__name__, str(exc)))
         with self._writer.transaction():
             for c in chunk:
                 if (c.symbol, c.tf) in effective_blocked:
@@ -965,17 +1028,37 @@ class CollectorService:
                     plans_written += p_w
                     alerts_written += a_w
                     ok_bars.append(c)
-                except (sqlite3.Error, ArithmeticError, ValueError, RuntimeError) as exc:
+                except Exception as exc:
                     del self._batch.traces[before:]
                     effective_blocked.add((c.symbol, c.tf))
-                    failed_bars.append(c)
-                    self._telemetry.record_error("signal_eval_bar")
-                    LOGGER.warning(
-                        "Isolated bar evaluation error for %s %s: %s", c.symbol, c.tf, exc
+                    LOGGER.exception(
+                        "Isolated bar evaluation error for %s %s open_ts=%d",
+                        c.symbol,
+                        c.tf,
+                        c.open_ts,
                     )
+                    failures.append((c, "signal_eval_bar", type(exc).__name__, str(exc)))
             if ok_bars:
                 self._batch.publish(self._writer, ok_bars)
-        return plans_written, alerts_written, ok_bars, failed_bars
+        # Persist poison-pill failure counts strictly outside the publish transaction
+        # so a publish rollback never erases recorded attempts or dead-letter rows.
+        self._last_chunk_failures = len(failures)
+        now_fail_ms = int(time.time() * 1000)
+        for c, err_bucket, err_type, err_msg in failures:
+            self._worker_errors += 1
+            self._telemetry.record_error(err_bucket)
+            self._telemetry.add_degraded("signal_eval_errors")
+            if record_eval_failure(
+                self._writer,
+                c,
+                error_type=err_type,
+                error_message=err_msg,
+                max_attempts=_MAX_EVAL_ATTEMPTS,
+                failed_at_ms=now_fail_ms,
+            ):
+                self._dead_letter_count += 1
+                quarantined_bars.append(c)
+        return plans_written, alerts_written, ok_bars, quarantined_bars
 
     def _evaluate_single_bar_sync(
         self,
@@ -996,7 +1079,9 @@ class CollectorService:
         vol_24h = self._fresh_volume_24h(c.symbol, now_ms, 600_000) or (
             inst.volume_24h_usdt if inst else 0.0
         )
-        liq = self._higher.native_liquidity(c.symbol, c.tf, ohlcv)
+        liq = self._higher.native_liquidity(
+            c.symbol, c.tf, ohlcv, tick_size=inst.tick_size if inst else 0.0
+        )
         context = self._higher.load(c.symbol, c.tf, c.close_ts)
         result = job.result()
         div, pd_res, hm = result.div, result.peak, result.heatmap
@@ -1064,7 +1149,16 @@ class CollectorService:
         metrics["ticker_age_ms"] = ticker_age
         if chosen:
             meta = loads(chosen.meta_json)
-            metrics["ma_confluence"] = meta["ma_confluence"]
+            if "ma_confluence" in meta:
+                metrics["ma_confluence"] = meta["ma_confluence"]
+            else:
+                LOGGER.warning(
+                    "Plan %s (%s %s) missing ma_confluence metadata",
+                    chosen.plan_id,
+                    c.symbol,
+                    c.tf,
+                )
+                metrics["ma_confluence"] = []
             metrics["risk_scale"] = chosen.risk_scale
         reasons: list[dict[str, Any]] = [prof_eval.to_reason_dict()]
         trace_id = DecisionTraceRecord.make_trace_id(
@@ -1204,6 +1298,52 @@ class CollectorService:
             # Re-check every 10 minutes (picks up 00:00 UTC daily close promptly)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_evt.wait(), timeout=600.0)
+
+    async def _external_feeds_loop(self) -> None:
+        """Poll CRYPTOCAP dominance/supply and CME schedule/basis via aiohttp."""
+        if not self._cfg.collector.external_feeds_enabled:
+            return
+        import aiohttp
+
+        await asyncio.sleep(2.0)
+        async with aiohttp.ClientSession() as session:
+            while not self._stop_evt.is_set():
+                try:
+                    btc_row = self._writer.fetchone(
+                        "SELECT mark_price FROM latest_quotes WHERE symbol='BTC/USDT:USDT'"
+                    )
+                    btc_mark = (
+                        float(btc_row[0])
+                        if btc_row is not None and btc_row[0] is not None
+                        else None
+                    )
+                    await refresh_external_feeds(
+                        writer=self._writer,
+                        session=session,
+                        binance_btc_mark=btc_mark,
+                        cme_session_mode=self._cfg.collector.cme_session_mode,
+                        weekend_cancel_before_open_hours=(
+                            self._cfg.execution.weekend_cancel_before_open_hours
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except (
+                    sqlite3.Error,
+                    aiohttp.ClientError,
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    OverflowError,
+                    RuntimeError,
+                ) as exc:
+                    self._telemetry.record_error("external_feeds_loop")
+                    LOGGER.warning("External feeds loop error: %s", exc)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._stop_evt.wait(),
+                        timeout=self._cfg.collector.external_feeds_poll_interval_s,
+                    )
 
     def _evaluate_spot_1d_alerts(
         self, spot_symbols: Sequence[str], *, alert_symbols: set[str]
@@ -1394,11 +1534,10 @@ class CollectorService:
             h = self.health_snapshot()
             await asyncio.to_thread(self._persist_health, h)
             LOGGER.info(
-                "HEALTH syms=%d(bx=%d,vst=%d) ws=%d/%d(rc=%d) bf=%s deg=%s c=%d oi=%d "
+                "HEALTH syms=%d(bx=%d) ws=%d/%d(rc=%d) bf=%s deg=%s c=%d oi=%d "
                 "cpu=%.2f%% lag95=%.2fms lagMax=%.2fms gcMax=%.2fms",
                 h["symbols_total"],
                 h["symbols_bingx"],
-                h["symbols_bingx_vst"],
                 h["ws_shards_connected"],
                 h["ws_shards_total"],
                 h["ws_reconnects"],

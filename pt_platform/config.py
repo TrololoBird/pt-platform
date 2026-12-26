@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import subprocess
 import time
@@ -11,7 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pt_platform.core.types import COLLECTOR_TFS, Timeframe, is_timeframe
+from pt_platform.core.json_codec import JSONDecodeError, loads
+from pt_platform.core.types import (
+    COLLECTOR_TFS,
+    DEFAULT_MCAP_SYMBOL_MAP,
+    CmeSessionMode,
+    GridWeightingMode,
+    Timeframe,
+    is_timeframe,
+)
 
 _LOGGER = logging.getLogger("pt_platform.config")
 
@@ -60,6 +69,10 @@ class CollectorConfig:
     prune_interval_s: float = 300.0
     health_log_interval_s: float = 30.0
     sqlite_busy_timeout_ms: int = 5_000
+    external_feeds_enabled: bool = True
+    external_feeds_poll_interval_s: float = 300.0
+    cme_session_mode: CmeSessionMode = "7-day"
+    mcap_symbol_map: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_MCAP_SYMBOL_MAP))
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,16 +85,15 @@ class DeliveryConfig:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionConfig:
-    """BingX VST / Futures OMS and Pre-Trade Risk configuration."""
+    """BingX LIVE USDT-M swap OMS and Pre-Trade Risk configuration."""
 
     api_key: str = ""
     api_secret: str = ""
-    vst_sandbox: bool = True
     hedged: bool = False
-    risk_usdt: float = 25.0
-    risk_pct: float = 0.01
+    risk_usdt: float = 5.0
+    risk_pct: float = 0.0025
     max_open_positions: int = 5
-    max_exposure_usdt: float = 5_000.0
+    max_exposure_usdt: float = 25_000.0
     max_stop_pct: float = 0.10
     min_stop_pct: float = 0.005
     min_short_volume_24h_usdt: float = 25_000_000.0
@@ -96,6 +108,22 @@ class ExecutionConfig:
     min_plan_created_at_ms: int = 0
     listen_key_refresh_ms: int = 1_500_000
     ws_keep_alive_ms: int = 25_000
+    stop_slippage_bps: float = 5.0
+    max_concurrent_risk_pct: float = 0.02
+    max_weekly_loss_pct: float = 0.05
+    delisting_filter_enabled: bool = True
+    leverage_mmr: float = 0.005
+    liquidation_safety_margin: float = 0.02
+    enable_setup2_range: bool = False
+    setup2_min_rr: float = 3.0
+    enable_pp_early: bool = False
+    enable_multi_order_grid: bool = True
+    grid_weighting_mode: GridWeightingMode = "notional_asymmetric"
+    cancel_unfilled_grid_on_be: bool = True
+    weekend_cancel_before_open_hours: float = 3.0
+    enable_hedge_on_be: bool = True
+    enable_mtf_defensive_sl: bool = True
+    spot_pool_weights: tuple[float, float, float] = (0.333, 0.333, 0.334)
 
     @property
     def effective_max_stop_pct(self) -> float:
@@ -207,6 +235,79 @@ def _parse_min_plan_cutoff_ms(env_map: dict[str, str], toml_val: Any) -> int:
             f"min_plan_created_at_ms must be in milliseconds (>= 1_000_000_000_000), got {cutoff}"
         )
     return cutoff
+
+
+def _parse_cme_session_mode(env_map: dict[str, str], toml_val: Any) -> CmeSessionMode:
+    raw = _lookup_env_setting("PT_CME_SESSION_MODE", env_map)
+    val = raw.strip() if raw is not None else str(toml_val or "7-day").strip()
+    if val == "5-day":
+        return "5-day"
+    if val == "7-day":
+        return "7-day"
+    raise ValueError(f"cme_session_mode must be '5-day' or '7-day', got {val!r}")
+
+
+def _parse_grid_weighting_mode(env_map: dict[str, str], toml_val: Any) -> GridWeightingMode:
+    raw = _lookup_env_setting("PT_GRID_WEIGHTING_MODE", env_map)
+    val = raw.strip() if raw is not None else str(toml_val or "notional_asymmetric").strip()
+    if val == "equal_risk":
+        return "equal_risk"
+    if val == "notional_asymmetric":
+        return "notional_asymmetric"
+    raise ValueError(
+        f"grid_weighting_mode must be 'equal_risk' or 'notional_asymmetric', got {val!r}"
+    )
+
+
+def _parse_mcap_symbol_map(env_map: dict[str, str], toml_val: Any) -> dict[str, str]:
+    merged = dict(DEFAULT_MCAP_SYMBOL_MAP)
+    env_raw = _lookup_env_setting("PT_MCAP_SYMBOL_MAP", env_map)
+    source: Any = None
+    if env_raw is not None:
+        if not env_raw.strip():
+            return merged
+        try:
+            source = loads(env_raw)
+        except JSONDecodeError as exc:
+            raise ValueError(f"Invalid PT_MCAP_SYMBOL_MAP JSON: {env_raw!r}") from exc
+    elif toml_val is not None:
+        source = toml_val
+    if source is not None:
+        if not isinstance(source, dict):
+            raise ValueError("mcap_symbol_map must be a JSON object or TOML table")
+        for k, v in source.items():
+            merged[str(k).strip().upper()] = str(v).strip().upper()
+    return merged
+
+
+def _finite_float(raw: str, *, name: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {raw!r}")
+    return val
+
+
+def _parse_spot_pool_weights(
+    env_map: dict[str, str], toml_val: Any
+) -> tuple[float, float, float]:
+    env_raw = _lookup_env_setting("PT_SPOT_POOL_WEIGHTS", env_map)
+    items: list[float]
+    if env_raw is not None:
+        parts = [p.strip() for p in env_raw.split(",") if p.strip()]
+        items = [float(p) for p in parts]
+    elif toml_val is not None:
+        if not isinstance(toml_val, list):
+            raise ValueError("spot_pool_weights must be a 3-element list")
+        items = [float(x) for x in toml_val]
+    else:
+        return (0.333, 0.333, 0.334)
+    if (
+        len(items) != 3
+        or any((not math.isfinite(w)) or w <= 0.0 for w in items)
+        or sum(items) > 1.0 + 1e-6
+    ):
+        raise ValueError(f"spot_pool_weights must have 3 positive weights summing <= 1.0: {items}")
+    return (items[0], items[1], items[2])
 
 
 def _parse_timeframes(env_raw: str | None, toml_val: Any) -> tuple[Timeframe, ...]:
@@ -383,6 +484,25 @@ def load_config(
                 str(col_cfg.get("sqlite_busy_timeout_ms", 5_000)),
             )
         ),
+        external_feeds_enabled=_parse_bool_setting(
+            "PT_EXTERNAL_FEEDS_ENABLED",
+            env_map,
+            col_cfg.get("external_feeds_enabled"),
+            default=True,
+        ),
+        external_feeds_poll_interval_s=max(
+            _finite_float(
+                _get_setting(
+                    "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S",
+                    env_map,
+                    str(col_cfg.get("external_feeds_poll_interval_s", 300.0)),
+                ),
+                name="external_feeds_poll_interval_s",
+            ),
+            10.0,
+        ),
+        cme_session_mode=_parse_cme_session_mode(env_map, col_cfg.get("cme_session_mode")),
+        mcap_symbol_map=_parse_mcap_symbol_map(env_map, col_cfg.get("mcap_symbol_map")),
     )
 
     log_level = _get_setting("PT_LOG_LEVEL", env_map, str(toml_data.get("log_level", "INFO")))
@@ -394,19 +514,12 @@ def load_config(
     )
     ex_toml = toml_data.get("execution")
     ex_cfg = ex_toml if isinstance(ex_toml, dict) else {}
-    vst_sandbox = _parse_bool_setting(
-        "PT_BINGX_VST", env_map, ex_cfg.get("vst_sandbox"), default=True
+    api_key = _get_setting("BINGX_LIVE_API_KEY", env_map, "") or _get_setting(
+        "BINGX_API_KEY", env_map, ""
     )
-    if vst_sandbox:
-        api_key = _get_setting("BINGX_VST_API_KEY", env_map, "")
-        api_secret = _get_setting("BINGX_VST_API_SECRET", env_map, "")
-    else:
-        api_key = _get_setting("BINGX_LIVE_API_KEY", env_map, "") or _get_setting(
-            "BINGX_API_KEY", env_map, ""
-        )
-        api_secret = _get_setting("BINGX_LIVE_API_SECRET", env_map, "") or _get_setting(
-            "BINGX_API_SECRET", env_map, ""
-        )
+    api_secret = _get_setting("BINGX_LIVE_API_SECRET", env_map, "") or _get_setting(
+        "BINGX_API_SECRET", env_map, ""
+    )
     kill_switch = _parse_bool_setting(
         "PT_KILL_SWITCH", env_map, ex_cfg.get("kill_switch"), default=True
     )
@@ -419,10 +532,11 @@ def load_config(
     execution = ExecutionConfig(
         api_key=api_key,
         api_secret=api_secret,
-        vst_sandbox=vst_sandbox,
         hedged=_parse_bool_setting("PT_HEDGED", env_map, ex_cfg.get("hedged"), default=False),
-        risk_usdt=float(_get_setting("PT_RISK_USDT", env_map, str(ex_cfg.get("risk_usdt", 25.0)))),
-        risk_pct=float(_get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.01)))),
+        risk_usdt=float(_get_setting("PT_RISK_USDT", env_map, str(ex_cfg.get("risk_usdt", 5.0)))),
+        risk_pct=float(
+            _get_setting("PT_RISK_PCT", env_map, str(ex_cfg.get("risk_pct", 0.0025)))
+        ),
         max_open_positions=int(
             _get_setting("PT_MAX_OPEN_POSITIONS", env_map, str(ex_cfg.get("max_open_positions", 5)))
         ),
@@ -430,7 +544,7 @@ def load_config(
             _get_setting(
                 "PT_MAX_EXPOSURE_USDT",
                 env_map,
-                str(ex_cfg.get("max_exposure_usdt", 5_000.0)),
+                str(ex_cfg.get("max_exposure_usdt", 25_000.0)),
             )
         ),
         max_stop_pct=float(
@@ -494,6 +608,96 @@ def load_config(
                 str(ex_cfg.get("ws_keep_alive_ms", 25_000)),
             )
         ),
+        stop_slippage_bps=float(
+            _get_setting(
+                "PT_STOP_SLIPPAGE_BPS",
+                env_map,
+                str(ex_cfg.get("stop_slippage_bps", 5.0)),
+            )
+        ),
+        max_concurrent_risk_pct=float(
+            _get_setting(
+                "PT_MAX_CONCURRENT_RISK_PCT",
+                env_map,
+                str(ex_cfg.get("max_concurrent_risk_pct", 0.02)),
+            )
+        ),
+        max_weekly_loss_pct=float(
+            _get_setting(
+                "PT_MAX_WEEKLY_LOSS_PCT",
+                env_map,
+                str(ex_cfg.get("max_weekly_loss_pct", 0.05)),
+            )
+        ),
+        delisting_filter_enabled=_parse_bool_setting(
+            "PT_DELISTING_FILTER_ENABLED",
+            env_map,
+            ex_cfg.get("delisting_filter_enabled"),
+            default=True,
+        ),
+        leverage_mmr=float(
+            _get_setting(
+                "PT_LEVERAGE_MMR",
+                env_map,
+                str(ex_cfg.get("leverage_mmr", 0.005)),
+            )
+        ),
+        liquidation_safety_margin=float(
+            _get_setting(
+                "PT_LIQUIDATION_SAFETY_MARGIN",
+                env_map,
+                str(ex_cfg.get("liquidation_safety_margin", 0.02)),
+            )
+        ),
+        enable_setup2_range=_parse_bool_setting(
+            "PT_ENABLE_SETUP2_RANGE", env_map, ex_cfg.get("enable_setup2_range"), default=False
+        ),
+        setup2_min_rr=max(
+            _finite_float(
+                _get_setting("PT_SETUP2_MIN_RR", env_map, str(ex_cfg.get("setup2_min_rr", 3.0))),
+                name="setup2_min_rr",
+            ),
+            1.0,
+        ),
+        enable_pp_early=_parse_bool_setting(
+            "PT_ENABLE_PP_EARLY", env_map, ex_cfg.get("enable_pp_early"), default=False
+        ),
+        enable_multi_order_grid=_parse_bool_setting(
+            "PT_ENABLE_MULTI_ORDER_GRID",
+            env_map,
+            ex_cfg.get("enable_multi_order_grid"),
+            default=True,
+        ),
+        grid_weighting_mode=_parse_grid_weighting_mode(
+            env_map, ex_cfg.get("grid_weighting_mode")
+        ),
+        cancel_unfilled_grid_on_be=_parse_bool_setting(
+            "PT_CANCEL_UNFILLED_GRID_ON_BE",
+            env_map,
+            ex_cfg.get("cancel_unfilled_grid_on_be"),
+            default=True,
+        ),
+        weekend_cancel_before_open_hours=max(
+            _finite_float(
+                _get_setting(
+                    "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS",
+                    env_map,
+                    str(ex_cfg.get("weekend_cancel_before_open_hours", 3.0)),
+                ),
+                name="weekend_cancel_before_open_hours",
+            ),
+            0.0,
+        ),
+        enable_hedge_on_be=_parse_bool_setting(
+            "PT_ENABLE_HEDGE_ON_BE", env_map, ex_cfg.get("enable_hedge_on_be"), default=True
+        ),
+        enable_mtf_defensive_sl=_parse_bool_setting(
+            "PT_ENABLE_MTF_DEFENSIVE_SL",
+            env_map,
+            ex_cfg.get("enable_mtf_defensive_sl"),
+            default=True,
+        ),
+        spot_pool_weights=_parse_spot_pool_weights(env_map, ex_cfg.get("spot_pool_weights")),
     )
     bar_limits["5m"] = max(576, bar_limits["5m"])
     return PlatformConfig(
@@ -508,12 +712,12 @@ def load_config(
 
 
 def capture_build_info(repo_dir: Path | None = None) -> dict[str, Any]:
-    """Capture git revision, tracked dirty flag, and process start timestamp once at startup."""
+    """Capture git revision, dirty flag (tracked + untracked pt_platform/), and start time."""
     fallback_root = Path(__file__).resolve().parents[1]
     root = repo_dir if repo_dir is not None and (repo_dir / ".git").exists() else fallback_root
     started_at_ms = int(time.time() * 1000)
     git_sha = ""
-    git_dirty = False
+    git_dirty: bool | str = "UNKNOWN"
     try:
         sha_res = subprocess.run(
             ["/usr/bin/git", "rev-parse", "--short=12", "HEAD"],
@@ -528,7 +732,7 @@ def capture_build_info(repo_dir: Path | None = None) -> dict[str, Any]:
         else:
             _LOGGER.warning("git rev-parse returned %s in %s", sha_res.returncode, root)
         st_res = subprocess.run(
-            ["/usr/bin/git", "status", "--porcelain", "--untracked-files=no"],
+            ["/usr/bin/git", "status", "--porcelain", "--untracked-files=normal"],
             cwd=root,
             capture_output=True,
             text=True,
@@ -536,11 +740,25 @@ def capture_build_info(repo_dir: Path | None = None) -> dict[str, Any]:
             check=False,
         )
         if st_res.returncode == 0:
-            git_dirty = bool(st_res.stdout.strip())
+            dirty = False
+            for line in st_res.stdout.splitlines():
+                if not line:
+                    continue
+                if line.startswith("?? "):
+                    rel = line[3:].strip().strip('"')
+                    if rel == "pt_platform" or rel.startswith("pt_platform/"):
+                        dirty = True
+                        break
+                else:
+                    dirty = True
+                    break
+            git_dirty = dirty
         else:
             _LOGGER.warning("git status returned %s in %s", st_res.returncode, root)
+            git_dirty = "UNKNOWN"
     except (OSError, subprocess.SubprocessError) as exc:
         _LOGGER.warning("Cannot read git build info in %s: %s", root, exc)
+        git_dirty = "UNKNOWN"
     return {
         "git_sha": git_sha,
         "git_dirty": git_dirty,

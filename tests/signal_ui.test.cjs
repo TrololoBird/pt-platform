@@ -244,7 +244,7 @@ test("active filter reloads signals and immediately refreshes visible zones", ()
 
 test("stats handle unknown liquidity, unsigned MAE and seven PF columns", async () => {
   require("../pt_platform/delivery/static/signal-stats.js");
-  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, bingx_only: {} } };
   global.document = { getElementById: () => root };
   try {
     const load = window.PTSignalStats.mount({
@@ -256,7 +256,7 @@ test("stats handle unknown liquidity, unsigned MAE and seven PF columns", async 
     await load();
     assert.match(root.innerHTML, /<td>—<\/td>/);
     assert.match(root.innerHTML, /<th>PF<\/th>/);
-    assert.match(root.innerHTML, /colspan="7" class="empty-muted">Нет входов/);
+    assert.match(root.innerHTML, /colspan="8" class="empty-muted">Нет входов/);
     assert.match(root.innerHTML, / \/ 1\.25R/);
   } finally {
     delete global.document;
@@ -277,7 +277,7 @@ test("terminal escapes dynamic HTML and counts down one-minute bars", () => {
 
 test("statistics render invalid API counts as missing and escape formatter output", async () => {
   require("../pt_platform/delivery/static/signal-stats.js");
-  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, bingx_only: {} } };
   const malicious = '<img src=x onerror=alert(1)>';
   global.document = { getElementById: () => root };
   try {
@@ -394,7 +394,7 @@ test("chart overlay paints actual IN, TP1 and stop marker text at event candles"
 
 test("stats disclose excluded legacy excursions and old-server unknown units", async () => {
   require("../pt_platform/delivery/static/signal-stats.js");
-  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, bingx_only: {} } };
   global.document = { getElementById: () => root };
   try {
     const item = { symbol: "BTC", tf: "15m", direction: "LONG", created_at_ms: 1,
@@ -466,15 +466,16 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
   const enumDecl = appSrc.match(/  const ENUM_RU = \{[\s\S]*?\n  \};/)[0];
   const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
   assert.equal(ENUM_RU.RANGE, "Боковик");
+  assert.equal(ENUM_RU.SETUP2_RANGE, "Сетап 2 (граница)");
   assert.equal(ENUM_RU.PURE_BASE, "Чистая база");
 
   require("../pt_platform/delivery/static/signal-stats.js");
-  const root = { addEventListener() {}, elements: { period: {}, tf: {}, vst_only: {} } };
+  const root = { addEventListener() {}, elements: { period: {}, tf: {}, bingx_only: {} } };
   global.document = { getElementById: () => root };
   try {
     const load = window.PTSignalStats.mount({
       apiJson: async () => ({
-        summary: { closed_count: 1, excursion_count: 1 },
+        summary: { closed_count: 1, excursion_count: 1, total_net_r: 1.0, oms_total_net_r: 1.5, oms_avg_net_r: 1.5, oms_be_saved_count: 1, oms_profit_factor_r: 2.5 },
         items: [],
         by_tf: [],
         by_direction: [],
@@ -483,9 +484,9 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
         by_structure: [],
         top_losers: [],
         top_winners: [],
-        by_tf_structure: [{ key: "15m|<b>PURE_BASE</b>", filled: 2, closed: 1, winrate_pct: 50, total_net_r: 1.0, profit_factor_r: 2.0, avg_mfe_r: 1.5 }],
+        by_tf_structure: [{ key: "15m|<b>PURE_BASE</b>", filled: 2, closed: 1, winrate_pct: 50, total_net_r: 1.0, oms_total_net_r: 1.4, profit_factor_r: 2.0, avg_mfe_r: 1.5 }],
         by_target_source: [{ key: "HTF_POC", filled: 2, closed: 1 }],
-        by_vst: [{ key: "VST", filled: 1, closed: 1 }, { key: "BINANCE_ONLY", filled: 1, closed: 0 }],
+        by_exchange: [{ key: "BINGX", filled: 1, closed: 1 }, { key: "BINANCE_ONLY", filled: 1, closed: 0 }],
         by_bb_squeeze: [{ key: "SQUEEZE", filled: 1, closed: 1 }],
         by_htf_1d_bb_squeeze: [{ key: "NO_SQUEEZE", filled: 1, closed: 1 }],
       }),
@@ -498,8 +499,10 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
     }
     assert.ok(root.innerHTML.includes("15m · &lt;b&gt;PURE_BASE&lt;/b&gt;"));
     assert.ok(root.innerHTML.includes("POC старшего ТФ"));
-    assert.ok(root.innerHTML.includes("Предв. совместим с VST"));
-    assert.ok(root.innerHTML.includes("Модель: закрытие всей позиции, без TP1/БУ"));
+    assert.ok(root.innerHTML.includes("BingX LIVE"));
+    assert.ok(root.innerHTML.includes("Модели: Static Full и OMS (50% TP1 + БУ)"));
+    assert.ok(root.innerHTML.includes("Итого R (OMS 50% TP1 + БУ)"));
+    assert.ok(root.innerHTML.includes("+1.40R"));
     assert.ok(root.innerHTML.includes("Только Binance"));
     assert.ok(root.innerHTML.includes("Сжатие BB"));
     assert.ok(root.innerHTML.includes("Без сжатия"));
@@ -508,7 +511,7 @@ test("app.js translates RANGE as Боковик and signal-stats renders 5 new d
   }
 });
 
-test("renderReversalTab VST filter checks futures_symbol rather than spot symbol", () => {
+test("renderReversalTab BingX filter checks futures_symbol rather than spot symbol", () => {
   const mkEl = () => ({
     innerHTML: "",
     textContent: "",
@@ -527,15 +530,15 @@ test("renderReversalTab VST filter checks futures_symbol rather than spot symbol
     { symbol: "SPOTONLY/USDT", futures_symbol: null, close: 5, macro_floor: 4, drawdown_pct: 30, capitulation: 70, status: "CAPIT" },
   ];
   const state = {
-    filters: { vstOnly: true },
+    filters: { bingxOnly: true },
     tabData: { reversal: reversalRows },
     mobileLimit: {},
     instBySymbol: new Map([
-      ["BTC/USDT:USDT", { tradable_on_bingx_vst: true }],
-      ["ALT/USDT:USDT", { tradable_on_bingx_vst: false }],
+      ["BTC/USDT:USDT", { tradable_on_bingx: true }],
+      ["ALT/USDT:USDT", { tradable_on_bingx: false }],
     ]),
   };
-  const api = terminalFunctions(["isVstSymbol", "renderReversalTab"], {
+  const api = terminalFunctions(["isBingxSymbol", "renderReversalTab"], {
     state,
     MOBILE_PAGE_SIZE: 50,
     document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },
@@ -655,7 +658,7 @@ test("renderSignalsTab and planBadge propagate same_bar_conflict to desktop rows
   };
   const els = { "signals-tbody": mkEl(), "signals-cards": mkEl(), "cnt-signals": mkEl(), "flt-near": mkEl() };
   const state = {
-    filters: { activeOnly: false, side: "ALL", vstOnly: false },
+    filters: { activeOnly: false, side: "ALL", bingxOnly: false },
     tabData: {
       signals: [{
         plan_id: "p_conflict", symbol: "BTC/USDT:USDT", tf: "15m", direction: "SHORT",
@@ -838,7 +841,7 @@ test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, 
     renderScannerMeta() {},
     sortItems: rows => rows,
     updateSortHeaders() {},
-    isVstSymbol: () => true,
+    isBingxSymbol: () => true,
     MOBILE_PAGE_SIZE: 20,
     savePrefs() { calls.push(["savePrefs"]); },
     syncLayerCheckboxes() { calls.push(["syncLayers"]); },

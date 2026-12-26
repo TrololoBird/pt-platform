@@ -21,7 +21,8 @@ from dataclasses import replace
 import ccxt
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.types import OrderStatus, TradePlan
+from pt_platform.core.json_codec import JSONDecodeError, loads
+from pt_platform.core.types import OrderStatus, TradePlan, cme_market_schedule
 from pt_platform.execution.bingx_gateway import BingXGateway
 from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
 from pt_platform.execution.oms import OrderManagementSystem
@@ -46,7 +47,8 @@ _SERVICE_ERRORS = (
 _MAX_BALANCE_AGE_MS = 120_000
 _TRANSIENT_REJECTIONS = frozenset({
     "INTRADAY_SLOT_OCCUPIED", "SYMBOL_POSITION_ALREADY_OPEN", "MAX_OPEN_POSITIONS_REACHED",
-    "UNKNOWN_OPEN_EXPOSURE", "MAX_EXPOSURE_EXCEEDED", "ZERO_FREE_BALANCE", "STALE_BALANCE",
+    "UNKNOWN_OPEN_EXPOSURE", "MAX_EXPOSURE_EXCEEDED", "MAX_CONCURRENT_RISK_EXCEEDED",
+    "INSUFFICIENT_FREE_MARGIN", "ZERO_FREE_BALANCE", "STALE_BALANCE",
     "STALE_MARKET_DATA", "STALE_BINGX_QUOTE", "STALE_BINGX_MARK_QUOTE",
     "MISSING_BINGX_MARK_TIMESTAMP", "INVALID_BINGX_QUOTE", "BINGX_QUOTE_CLOCK_SKEW",
     "NOT_RECONCILED", "FILL_HISTORY_GAP", "POS_MODE_UNSYNCED", "AUTH_LOCKED",
@@ -100,6 +102,7 @@ class ExecutorService:
             enable_tp1_breakeven=config.execution.enable_tp1_breakeven,
             single_intraday_slot=config.execution.single_intraday_slot,
             leverage=config.execution.leverage,
+            cancel_unfilled_grid_on_be=config.execution.cancel_unfilled_grid_on_be,
         )
         self._gw.set_ws_state_callback(self._on_ws_transport_event)
         self._stop_evt = asyncio.Event()
@@ -335,10 +338,79 @@ class ExecutorService:
         return frozenset(
             row[0] for row in rows
             if self._market_pool.fetchone(
-                "SELECT 1 FROM signal_outcomes WHERE plan_id=? AND status='CANCELLED_BEFORE_FILL'",
+                "SELECT 1 FROM signal_outcomes "
+                "WHERE plan_id=? "
+                "AND status IN ('CANCELLED_BEFORE_FILL','HIT_SL','HIT_TP','INCOMPLETE')",
                 (row[0],),
             )
         )
+
+    def _recovery_be_plan_ids(self) -> frozenset[str]:
+        """Detect open BOT positions whose structural zone broke without hitting SL."""
+        open_rows = self._writer.fetchall(
+            """SELECT o.plan_id, o.symbol, o.side, o.sl_price, o.created_at_ms
+               FROM orders o
+               JOIN positions p USING(account_id, mode, symbol, position_side)
+               WHERE o.account_id=? AND o.mode=? AND o.owner='BOT' AND o.role='ENTRY'
+                 AND p.amount > 0 AND o.tp1_sent < 2 AND o.recovery_be_sent < 2
+                 AND o.plan_id IS NOT NULL AND o.plan_id <> '' AND o.sl_price > 0;""",
+            (self._oms.account_id, self._oms.mode),
+        )
+        if not open_rows:
+            return frozenset()
+        broken: set[str] = set()
+        for row in open_rows:
+            pid = str(row["plan_id"])
+            sym = str(row["symbol"])
+            is_long = str(row["side"]).upper() == "BUY"
+            sl = float(row["sl_price"])
+            plan_row = self._market_pool.fetchone(
+                "SELECT tf, strategy_bar_ts, meta_json FROM trade_plans WHERE plan_id = ?;",
+                (pid,),
+            )
+            if plan_row is None:
+                continue
+            try:
+                meta = loads(str(plan_row["meta_json"] or "{}"))
+            except (JSONDecodeError, TypeError, ValueError):
+                LOGGER.warning("Invalid trade_plan meta_json during recovery check for %s", pid)
+                continue
+            if not isinstance(meta, dict):
+                continue
+            z_bottom = meta.get("zone_bottom")
+            z_top = meta.get("zone_top")
+            if (
+                isinstance(z_bottom, bool)
+                or isinstance(z_top, bool)
+                or not isinstance(z_bottom, (int, float))
+                or not isinstance(z_top, (int, float))
+            ):
+                continue
+            if not math.isfinite(z_bottom) or not math.isfinite(z_top):
+                continue
+            if is_long:
+                hit = self._market_pool.fetchone(
+                    """SELECT 1 FROM candles
+                       WHERE symbol=? AND tf=? AND open_ts > ?
+                         AND close < ? AND low > ? LIMIT 1;""",
+                    (
+                        sym,
+                        str(plan_row["tf"]),
+                        int(plan_row["strategy_bar_ts"]),
+                        float(z_bottom),
+                        sl,
+                    ),
+                )
+            else:
+                hit = self._market_pool.fetchone(
+                    """SELECT 1 FROM candles
+                       WHERE symbol=? AND tf=? AND open_ts > ?
+                         AND close > ? AND high < ? LIMIT 1;""",
+                    (sym, str(plan_row["tf"]), int(plan_row["strategy_bar_ts"]), float(z_top), sl),
+                )
+            if hit is not None:
+                broken.add(pid)
+        return frozenset(broken)
 
     async def _protection_and_ttl_loop(self) -> None:
         """Dedicated high-priority loop for SL/TP verification, TTL expiry, and fill sync."""
@@ -348,13 +420,34 @@ class ExecutorService:
                 if not await self._oms.process_protection_pending():
                     self._oms.reconciled = False
                 try:
-                    cancelled = await asyncio.to_thread(self._cancelled_entry_plans)
+                    cancelled: frozenset[str] = await asyncio.to_thread(self._cancelled_entry_plans)
                 except sqlite3.Error as exc:
                     LOGGER.warning("Signal outcome check failed, retaining TTL checks: %s", exc)
                     cancelled = frozenset()
                 await self._oms.poll_and_expire_orders(cancelled)
                 if self._cfg.execution.enable_tp1_breakeven:
                     await self._oms.process_tp1()
+                try:
+                    recovery_ids: frozenset[str] = await asyncio.to_thread(
+                        self._recovery_be_plan_ids
+                    )
+                except sqlite3.Error as exc:
+                    LOGGER.warning("Recovery BE zone check failed: %s", exc)
+                    recovery_ids = frozenset()
+                await self._oms.process_recovery_be(recovery_ids)
+                if (
+                    self._cfg.collector.cme_session_mode == "5-day"
+                    and self._oms.reconciled
+                    and not self._oms.auth_locked
+                ):
+                    sched = cme_market_schedule(
+                        int(time.time() * 1000),
+                        session_mode="5-day",
+                        weekend_cancel_before_open_hours=(
+                            self._cfg.execution.weekend_cancel_before_open_hours
+                        ),
+                    )
+                    await self._oms.cancel_weekend_cme_orders(cme_schedule=sched)
                 if (
                     not self._oms.reconciled
                     and not self._oms.auth_locked

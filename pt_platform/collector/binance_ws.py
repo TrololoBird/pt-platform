@@ -238,6 +238,7 @@ class BinanceMarketWS:
         on_shard_disconnected: Callable[[int, list[str]], None] | None = None,
         on_subscribe_error: Callable[[int, Any], None] | None = None,
         on_all_shards_connected: Callable[[], None] | None = None,
+        on_invalid_candle: Callable[[str, Timeframe], None] | None = None,
     ) -> None:
         self._ws_url = ws_url
         self._id_to_symbol = {k.upper(): v for k, v in exchange_id_to_symbol.items()}
@@ -254,6 +255,7 @@ class BinanceMarketWS:
         self._on_shard_disconnected = on_shard_disconnected
         self._on_subscribe_error_cb = on_subscribe_error
         self._on_all_shards_connected = on_all_shards_connected
+        self._on_invalid_candle = on_invalid_candle
 
         streams = build_market_streams(list(self._id_to_symbol.keys()), self._timeframes)
         self._shards = shard_streams(streams, max_per_shard=max_streams_per_shard)
@@ -513,13 +515,19 @@ class BinanceMarketWS:
                 for x in (open_p, high_p, low_p, close_p, volume, quote_vol, taker_buy_q)
             )
             or not all(x > 0.0 for x in (open_p, high_p, low_p, close_p))
+            or low_p > high_p
+            or high_p < max(open_p, close_p)
+            or low_p > min(open_p, close_p)
             or volume < 0.0
             or quote_vol < 0.0
             or taker_buy_q < 0.0
+            or taker_buy_q > quote_vol + 1e-9 * max(1.0, quote_vol)
         ):
             LOGGER.warning(
                 "Ignoring invalid kline values for %s %s open_ts=%d", symbol, tf, open_ts
             )
+            if self._on_invalid_candle is not None:
+                self._on_invalid_candle(symbol, tf)
             return
         ev_ms = int(event["E"])
         if ev_ms > self._last_kline_ms:
@@ -550,12 +558,20 @@ class BinanceMarketWS:
         prev = self._ticker_cache.get(symbol)
         if prev is not None and ev_ms < prev.ts_ticker_ms:
             return
+        raw_last = event.get("c")
+        try:
+            last_p = float(raw_last) if raw_last is not None else 0.0
+        except (TypeError, ValueError):
+            last_p = 0.0
+        has_valid_last = math.isfinite(last_p) and last_p > 0.0
+        if not has_valid_last:
+            return
         if ev_ms > self._last_ticker_ms:
             self._last_ticker_ms = ev_ms
         snap = TickerSnapshot(
             symbol=symbol,
             ts_ms=ev_ms,
-            last_price=float(event.get("c") or 0.0),
+            last_price=last_p,
             mark_price=prev.mark_price if prev is not None else 0.0,
             index_price=prev.index_price if prev is not None else 0.0,
             funding_rate=prev.funding_rate if prev is not None else 0.0,
@@ -577,13 +593,20 @@ class BinanceMarketWS:
         prev = self._ticker_cache.get(symbol)
         if prev is not None and ev_ms < prev.ts_mark_ms:
             return
+        raw_mark = event.get("p")
+        try:
+            mark_p = float(raw_mark) if raw_mark is not None else 0.0
+        except (TypeError, ValueError):
+            mark_p = 0.0
+        if not (math.isfinite(mark_p) and mark_p > 0.0):
+            return
         if ev_ms > self._last_mark_ms:
             self._last_mark_ms = ev_ms
         snap = TickerSnapshot(
             symbol=symbol,
             ts_ms=ev_ms,
             last_price=prev.last_price if prev is not None else 0.0,
-            mark_price=float(event.get("p") or 0.0),
+            mark_price=mark_p,
             index_price=float(event.get("i") or 0.0),
             funding_rate=float(event.get("r") or 0.0),
             next_funding_ts=int(event.get("T") or 0),

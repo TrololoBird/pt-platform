@@ -28,7 +28,6 @@ CREATE TABLE IF NOT EXISTS instruments (
     volume_24h_usdt REAL NOT NULL DEFAULT 0.0,
     tradable_on_bingx INTEGER NOT NULL DEFAULT 0,
     tradable_on_bingx_live INTEGER NOT NULL DEFAULT 0,
-    tradable_on_bingx_vst INTEGER NOT NULL DEFAULT 0,
     bingx_checked_ms INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
     updated_at_ms INTEGER NOT NULL
@@ -60,6 +59,19 @@ CREATE TABLE IF NOT EXISTS pending_evaluations (
     symbol TEXT NOT NULL,
     tf TEXT NOT NULL,
     open_ts INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (symbol, tf, open_ts)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS eval_dead_letters (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    open_ts INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    error_type TEXT NOT NULL,
+    error_message TEXT NOT NULL,
+    failed_at_ms INTEGER NOT NULL,
     PRIMARY KEY (symbol, tf, open_ts)
 ) WITHOUT ROWID;
 
@@ -152,6 +164,9 @@ CREATE INDEX IF NOT EXISTS idx_force_orders_symbol_ts_price_side
 CREATE INDEX IF NOT EXISTS idx_force_orders_ts
     ON force_orders (ts_ms);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_force_orders_dedup
+    ON force_orders (symbol, ts_ms, side, price, qty);
+
 CREATE TABLE IF NOT EXISTS htf_cache (
     symbol TEXT NOT NULL,
     tf TEXT NOT NULL,
@@ -168,7 +183,6 @@ CREATE TABLE IF NOT EXISTS collector_health (
     updated_at_ms INTEGER NOT NULL,
     symbols_total INTEGER NOT NULL,
     symbols_bingx INTEGER NOT NULL,
-    symbols_bingx_vst INTEGER NOT NULL DEFAULT 0,
     ws_shards_connected INTEGER NOT NULL,
     ws_shards_total INTEGER NOT NULL,
     ws_reconnects INTEGER NOT NULL DEFAULT 0,
@@ -196,7 +210,10 @@ CREATE TABLE IF NOT EXISTS collector_health (
     tf_last_close_json TEXT NOT NULL DEFAULT '{}',
     tf_batch_state_json TEXT NOT NULL DEFAULT '{}',
     close_metrics_json TEXT NOT NULL DEFAULT '{}',
-    build_info_json TEXT NOT NULL DEFAULT '{}'
+    build_info_json TEXT NOT NULL DEFAULT '{}',
+    worker_errors INTEGER NOT NULL DEFAULT 0,
+    dead_letter_count INTEGER NOT NULL DEFAULT 0,
+    pending_evaluations INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -241,7 +258,10 @@ CREATE INDEX IF NOT EXISTS idx_trade_plans_created
 
 CREATE INDEX IF NOT EXISTS idx_zone_lookup ON trade_plans(symbol,tf,created_at_ms);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_zone ON trade_plans(
-    json_extract(meta_json,'$.zone_id'),tf,direction
+    json_extract(meta_json,'$.zone_id'),
+    COALESCE(json_extract(meta_json,'$.zone_epoch'), ''),
+    tf,
+    direction
 ) WHERE expires_at_ms=0 AND json_valid(meta_json);
 
 CREATE TABLE IF NOT EXISTS signal_outcomes (
@@ -258,7 +278,7 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     structure_type TEXT NOT NULL,
     entry_source TEXT,
     tp_source TEXT,
-    tradable_on_bingx_vst INTEGER NOT NULL,
+    tradable_on_bingx INTEGER NOT NULL DEFAULT 0,
     entry_price REAL NOT NULL,
     sl_price REAL NOT NULL,
     tp1_price REAL,
@@ -267,7 +287,8 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     created_at_ms INTEGER NOT NULL,
     expires_at_ms INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN (
-        'PENDING','ACTIVE','HIT_TP','HIT_SL','CANCELLED_BEFORE_FILL','EXPIRED_NO_FILL','EXPIRED_OPEN'
+        'PENDING','ACTIVE','HIT_TP','HIT_SL','CANCELLED_BEFORE_FILL',
+        'EXPIRED_NO_FILL','EXPIRED_OPEN','INCOMPLETE'
     )),
     tp1_hit INTEGER NOT NULL DEFAULT 0,
     tp1_hit_at_ms INTEGER,
@@ -277,6 +298,8 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     resolved_at_ms INTEGER,
     resolved_price REAL,
     result_r REAL,
+    oms_result_r REAL,
+    oms_be_hit INTEGER NOT NULL DEFAULT 0,
     mfe_r REAL,
     mae_r REAL,
     excursion_formula TEXT NOT NULL DEFAULT 'price_risk_v2',
@@ -315,6 +338,13 @@ CREATE INDEX IF NOT EXISTS idx_decision_traces_plan
 CREATE INDEX IF NOT EXISTS idx_decision_traces_eval
     ON decision_traces (evaluated_at_ms);
 
+CREATE TABLE IF NOT EXISTS external_feed_snapshots (
+    feed_key TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    fetched_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS spot_instruments (
     symbol TEXT PRIMARY KEY,
     exchange_id TEXT NOT NULL,
@@ -352,7 +382,7 @@ EXECUTION_SCHEMA_SQL = (
 CREATE TABLE IF NOT EXISTS consumed_plans (
     plan_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     ts_ms INTEGER NOT NULL,
@@ -362,11 +392,12 @@ CREATE TABLE IF NOT EXISTS consumed_plans (
 CREATE TABLE IF NOT EXISTS orders (
     client_order_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     exchange_order_id TEXT,
     trigger_order_id TEXT,
     tp1_price REAL,
     tp1_sent INTEGER NOT NULL DEFAULT 0,
+    recovery_be_sent INTEGER NOT NULL DEFAULT 0,
     plan_id TEXT,
     symbol TEXT NOT NULL,
     side TEXT NOT NULL,
@@ -393,7 +424,7 @@ CREATE TABLE IF NOT EXISTS orders (
 
 CREATE TABLE IF NOT EXISTS positions (
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     symbol TEXT NOT NULL,
     position_side TEXT NOT NULL DEFAULT 'BOTH',
     side TEXT NOT NULL,
@@ -414,7 +445,7 @@ CREATE TABLE IF NOT EXISTS positions (
 CREATE TABLE IF NOT EXISTS fills (
     fill_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     client_order_id TEXT,
     exchange_order_id TEXT,
     symbol TEXT NOT NULL,
@@ -430,7 +461,7 @@ CREATE TABLE IF NOT EXISTS fills (
 
 CREATE TABLE IF NOT EXISTS fills_cursor (
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     symbol TEXT NOT NULL,
     last_ts_ms INTEGER NOT NULL,
     last_fill_id TEXT NOT NULL DEFAULT '',
@@ -441,7 +472,7 @@ CREATE TABLE IF NOT EXISTS fills_cursor (
 
 CREATE TABLE IF NOT EXISTS position_close_watermarks (
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     symbol TEXT NOT NULL,
     position_side TEXT NOT NULL DEFAULT 'BOTH',
     last_closed_ts_ms INTEGER NOT NULL DEFAULT 0,
@@ -451,7 +482,7 @@ CREATE TABLE IF NOT EXISTS position_close_watermarks (
 CREATE TABLE IF NOT EXISTS trades_pnl (
     trade_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     plan_id TEXT,
     symbol TEXT NOT NULL,
     position_side TEXT NOT NULL DEFAULT 'BOTH',
@@ -501,7 +532,7 @@ CREATE TABLE IF NOT EXISTS executor_heartbeat (
 CREATE TABLE IF NOT EXISTS oms_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL DEFAULT 'default',
-    mode TEXT NOT NULL DEFAULT 'VST',
+    mode TEXT NOT NULL DEFAULT 'LIVE',
     severity TEXT NOT NULL,
     event_type TEXT NOT NULL,
     symbol TEXT NOT NULL DEFAULT '',
@@ -602,6 +633,40 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     if version > 8:
         raise RuntimeError(f"Unsupported market schema v{version}")
     _add_column_if_missing(conn, "trade_plans", "meta_json", _JSON_OBJ_DEFAULT)
+    _add_column_if_missing(
+        conn, "pending_evaluations", "attempts", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "pending_evaluations", "last_error", "TEXT NOT NULL DEFAULT ''"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS eval_dead_letters (
+            symbol TEXT NOT NULL,
+            tf TEXT NOT NULL,
+            open_ts INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,
+            error_type TEXT NOT NULL,
+            error_message TEXT NOT NULL,
+            failed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (symbol, tf, open_ts)
+        ) WITHOUT ROWID;
+        """
+    )
+    conn.execute(
+        """
+        DELETE FROM force_orders
+        WHERE id NOT IN (
+            SELECT MIN(id) FROM force_orders GROUP BY symbol, ts_ms, side, price, qty
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_force_orders_dedup
+            ON force_orders (symbol, ts_ms, side, price, qty);
+        """
+    )
     _add_column_if_missing(conn, "signal_outcomes", "cancel_reason", "TEXT")
     _add_column_if_missing(
         conn, "signal_outcomes", "entry_mode", "TEXT NOT NULL DEFAULT 'AUTO_LIMIT'"
@@ -624,31 +689,41 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             "TEXT NOT NULL DEFAULT 'price_risk_v2'",
         )
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='signal_outcomes'").fetchone()[0]
-    if "CANCELLED_BEFORE_FILL" not in ddl:
+    if (
+        "CANCELLED_BEFORE_FILL" not in ddl
+        or "'INCOMPLETE'" not in ddl
+        or "tradable_on_bingx_vst" in ddl
+    ):
         conn.execute("ALTER TABLE signal_outcomes RENAME TO old_outcomes")
         start = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS signal_outcomes")
         end = MARKET_SCHEMA_SQL.index("CREATE TABLE IF NOT EXISTS decision_traces", start)
         table, *indexes = MARKET_SCHEMA_SQL[start:end].strip().rstrip(";").split(";")
         conn.execute(table)
-        columns = _table_columns(conn, "signal_outcomes") & _table_columns(conn, "old_outcomes")
+        old_cols = _table_columns(conn, "old_outcomes")
+        columns = _table_columns(conn, "signal_outcomes") & old_cols
         _copy_rows(conn, "old_outcomes", "signal_outcomes", columns)
+        if "tradable_on_bingx_vst" in old_cols and "tradable_on_bingx" not in old_cols:
+            conn.execute(
+                """UPDATE signal_outcomes SET tradable_on_bingx = COALESCE(
+                    (SELECT o.tradable_on_bingx_vst FROM old_outcomes o
+                     WHERE o.plan_id = signal_outcomes.plan_id), 0
+                )"""
+            )
         conn.execute("DROP TABLE old_outcomes")
         for index in indexes:
             conn.execute(index)
     if migrate_excursions:
         backfill_excursions(conn)
+    _add_column_if_missing(conn, "signal_outcomes", "oms_result_r", "REAL")
     _add_column_if_missing(
-        conn, "instruments", "tradable_on_bingx_live", "INTEGER NOT NULL DEFAULT 0"
+        conn, "signal_outcomes", "oms_be_hit", "INTEGER NOT NULL DEFAULT 0"
     )
     _add_column_if_missing(
-        conn, "instruments", "tradable_on_bingx_vst", "INTEGER NOT NULL DEFAULT 0"
+        conn, "instruments", "tradable_on_bingx_live", "INTEGER NOT NULL DEFAULT 0"
     )
     _add_column_if_missing(conn, "instruments", "bingx_checked_ms", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "market_context", "ts_ticker_ms", "INTEGER NOT NULL DEFAULT 0")
     _add_column_if_missing(conn, "market_context", "ts_mark_ms", "INTEGER NOT NULL DEFAULT 0")
-    _add_column_if_missing(
-        conn, "collector_health", "symbols_bingx_vst", "INTEGER NOT NULL DEFAULT 0"
-    )
     _add_column_if_missing(
         conn, "collector_health", "force_orders_dropped", "INTEGER NOT NULL DEFAULT 0"
     )
@@ -678,7 +753,50 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(
         conn, "collector_health", "build_info_json", _JSON_OBJ_DEFAULT
     )
+    _add_column_if_missing(
+        conn, "collector_health", "worker_errors", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "dead_letter_count", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "collector_health", "pending_evaluations", "INTEGER NOT NULL DEFAULT 0"
+    )
     _add_column_if_missing(conn, "trade_plans", "meta_json", _JSON_OBJ_DEFAULT)
+    _add_column_if_missing(
+        conn, "pending_evaluations", "attempts", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        conn, "pending_evaluations", "last_error", "TEXT NOT NULL DEFAULT ''"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS eval_dead_letters (
+            symbol TEXT NOT NULL,
+            tf TEXT NOT NULL,
+            open_ts INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,
+            error_type TEXT NOT NULL,
+            error_message TEXT NOT NULL,
+            failed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (symbol, tf, open_ts)
+        ) WITHOUT ROWID;
+        """
+    )
+    conn.execute(
+        """
+        DELETE FROM force_orders
+        WHERE id NOT IN (
+            SELECT MIN(id) FROM force_orders GROUP BY symbol, ts_ms, side, price, qty
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_force_orders_dedup
+            ON force_orders (symbol, ts_ms, side, price, qty);
+        """
+    )
 
     conn.execute(
         """
@@ -697,6 +815,16 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
             open_interest_usdt REAL,
             ts_oi_ms INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS external_feed_snapshots (
+            feed_key TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            fetched_at_ms INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        );
         """
     )
 
@@ -843,6 +971,19 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         )
     if version < 8:
         conn.execute("PRAGMA user_version = 8;")
+    idx_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_profile_zone'"
+    ).fetchone()
+    if idx_row is not None and "zone_epoch" not in str(idx_row[0] or ""):
+        conn.execute("DROP INDEX idx_profile_zone;")
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_zone ON trade_plans(
+                json_extract(meta_json,'$.zone_id'),
+                COALESCE(json_extract(meta_json,'$.zone_epoch'), ''),
+                tf,
+                direction
+            ) WHERE expires_at_ms=0 AND json_valid(meta_json);"""
+        )
 
 
 def _index_starts_with(conn: sqlite3.Connection, index_name: str, first_col: str) -> bool:
@@ -863,6 +1004,7 @@ def migrate_execution_schema(conn: sqlite3.Connection) -> None:
         "orders",
         "positions",
         "fills",
+        "position_close_watermarks",
         "trades_pnl",
         "fills_cursor",
         "executor_heartbeat",

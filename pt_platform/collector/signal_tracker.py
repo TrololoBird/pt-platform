@@ -37,7 +37,9 @@ _UPDATE = """
         tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
         same_bar_conflict=:same_bar_conflict, filled_at_ms=:filled_at_ms,
         filled_bar_ts=:filled_bar_ts, resolved_at_ms=:resolved_at_ms,
-        resolved_price=:resolved_price, result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
+        resolved_price=:resolved_price, result_r=:result_r,
+        oms_result_r=:oms_result_r, oms_be_hit=:oms_be_hit,
+        mfe_r=:mfe_r, mae_r=:mae_r,
         excursion_formula=:excursion_formula,
         resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
@@ -45,7 +47,8 @@ _UPDATE = """
 # Updating status also rewrites two indexes. Keep unchanged rows off that path.
 _PROGRESS = """
     UPDATE signal_outcomes SET tp1_hit=:tp1_hit, tp1_hit_at_ms=:tp1_hit_at_ms,
-        result_r=:result_r, mfe_r=:mfe_r, mae_r=:mae_r,
+        result_r=:result_r, oms_result_r=:oms_result_r, oms_be_hit=:oms_be_hit,
+        mfe_r=:mfe_r, mae_r=:mae_r,
         excursion_formula=:excursion_formula,
         resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
@@ -53,8 +56,9 @@ _PROGRESS = """
 _OPEN = """
     SELECT plan_id, symbol, tf, direction, status, created_at_ms, cancel_reason,
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
-        filled_bar_ts, result_r, mfe_r, mae_r, last_checked_ts, same_bar_conflict,
-        resolved_at_ms, resolved_price, resolution_tf, excursion_formula,
+        filled_bar_ts, result_r, oms_result_r, oms_be_hit, mfe_r, mae_r,
+        last_checked_ts, same_bar_conflict, resolved_at_ms, resolved_price,
+        resolution_tf, excursion_formula,
         (SELECT json_extract(meta_json,'$.zone_id') FROM trade_plans p
           WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id,
         (SELECT meta_json FROM trade_plans p
@@ -168,7 +172,8 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
     tp1 = state["tp1_price"]
-    if not stop and tp1 is not None and not state["tp1_hit"] and sign * (confirmed - tp1) >= 0:
+    had_tp1 = bool(state["tp1_hit"])
+    if not stop and tp1 is not None and not had_tp1 and sign * (confirmed - tp1) >= 0:
         state.update(tp1_hit=1, tp1_hit_at_ms=end)
     price = close
     if stop:
@@ -180,8 +185,26 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     elif sign * (confirmed - tp) >= 0:
         price = tp
         state["status"] = "HIT_TP"
-    exit_fee = price * policy.taker_fee_rate
-    state["result_r"] = (sign * (price - entry) - cost - exit_fee) / risk
+
+    def _net_r(exit_price: float) -> float:
+        return (sign * (exit_price - entry) - cost - exit_price * policy.taker_fee_rate) / risk
+
+    static_r = _net_r(price)
+    state["result_r"] = static_r
+    be_stop = entry * (1.0 + sign * (policy.fee_floor + 0.0012))
+    tp_hit = sign * (confirmed - tp) >= 0
+    if tp1 is not None and had_tp1 and sign * (tp1 - be_stop) > 0:
+        if not state.get("oms_be_hit") and sign * (adverse - be_stop) <= 0:
+            state["oms_be_hit"] = 1
+        second_price = be_stop if state.get("oms_be_hit") else (tp if tp_hit else close)
+        state["oms_result_r"] = 0.5 * _net_r(tp1) + 0.5 * _net_r(second_price)
+    elif not stop and tp1 is not None and not had_tp1 and state["tp1_hit"]:
+        second_price = tp if tp_hit else close
+        state["oms_result_r"] = 0.5 * _net_r(tp1) + 0.5 * _net_r(second_price)
+    elif had_tp1 and tp1 is not None:
+        state["oms_result_r"] = 0.5 * _net_r(tp1) + 0.5 * static_r
+    else:
+        state["oms_result_r"] = static_r
     if state["status"] == "ACTIVE":
         return False
     state.update(resolved_at_ms=end, resolved_price=price)
@@ -192,6 +215,14 @@ def _finite_opt(val: object) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
         return float(val)
     return None
+
+
+_ZONE_RETIRED_REASONS = frozenset({"MITIGATED", "CHOPPED", "INVALIDATED"})
+
+
+def zone_remains_fresh(cancel_reason: str | None) -> bool:
+    """Return True when a cancelled plan did not consume or invalidate its structural zone."""
+    return cancel_reason not in _ZONE_RETIRED_REASONS
 
 
 def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
@@ -285,18 +316,58 @@ def _zone_retired(
                 and ((advanced.direction == "BULL") == (state["direction"] == "LONG"))
             ):
                 return False
-            reason = advanced.state if advanced.state in ("CHOPPED", "MITIGATED") else "INVALIDATED"
+            reason = (
+                "TRAP_FLIPPED"
+                if advanced.state in ("TRAP", "DOUBLE_TRAP")
+                else (
+                    advanced.state if advanced.state in ("CHOPPED", "MITIGATED") else "INVALIDATED"
+                )
+            )
             state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end, cancel_reason=reason)
             return True
     origin = state["zone_id"].rsplit(":", 2)
     outside = len(origin) == 3 and origin[-2].isdigit() and int(origin[-2]) < first
-    reason = (
-        "WINDOW_EXPIRED"
-        if outside
-        else (zone.state if zone and zone.state in ("CHOPPED", "MITIGATED") else "INVALIDATED")
-    )
+    if outside:
+        reason = "WINDOW_EXPIRED"
+    elif zone and zone.state in ("TRAP", "DOUBLE_TRAP"):
+        reason = "TRAP_FLIPPED"
+    else:
+        reason = zone.state if zone and zone.state in ("CHOPPED", "MITIGATED") else "INVALIDATED"
     state.update(status="CANCELLED_BEFORE_FILL", resolved_at_ms=end, cancel_reason=reason)
     return True
+
+
+def _missing_prefix_detected(
+    writer: DBWriter,
+    plan: sqlite3.Row | dict[str, Any],
+    now_ms: int,
+    catch_up: bool,
+) -> bool:
+    """Return True when a PENDING plan has never been checked and its earliest bar is missing."""
+    if not catch_up or plan["last_checked_ts"] is not None or plan["status"] != "PENDING":
+        return False
+    symbol = plan["symbol"]
+    start = int(plan["created_at_ms"])
+    first_5m_expected = ((start + _STEP - 1) // _STEP) * _STEP
+    r5 = writer.fetchone(
+        "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf='5m'", (symbol,)
+    )
+    first_5m = int(r5[0]) if r5 is not None and r5[0] is not None else None
+    if first_5m is not None and first_5m <= first_5m_expected:
+        return False
+    has_any_5m_after = first_5m is not None and first_5m <= now_ms
+    if plan["tf"] != "5m":
+        tf_step = TF_MS[plan["tf"]]
+        first_native_expected = ((start + tf_step - 1) // tf_step) * tf_step
+        rn = writer.fetchone(
+            "SELECT min(open_ts) FROM candles WHERE symbol=? AND tf=?", (symbol, plan["tf"])
+        )
+        first_native = int(rn[0]) if rn is not None and rn[0] is not None else None
+        if first_native is not None and first_native <= first_native_expected:
+            return False
+        if first_native is not None and first_native <= now_ms:
+            return True
+    return has_any_5m_after
 
 
 def _advance_closed(
@@ -310,6 +381,13 @@ def _advance_closed(
     catch_up: bool,
 ) -> None:
     """Merge native invalidations with fills. A coincident 5m touch takes precedence."""
+    if _missing_prefix_detected(writer, plan, now_ms, catch_up):
+        state.update(
+            status="INCOMPLETE",
+            cancel_reason="MISSING_PREFIX_BARS",
+            resolved_at_ms=now_ms,
+        )
+        return
     bars = _closed_bars(writer, plan, now_ms, catch_up)
     if state["status"] != "PENDING" or not state["zone_id"]:
         for bar in bars:
@@ -409,8 +487,20 @@ def track_signals(
                 else:
                     updates.append(state)
         if progress or updates:
+            stale_releases = [
+                (state.get("resolved_at_ms") or 1, state["plan_id"])
+                for state in updates
+                if state["status"] == "CANCELLED_BEFORE_FILL"
+                and state.get("cancel_reason") in ("STALE_ORDER", "CONTEXT_CHANGED")
+            ]
             with writer.transaction(defer_checkpoint=not catch_up) as conn:
                 conn.executemany(_PROGRESS, progress)
                 conn.executemany(_UPDATE, updates)
+                if stale_releases:
+                    conn.executemany(
+                        "UPDATE trade_plans SET expires_at_ms=? "
+                        "WHERE plan_id=? AND expires_at_ms=0",
+                        stale_releases,
+                    )
         _checked[writer] = checked
         return seeded

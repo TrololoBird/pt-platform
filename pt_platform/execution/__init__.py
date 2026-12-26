@@ -1,1 +1,1 @@
-"""Autonomous BingX VST / Futures execution engine (pt-executor)."""
+"""Autonomous BingX LIVE USDT-M swap execution engine (pt-executor)."""

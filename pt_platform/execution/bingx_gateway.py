@@ -1,4 +1,4 @@
-"""Thin ccxt.pro.bingx gateway for VST sandbox & swap execution (P0.1 fixed)."""
+"""Thin ccxt.pro.bingx gateway for LIVE USDT-M swap execution."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import ccxt
 import ccxt.pro as ccxtpro
@@ -24,10 +23,8 @@ from pt_platform.strategies.common import round_tick
 
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
 
-_VST_ALLOWED_HOSTS = {"open-api-vst.bingx.com", "vst-open-api-ws.bingx.com"}
 
-
-def account_fingerprint(mode_label: Literal["VST", "LIVE"], api_key: str) -> str:
+def account_fingerprint(mode_label: Literal["LIVE"], api_key: str) -> str:
     """Derive deterministic account identifier matching legacy SHA-256 prefix format."""
     # High-entropy API key DB partition ID (not password storage; preserves execution.db keys).
     # codeql[py/weak-sensitive-data-hashing]
@@ -72,30 +69,6 @@ def classify_ccxt_error(exc: BaseException) -> GatewayErrorKind:
     return GatewayErrorKind.IN_FLIGHT
 
 
-def _verify_vst_host(label: str, raw_url: str, hostname_override: str = "bingx.com") -> None:
-    """Unconditional exact-allowlist VST host verification (never disabled under python -O)."""
-    if not raw_url:
-        raise RuntimeError(f"Missing BingX VST URL for {label}")
-    resolved = raw_url.replace("{hostname}", hostname_override).strip()
-    parsed = urlsplit(resolved)
-    expected_scheme = "wss" if label.startswith("ws") else "https"
-    if parsed.scheme.lower() != expected_scheme:
-        raise RuntimeError(
-            f"Unsafe scheme for BingX VST {label}: {raw_url!r} (scheme={parsed.scheme!r})"
-        )
-    if parsed.username is not None or parsed.password is not None:
-        raise RuntimeError(f"Credentials forbidden in BingX VST URL for {label}: {raw_url!r}")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise RuntimeError(f"Invalid port in BingX VST URL for {label}: {raw_url!r}") from exc
-    if port is not None and port != 443:
-        raise RuntimeError(f"Non-standard port in BingX VST URL for {label}: {raw_url!r}")
-    host = (parsed.hostname or "").lower()
-    if host not in _VST_ALLOWED_HOSTS:
-        raise RuntimeError(f"Unsafe non-VST host for {label}: {raw_url!r} (host={host!r})")
-
-
 def split_fill_window(lo: int, hi: int) -> tuple[tuple[int, int], tuple[int, int]]:
     """Split inclusive time buckets. Never skip a saturated millisecond."""
     if lo >= hi:
@@ -105,7 +78,7 @@ def split_fill_window(lo: int, hi: int) -> tuple[tuple[int, int], tuple[int, int
 
 
 class BingXGateway:
-    """Single-per-process ccxt.pro.bingx swap gateway with unconditional VST host guard."""
+    """Single-per-process ccxt.pro.bingx LIVE USDT-M swap gateway."""
 
     def __init__(self, cfg: ExecutionConfig) -> None:
         self._cfg = cfg
@@ -114,7 +87,7 @@ class BingXGateway:
         self._leverage_cache: dict[tuple[str, bool], int] = {}
         self._mark_hdr_lock = asyncio.Lock()
         self._ws_state_cb: Callable[[str], None] | None = None
-        self.mode_label: Literal["VST", "LIVE"] = "VST" if cfg.vst_sandbox else "LIVE"
+        self.mode_label: Literal["LIVE"] = "LIVE"
         self.account_id: str = account_fingerprint(self.mode_label, cfg.api_key)
         ex_cfg: ConstructorArgs = {
             "apiKey": cfg.api_key,
@@ -134,19 +107,7 @@ class BingXGateway:
                 "maxPingPongMisses": 2,
             }
         )
-        if cfg.vst_sandbox:
-            self._ex.set_sandbox_mode(True)
-            api_urls = self._ex.urls.get("api") or {}
-            hostname_val = str(getattr(self._ex, "hostname", "bingx.com") or "bingx.com")
-            swap_url = str(api_urls.get("swap", ""))
-            user_url = str(api_urls.get("user", ""))
-            ws_url = str((api_urls.get("ws") or {}).get("linear", ""))
-            _verify_vst_host("swap", swap_url, hostname_val)
-            _verify_vst_host("user", user_url, hostname_val)
-            _verify_vst_host("ws.linear", ws_url, hostname_val)
-            LOGGER.info("BingXGateway initialized in VST sandbox mode (%s)", swap_url)
-        else:
-            LOGGER.warning("BingXGateway initialized in LIVE mode")
+        LOGGER.info("BingXGateway initialized in LIVE mode")
         self._install_listen_key_keepalive()
         self._install_transport_hooks()
 
@@ -343,6 +304,42 @@ class BingXGateway:
             m.get("active") and m.get("swap") and m.get("linear") and m.get("quote") == "USDT"
         )
 
+    def is_market_delisting_or_monitoring(self, symbol: str) -> bool:
+        """Inspect cached exchange market metadata for delisting/monitoring flags without REST."""
+        m = (self._ex.markets or {}).get(symbol)
+        if not isinstance(m, dict):
+            return False
+        if m.get("active") is False:
+            return True
+        info = m.get("info")
+        if not isinstance(info, dict):
+            return False
+        for key in ("status", "contractStatus", "symbolStatus"):
+            val = str(info.get(key) or "").strip().upper()
+            if val in {
+                "CLOSE",
+                "PRE_SETTLE",
+                "SETTLING",
+                "PRE_DELIVERING",
+                "DELIVERING",
+                "DELIVERED",
+                "DELIST",
+                "DELISTING",
+                "DELISTED",
+                "MONITORING",
+                "HALT",
+                "BREAK",
+            }:
+                return True
+        if str(info.get("apiStateOpen") or "").strip().lower() == "false":
+            return True
+        tags = info.get("tags")
+        if isinstance(tags, (list, tuple, set)):
+            lowered = {str(t).strip().lower() for t in tags}
+            if lowered & {"monitoring", "delist", "delisting"}:
+                return True
+        return False
+
     def market(self, symbol: str) -> dict[str, Any]:
         return dict(self._ex.market(symbol))
 
@@ -465,7 +462,7 @@ class BingXGateway:
 
     @property
     def balance_codes(self) -> tuple[str, ...]:
-        return ("VST", "USDT") if self._cfg.vst_sandbox else ("USDT",)
+        return ("USDT",)
 
     def free_balance(self, bal: dict[str, Any]) -> float | None:
         free_map = bal.get("free") or {}

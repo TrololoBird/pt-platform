@@ -28,7 +28,7 @@ class _StubGateway:
         self.hedged = hedged
         self.position_mode_synced = True
         self.account_id = "test_acc"
-        self.mode_label: Literal["VST", "LIVE"] = "VST"
+        self.mode_label: Literal["LIVE"] = "LIVE"
         self.positions: list[dict[str, Any]] = []
         self.open_orders: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
@@ -107,6 +107,7 @@ class _StubGateway:
                     "BOTH" if not self.hedged else ("LONG" if close_side == "sell" else "SHORT")
                 ),
                 "reduceOnly": True,
+                "workingType": "MARK_PRICE",
             },
         }
         self.open_orders.append(ord_obj)
@@ -274,7 +275,7 @@ def test_e2_unsigned_contracts_and_stale_ws_watermark_and_rest_lag(tmp_path: Pat
                 owner="BOT",
                 role="ENTRY",
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
                 protection_pending=True,
             ),
         )
@@ -291,7 +292,7 @@ def test_e2_unsigned_contracts_and_stale_ws_watermark_and_rest_lag(tmp_path: Pat
             fee_currency="USDT",
             ts_ms=3001,
             account_id="test_acc",
-            mode="VST",
+            mode="LIVE",
             position_side="BOTH",
         )
         gw.positions = []  # REST lag: position not yet reflected
@@ -437,7 +438,7 @@ def test_e5_fifo_external_close_and_non_usdt_fee_incomplete(tmp_path: Path) -> N
                 owner="BOT",
                 role="ENTRY",
                 account_id="acc1",
-                mode="VST",
+                mode="LIVE",
             ),
         )
         record_fill(
@@ -453,7 +454,7 @@ def test_e5_fifo_external_close_and_non_usdt_fee_incomplete(tmp_path: Path) -> N
             fee_currency="USDT",
             ts_ms=1001,
             account_id="acc1",
-            mode="VST",
+            mode="LIVE",
         )
         # External manual close with non-USDT fee currency ("BNB")
         record_fill(
@@ -469,10 +470,10 @@ def test_e5_fifo_external_close_and_non_usdt_fee_incomplete(tmp_path: Path) -> N
             fee_currency="BNB",
             ts_ms=2000,
             account_id="acc1",
-            mode="VST",
+            mode="LIVE",
         )
         n_written = reconstruct_trades_pnl_from_fills(
-            w, "SOL/USDT:USDT", account_id="acc1", mode="VST"
+            w, "SOL/USDT:USDT", account_id="acc1", mode="LIVE"
         )
         assert n_written == 1
         tr = w.fetchone("SELECT * FROM trades_pnl;")
@@ -487,7 +488,7 @@ def _seed_entry(w: DBWriter) -> None:
         account_id,mode,plan_id,symbol,
         side,order_type,status,amount,filled,sl_price,tp_price,
             owner,role,created_at_ms,updated_at_ms,protection_pending)
-        VALUES ('entry','oid','test_acc','VST','plan_eth_1',
+        VALUES ('entry','oid','test_acc','LIVE','plan_eth_1',
             'ETH/USDT:USDT','BUY','LIMIT','FILLED',1,1,2900,3300,'BOT','ENTRY',1,1,1)""")
     record_fill(
         w,
@@ -496,7 +497,7 @@ def _seed_entry(w: DBWriter) -> None:
         exchange_order_id="oid",
         symbol="ETH/USDT:USDT",
         account_id="test_acc",
-        mode="VST",
+        mode="LIVE",
         side="BUY",
         price=3000,
         amount=1,
@@ -512,8 +513,8 @@ def test_scoped_fill_ids_and_atomic_dirty(tmp_path: Path) -> None:
         for account, mode, ps in [
             ("a", "LIVE", "SHORT"),
             ("a", "LIVE", "LONG"),
-            ("a", "VST", "LONG"),
-            ("b", "VST", "LONG"),
+            ("a", "ALT", "LONG"),
+            ("b", "ALT", "LONG"),
         ]:
             assert record_fill(
                 w,
@@ -539,8 +540,8 @@ def test_scoped_fill_ids_and_atomic_dirty(tmp_path: Path) -> None:
                 )[0][0]
                 == 1
             )
-        assert w.try_consume_plan(plan_id="p", status="CLAIMED", ts_ms=1, mode="VST")
         assert w.try_consume_plan(plan_id="p", status="CLAIMED", ts_ms=1, mode="LIVE")
+        assert w.try_consume_plan(plan_id="p", status="CLAIMED", ts_ms=1, mode="ALT")
 
 
 def test_cancel_replace_by_id_and_exact_ownership(tmp_path: Path) -> None:
@@ -606,7 +607,7 @@ def test_manual_lot_precedes_bot_in_fifo(tmp_path: Path) -> None:
                 exchange_order_id=str(ts),
                 symbol="ETH/USDT:USDT",
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
                 side=side,
                 price=3001,
                 amount=1,
@@ -686,14 +687,14 @@ def test_missing_exchange_id_releases_only_verified_empty_order(tmp_path: Path) 
         gateway = _StubGateway()
         gateway.fetch_order_by_client_id = missing
         oms = OrderManagementSystem(writer=writer, gateway=gateway)
-        assert intraday_occupied(writer, account_id="test_acc", mode="VST")
+        assert intraday_occupied(writer, account_id="test_acc", mode="LIVE")
         gateway.positions = [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 1}]
         asyncio.run(oms.resolve_non_terminal_orders())
-        assert intraday_occupied(writer, account_id="test_acc", mode="VST")
+        assert intraday_occupied(writer, account_id="test_acc", mode="LIVE")
         gateway.positions.clear()
         asyncio.run(oms.resolve_non_terminal_orders())
         assert writer.fetchall("SELECT status FROM orders")[0][0] == "REJECTED"
-        assert not intraday_occupied(writer, account_id="test_acc", mode="VST")
+        assert not intraday_occupied(writer, account_id="test_acc", mode="LIVE")
 
 
 def test_startup_reconciliation_internal_and_mixed_positions(tmp_path: Path) -> None:
@@ -855,7 +856,7 @@ def test_missing_order_keeps_reservation_with_fill_or_history_gap(tmp_path: Path
         gateway.fetch_my_trades = fetch_trades
         record_fill(
             writer, fill_id="unattributed", client_order_id=None, exchange_order_id="unknown",
-            symbol=symbol, account_id="test_acc", mode="VST", side="BUY", price=3000,
+            symbol=symbol, account_id="test_acc", mode="LIVE", side="BUY", price=3000,
             amount=0.5, fee=0, fee_currency="USDT", ts_ms=20,
         )
         asyncio.run(oms.resolve_non_terminal_orders())

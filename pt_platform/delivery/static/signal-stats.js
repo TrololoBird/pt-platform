@@ -8,15 +8,17 @@ window.PTSignalStats = (() => {
   const count = n => Number.isSafeInteger(n) && n >= 0 ? String(n) : "—";
   const decimal = n => Number.isFinite(n) ? n.toFixed(2) : "—";
 
-  function badge(status, result, tp1, conflict) {
+  function badge(status, result, tp1, conflict, omsResult, omsBeHit) {
     const labels = {
       PENDING: "Ожидает входа", CANCELLED_BEFORE_FILL: "Отменён до входа", EXPIRED_NO_FILL: "Не забран", ACTIVE: "В работе",
       HIT_TP: "TP ✓", HIT_SL: "SL ✗", EXPIRED_OPEN: "По сроку",
     };
     const value = Number.isFinite(result) ? " " + signed(result, 1) : "";
     const tone = result > 0 ? "tag-bull" : result < 0 ? "tag-bear" : "";
+    const omsDiff = Number.isFinite(omsResult) && (!Number.isFinite(result) || Math.abs(omsResult - result) > 1e-6);
     return `<span class="outcome ${tone}">${(Object.hasOwn(labels, status) ? labels[status] : null) || "—"}${value}</span>` +
-      (tp1 ? ' <span class="tag-bull">TP1 ✓</span>' : "") +
+      (omsDiff ? ` <span class="tag-bull">OMS ${escapeHtml(signed(omsResult, 1))}</span>` : "") +
+      (omsBeHit ? ' <span class="tag-bull">БУ ✓</span>' : tp1 ? ' <span class="tag-bull">TP1 ✓</span>' : "") +
       (conflict ? ' <span class="tag-warn">спорная свеча</span>' : "");
   }
 
@@ -26,9 +28,10 @@ window.PTSignalStats = (() => {
       ["Взято в работу (Fill %)", count(s.filled_count) + " · " + pct(s.fill_rate_pct)],
       ["В работе", count(s.active_count)],
       ["Winrate (TP/SL)", pct(s.winrate_pct)],
-      ["Итого R", signed(s.total_net_r)],
-      ["Ср. R / сд.", signed(s.avg_net_r)],
-      ["Дошли до TP1", count(s.tp1_hit_count) + " · " + pct(s.tp1_rate_pct)],
+      ["Итого R (Static Full)", signed(s.total_net_r)],
+      ["Итого R (OMS 50% TP1 + БУ)", signed(s.oms_total_net_r)],
+      ["Ср. R / сд.", signed(s.avg_net_r) + " / " + signed(s.oms_avg_net_r)],
+      ["Дошли до TP1 / БУ", count(s.tp1_hit_count) + " · " + pct(s.tp1_rate_pct) + " (БУ " + count(s.oms_be_saved_count) + ")"],
       ["Ср. MFE / MAE", signed(s.avg_mfe_r) + " / " + adverse(s.avg_mae_r)],
     ];
     return '<div class="stats-kpis">' + kpis.map(([title, value]) =>
@@ -41,16 +44,16 @@ window.PTSignalStats = (() => {
         ? '<span class="tag-warn">Старый API: единицы MFE/MAE могут быть смешаны; значения не подтверждены</span> · '
         : s.closed_count > s.excursion_count
           ? `<span class="tag-warn">MFE/MAE: ${count(s.excursion_count)} закрытых в ценовых единицах; ${count(s.closed_count - s.excursion_count)} неподтверждённых исключено из среднего</span> · ` : "") +
-      `Спорные свечи ${count(s.same_bar_conflict_count)} · PF ${decimal(s.profit_factor_r)} · Модель: закрытие всей позиции, без TP1/БУ</div>`;
+      `Спорные свечи ${count(s.same_bar_conflict_count)} · PF Static ${decimal(s.profit_factor_r)} · PF OMS ${decimal(s.oms_profit_factor_r)} · Модели: Static Full и OMS (50% TP1 + БУ)</div>`;
   }
 
   function groups(rows, title, trEnum, pf = true) {
     const body = rows.map(r => `<tr><td>${escapeHtml(trEnum(r.key))}</td>
       <td>${count(r.filled)}</td><td>${count(r.closed)}</td><td>${pct(r.winrate_pct)}</td>
-      <td>${signed(r.total_net_r)}</td>${pf ? `<td>${decimal(r.profit_factor_r)}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
+      <td>${escapeHtml(signed(r.total_net_r))}</td><td>${escapeHtml(signed(r.oms_total_net_r ?? r.total_net_r))}</td>${pf ? `<td>${decimal(r.profit_factor_r)}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
     return `<table><thead><tr><th>${escapeHtml(title)}</th><th>Взято</th><th>Закр.</th><th>WR</th>
-      <th>Итог R</th>${pf ? "<th>PF</th>" : ""}<th>MFE</th></tr></thead><tbody>${body ||
-      `<tr><td colspan="${pf ? 7 : 6}" class="empty-muted">Нет входов</td></tr>`}</tbody></table>`;
+      <th>Static R</th><th>OMS R</th>${pf ? "<th>PF</th>" : ""}<th>MFE</th></tr></thead><tbody>${body ||
+      `<tr><td colspan="${pf ? 8 : 7}" class="empty-muted">Нет входов</td></tr>`}</tbody></table>`;
   }
 
   function recent(items, { shortTicker, fmtTs, trEnum, signalPrice }) {
@@ -58,7 +61,7 @@ window.PTSignalStats = (() => {
       <td><strong>${escapeHtml(shortTicker(s.symbol))}</strong> · ${escapeHtml(s.tf)}</td>
       <td class="${s.direction === "LONG" ? "tag-bull" : "tag-bear"}">${escapeHtml(s.direction)}</td>
       <td>${escapeHtml(trEnum(s.entry_mode))} · ${escapeHtml(trEnum(s.structure_type))}</td>
-      <td>${badge(s.status, s.result_r, s.tp1_hit, s.same_bar_conflict)}</td>
+      <td>${badge(s.status, s.result_r, s.tp1_hit, s.same_bar_conflict, s.oms_result_r, s.oms_be_hit)}</td>
       <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => escapeHtml(signalPrice(s.symbol, v))).join(" / ")}</td>
       <td>${s.excursion_formula === "legacy_fee_denom"
         ? '<span class="tag-warn" title="История свечей неполна: пересчёт в ценовые единицы не подтверждён">Старые единицы</span>'
@@ -83,7 +86,7 @@ window.PTSignalStats = (() => {
       if (!refresh) root.textContent = "Загрузка статистики…";
       const params = new URLSearchParams({
         period: controls.elements.period.value, tf: controls.elements.tf.value,
-        vst_only: controls.elements.vst_only.checked, limit: 100,
+        bingx_only: controls.elements.bingx_only.checked, limit: 100,
       });
       try {
         const data = await apiJson("/api/signal-stats?" + params, { signal: ac.signal });
@@ -93,7 +96,7 @@ window.PTSignalStats = (() => {
           "25-100M": "$25–100 млн", "<25M": "< $25 млн", unknown: "Нет данных" };
         const targetSource = { SAME_TF_POC: "POC своего ТФ", HTF_POC: "POC старшего ТФ",
           PP: "ПП", UNKNOWN: "Нет данных" };
-        const vstLabels = { VST: "Предв. совместим с VST", BINANCE_ONLY: "Только Binance" };
+        const exchangeLabels = { BINGX: "BingX LIVE", BINANCE_ONLY: "Только Binance" };
         const squeezeLabels = { SQUEEZE: "Сжатие BB", NO_SQUEEZE: "Без сжатия", UNKNOWN: "Нет данных" };
         const trSafe = k => (format.trEnum ? format.trEnum(k) : String(k ?? "—"));
         const tfStructLabel = k => {
@@ -109,7 +112,7 @@ window.PTSignalStats = (() => {
           groups(data.by_structure, "Структура", trSafe) +
           groups(data.by_tf_structure || [], "ТФ × Структура", tfStructLabel) +
           groups(data.by_target_source || [], "Источник цели", k => Object.hasOwn(targetSource, k) ? targetSource[k] : k) +
-          groups(data.by_vst || [], "Биржа", k => Object.hasOwn(vstLabels, k) ? vstLabels[k] : k) +
+          groups(data.by_exchange || [], "Биржа", k => Object.hasOwn(exchangeLabels, k) ? exchangeLabels[k] : k) +
           groups(data.by_bb_squeeze || [], "Сжатие BB (ТФ)", k => Object.hasOwn(squeezeLabels, k) ? squeezeLabels[k] : k) +
           groups(data.by_htf_1d_bb_squeeze || [], "Сжатие BB (1D)", k => Object.hasOwn(squeezeLabels, k) ? squeezeLabels[k] : k) +
           "</div>" + recent(items, format);

@@ -14,5 +14,27 @@
   "reportCallInDefaultInitializer": "error",
   "reportUnusedImport": "error",
   "reportUnusedVariable": "error",
-  "reportUnnecessaryIsInstance": "warning"
+  "reportUnnecessaryIsInstance": "warning",
+  "executionEnvironments": [
+    {
+      "root": "pt_platform/core",
+      "extraPaths": ["."],
+      "reportUnknownParameterType": "error",
+      "reportUnknownLambdaType": "error",
+      "reportMissingParameterType": "error",
+      "reportMissingTypeArgument": "error",
+      "reportUntypedFunctionDecorator": "error",
+      "reportUnnecessaryTypeIgnoreComment": "error"
+    },
+    {
+      "root": "pt_platform/execution",
+      "extraPaths": ["."],
+      "reportUnknownParameterType": "error",
+      "reportUnknownLambdaType": "error",
+      "reportMissingParameterType": "error",
+      "reportMissingTypeArgument": "error",
+      "reportUntypedFunctionDecorator": "error",
+      "reportUnnecessaryTypeIgnoreComment": "error"
+    }
+  ]
 }

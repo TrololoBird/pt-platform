@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Prizrak Trade Platform — Terminal v3</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=2416ede79af3" />
+  <link rel="stylesheet" href="/static/styles.css?v=041ab61c6ef6" />
 </head>
 <body>
   <div class="app-shell">
@@ -21,8 +21,9 @@
           <span class="dot dot-muted"></span> Сборщик: загрузка...
         </span>
         <span id="executor-pill" class="status-chip">
-          <span class="dot dot-muted"></span> VST: загрузка...
+          <span class="dot dot-muted"></span> Исполнитель: загрузка...
         </span>
+        <span id="macro-pill" class="status-chip">Макро: загрузка...</span>
       </div>
 
       <div class="status-actions">
@@ -164,7 +165,7 @@
               <button class="tab-btn" data-tab="reversal">Зоны разворота (1D) <span id="cnt-reversal" class="tab-cnt">0</span></button>
               <button class="tab-btn" data-tab="zones">Зоны ликвидности <span id="cnt-zones" class="tab-cnt">0</span></button>
               <button class="tab-btn" data-tab="stats">Статистика<span class="stats-mobile-label"> сигналов</span></button>
-              <button class="tab-btn" data-tab="trades">Журнал VST <span id="cnt-trades" class="tab-cnt">0</span></button>
+              <button class="tab-btn" data-tab="trades">Журнал сделок <span id="cnt-trades" class="tab-cnt">0</span></button>
             </div>
             <button id="panel-toggle" class="icon-btn panel-toggle-btn" title="Свернуть/развернуть панель">▼</button>
           </div>
@@ -186,7 +187,7 @@
               <option value="DIAMOND">DIAMOND</option>
             </select>
             <label class="filter-check" data-for="signals,divergences,peakdump,reversal">
-              <input id="flt-vst" type="checkbox" /> <span>Только VST</span>
+              <input id="flt-bingx" type="checkbox" /> <span>Только BingX</span>
             </label>
             <span id="scanner-meta" class="scanner-meta tnum"></span>
           </div>
@@ -310,13 +311,13 @@
                 <select name="tf" class="filter-select" aria-label="Таймфрейм статистики">
                   <option value="all">ТФ · Все</option><option>15m</option><option>1h</option><option>4h</option><option value="1d">1D</option>
                 </select>
-                <label class="filter-check"><input type="checkbox" name="vst_only"/> Только VST</label>
+                <label class="filter-check"><input type="checkbox" name="bingx_only"/> Только BingX</label>
                 <p>Ориентировочная оценка по закрытым свечам Binance Futures (без учёта стакана и проскальзывания; совпадение SL и TP в одной свече засчитывается консервативно в SL)</p>
               </form>
               <div id="stats-content"></div>
             </div>
 
-            <!-- Tab: VST Trade Journal -->
+            <!-- Tab: Trade Journal -->
             <div id="tab-trades" class="tab-pane" style="display:none;">
               <div id="trades-kpis" class="kpi-grid tnum"></div>
               <p id="trades-summary" class="trades-summary"></p>
@@ -330,7 +331,7 @@
                       <th data-sort="entry_price">Вход</th>
                       <th data-sort="exit_price">Выход</th>
                       <th data-sort="amount">Объём</th>
-                      <th data-sort="net_pnl">Net PnL (VST)</th>
+                      <th data-sort="net_pnl">Net PnL (USDT)</th>
                       <th>ТФ · структура · вход · цель</th>
                       <th title="По наблюдениям за открытой позицией. В скобках число замеров">MFE / MAE</th>
                       <th data-sort="closed_at_ms">Закрыта (UTC)</th>
@@ -366,7 +367,7 @@
             <div class="layer-list">
               <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" checked /><span class="swatch sw-gold"></span><span>Видимый профиль (VRVP)</span></label>
               <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
-              <label class="layer-item" title="Информационные зоны раннего ПереПриора (PP_EARLY). Исключены из входов и целей."><input id="layer-early_pp" type="checkbox" /><span class="swatch sw-muted"></span><span>Ранний ПП (инфо)</span></label>
+              <label class="layer-item" title="Информационные зоны раннего ПереПриора (PP_EARLY). По умолчанию исключены из входов/целей (управляются флагом enable_pp_early)."><input id="layer-early_pp" type="checkbox" /><span class="swatch sw-muted"></span><span>Ранний ПП (инфо)</span></label>
               <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
               <label class="layer-item"><input id="layer-heatmap" type="checkbox" /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
               <label class="layer-item" title="Односторонняя средняя Надаряи–Уотсона по 60 закрытиям, гауссово ядро h=14. σ = 0,5 MAE(60) + 0,5 ATR Уайлдера(14). Границы m × exp(±kσ/m), k = 2 и 3. m — средняя с весами exp(−0,5(i/14)²), i = 0…59. Визуальный контекст, ТВХ не создаёт."><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
@@ -400,7 +401,7 @@
             <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">—</span></div>
             <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">—</span></div>
             <div class="ms-row"><span class="ms-k">Допуск SHORT</span><span class="ms-v">—</span></div>
-            <div class="ms-row"><span class="ms-k">BingX VST</span><span class="ms-v">—</span></div>
+            <div class="ms-row"><span class="ms-k">BingX LIVE</span><span class="ms-v">—</span></div>
           </div>
         </details>
       </aside>
@@ -416,8 +417,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=99e3eda942de"></script>
-  <script src="/static/signal-stats.js?v=8cca20bf27c4"></script>
-  <script src="/static/app.js?v=f8c088b64c24"></script>
+  <script src="/static/primitives.js?v=ab701369e8f9"></script>
+  <script src="/static/signal-stats.js?v=3035bc9b7614"></script>
+  <script src="/static/app.js?v=8e4fc5965187"></script>
 </body>
 </html>

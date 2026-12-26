@@ -97,7 +97,7 @@ def test_migration_reconstructs_complete_history_once_and_excludes_legacy(tmp_pa
             integrity = db.fetchone("PRAGMA integrity_check")
             assert integrity and integrity[0] == "ok"
     with ReadOnlyPool(path) as pool:
-        stats = load_signal_stats(pool, since_ms=0, tf="all", vst_only=False, limit=10)
+        stats = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=10)
         assert (stats.summary.closed_count, stats.summary.avg_mfe_r, stats.summary.avg_mae_r) == (
             3, 2.0, 1.5,
         )

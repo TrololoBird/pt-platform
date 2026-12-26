@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -10,11 +11,19 @@ from pt_platform.indicators.common import OHLCVArrays
 
 @dataclass(frozen=True, slots=True)
 class Accumulation:
+    """Horizontal range boundaries formed before an exit candle."""
+
     start_idx: int
     end_idx: int
     bottom: float
     top: float
     touches: int
+    expanded: bool = False
+
+    @property
+    def stage(self) -> Literal["POTENTIAL_RANGE", "CONFIRMED_RANGE"]:
+        """Stage A (3 pts + 50% pullback) vs Stage B (4+ boundary points)."""
+        return "CONFIRMED_RANGE" if self.touches >= 4 else "POTENTIAL_RANGE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +31,7 @@ class FixedRangeProfile:
     poc: float
     val: float
     vah: float
+    volume_source_tf: str = ""
 
 
 def fixed_range_poc(data: OHLCVArrays, box: Accumulation, rows: int = 64) -> float | None:
@@ -29,37 +39,127 @@ def fixed_range_poc(data: OHLCVArrays, box: Accumulation, rows: int = 64) -> flo
     return profile.poc if profile else None
 
 
+def _tick_aligned_edges(bottom: float, top: float, rows: int, tick_size: float) -> np.ndarray:
+    """Build price-bin edges snapped to integer multiples of tick_size (Ticks Per Row)."""
+    if tick_size <= 0.0 or not math.isfinite(tick_size) or top <= bottom:
+        return np.linspace(bottom, top, rows + 1)
+    ticks_total = max(1, math.ceil((top - bottom) / tick_size - 1e-12))
+    ticks_per_row = max(1, math.ceil(ticks_total / rows))
+    step = ticks_per_row * tick_size
+    base_tick = math.floor(bottom / tick_size + 1e-12) * tick_size
+    actual_rows = max(1, math.ceil((top - base_tick) / step - 1e-12))
+    if base_tick + actual_rows * step < top - 1e-12:
+        actual_rows += 1
+    return base_tick + np.arange(actual_rows + 1, dtype=np.float64) * step
+
+
+def _resolve_frvp_source(
+    data: OHLCVArrays,
+    box: Accumulation,
+    *,
+    volume_bars: OHLCVArrays | None,
+    volume_source_tf: str,
+    native_tf: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """Use closed lower-TF bars when they cover [box.start_idx .. box.end_idx], else native."""
+    span = slice(box.start_idx, box.end_idx + 1)
+    fallback = (data.high[span], data.low[span], data.volume[span], native_tf)
+    if volume_bars is None or len(volume_bars) == 0:
+        return fallback
+    win_start = int(data.open_ts[box.start_idx])
+    if data.close_ts is not None:
+        win_end = int(data.close_ts[box.end_idx])
+    elif box.end_idx + 1 < len(data):
+        win_end = int(data.open_ts[box.end_idx + 1]) - 1
+    else:
+        return fallback
+    lo_i = int(np.searchsorted(volume_bars.open_ts, win_start, side="left"))
+    hi_i = int(np.searchsorted(volume_bars.open_ts, win_end, side="right"))
+    if volume_bars.close_ts is not None:
+        while hi_i > lo_i and int(volume_bars.close_ts[hi_i - 1]) > win_end:
+            hi_i -= 1
+    if lo_i >= hi_i:
+        return fallback
+    ltf_step = (
+        int(np.median(np.diff(volume_bars.open_ts)))
+        if len(volume_bars) >= 2
+        else 0
+    )
+    first_open = int(volume_bars.open_ts[lo_i])
+    last_end = (
+        int(volume_bars.close_ts[hi_i - 1])
+        if volume_bars.close_ts is not None
+        else int(volume_bars.open_ts[hi_i - 1])
+    )
+    if (
+        first_open > win_start + ltf_step
+        or last_end < win_end - ltf_step
+        or (
+            hi_i - lo_i >= 2
+            and ltf_step > 0
+            and bool(np.any(np.diff(volume_bars.open_ts[lo_i:hi_i]) != ltf_step))
+        )
+    ):
+        return fallback
+    ltf_vol = volume_bars.volume[lo_i:hi_i]
+    if not np.any(ltf_vol > 0):
+        return fallback
+    return (
+        volume_bars.high[lo_i:hi_i],
+        volume_bars.low[lo_i:hi_i],
+        ltf_vol,
+        volume_source_tf or "ltf",
+    )
+
+
 def fixed_range_profile(
-    data: OHLCVArrays, box: Accumulation, rows: int = 64
+    data: OHLCVArrays,
+    box: Accumulation,
+    rows: int = 64,
+    *,
+    tick_size: float = 0.0,
+    volume_bars: OHLCVArrays | None = None,
+    volume_source_tf: str = "",
+    native_tf: str = "",
 ) -> FixedRangeProfile | None:
     """Allocate volume by exact overlap with price rows, excluding the exit bar.
 
-    OHLCV gives no intrabar trades. Assume uniform density between the low and high
-    and assign a zero-range candle entirely to its price row.
+    Uses closed lower-TF bars inside the box window when available (`volume_source_tf`),
+    transparently falling back to native bars. When `tick_size > 0`, bins are whole-tick
+    multiples (Ticks Per Row). Value Area expands greedily from POC until `covered >= 0.70 * sum`
+    (inclusive stop rule: e.g. on `rows=3` with `[35, 40, 25]`, stops after `40 + 35 = 75 >= 70`).
     """
-    span = slice(box.start_idx, box.end_idx + 1)
-    volume = data.volume[span]
+    hi_arr, lo_arr, volume, resolved_tf = _resolve_frvp_source(
+        data,
+        box,
+        volume_bars=volume_bars,
+        volume_source_tf=volume_source_tf,
+        native_tf=native_tf,
+    )
     if not np.any(volume > 0):
         return None
-    high, low = data.high[span, None], data.low[span, None]
-    edges = np.linspace(box.bottom, box.top, rows + 1)
+    high, low = hi_arr[:, None], lo_arr[:, None]
+    edges = _tick_aligned_edges(box.bottom, box.top, rows, tick_size)
+    actual_rows = len(edges) - 1
     overlap = np.minimum(high, edges[1:]) - np.maximum(low, edges[:-1])
     extent = high - low
     weight = np.maximum(overlap, 0.0) / np.where(extent > 0, extent, 1.0)
     flat = np.flatnonzero(extent == 0)
     if flat.size:
-        weight[flat, np.searchsorted(edges[1:-1], low[flat, 0], side="right")] = 1.0
+        pos = np.searchsorted(edges[1:-1], low[flat, 0], side="right")
+        bin_idx = np.clip(pos, 0, actual_rows - 1)
+        weight[flat, bin_idx] = 1.0
     profile = volume @ weight
     # Floating row-width noise must not choose an arbitrary end of a flat maximum.
     modes = np.flatnonzero(np.isclose(profile, profile.max(), rtol=1e-10, atol=0))
-    row = modes[np.argmin(np.abs(modes - (rows - 1) / 2))]
+    row = modes[np.argmin(np.abs(modes - (actual_rows - 1) / 2))]
     left = right = int(row)
     covered = profile[row]
     target = 0.7 * profile.sum()
-    while covered < target and (left > 0 or right < rows - 1):
+    while covered < target and (left > 0 or right < actual_rows - 1):
         # TradingView VA tie: nearer POC first, then the higher row.
         choose_left = left > 0 and (
-            right == rows - 1
+            right == actual_rows - 1
             or profile[left - 1] > profile[right + 1]
             or (profile[left - 1] == profile[right + 1] and row - (left - 1) < (right + 1) - row)
         )
@@ -69,13 +169,50 @@ def fixed_range_profile(
         else:
             right += 1
             covered += profile[right]
-    return FixedRangeProfile(
-        float((edges[row] + edges[row + 1]) / 2), float(edges[left]), float(edges[right + 1])
-    )
+    poc_px = min(max(float((edges[row] + edges[row + 1]) / 2), box.bottom), box.top)
+    val_px = max(float(edges[left]), box.bottom)
+    vah_px = min(float(edges[right + 1]), box.top)
+    return FixedRangeProfile(poc_px, val_px, vah_px, resolved_tf)
+
+
+def _is_horizontal_range(
+    highs: list[float],
+    lows: list[float],
+    first: int,
+    end: int,
+    edge_span: float,
+) -> bool:
+    """Reject directional channels/staircases while tolerating a single outlier wick."""
+    span = end - first
+    if span < 5 or edge_span <= 0.0:
+        return True
+    mid = first + span // 2
+    left_mids = sorted(0.5 * (highs[i] + lows[i]) for i in range(first, mid))
+    right_mids = sorted(0.5 * (highs[i] + lows[i]) for i in range(mid, end))
+    med_l = left_mids[len(left_mids) // 2]
+    med_r = right_mids[len(right_mids) // 2]
+    if abs(med_r - med_l) <= 0.30 * edge_span:
+        return True
+    l_hi = sorted(highs[first:mid])[-2 if mid - first > 3 else -1]
+    r_hi = sorted(highs[mid:end])[-2 if end - mid > 3 else -1]
+    l_lo = sorted(lows[first:mid])[1 if mid - first > 3 else 0]
+    r_lo = sorted(lows[mid:end])[1 if end - mid > 3 else 0]
+    shift_hi = r_hi - l_hi
+    shift_lo = r_lo - l_lo
+    min_shift = 0.15 * edge_span
+    if shift_hi > min_shift and shift_lo > min_shift:
+        return False
+    return not (shift_hi < -min_shift and shift_lo < -min_shift)
 
 
 def compact_body_range(
-    opens: list[float], closes: list[float], end: int, floor: int, atr: float
+    opens: list[float],
+    closes: list[float],
+    end: int,
+    floor: int,
+    atr: float,
+    *,
+    min_touches: int = 3,
 ) -> Accumulation | None:
     """Repeated closing levels inside a wick-heavy range, confirmed by a body exit."""
     exit_price = closes[end]
@@ -88,16 +225,21 @@ def compact_body_range(
         if hi <= lo or max(values) - min(values) > atr:
             continue
         side = count = 0
+        third_idx = -1
+        third_side = 0
         for i, v in enumerate(values):
             visit = 1 if v >= hi - (hi - lo) * 0.25 else -1 if v <= lo + (hi - lo) * 0.25 else 0
             if visit and side != visit:
                 side = visit
                 count += 1
                 if count == 3:
-                    after = values[i + 1 :]
-                    if after and (v - min(after) if side > 0 else max(after) - v) >= (hi - lo) / 2:
-                        return Accumulation(start, end - 1, lo, hi, count)
-                    break
+                    third_idx, third_side = i, side
+        if count >= min_touches and third_idx >= 0:
+            after = values[third_idx + 1 :]
+            if after and (
+                values[third_idx] - min(after) if third_side > 0 else max(after) - values[third_idx]
+            ) >= (hi - lo) / 2:
+                return Accumulation(start, end - 1, lo, hi, count)
     return None
 
 
@@ -113,11 +255,12 @@ def find_accumulation(
     exit_margin: float = 0.5,
     exit_close: float | None = None,
     allow_wide: bool = False,
+    min_touches: int = 3,
 ) -> Accumulation | None:
-    """Find a compressed range ending at end (exclusive), with three visits and a half-range return.
+    """Find a compressed range ending at end (exclusive).
 
-    Probe common scales first. Extend a match to include the entire contiguous run
-    within its boundaries. A single candle can establish at most one visit.
+    Stage A (`min_touches=3`) tracks POTENTIAL_RANGE (3 visits + 50% pullback);
+    Stage B (`min_touches=4`) confirms horizontal CONFIRMED_RANGE (4+ visits).
     """
     if end - floor < min_width or not math.isfinite(atr) or atr <= 0:
         return None
@@ -182,7 +325,9 @@ def find_accumulation(
                 last = side
                 if touches == 3:
                     third, third_side = i, side
-        if third < 0 or third + 1 >= end:
+        if touches < min_touches or third < 0 or third + 1 >= end:
+            continue
+        if not _is_horizontal_range(highs, lows, first, end, upper - lower):
             continue
         # The exit and the third visit cannot confirm their own pullback.
         pullback = (
@@ -190,8 +335,15 @@ def find_accumulation(
             if third_side > 0
             else max(highs[third + 1 : end]) - lows[third]
         )
+        full_lo = min(lows[first:end])
+        full_hi = max(highs[first:end])
         if end - first >= min_width and 2 * pullback >= height:
             return Accumulation(
-                first, end - 1, min(lows[first:end]), max(highs[first:end]), touches
+                first,
+                end - 1,
+                full_lo,
+                full_hi,
+                touches,
+                expanded=(full_hi > upper or full_lo < lower),
             )
     return None

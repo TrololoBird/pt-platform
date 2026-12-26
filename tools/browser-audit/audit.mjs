@@ -35,12 +35,10 @@ function assertCondition(cond, message) {
   if (!cond) throw new Error(message);
 }
 
-function approxEqual(a, b, relTol = 1e-9) {
-  const na = Number(a);
-  const nb = Number(b);
-  if (!Number.isFinite(na) || !Number.isFinite(nb)) return false;
-  const scale = Math.max(1, Math.abs(na), Math.abs(nb));
-  return Math.abs(na - nb) <= relTol * scale;
+function approxEqual(a, b, absTol = 1e-12) {
+  if (typeof a !== "number" || typeof b !== "number") return false;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  return Math.abs(a - b) <= absTol * Math.max(1, Math.abs(a), Math.abs(b));
 }
 
 async function fetchJson(url, timeoutMs) {
@@ -111,12 +109,11 @@ function verifyApiMatchesSqlite(opts, health, symbol, candlesPayload, signalsPay
       }
     }
 
-    const checkIndices = [0, Math.floor(bars.length / 2), bars.length - 1];
     const barStmt = marketDb.prepare(
       "SELECT open, high, low, close, volume FROM candles WHERE symbol = ? AND tf = ? AND open_ts = ?",
     );
     let matchedBars = 0;
-    for (const idx of checkIndices) {
+    for (let idx = 0; idx < bars.length; idx += 1) {
       const b = bars[idx];
       const dbBar = barStmt.get(symbol, "1h", Math.round(b.time * 1000));
       assertCondition(Boolean(dbBar), `Bar open_ts=${b.time * 1000} missing in market.db`);
@@ -144,7 +141,7 @@ function verifyApiMatchesSqlite(opts, health, symbol, candlesPayload, signalsPay
       "SELECT status, entry_price, sl_price, tp_price FROM signal_outcomes WHERE plan_id = ?",
     );
     let matchedSignals = 0;
-    for (const sig of signals.slice(0, 10)) {
+    for (const sig of signals) {
       const dbPlan = planStmt.get(sig.plan_id);
       assertCondition(Boolean(dbPlan), `Signal plan_id=${sig.plan_id} missing in trade_plans`);
       assertCondition(
@@ -157,6 +154,17 @@ function verifyApiMatchesSqlite(opts, health, symbol, candlesPayload, signalsPay
           Number(sig.created_at_ms) === Number(dbPlan.created_at_ms),
         `Signal mismatch vs SQLite for ${sig.plan_id}`,
       );
+      if (sig.direction === "LONG") {
+        assertCondition(
+          sig.sl_price < sig.entry_price && sig.entry_price < sig.tp_price,
+          `Invalid LONG ordering for ${sig.plan_id}: ${sig.sl_price}/${sig.entry_price}/${sig.tp_price}`,
+        );
+      } else if (sig.direction === "SHORT") {
+        assertCondition(
+          sig.sl_price > sig.entry_price && sig.entry_price > sig.tp_price,
+          `Invalid SHORT ordering for ${sig.plan_id}: ${sig.sl_price}/${sig.entry_price}/${sig.tp_price}`,
+        );
+      }
       if (sig.outcome_status) {
         const dbOutcome = outcomeStmt.get(sig.plan_id);
         assertCondition(Boolean(dbOutcome), `Outcome plan_id=${sig.plan_id} missing in signal_outcomes`);
@@ -294,10 +302,13 @@ async function verifyLayerAndSignalJump(page, opts) {
     assertCondition((await tfBtn.count()) > 0, `TF button ${opts.tf} not found`);
     await tfBtn.click();
     await page.waitForFunction(
-      (tf) => (document.querySelector("#chart-title")?.textContent || "").includes(`· ${tf}`),
+      (tf) =>
+        (document.querySelector("#chart-title")?.textContent || "").includes(`· ${tf}`) &&
+        !(document.querySelector("#crosshair-hud")?.textContent || "").includes("загрузка"),
       opts.tf,
       { timeout: opts.timeoutMs },
     );
+    await page.waitForTimeout(200);
 
     const chartBox = await page.locator("#chart-container canvas").first().boundingBox();
     await page.mouse.move(chartBox.x + chartBox.width * 0.5, chartBox.y + chartBox.height * 0.5);
@@ -470,16 +481,20 @@ async function auditViewport(browser, baseUrl, baseOrigin, opts, viewport) {
     );
 
     let interactions = {};
-    if (viewport.name === "desktop") {
-      interactions = await verifyLayerAndSignalJump(page, opts);
-      if (opts.readonly) {
-        const sawFocusBlock = blockedMutating.some(
-          (r) => r.method === "POST" && r.url.includes("/api/focus"),
-        );
-        assertCondition(
-          sawFocusBlock,
-          "[desktop] Expected read-only guard to intercept POST /api/focus",
-        );
+    if (viewport.width >= 1024) {
+      if (viewport.name === "desktop") {
+        interactions = await verifyLayerAndSignalJump(page, opts);
+        if (opts.readonly) {
+          const sawFocusBlock = blockedMutating.some(
+            (r) => r.method === "POST" && r.url.includes("/api/focus"),
+          );
+          assertCondition(
+            sawFocusBlock,
+            "[desktop] Expected read-only guard to intercept POST /api/focus",
+          );
+        }
+      } else {
+        interactions = { desktopFhdChecked: true };
       }
     } else {
       await page.locator('[data-mnav="trades"]').click();
@@ -548,10 +563,10 @@ async function main() {
   const firstSymbol =
     Array.isArray(instruments) && instruments[0]?.symbol ? instruments[0].symbol : "BTC/USDT:USDT";
   const candlesPayload = await fetchJson(
-    `${opts.url}/api/candles?symbol=${encodeURIComponent(firstSymbol)}&market=futures&tf=1h&limit=50`,
+    `${opts.url}/api/candles?symbol=${encodeURIComponent(firstSymbol)}&market=futures&tf=1h&limit=500`,
     opts.timeoutMs,
   );
-  const signalsPayload = await fetchJson(`${opts.url}/api/signals?limit=50`, opts.timeoutMs);
+  const signalsPayload = await fetchJson(`${opts.url}/api/signals?limit=300`, opts.timeoutMs);
 
   let dbParity = null;
   if (!opts.skipDb) {
@@ -567,6 +582,7 @@ async function main() {
 
   try {
     const viewports = [
+      { name: "desktop-fhd", width: 1920, height: 1080 },
       { name: "desktop", width: 1366, height: 768 },
       { name: "mobile", width: 390, height: 844 },
     ];

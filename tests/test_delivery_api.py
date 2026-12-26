@@ -114,6 +114,29 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def test_indicator_cache_invalidates_on_older_candle_heal_p1_d1(tmp_path: Path) -> None:
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    rt = DeliveryRuntime(cfg)
+    try:
+        b1 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=120)
+        b2 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=120)
+        assert b1 is b2
+        # Mutate an OLD candle (index 5) without changing bar_close_ts or len
+        with DBWriter(dbs.market_db) as writer:
+            old_ts = int(b1.ohlcv.open_ts[5])
+            writer.execute(
+                "UPDATE candles SET close = close * 1.10, high = high * 1.10 "
+                "WHERE symbol='BTC/USDT:USDT' AND tf='1h' AND open_ts=?",
+                (old_ts,),
+            )
+        b3 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h", limit=120)
+        assert b3 is not b1
+    finally:
+        rt.close()
+
+
 def test_delivery_api_read_only_and_endpoints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -190,7 +213,6 @@ def test_delivery_api_read_only_and_endpoints(
                         {
                             "symbols_total": 1,
                             "symbols_bingx": 1,
-                            "symbols_bingx_vst": 1,
                             "ws_shards_connected": 1,
                             "ws_shards_total": 1,
                             "ws_reconnects": 0,
@@ -234,6 +256,11 @@ def test_delivery_api_read_only_and_endpoints(
                         "git_dirty": False,
                         "started_at_ms": 1700000000000,
                     }
+                    assert set(h2["wal_bytes"]) == {"market", "execution", "delivery"}
+                    assert all(
+                        isinstance(h2["wal_bytes"][k], int) and h2["wal_bytes"][k] >= 0
+                        for k in ("market", "execution", "delivery")
+                    )
 
                 async with session.get(f"{base_url}/api/instruments?q=BTC&bingx_only=true") as r:
                     assert r.status == 200
@@ -457,13 +484,13 @@ def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) 
     with DBWriter(dbs.market_db) as writer:
         writer.init_schema(MARKET_SCHEMA_SQL)
         with writer.transaction() as conn:
-            for sym, vst, ts in (("OLD", 1, 10), ("LIVE", 1, 20), ("OTHER", 0, 20)):
+            for sym, bx, ts in (("OLD", 1, 10), ("LIVE", 1, 20), ("OTHER", 0, 20)):
                 conn.execute(
                     """INSERT INTO instruments
                        (symbol, exchange_id, base, quote, tick_size, step_size, min_qty,
-                        min_notional, price_precision, amount_precision, tradable_on_bingx_vst,
+                        min_notional, price_precision, amount_precision, tradable_on_bingx,
                         updated_at_ms) VALUES (?, ?, ?, 'USDT', 1, 1, 1, 1, 1, 1, ?, 1)""",
-                    (sym, sym, sym, vst),
+                    (sym, sym, sym, bx),
                 )
                 conn.execute(
                     """INSERT INTO scanner_peak_dump VALUES (?, '1h', ?, ?, json_array(
@@ -474,7 +501,7 @@ def test_scanner_filters_before_limit_and_excludes_previous_bar(tmp_path: Path) 
                 )
     rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
     try:
-        page = rt.scanner_page("peak_dump", "1h", 1, vst_only=True, side="PEAK", grade="SNIPER")
+        page = rt.scanner_page("peak_dump", "1h", 1, bingx_only=True, side="PEAK", grade="SNIPER")
         assert (page["scanned_symbols"], page["total_symbols"], page["bar_open_ms"]) == (1, 2, 20)
         assert page["items"] == [{"symbol": "LIVE", "side": "PEAK", "grade": "SNIPER", "time": 1}]
         all_hits = rt.scanner_page("peak_dump", "1h", 10)

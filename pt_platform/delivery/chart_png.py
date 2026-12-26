@@ -122,7 +122,6 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     layer_set = set(req.layers) if req.layers is not None else None
     is_spot = req.market == "spot"
     show_liq = ("liquidity" in layer_set) if layer_set is not None else req.show_liquidity
-    show_early_pp = ("early_pp" in layer_set) if layer_set is not None else False
     show_hm = (
         ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
     ) and not is_spot
@@ -206,17 +205,16 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 )
             )
 
-        # 2. PT Liquidity Detector (matches web_api.py + UI-01 PP_EARLY toggle)
+        # 2. PT Liquidity Detector: PP_EARLY is informational only, never a working zone in PNG
         if ld_res is not None:
             for z in ld_res.zones:
                 if (
                     z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
                     or z.first_touch_idx is not None
+                    or z.construct == "PP_EARLY"
                 ):
                     continue
-                is_early_pp = z.construct == "PP_EARLY"
-                if is_early_pp and not show_early_pp:
-                    continue
+                is_early_pp = False
                 z_start = max(z.start_idx - start_off, 0)
                 z_end = n - 1
                 w = max(z_end - z_start + 1, 1)

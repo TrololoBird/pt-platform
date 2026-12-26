@@ -42,7 +42,7 @@ def inspect_coverage(
     known_ids: set[str],
     entry_ids: set[str],
     working_type: str | None = "MARK_PRICE",
-    require_working_type: bool = False,
+    require_working_type: bool = True,
 ) -> Coverage:
     owned: list[str] = []
     valid = False

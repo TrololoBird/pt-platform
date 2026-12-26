@@ -259,6 +259,7 @@ def test_t1_late_expiry_rebuilds_text_and_terminal_failure_is_distinct(tmp_path:
                 == "SENT"
             )
             assert transport.await_args_list[0].kwargs["text"] == "live"
+            tg.rate_limiter._sent_times.clear()
             assert (
                 asyncio.run(
                     _dispatch_with_session(

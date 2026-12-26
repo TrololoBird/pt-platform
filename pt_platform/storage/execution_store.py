@@ -348,7 +348,7 @@ def upsert_order_conn(
     ord_obj: dict[str, Any],
     *,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
     plan_id: str | None = None,
     now_ms: int,
     hedged: bool = False,
@@ -632,7 +632,7 @@ def list_expired_bot_entries(
     now_ms: int,
     *,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
     cancelled_plans: frozenset[str] = _NO_CANCELLED_PLANS,
 ) -> list[tuple[str, str, str, float, str, float | None, float | None, str | None]]:
     """Only BOT entries whose TTL expired or whose source signal was cancelled."""
@@ -714,7 +714,7 @@ def update_consumed_plan(
     reason: str,
     ts_ms: int,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
 ) -> None:
     with writer.transaction() as conn:
         conn.execute(
@@ -852,7 +852,7 @@ def record_fill(
     fee_currency: str,
     ts_ms: int,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
     position_side: str = "BOTH",
 ) -> bool:
     return (
@@ -895,7 +895,7 @@ def record_closed_trade_conn(
     opened_at_ms: int,
     closed_at_ms: int,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
     position_side: str = "BOTH",
     fee_currency: str = "USDT",
     fee_incomplete: bool = False,
@@ -1000,7 +1000,7 @@ def record_oms_event(
     message: str,
     now_ms: int,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
 ) -> None:
     with writer.transaction() as conn:
         conn.execute(

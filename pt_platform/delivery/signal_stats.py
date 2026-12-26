@@ -35,6 +35,9 @@ class _Totals:
     tp1: int = 0
     gains: float = 0
     losses: float = 0
+    oms_gains: float = 0
+    oms_losses: float = 0
+    oms_be_saved: int = 0
     mfe: float = 0
     mae: float = 0
     excursion_count: int = 0
@@ -61,6 +64,8 @@ class _Totals:
                 self.sl += count
             case "EXPIRED_OPEN":
                 self.timed_out += count
+            case "INCOMPLETE":
+                self.missed += count
             case other:
                 raise ValueError(f"Unknown outcome status {other}")
         if row["status"] != "ACTIVE":
@@ -68,6 +73,9 @@ class _Totals:
             self.native += row["native"]
             self.gains += row["gains"]
             self.losses += row["losses"]
+            self.oms_gains += row["oms_gains"]
+            self.oms_losses += row["oms_losses"]
+            self.oms_be_saved += row["oms_be_saved"]
             self.mfe += row["mfe"]
             self.mae += row["mae"]
             self.excursion_count += row["excursion_count"]
@@ -86,6 +94,8 @@ class _Totals:
             winrate_pct=_ratio(100 * self.tp, self.tp + self.sl),
             total_net_r=self.gains - self.losses,
             avg_mfe_r=_ratio(self.mfe, self.excursion_count),
+            oms_total_net_r=self.oms_gains - self.oms_losses,
+            oms_profit_factor_r=_ratio(self.oms_gains, self.oms_losses),
         )
 
     def summary(self) -> SignalSummaryDto:
@@ -115,12 +125,16 @@ class _Totals:
             avg_mae_r=_ratio(self.mae, self.excursion_count),
             excursion_count=self.excursion_count,
             legacy_excursion_count=self.legacy_excursion_count,
+            oms_total_net_r=self.oms_gains - self.oms_losses,
+            oms_avg_net_r=_ratio(self.oms_gains - self.oms_losses, g.closed),
+            oms_profit_factor_r=_ratio(self.oms_gains, self.oms_losses),
+            oms_be_saved_count=self.oms_be_saved,
         )
 
 
 _STOP_BAND_ORDER: dict[str, int] = {"<1%": 0, "1–2%": 1, "2–4%": 2, ">4%": 3}
 _TARGET_SOURCE_ORDER: dict[str, int] = {"SAME_TF_POC": 0, "HTF_POC": 1, "PP": 2, "UNKNOWN": 3}
-_VST_ORDER: dict[str, int] = {"VST": 0, "BINANCE_ONLY": 1}
+_EXCHANGE_ORDER: dict[str, int] = {"BINGX": 0, "BINANCE_ONLY": 1}
 _SQUEEZE_ORDER: dict[str, int] = {"SQUEEZE": 0, "NO_SQUEEZE": 1, "UNKNOWN": 2}
 _TF_ORDER: dict[str, int] = {"5m": 0, "15m": 1, "30m": 2, "1h": 3, "4h": 4, "1d": 5}
 
@@ -130,10 +144,10 @@ def load_signal_stats(
     *,
     since_ms: int,
     tf: str,
-    vst_only: bool,
+    bingx_only: bool,
     limit: int,
 ) -> SignalStatsResponse:
-    params = (since_ms, tf, tf, vst_only)
+    params = (since_ms, tf, tf, bingx_only)
     # One WAL snapshot for all groups and the independently limited detail page.
     with pool.connection() as conn:
         conn.execute("BEGIN")
@@ -142,8 +156,8 @@ def load_signal_stats(
                 """
                 SELECT o.tf, o.direction, o.structure_type, o.status, o.symbol, o.liquidity_class,
                        o.tf || '|' || o.structure_type AS tf_structure,
-                       CASE WHEN o.tradable_on_bingx_vst = 1 THEN 'VST'
-                            ELSE 'BINANCE_ONLY' END AS vst_bucket,
+                       CASE WHEN o.tradable_on_bingx = 1 THEN 'BINGX'
+                            ELSE 'BINANCE_ONLY' END AS exchange_bucket,
                        CASE WHEN p.meta_json IS NOT NULL AND json_valid(p.meta_json)
                                  AND coalesce(
                                      json_extract(p.meta_json, '$.target_source'),
@@ -179,6 +193,9 @@ def load_signal_stats(
                        COALESCE(SUM(o.same_bar_conflict),0) AS conflicts,
                        COALESCE(SUM(MAX(o.result_r, 0)),0) AS gains,
                        COALESCE(SUM(MAX(-o.result_r, 0)),0) AS losses,
+                       COALESCE(SUM(MAX(COALESCE(o.oms_result_r, o.result_r), 0)),0) AS oms_gains,
+                       COALESCE(SUM(MAX(-COALESCE(o.oms_result_r, o.result_r), 0)),0) AS oms_losses,
+                       COALESCE(SUM(COALESCE(o.oms_be_hit, 0)),0) AS oms_be_saved,
                        COUNT(*) FILTER(WHERE o.excursion_formula='price_risk_v2'
                            AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL) AS excursion_count,
                        COUNT(*) FILTER(WHERE o.excursion_formula!='price_risk_v2')
@@ -191,9 +208,9 @@ def load_signal_stats(
                 LEFT JOIN trade_plans p USING(plan_id)
                 WHERE o.created_at_ms >= ?
                   AND (? = 'all' OR o.tf = ?)
-                  AND (NOT ? OR o.tradable_on_bingx_vst = 1)
+                  AND (NOT ? OR o.tradable_on_bingx = 1)
                 GROUP BY o.tf, o.direction, o.structure_type, o.status, o.symbol,
-                         o.liquidity_class, tf_structure, vst_bucket, target_source,
+                         o.liquidity_class, tf_structure, exchange_bucket, target_source,
                          bb_squeeze, htf_1d_bb_squeeze, stop_band
             """,
                 params,
@@ -203,6 +220,8 @@ def load_signal_stats(
                 SELECT o.entry_mode, o.resolution_tf, o.liquidity_class, o.plan_id, o.symbol,
                        o.tf, o.direction, o.structure_type, o.status, o.entry_price, o.sl_price,
                        o.tp1_price, o.tp_price, COALESCE(o.result_r,0.0) AS result_r,
+                       o.oms_result_r AS oms_result_r,
+                       COALESCE(o.oms_be_hit, 0) AS oms_be_hit,
                        o.mfe_r, o.mae_r, o.excursion_formula,
                        o.tp1_hit, o.same_bar_conflict, p.strategy_bar_ts,
                        o.created_at_ms, o.resolved_at_ms, o.filled_bar_ts, o.filled_at_ms,
@@ -211,7 +230,7 @@ def load_signal_stats(
                 JOIN trade_plans p USING(plan_id)
                 WHERE o.created_at_ms >= ?
                   AND (? = 'all' OR o.tf = ?)
-                  AND (NOT ? OR o.tradable_on_bingx_vst = 1)
+                  AND (NOT ? OR o.tradable_on_bingx = 1)
                   AND o.status IN ('ACTIVE','HIT_TP','HIT_SL','EXPIRED_OPEN')
                 ORDER BY o.created_at_ms DESC, o.plan_id LIMIT ?
             """,
@@ -231,7 +250,7 @@ def load_signal_stats(
             "symbol",
             "tf_structure",
             "target_source",
-            "vst_bucket",
+            "exchange_bucket",
             "bb_squeeze",
             "htf_1d_bb_squeeze",
         )
@@ -270,7 +289,7 @@ def load_signal_stats(
         by_structure=breakdown("structure_type"),
         by_tf_structure=by_tf_structure,
         by_target_source=breakdown("target_source", _TARGET_SOURCE_ORDER),
-        by_vst=breakdown("vst_bucket", _VST_ORDER),
+        by_exchange=breakdown("exchange_bucket", _EXCHANGE_ORDER),
         by_bb_squeeze=breakdown("bb_squeeze", _SQUEEZE_ORDER),
         by_htf_1d_bb_squeeze=breakdown("htf_1d_bb_squeeze", _SQUEEZE_ORDER),
         items=[SignalOutcomeDto(**dict(r)) for r in items],

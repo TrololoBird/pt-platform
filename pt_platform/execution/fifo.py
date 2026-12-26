@@ -29,7 +29,7 @@ def reconstruct_trades_pnl_from_fills(
     symbol: str,
     *,
     account_id: str = "default",
-    mode: str = "VST",
+    mode: str = "LIVE",
 ) -> int:
     """Atomically rebuild FIFO closed-trade PnL strictly scoped to (account_id, mode, symbol)."""
     rows = writer.fetchall_tuples(
@@ -54,7 +54,11 @@ def reconstruct_trades_pnl_from_fills(
               AND o1.client_order_id = f.client_order_id
         WHERE f.account_id = ? AND f.mode = ? AND f.symbol = ?
         ORDER BY f.ts_ms,
-                 CASE WHEN COALESCE(o2.role, o1.role) = 'ENTRY' THEN 0 ELSE 1 END,
+                 CASE WHEN COALESCE(o2.role, o1.role) IN (
+                      'SL', 'TP', 'TP1', 'EXIT', 'EMERGENCY'
+                 ) THEN 0
+                      WHEN COALESCE(o2.role, o1.role) = 'ENTRY' THEN 1
+                      ELSE 2 END,
                  length(COALESCE(f.exchange_order_id, '')),
                  COALESCE(f.exchange_order_id, ''),
                  length(f.fill_id),
@@ -69,9 +73,7 @@ def reconstruct_trades_pnl_from_fills(
         quote_ccy = symbol.split("/")[-1].upper()
     else:
         quote_ccy = "USDT"
-    valid_fee_ccys = (
-        {quote_ccy, "VST"} if (mode.upper() == "VST" and quote_ccy == "USDT") else {quote_ccy}
-    )
+    valid_fee_ccys = {quote_ccy}
     lots_by_ps: dict[str, deque[_OpenLot]] = {}
     closed_records: list[
         tuple[str, str | None, str, str, float, float, float, float, str, bool, str, int, int]

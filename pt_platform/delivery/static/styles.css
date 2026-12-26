@@ -1209,8 +1209,10 @@ tr.clickable:hover td { background: var(--accent-dim); }
 .app-shell.chart-fullscreen .right-sidebar {
   display: none !important;
 }
-.app-shell.chart-fullscreen .chart-wrap {
+.app-shell.chart-fullscreen .chart-wrap,
+.app-shell.chart-fullscreen #chart-container {
   flex: 1 1 auto !important;
+  min-height: 0 !important;
   height: calc(100vh - 86px) !important;
   height: calc(100dvh - 86px) !important;
 }
@@ -1307,7 +1309,7 @@ tr.clickable:hover td { background: var(--accent-dim); }
   .chart-age { white-space: nowrap; }
 }
 
-/* Forward tracking has its own filters, independent of the scanner and VST journal. */
+/* Forward tracking has its own filters, independent of the scanner and LIVE trade journal. */
 .stats-mobile-label { display: none; }
 .outcome { border-radius: 4px; background: var(--surface-alt); padding: 2px 4px; font-weight: 600; }
 .signal-rr { font-weight: 700; }

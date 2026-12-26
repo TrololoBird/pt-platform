@@ -1,4 +1,4 @@
-"""Pre-Trade Risk Gate for BingX VST / Futures execution."""
+"""Pre-Trade Risk Gate for BingX LIVE USDT-M swap execution."""
 
 from __future__ import annotations
 
@@ -60,10 +60,16 @@ def evaluate_pre_trade_risk(
     max_quote_age_ms: int = 15_000,
     step_size: float = 0.0,
     tick_size: float = 0.0,
+    open_risk_usdt: float = 0.0,
+    weekly_realized_loss_usdt: float = 0.0,
+    is_monitoring_or_delisting: bool = False,
 ) -> RiskEvaluation:
     """Validate plan against kill-switch, BingX quote, rounded geometry, limits, and sizing."""
     if cfg.kill_switch:
         return RiskEvaluation(False, "KILL_SWITCH_ACTIVE")
+
+    if cfg.delisting_filter_enabled and is_monitoring_or_delisting:
+        return RiskEvaluation(False, "MARKET_DELISTING_OR_MONITORING")
 
     if rejection := profile_rejection(plan):
         return RiskEvaluation(False, rejection)
@@ -74,16 +80,39 @@ def evaluate_pre_trade_risk(
     if has_symbol_position:
         return RiskEvaluation(False, "SYMBOL_POSITION_ALREADY_OPEN")
 
-    if open_positions_count < 0 or not math.isfinite(open_exposure_usdt) or open_exposure_usdt < 0:
+    if (
+        open_positions_count < 0
+        or not math.isfinite(open_exposure_usdt)
+        or open_exposure_usdt < 0
+        or not math.isfinite(open_risk_usdt)
+        or open_risk_usdt < 0
+        or not math.isfinite(weekly_realized_loss_usdt)
+        or weekly_realized_loss_usdt < 0
+    ):
         return RiskEvaluation(False, "UNKNOWN_OPEN_EXPOSURE")
     if not all(math.isfinite(v) and v >= 0 for v in (min_qty, min_notional, step_size, tick_size)):
         return RiskEvaluation(False, "INVALID_MARKET_RULES")
-    if not all(math.isfinite(v) and v > 0 for v in (
-        cfg.max_exposure_usdt, cfg.max_stop_pct, cfg.risk_usdt, cfg.risk_pct
-    )) or not all(math.isfinite(v) and v >= 0 for v in (
-        cfg.min_long_volume_24h_usdt, cfg.min_short_volume_24h_usdt,
-        cfg.min_stop_pct, cfg.max_basis_pct,
-    )):
+    if (
+        not all(
+            math.isfinite(v) and v > 0
+            for v in (cfg.max_exposure_usdt, cfg.max_stop_pct, cfg.risk_usdt, cfg.risk_pct)
+        )
+        or cfg.leverage < 1
+        or not all(
+            math.isfinite(v) and v >= 0
+            for v in (
+                cfg.min_long_volume_24h_usdt,
+                cfg.min_short_volume_24h_usdt,
+                cfg.min_stop_pct,
+                cfg.max_basis_pct,
+                cfg.stop_slippage_bps,
+                cfg.max_concurrent_risk_pct,
+                cfg.max_weekly_loss_pct,
+                cfg.leverage_mmr,
+                cfg.liquidation_safety_margin,
+            )
+        )
+    ):
         return RiskEvaluation(False, "INVALID_RISK_BUDGET")
 
     if open_positions_count >= cfg.max_open_positions:
@@ -181,13 +210,18 @@ def evaluate_pre_trade_risk(
         return RiskEvaluation(False, "STOP_TOO_FEW_TICKS")
     stop_pct = stop_dist / eff_entry
     policy = StrategyPolicy(max_stop_pct=cfg.effective_max_stop_pct)
-    floor = 2.0 * (policy.maker_fee_rate + policy.taker_fee_rate + policy.spread_cost_rate)
+    floor = policy.fee_floor
     if stop_pct < floor and not math.isclose(stop_pct, floor, rel_tol=1e-12):
         return RiskEvaluation(False, "STOP_BELOW_FEE_FLOOR")
     if stop_pct < cfg.min_stop_pct and not math.isclose(stop_pct, cfg.min_stop_pct, rel_tol=1e-12):
         return RiskEvaluation(False, "STOP_TOO_TIGHT")
     if stop_pct > policy.max_stop_pct + 1e-12:
         return RiskEvaluation(False, "STOP_TOO_WIDE")
+    liq_ceiling = (1.0 / cfg.leverage) - cfg.leverage_mmr - cfg.liquidation_safety_margin
+    if liq_ceiling <= 0.0 or (
+        stop_pct >= liq_ceiling and not math.isclose(stop_pct, liq_ceiling, rel_tol=1e-12)
+    ):
+        return RiskEvaluation(False, "STOP_NEAR_LIQUIDATION")
     if (
         not math.isfinite(eff_tp)
         or not check_stop_and_net_rr(
@@ -204,10 +238,18 @@ def evaluate_pre_trade_risk(
     if not math.isfinite(free_balance_usdt) or free_balance_usdt <= 0.0:
         return RiskEvaluation(False, "ZERO_FREE_BALANCE")
 
+    equity_usdt = free_balance_usdt + (open_exposure_usdt / cfg.leverage)
+    if (
+        cfg.max_weekly_loss_pct > 0.0
+        and weekly_realized_loss_usdt >= equity_usdt * cfg.max_weekly_loss_pct - 1e-9
+    ):
+        return RiskEvaluation(False, "MAX_WEEKLY_LOSS_REACHED")
+
+    slippage_rate = cfg.stop_slippage_bps / 10_000.0
     effective_risk_per_unit = (
         stop_dist
         + eff_entry * (policy.maker_fee_rate + policy.spread_cost_rate)
-        + eff_sl * policy.taker_fee_rate
+        + eff_sl * (policy.taker_fee_rate + slippage_rate)
     )
     budget_risk = min(cfg.risk_usdt, free_balance_usdt * min(cfg.risk_pct, 0.01)) * plan.risk_scale
     if not math.isfinite(budget_risk) or budget_risk <= 0:
@@ -226,6 +268,14 @@ def evaluate_pre_trade_risk(
     if amount < min_qty or notional < max(min_notional, 5.0):
         return RiskEvaluation(False, f"BELOW_MIN_ORDER_SIZE(notional={notional:.2f})")
 
+    actual_risk_usdt = amount * effective_risk_per_unit
+    if (
+        cfg.max_concurrent_risk_pct > 0.0
+        and open_risk_usdt + actual_risk_usdt > equity_usdt * cfg.max_concurrent_risk_pct + 1e-9
+    ):
+        return RiskEvaluation(False, "MAX_CONCURRENT_RISK_EXCEEDED")
+    if notional / cfg.leverage > free_balance_usdt + 1e-9:
+        return RiskEvaluation(False, "INSUFFICIENT_FREE_MARGIN")
     if notional > cfg.max_exposure_usdt:
         return RiskEvaluation(False, "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE")
     if open_exposure_usdt + notional > cfg.max_exposure_usdt:

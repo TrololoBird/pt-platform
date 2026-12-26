@@ -4,7 +4,7 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -21,7 +21,11 @@ from pt_platform.indicators.liquidity_detector import (
 )
 from pt_platform.indicators.profile_context import closed_weeks, course_factors
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
-from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW, load_market_snapshot
+from pt_platform.storage.market_store import (
+    CANONICAL_CALC_WINDOW,
+    load_frvp_source_bars,
+    load_market_snapshot,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +38,36 @@ class Frame:
     rsi: RSITrendline | None = None
     reactions: tuple[str, ...] = ()
     bb_squeeze: bool | None = None
+    structural_trend: Literal["BULL", "BEAR", "NEUTRAL"] = "NEUTRAL"
+
+
+_TF_NEXT: dict[str, str] = {"5m": "15m", "15m": "1h", "1h": "4h", "4h": "1d", "1d": "1w"}
+
+
+def _pp_structural_trend(zones: Sequence[LiquidityZone]) -> Literal["BULL", "BEAR", "NEUTRAL"]:
+    """Determine HTF directional bias from the latest non-chopped confirmed PP."""
+    confirmed = [
+        z
+        for z in zones
+        if z.kind == "PP" and z.construct != "PP_EARLY" and z.state != "CHOPPED"
+    ]
+    if not confirmed:
+        return "NEUTRAL"
+    latest = max(confirmed, key=lambda z: (z.confirmed_idx, z.confirmed_ts))
+    return latest.direction
+
+
+def htf_structural_trend(ctx: Context, tf: str) -> Literal["BULL", "BEAR", "NEUTRAL"]:
+    """Structural trend on TF+1 using closed HTF frames only."""
+    next_tf = _TF_NEXT.get(tf)
+    if next_tf is None:
+        return "NEUTRAL"
+    for f in ctx.frames:
+        if f.tf == next_tf:
+            if f.structural_trend in ("BULL", "BEAR"):
+                return f.structural_trend
+            return _pp_structural_trend(f.zones)
+    return "NEUTRAL"
 
 
 def _levels(f: Frame) -> list[tuple[str, float, float]]:
@@ -126,6 +160,7 @@ class Context:
                     reactions=f.reactions,
                     rsi=asdict(f.rsi) if f.rsi else None,
                     bb_squeeze=f.bb_squeeze,
+                    structural_trend=f.structural_trend,
                 )
                 for f in self.display or self.frames
             ],
@@ -173,6 +208,7 @@ def frame(
         line,
         reactions,
         bb_squeeze,
+        _pp_structural_trend(result.zones),
     )
 
 
@@ -184,6 +220,7 @@ class _ClosedContext:
     liquidity: LiquidityDetectorResult
     native: Frame
     week: Frame | None
+    frvp_sig: tuple[float, str, int, int] = (0.0, "", 0, 0)
 
 
 class HTFContextCache:
@@ -195,6 +232,14 @@ class HTFContextCache:
     def get(self, symbol: str, tf: Timeframe, open_ts: int) -> _ClosedContext | None:
         cached = self._latest.get((symbol, tf))
         return cached if cached and cached.open_ts == open_ts else None
+
+    def store_if_newer(self, symbol: str, tf: Timeframe, ctx: _ClosedContext) -> bool:
+        """Store context unless a strictly newer closed bar is already cached."""
+        previous = self._latest.get((symbol, tf))
+        if previous is not None and ctx.open_ts < previous.open_ts:
+            return False
+        self._latest[(symbol, tf)] = ctx
+        return True
 
     def invalidate(self, symbol: str, tf: Timeframe | None = None) -> None:
         if tf is None:
@@ -277,26 +322,31 @@ class HigherTimeframes:
             return previous
         prefix = self._matching_prefix(symbol, tf, bars, prefix)
         result = self.cache.compute(symbol, tf, bars, prefix)
-        if isinstance(self.db, DBWriter):
-            with self.db.transaction() as conn:
-                for f in (result.native, result.week):
-                    if f is not None:
-                        payload = dict(
-                            tf=f.tf,
-                            close_ms=f.close_ms,
-                            levels=len(f.zones),
-                            points=_levels(f),
-                            reactions=f.reactions,
-                            rsi=asdict(f.rsi) if f.rsi else None,
-                            bb_squeeze=f.bb_squeeze,
-                        )
-                        conn.execute(
-                            "INSERT OR REPLACE INTO htf_cache VALUES (?,?,?,?)",
-                            (symbol, f.tf, f.close_ms, dumps_str(payload)),
-                        )
+        self._persist_frames(symbol, result.native, result.week)
         if prefix is not None and self._prefix.get((symbol, tf)) is prefix:
             self._prefix.pop((symbol, tf))
         return result
+
+    def _persist_frames(self, symbol: str, native: Frame, week: Frame | None) -> None:
+        if not isinstance(self.db, DBWriter):
+            return
+        with self.db.transaction() as conn:
+            for f in (native, week):
+                if f is not None:
+                    payload = dict(
+                        tf=f.tf,
+                        close_ms=f.close_ms,
+                        levels=len(f.zones),
+                        points=_levels(f),
+                        reactions=f.reactions,
+                        rsi=asdict(f.rsi) if f.rsi else None,
+                        bb_squeeze=f.bb_squeeze,
+                        structural_trend=f.structural_trend,
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO htf_cache VALUES (?,?,?,?)",
+                        (symbol, f.tf, f.close_ms, dumps_str(payload)),
+                    )
 
     @staticmethod
     def _matching_prefix(
@@ -337,10 +387,20 @@ class HigherTimeframes:
         return self.load(symbol, "15m", as_of_close_ms)
 
     def native_liquidity(
-        self, symbol: str, tf: Timeframe, bars: OHLCVArrays
+        self, symbol: str, tf: Timeframe, bars: OHLCVArrays, *, tick_size: float = 0.0
     ) -> LiquidityDetectorResult:
         """Share canonical closed native calculations with lower-TF evaluations in either order."""
         prefix = self._prefix.get((symbol, tf))
+        vol_bars: OHLCVArrays | None = None
+        vol_tf = ""
+        if tf in ("15m", "1h", "4h", "1d") and len(bars) > 0 and bars.close_ts is not None:
+            vol_bars, vol_tf = load_frvp_source_bars(
+                self.db,
+                symbol,
+                tf,
+                min_open_ts=int(bars.open_ts[0]),
+                max_close_ts=int(bars.close_ts[-1]),
+            )
         if (
             tf not in ("1h", "4h", "1d")
             or len(bars) < 20
@@ -348,11 +408,64 @@ class HigherTimeframes:
             or bars.close_ts[-1] != bars.open_ts[-1] + TF_MS[tf] - 1
             or np.any(np.diff(bars.open_ts[-20:]) != TF_MS[tf])
         ):
-            matching = self._matching_prefix(symbol, tf, bars, prefix)
-            result = compute_liquidity_detector(bars, symbol=symbol, tf=tf, prefix=matching)
+            matching = (
+                self._matching_prefix(symbol, tf, bars, prefix)
+                if vol_bars is None and tick_size == 0.0
+                else None
+            )
+            result = compute_liquidity_detector(
+                bars,
+                symbol=symbol,
+                tf=tf,
+                prefix=matching,
+                volume_bars=vol_bars,
+                volume_source_tf=vol_tf,
+                tick_size=tick_size,
+            )
             if matching is not None and self._prefix.get((symbol, tf)) is matching:
                 self._prefix.pop((symbol, tf))
             return result
+        if vol_bars is not None or tick_size > 0.0:
+            start = int(bars.open_ts[-1])
+            count = len(bars)
+            first_open = int(bars.open_ts[0])
+            frvp_sig = (
+                (float(tick_size), vol_tf, len(vol_bars), int(vol_bars.open_ts[-1]))
+                if (vol_bars is not None and len(vol_bars) > 0)
+                else (float(tick_size), vol_tf, 0, 0)
+            )
+            matched_prefix = self._matching_prefix(symbol, tf, bars, prefix)
+            if matched_prefix is not None and self._prefix.get((symbol, tf)) is matched_prefix:
+                self._prefix.pop((symbol, tf), None)
+            cached = self.cache.get(symbol, tf, start)
+            if (
+                cached is not None
+                and cached.count == count
+                and cached.first_open_ts == first_open
+                and cached.frvp_sig == frvp_sig
+            ):
+                return cached.liquidity
+            # Recompute cleanly once for closed TF with scaled FRVP without unscaled prefix.
+            liq = compute_liquidity_detector(
+                bars,
+                symbol=symbol,
+                tf=tf,
+                volume_bars=vol_bars,
+                volume_source_tf=vol_tf,
+                tick_size=tick_size,
+            )
+            native = frame(symbol, tf, bars, liq)
+            week = None
+            if tf == "1d":
+                weeks = closed_weeks(bars)
+                if len(weeks) >= 4 and weeks.close_ts is not None:
+                    week = frame(symbol, "1w", weeks)
+            ctx_obj = _ClosedContext(
+                start, count, first_open, liq, native, week, frvp_sig=frvp_sig
+            )
+            if self.cache.store_if_newer(symbol, tf, ctx_obj):
+                self._persist_frames(symbol, native, week)
+            return liq
         return self._compute(symbol, tf, bars, prefix).liquidity
 
     def intermediate(self, symbol: str, tf: Timeframe, close_ms: int) -> tuple[LiquidityZone, ...]:

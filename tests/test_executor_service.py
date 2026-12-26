@@ -105,7 +105,7 @@ def _publish(
         )
         market.execute(
             """INSERT INTO signal_outcomes
-               (plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx_vst,
+               (plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
                 entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,updated_at_ms)
                VALUES (?,?,?,?,?,'PURE_BASE',1,?,?,?,?,?,?,?)""",
             (
@@ -171,7 +171,7 @@ def test_transient_plan_retry(service: ExecutorService, restriction: str) -> Non
         _reserve(
             svc._writer, replace(plan, plan_id="busy", symbol="ETH"), gw.account_id, "WORKING", 0
         )
-        svc._writer.execute("UPDATE orders SET price=100")
+        svc._writer.execute("UPDATE orders SET price=100, sl_price=95")
     elif restriction == "MAX_OPEN_POSITIONS_REACHED":
         svc._cfg = replace(svc._cfg, execution=replace(svc._cfg.execution, max_open_positions=0))
     elif restriction == "STALE_BINGX_QUOTE":
@@ -237,7 +237,7 @@ def test_permanent_refusal_is_consumed_once(service: ExecutorService, reason: st
             )
     elif reason == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE":
         svc._cfg = replace(
-            svc._cfg, execution=replace(svc._cfg.execution, max_exposure_usdt=100.0)
+            svc._cfg, execution=replace(svc._cfg.execution, max_exposure_usdt=40.0)
         )
     else:
         plan = replace(plan, direction="SHORT", sl_price=102, tp_price=94)
@@ -330,23 +330,20 @@ def test_cancelled_profile_limit_checks_final_fill(
 
 
 @pytest.mark.parametrize(
-    ("sandbox", "payload", "expected"),
+    ("payload", "expected"),
     [
-        (True, {"VST": {"free": 42}, "USDT": {"free": 98}}, 42.0),
-        (False, {"VST": {"free": 42}, "USDT": {"free": 98}}, 98.0),
-        (False, {"VST": {"free": 42}}, None),
-        (True, {"VST": {"free": "NaN"}}, None),
+        ({"VST": {"free": 42}, "USDT": {"free": 98}}, 98.0),
+        ({"VST": {"free": 42}}, None),
+        ({"USDT": {"free": "NaN"}}, None),
     ],
 )
 def test_balance_stream_scope_and_invalid_data(
     service: ExecutorService,
     monkeypatch: pytest.MonkeyPatch,
-    sandbox: bool,
     payload: dict[str, Any],
     expected: float | None,
 ) -> None:
     svc = service
-    svc._gw._cfg = replace(svc._gw._cfg, vst_sandbox=sandbox)
     svc._balance_updated_ms = _now() - 121000
     old = svc._balance_updated_ms
 
@@ -531,7 +528,7 @@ def test_intraday_slot_default_blocks_and_toggle_allows(service: ExecutorService
         "WORKING",
         0,
     )
-    svc._writer.execute("UPDATE orders SET price=100")
+    svc._writer.execute("UPDATE orders SET price=100, sl_price=95")
     row = _publish(svc, plan)
     asyncio.run(svc._process_single_plan(row))
     assert _consumed(svc) is None
@@ -695,9 +692,9 @@ def test_ws_readiness_gate_requires_both_feeds_allows_silence_and_never_blocks_p
 
     class _FakeWsClient:
         error = None
-        url = "wss://vst-open-api-ws.bingx.com/swap-market?listenKey=lk_test"
 
-        def __init__(self) -> None:
+        def __init__(self, url: str) -> None:
+            self.url = url
             self.subscriptions = {"swap:private": True}
             self.futures = {"swap:order": object(), "swap:positions": object()}
             self.connected: asyncio.Future[bool] = asyncio.Future()
@@ -710,8 +707,10 @@ def test_ws_readiness_gate_requires_both_feeds_allows_silence_and_never_blocks_p
             return None
 
     async def _check_silence() -> None:
+        base_ws = svc._gw._ex.urls["api"]["ws"]["linear"]
+        url = f"{base_ws}?listenKey=lk_test"
         svc._gw._ex.options["listenKey"] = "lk_test"
-        svc._gw._ex.clients[_FakeWsClient.url] = _FakeWsClient()
+        svc._gw._ex.clients[url] = _FakeWsClient(url)
         try:
             assert svc._can_accept_new_entries(_now()) == (True, "OK")
         finally:

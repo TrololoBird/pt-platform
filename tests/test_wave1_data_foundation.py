@@ -212,7 +212,7 @@ def test_d3_latest_quotes_separate_clocks_and_short_freshness_gate(tmp_path: Pat
                     tradable_on_bingx=True,
                     is_active=True,
                     updated_at_ms=stale_ts,
-                    tradable_on_bingx_vst=True,
+                    tradable_on_bingx_live=True,
                 )
             ],
         )

@@ -41,7 +41,7 @@ def service(tmp_path: Path) -> Iterator[ExecutorService]:
 
 @pytest.mark.parametrize("invalid", ["", None, "NaN", "inf", "bad", False])
 def test_live_invalid_balance_excludes_virtual_cash(invalid: object) -> None:
-    gateway = BingXGateway(ExecutionConfig(vst_sandbox=False))
+    gateway = BingXGateway(ExecutionConfig())
     try:
         assert gateway.free_balance({"USDT": {"free": invalid}, "VST": {"free": 42}}) is None
         assert gateway.free_balance({"free": {"VST": 42, "USDT": invalid}}) is None
@@ -352,6 +352,7 @@ def test_protection_requires_explicit_open_status(
         "remaining": 1,
         "stopPrice": 98,
         "reduceOnly": True,
+        "info": {"workingType": "MARK_PRICE"},
     }
     if raw_status is not None:
         order["status"] = raw_status
@@ -510,27 +511,190 @@ def test_long_volume_min_stop_basis_and_single_order_exposure_guards() -> None:
     )
 
 
+def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_path: Path) -> None:
+    from pt_platform.execution.oms import OrderManagementSystem
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.execution_store import (
+        ensure_execution_schema,
+        record_closed_trade_conn,
+    )
+    from tests.test_wave4_oms_hardening import _StubGateway
+
+    big_plan = replace(_plan("4h"), entry_price=100.0, sl_price=99.5, tp_price=105.0)
+    # 1. Calibrated defaults (max_exposure_usdt=25_000, leverage=5, min_stop_pct=0.005):
+    # 5 simultaneous $25-risk trades fit cleanly under max_exposure_usdt when free margin allows.
+    five_ok = _risk(
+        plan=big_plan,
+        free_balance_usdt=10_000.0,
+        open_positions_count=4,
+        open_exposure_usdt=16_000.0,
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=25.0, risk_pct=0.01, max_concurrent_risk_pct=0.20,
+        ),
+    )
+    assert five_ok.approved
+
+    # 2. Margin guard: notional / leverage <= free_balance_usdt
+    no_margin = _risk(
+        plan=big_plan,
+        free_balance_usdt=500.0,
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=25.0, risk_pct=0.02, leverage=1,
+            max_concurrent_risk_pct=0.20,
+        ),
+    )
+    assert not no_margin.approved and no_margin.reason == "INSUFFICIENT_FREE_MARGIN"
+
+    # 3. Liquidation guard: stop_pct < (1 / leverage) - mmr - safety_margin
+    wide_plan = replace(_plan("4h"), entry_price=100.0, sl_price=92.0, tp_price=140.0)
+    liq_reject = _risk(
+        plan=wide_plan,
+        free_balance_usdt=10_000.0,
+        cfg=ExecutionConfig(kill_switch=False, leverage=10, risk_pct=0.01),
+    )
+    assert not liq_reject.approved and liq_reject.reason == "STOP_NEAR_LIQUIDATION"
+    liq_ok = _risk(
+        plan=wide_plan,
+        free_balance_usdt=10_000.0,
+        cfg=ExecutionConfig(kill_switch=False, leverage=5, risk_pct=0.01),
+    )
+    assert liq_ok.approved
+
+    # 4. stop_slippage_bps reduces sized amount proportionally
+    no_slip = _risk(
+        plan=big_plan,
+        free_balance_usdt=10_000.0,
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=25.0, risk_pct=0.01, stop_slippage_bps=0.0
+        ),
+    )
+    with_slip = _risk(
+        plan=big_plan,
+        free_balance_usdt=10_000.0,
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=25.0, risk_pct=0.01, stop_slippage_bps=15.0
+        ),
+    )
+    assert no_slip.approved and with_slip.approved
+    assert with_slip.amount < no_slip.amount
+
+    # 5. Concurrent risk cap & weekly loss cap
+    conc_reject = _risk(
+        plan=big_plan,
+        free_balance_usdt=1_000.0,
+        open_risk_usdt=16.0,
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=25.0, risk_pct=0.01, max_concurrent_risk_pct=0.02
+        ),
+    )
+    assert not conc_reject.approved and conc_reject.reason == "MAX_CONCURRENT_RISK_EXCEEDED"
+
+    weekly_reject = _risk(
+        plan=big_plan,
+        free_balance_usdt=1_000.0,
+        weekly_realized_loss_usdt=50.0,
+        cfg=ExecutionConfig(
+            kill_switch=False, risk_usdt=5.0, risk_pct=0.01, max_weekly_loss_pct=0.05
+        ),
+    )
+    assert not weekly_reject.approved and weekly_reject.reason == "MAX_WEEKLY_LOSS_REACHED"
+
+    # 6. Delisting / monitoring guard + OMS open non-BE risk / weekly loss DB aggregation
+    delist_reject = _risk(plan=big_plan, is_monitoring_or_delisting=True)
+    assert not delist_reject.approved and delist_reject.reason == "MARKET_DELISTING_OR_MONITORING"
+
+    gw = BingXGateway(ExecutionConfig())
+    gw._ex.markets = {
+        "DEL/USDT:USDT": {
+            "symbol": "DEL/USDT:USDT", "active": True, "info": {"status": "SETTLING"}
+        },
+        "OK/USDT:USDT": {
+            "symbol": "OK/USDT:USDT", "active": True, "info": {"status": "TRADING"}
+        },
+    }
+    assert gw.is_market_delisting_or_monitoring("DEL/USDT:USDT") is True
+    assert gw.is_market_delisting_or_monitoring("OK/USDT:USDT") is False
+    asyncio.run(gw.close())
+
+    # OMS compute_portfolio_risk ignores BE position and counts non-BE + weekly loss
+    now_ms = 1_700_000_000_000
+    with DBWriter(tmp_path / "exec_risk.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        with writer.transaction() as conn:
+            # BE LONG position (sl >= entry) -> 0.0 concurrent risk
+            conn.execute(
+                """INSERT INTO positions (account_id, mode, symbol, position_side, side, amount,
+                   entry_price, sl_price, updated_at_ms)
+                   VALUES (?, ?, 'BTC/USDT:USDT', 'BOTH', 'LONG', 2.0, 100.0, 100.2, ?)""",
+                (oms.account_id, oms.mode, now_ms),
+            )
+            # Non-BE SHORT position (sl > entry): 1.0 * (105 - 100) = 5.0 risk
+            conn.execute(
+                """INSERT INTO positions (account_id, mode, symbol, position_side, side, amount,
+                   entry_price, sl_price, updated_at_ms)
+                   VALUES (?, ?, 'SOL/USDT:USDT', 'BOTH', 'SHORT', 1.0, 100.0, 105.0, ?)""",
+                (oms.account_id, oms.mode, now_ms),
+            )
+            # Production path: positions.sl_price is NULL, risk resolves from ENTRY order sl_price.
+            conn.execute(
+                """INSERT INTO positions (account_id, mode, symbol, position_side, side, amount,
+                   entry_price, sl_price, updated_at_ms)
+                   VALUES (?, ?, 'XRP/USDT:USDT', 'BOTH', 'LONG', 10.0, 1.0, NULL, ?)""",
+                (oms.account_id, oms.mode, now_ms),
+            )
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, symbol, position_side, side, order_type,
+                    owner, role, reduce_only, status, price, amount, filled, sl_price,
+                    created_at_ms, updated_at_ms
+                ) VALUES (
+                    'pt_xrp_e1', ?, ?, 'XRP/USDT:USDT', 'BOTH', 'BUY', 'LIMIT',
+                    'BOT', 'ENTRY', 0, 'FILLED', 1.0, 10.0, 10.0, 0.9, ?, ?
+                )""",
+                (oms.account_id, oms.mode, now_ms, now_ms),
+            )  # open risk = 10.0 * (1.0 - 0.9) = 1.0, total non-BE = 5.0 + 1.0 = 6.0
+            # Realized weekly net loss of -12.5 USDT
+            record_closed_trade_conn(
+                conn,
+                trade_id="t_w1",
+                plan_id=None,
+                symbol="ETH/USDT:USDT",
+                side="LONG",
+                entry_price=100.0,
+                exit_price=87.5,
+                amount=1.0,
+                fee_total=0.0,
+                opened_at_ms=now_ms - 86_400_000,
+                closed_at_ms=now_ms - 3_600_000,
+                account_id=oms.account_id,
+                mode=oms.mode,
+            )
+        open_risk, weekly_loss = oms.compute_portfolio_risk(now_ms=now_ms)
+        assert open_risk == pytest.approx(6.0)
+        assert weekly_loss == pytest.approx(12.5)
+        writer.execute(
+            "UPDATE orders SET sl_price=1.01 WHERE client_order_id='pt_xrp_e1'"
+        )
+        open_risk_be, _ = oms.compute_portfolio_risk(now_ms=now_ms)
+        assert open_risk_be == pytest.approx(5.0)
+
+
 def test_gateway_ensure_leverage_idempotent_and_rejects_errors() -> None:
-    gw = BingXGateway(ExecutionConfig(vst_sandbox=True, hedged=False))
+    gw = BingXGateway(ExecutionConfig(hedged=False))
     gw._ex.set_leverage = AsyncMock(return_value={})
     asyncio.run(gw.ensure_leverage("BTC/USDT:USDT", 5))
     asyncio.run(gw.ensure_leverage("BTC/USDT:USDT", 5))
     gw._ex.set_leverage.assert_awaited_once_with(5, "BTC/USDT:USDT", {"side": "BOTH"})
     asyncio.run(gw.close())
 
-    gw_hedged = BingXGateway(ExecutionConfig(vst_sandbox=True, hedged=True))
+    gw_hedged = BingXGateway(ExecutionConfig(hedged=True))
     gw_hedged._ex.set_leverage = AsyncMock(return_value={})
     asyncio.run(gw_hedged.ensure_leverage("ETH/USDT:USDT", 5))
     assert gw_hedged._ex.set_leverage.await_count == 2
     asyncio.run(gw_hedged.close())
 
-    gw_err = BingXGateway(ExecutionConfig(vst_sandbox=True))
-    gw_err._ex.set_leverage = AsyncMock(side_effect=ccxt.BadRequest("sandbox unsupported"))
-    with pytest.raises(ccxt.BadRequest):
-        asyncio.run(gw_err.ensure_leverage("SOL/USDT:USDT", 5))
-    asyncio.run(gw_err.close())
-
-    gw_live = BingXGateway(ExecutionConfig(vst_sandbox=False))
+    gw_live = BingXGateway(ExecutionConfig())
     gw_live._ex.set_leverage = AsyncMock(side_effect=ccxt.BadRequest("live reject"))
     with pytest.raises(ccxt.BadRequest):
         asyncio.run(gw_live.ensure_leverage("SOL/USDT:USDT", 5))
@@ -624,7 +788,7 @@ def test_single_order_exceeds_max_exposure_even_with_existing_open_exposure() ->
     assert not ev.approved and ev.reason == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE"
 
 
-def test_execute_plan_blocks_entry_when_vst_set_leverage_fails(
+def test_execute_plan_blocks_entry_when_live_set_leverage_fails(
     service: ExecutorService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     svc = service
@@ -647,16 +811,232 @@ def test_account_fingerprint_matches_legacy_sha256_and_never_leaks_raw_key() -> 
 
     secret_key = "bingx_super_secret_api_key_987654321"
     expected_digest = hashlib.sha256(secret_key.encode()).hexdigest()[:20]
-    fp_vst_1 = account_fingerprint("VST", secret_key)
-    fp_vst_2 = account_fingerprint("VST", secret_key)
-    fp_live = account_fingerprint("LIVE", secret_key)
-    fp_other = account_fingerprint("VST", "different_key")
+    fp_live_1 = account_fingerprint("LIVE", secret_key)
+    fp_live_2 = account_fingerprint("LIVE", secret_key)
+    fp_other = account_fingerprint("LIVE", "different_key")
 
-    assert fp_vst_1 == f"bingx_vst_{expected_digest}"
-    assert fp_vst_1 == fp_vst_2
-    assert fp_live == f"bingx_live_{expected_digest}"
-    assert fp_other != fp_vst_1
-    assert secret_key not in fp_vst_1
-    assert "987654321" not in fp_vst_1
-    gw = BingXGateway(ExecutionConfig(api_key=secret_key, vst_sandbox=True))
-    assert gw.account_id == fp_vst_1
+    assert fp_live_1 == f"bingx_live_{expected_digest}"
+    assert fp_live_1 == fp_live_2
+    assert fp_other != fp_live_1
+    assert secret_key not in fp_live_1
+    assert "987654321" not in fp_live_1
+    gw = BingXGateway(ExecutionConfig(api_key=secret_key))
+    assert gw.account_id == fp_live_1
+
+
+def test_recovery_be_on_retest_atom_15m_short_counterexample(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pt_platform.core.types import TF_MS, Candle
+    from pt_platform.storage.market_store import write_candles
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
+
+    svc = service
+    sym = "ATOM/USDT:USDT"
+    tf_ms = TF_MS["15m"]
+    t0 = 1_700_000_000_000 // tf_ms * tf_ms
+    with DBWriter(svc._cfg.dbs.market_db) as mdb:
+        mdb.init_schema(MARKET_SCHEMA_SQL)
+        with mdb.transaction() as conn:
+            conn.execute(
+                """INSERT INTO instruments (
+                    symbol, exchange_id, base, quote, tick_size, step_size, min_qty,
+                    min_notional, price_precision, amount_precision, tradable_on_bingx,
+                    tradable_on_bingx_live, bingx_checked_ms, is_active, updated_at_ms
+                ) VALUES (
+                    ?, 'ATOMUSDT', 'ATOM', 'USDT', 0.001, 0.1, 1.0,
+                    5.0, 3, 1, 1, 1, 1000, 1, 1000
+                )""",
+                (sym,),
+            )
+            conn.execute(
+                """INSERT INTO trade_plans VALUES
+                ('atom-15m-short', ?, '15m', 'profile_strategy', ?, 'SHORT', 'POST_ONLY',
+                 4.50, 4.65, 4.10, ?, ?, 1.0, 'trap',
+                 '{"zone_bottom":4.46,"zone_top":4.52,"zone_id":"atom-zone"}')""",
+                (sym, t0, t0 + tf_ms - 1, t0 + 4 * tf_ms),
+            )
+        # Bar after entry closes strictly above zone_top=4.52 without hitting SL=4.65.
+        write_candles(
+            mdb,
+            [
+                Candle(
+                    sym, "15m", t0 + tf_ms, t0 + 2 * tf_ms - 1,
+                    4.50, 4.58, 4.49, 4.56, 100.0, 456.0, 220.0, True,
+                ),
+            ],
+        )
+
+    assert hasattr(svc._oms, "process_recovery_be")
+    assert hasattr(svc, "_recovery_be_plan_ids")
+    # Seed open BOT SHORT position + entry fill + existing SL=4.65 and distant TP=4.10
+    with svc._writer.transaction() as conn:
+        conn.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, exchange_order_id, plan_id, symbol,
+                side, order_type, owner, role, reduce_only, position_side, status,
+                price, amount, filled, avg_price, sl_price, tp_price, protection_pending,
+                created_at_ms, updated_at_ms
+            ) VALUES (
+                'pt_atom_entry', ?, ?, 'ex_atom_e1', 'atom-15m-short', ?,
+                'SELL', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'FILLED',
+                4.50, 10.0, 10.0, 4.50, 4.65, 4.10, 0, ?, ?
+            )""",
+            (svc._oms.account_id, svc._oms.mode, sym, t0 + 1000, t0 + 1000),
+        )
+        conn.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, exchange_order_id, plan_id, symbol,
+                side, order_type, owner, role, reduce_only, position_side, status,
+                price, amount, filled, created_at_ms, updated_at_ms
+            ) VALUES (
+                'pt_atom_sl', ?, ?, 'ex_atom_sl1', 'atom-15m-short', ?,
+                'BUY', 'STOP_MARKET', 'BOT', 'SL', 1, 'BOTH', 'WORKING',
+                4.65, 10.0, 0.0, ?, ?
+            ), (
+                'pt_atom_tp', ?, ?, 'ex_atom_tp1', 'atom-15m-short', ?,
+                'BUY', 'TAKE_PROFIT_MARKET', 'BOT', 'TP', 1, 'BOTH', 'WORKING',
+                4.10, 10.0, 0.0, ?, ?
+            )""",
+            (
+                svc._oms.account_id, svc._oms.mode, sym, t0 + 2000, t0 + 2000,
+                svc._oms.account_id, svc._oms.mode, sym, t0 + 2000, t0 + 2000,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO fills (
+                fill_id, account_id, mode, client_order_id, exchange_order_id,
+                symbol, position_side, side, price, amount, fee, fee_currency, ts_ms
+            ) VALUES (
+                'fill_atom_1', ?, ?, 'pt_atom_entry', 'ex_atom_e1',
+                ?, 'BOTH', 'SELL', 4.50, 10.0, 0.0, 'USDT', ?
+            )""",
+            (svc._oms.account_id, svc._oms.mode, sym, t0 + 1500),
+        )
+        conn.execute(
+            """INSERT INTO positions VALUES (
+                ?, ?, ?, 'BOTH', 'SHORT', 10.0, 4.50, 4.55, -0.5, 5.0,
+                4.65, 4.10, 'BOT', ?, ?, ?
+            )""",
+            (svc._oms.account_id, svc._oms.mode, sym, t0 + 1500, t0 + tf_ms, t0 + tf_ms),
+        )
+
+    broken = svc._recovery_be_plan_ids()
+    assert broken == frozenset({"atom-15m-short"})
+
+    svc._gw._ex.markets = {
+        sym: {
+            "symbol": sym,
+            "active": True,
+            "swap": True,
+            "linear": True,
+            "quote": "USDT",
+            "precision": {"price": 0.001, "amount": 0.1},
+            "limits": {"amount": {"min": 0.1}, "cost": {"min": 5.0}},
+        }
+    }
+    monkeypatch.setattr(svc._gw._ex, "price_to_precision", lambda _s, p: str(round(float(p), 3)))
+    monkeypatch.setattr(svc._gw._ex, "amount_to_precision", lambda _s, a: str(round(float(a), 1)))
+    monkeypatch.setattr(svc._oms, "sync_recent_fills", AsyncMock())
+
+    open_orders = [
+        {
+            "symbol": sym,
+            "id": "ex_atom_sl1",
+            "type": "STOP_MARKET",
+            "side": "buy",
+            "status": "open",
+            "amount": 10.0,
+            "remaining": 10.0,
+            "stopPrice": 4.65,
+            "reduceOnly": True,
+            "info": {"workingType": "MARK_PRICE", "positionSide": "BOTH"},
+        },
+        {
+            "symbol": sym,
+            "id": "ex_atom_tp1",
+            "type": "TAKE_PROFIT_MARKET",
+            "side": "buy",
+            "status": "open",
+            "amount": 10.0,
+            "remaining": 10.0,
+            "stopPrice": 4.10,
+            "reduceOnly": True,
+            "info": {"workingType": "MARK_PRICE", "positionSide": "BOTH"},
+        },
+    ]
+    current_mark = {"v": 4.55}
+
+    async def fake_positions(_syms=None):
+        return [
+            {
+                "symbol": sym,
+                "side": "short",
+                "contracts": 10.0,
+                "entryPrice": 4.50,
+                "markPrice": current_mark["v"],
+                "info": {"positionSide": "BOTH"},
+            }
+        ]
+
+    async def fake_cancel(oid, _sym):
+        open_orders[:] = [o for o in open_orders if o["id"] != oid]
+        return {"id": oid, "status": "canceled"}
+
+    placed: list[tuple[str, float]] = []
+
+    async def fake_place(*, symbol, close_side, kind, amount, trigger_price, client_order_id):
+        oid = f"ex_{kind}_{len(placed) + 1}"
+        placed.append((kind, float(trigger_price)))
+        open_orders.append(
+            {
+                "symbol": symbol,
+                "id": oid,
+                "type": kind,
+                "side": close_side,
+                "status": "open",
+                "amount": amount,
+                "remaining": amount,
+                "stopPrice": float(trigger_price),
+                "reduceOnly": True,
+                "info": {"workingType": "MARK_PRICE", "positionSide": "BOTH"},
+            }
+        )
+        return {"id": oid, "status": "open", "stopPrice": float(trigger_price)}
+
+    svc._gw._ex.fetch_positions = AsyncMock(side_effect=fake_positions)
+    svc._gw._ex.fetch_open_orders = AsyncMock(side_effect=lambda _s=None: list(open_orders))
+    monkeypatch.setattr(svc._gw, "cancel_order", AsyncMock(side_effect=fake_cancel))
+    monkeypatch.setattr(svc._gw, "place_protection_order", AsyncMock(side_effect=fake_place))
+
+    # Case A: Underwater (mark=4.55 > entry=4.50) after break -> arm BE TP (~4.496), keep SL=4.65
+    acted = asyncio.run(svc._oms.process_recovery_be(broken))
+    assert acted == 1
+    assert any(k == "TAKE_PROFIT_MARKET" and 4.49 <= p <= 4.50 for k, p in placed)
+    assert all(k != "STOP_MARKET" for k, _ in placed)  # SL=4.65 untouched!
+    assert any(o["type"] == "STOP_MARKET" and o["stopPrice"] == 4.65 for o in open_orders)
+    row = svc._writer.fetchone(
+        "SELECT recovery_be_sent, tp_price, sl_price FROM orders "
+        "WHERE client_order_id='pt_atom_entry'"
+    )
+    assert row is not None and row["recovery_be_sent"] == 1
+    assert 4.49 <= row["tp_price"] <= 4.50 and row["sl_price"] == 4.65
+    ev = svc._writer.fetchone(
+        "SELECT event_type FROM oms_events WHERE event_type='RECOVERY_BE_ON_RETEST'"
+    )
+    assert ev is not None
+
+    # Idempotent while still underwater
+    assert asyncio.run(svc._oms.process_recovery_be(broken)) == 0
+
+    # Case B: Retrace continues favorably past BE (mark=4.48 < be_price) -> promote SL to BE!
+    current_mark["v"] = 4.48
+    acted2 = asyncio.run(svc._oms.process_recovery_be(broken))
+    assert acted2 == 1
+    assert any(k == "STOP_MARKET" and 4.49 <= p <= 4.50 for k, p in placed)
+    row2 = svc._writer.fetchone(
+        "SELECT recovery_be_sent, sl_price, tp_price FROM orders "
+        "WHERE client_order_id='pt_atom_entry'"
+    )
+    assert row2 is not None and row2["recovery_be_sent"] == 2
+    assert 4.49 <= row2["sl_price"] <= 4.50 and row2["tp_price"] < 4.48

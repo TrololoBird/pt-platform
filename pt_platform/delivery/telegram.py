@@ -112,6 +112,7 @@ class SlidingWindowRateLimiter:
         self._max = max(max_per_window, 1)
         self._window_s = float(window_s)
         self._p0_reserve = min(max(p0_reserve, 0), self._max - 1)
+        self._min_interval_s = 1.0
         self._sent_times: deque[float] = deque()
         self._retry_after_until: float = 0.0
 
@@ -128,13 +129,18 @@ class SlidingWindowRateLimiter:
         t = time.monotonic() if now_s is None else now_s
         self._prune(t)
         wait_ra = max(self._retry_after_until - t, 0.0)
+        wait_pace = (
+            max((self._sent_times[-1] + self._min_interval_s) - t, 0.0)
+            if self._sent_times and priority != PRIORITY_P0
+            else 0.0
+        )
         cap = self._max if priority == PRIORITY_P0 else max(self._max - self._p0_reserve, 1)
         if len(self._sent_times) < cap:
-            return wait_ra
+            return max(wait_ra, wait_pace)
         # Wait until enough timestamps expire so len(self._sent_times) < cap
         idx = len(self._sent_times) - cap
         wait_win = max((self._sent_times[idx] + self._window_s) - t, 0.0)
-        return max(wait_ra, wait_win)
+        return max(wait_ra, wait_pace, wait_win)
 
     def record_send(self, *, now_s: float | None = None) -> None:
         t = time.monotonic() if now_s is None else now_s

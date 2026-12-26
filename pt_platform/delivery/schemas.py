@@ -17,7 +17,6 @@ class InstrumentItem(BaseModel):
     volume_24h_usdt: float
     tradable_on_bingx: bool
     tradable_on_bingx_live: bool = False
-    tradable_on_bingx_vst: bool = False
     has_spot_1d: bool = False
     price_precision: int
     last_price: float | None = None
@@ -352,7 +351,7 @@ class LiveSignalsResponse(BaseModel):
 
 class BuildInfoDto(BaseModel):
     git_sha: str = ""
-    git_dirty: bool = False
+    git_dirty: bool | str = False
     started_at_ms: int = 0
 
 
@@ -369,6 +368,10 @@ class CollectorTelemetryDto(BaseModel):
     last_exchange_event_ms: int = 0
     backfill_complete: bool = False
     degraded: bool = False
+    degraded_reasons: list[str] = Field(default_factory=list)
+    worker_errors: int = 0
+    dead_letter_count: int = 0
+    pending_evaluations: int = 0
     wal_checkpoint: dict[str, int] = {}
     runtime_errors: dict[str, int] = {}
     spot_1d_ready: bool = False
@@ -418,6 +421,7 @@ class HealthResponse(BaseModel):
     execution_available: bool
     ui_focus: FocusState | None
     db_modes: dict[str, str]
+    wal_bytes: dict[str, int] = Field(default_factory=dict)
     collector: CollectorTelemetryDto = CollectorTelemetryDto()
     executor: ExecutorTelemetryDto = ExecutorTelemetryDto()
     telegram_pending: int = 0
@@ -475,7 +479,6 @@ class MarketContextDto(BaseModel):
     next_funding_ts_ms: int | None = None
     tradable_on_bingx: bool = False
     tradable_on_bingx_live: bool = False
-    tradable_on_bingx_vst: bool = False
 
 
 def archive_after_ms(bar_time: int, bar_close_time: int, grace_ms: int = 60_000) -> int:
@@ -535,6 +538,8 @@ class SignalOutcomeDto(BaseModel):
     tp1_price: float | None
     tp_price: float
     result_r: float
+    oms_result_r: float | None = None
+    oms_be_hit: bool = False
     mfe_r: float | None
     mae_r: float | None
     excursion_formula: str = "price_risk_v2"
@@ -557,6 +562,8 @@ class SignalGroupDto(BaseModel):
     winrate_pct: float | None
     total_net_r: float
     avg_mfe_r: float | None
+    oms_total_net_r: float = 0.0
+    oms_profit_factor_r: float | None = None
 
 
 class SignalSummaryDto(BaseModel):
@@ -584,6 +591,10 @@ class SignalSummaryDto(BaseModel):
     avg_mae_r: float | None
     excursion_count: int = 0
     legacy_excursion_count: int = 0
+    oms_total_net_r: float = 0.0
+    oms_avg_net_r: float | None = None
+    oms_profit_factor_r: float | None = None
+    oms_be_saved_count: int = 0
 
 
 class SignalStatsResponse(BaseModel):
@@ -597,7 +608,42 @@ class SignalStatsResponse(BaseModel):
     by_structure: list[SignalGroupDto]
     by_tf_structure: list[SignalGroupDto] = Field(default_factory=list)
     by_target_source: list[SignalGroupDto] = Field(default_factory=list)
-    by_vst: list[SignalGroupDto] = Field(default_factory=list)
+    by_exchange: list[SignalGroupDto] = Field(default_factory=list)
     by_bb_squeeze: list[SignalGroupDto] = Field(default_factory=list)
     by_htf_1d_bb_squeeze: list[SignalGroupDto] = Field(default_factory=list)
     items: list[SignalOutcomeDto]
+
+
+class ExternalFeedDto(BaseModel):
+    feed_key: str
+    source: str
+    fetched_at_ms: int
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class SpotPoolTrancheDto(BaseModel):
+    pool: int
+    weight: float
+    allocation_usdt: float
+    target_price: float
+
+
+class SpotPoolPlanDto(BaseModel):
+    symbol: str
+    futures_symbol: str | None = None
+    status: str
+    last_close: float
+    macro_floor: float
+    drawdown_pct: float
+    capitulation: float
+    sl_price: float | None = None
+    horizon: str
+    pools: list[SpotPoolTrancheDto]
+    cash_reserve_usdt: float
+    cryptocap_supply_stable: bool | None = None
+
+
+class SpotPlansResponse(BaseModel):
+    capital_usdt: float
+    pool_weights: tuple[float, float, float]
+    items: list[SpotPoolPlanDto]

@@ -149,7 +149,6 @@ def test_sqlite_window_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
             {
                 "symbols_total": 2,
                 "symbols_bingx": 2,
-                "symbols_bingx_vst": 2,
                 "ws_shards_connected": 1,
                 "ws_shards_total": 1,
                 "ws_reconnects": 0,
@@ -207,7 +206,7 @@ def test_market_snapshot_oi_mask_and_context_merge(tmp_path: Path) -> None:
             symbol="BTC/USDT:USDT", exchange_id="BTCUSDT", base="BTC", quote="USDT",
             tick_size=0.1, step_size=0.001, min_qty=0.001, min_notional=5.0,
             price_precision=1, amount_precision=3, volume_24h_usdt=1e9,
-            tradable_on_bingx=True, tradable_on_bingx_live=True, tradable_on_bingx_vst=True,
+            tradable_on_bingx=True, tradable_on_bingx_live=True,
             bingx_checked_ms=base, is_active=True, updated_at_ms=base,
         )
         inst_b = Instrument(
@@ -298,21 +297,19 @@ def test_orderbook_spoof_tracker_absolute_tick_identity() -> None:
     assert lt_reset == 0.0
 
 
-def test_catalog_preserves_only_unavailable_side(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_catalog_preserves_cached_eligibility_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
     from pt_platform.collector import backfill
 
-    async def interrupted_refresh(*, sandbox: bool) -> set[str]:
-        if sandbox:
-            raise TimeoutError
-        return set()
+    async def interrupted_refresh() -> set[str]:
+        raise TimeoutError
 
     monkeypatch.setattr(backfill, "_fetch_bingx_swap_symbols", interrupted_refresh)
-    live, vst, checked = asyncio.run(backfill.fetch_bingx_catalogs())
-    assert live == set() and vst is None
-    assert backfill._catalog_flags("X", (True, True, 123), live, vst, checked) == (False, True, 123)
-    assert backfill._catalog_flags("X", (True, True, 123), set(), set(), 456) == (False, False, 456)
+    live, checked = asyncio.run(backfill.fetch_bingx_catalogs())
+    assert live is None
+    assert backfill._catalog_flags("X", (True, 123), live, checked) == (True, 123)
+    assert backfill._catalog_flags("X", (True, 123), set(), 456) == (False, 456)
 
 
 def test_invalid_force_order_does_not_refresh_channel() -> None:
@@ -637,7 +634,6 @@ def test_collector_catchup_nonzero_now_and_eval_volume_fallback(tmp_path: Path) 
             is_active=True,
             updated_at_ms=base_ts,
             tradable_on_bingx_live=True,
-            tradable_on_bingx_vst=True,
         )
         now_ms = base_ts + 35 * tf_ms
         svc._latest_tickers["ALT/USDT:USDT"] = TickerSnapshot(

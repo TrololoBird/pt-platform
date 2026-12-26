@@ -189,8 +189,8 @@ def test_liquidity_detector_emits_first_touch_event_on_confirmed_zone() -> None:
     # Bars 31..32: cleanly above base
     o[31], c[31], h[31], lo[31] = 101.8, 102.1, 102.5, 101.5
     o[32], c[32], h[32], lo[32] = 102.1, 101.9, 102.3, 101.4
-    # Bar 33: first return touching base top (100.5) with bullish close
-    o[33], c[33], h[33], lo[33] = 101.4, 101.8, 102.0, 100.4
+    # Bar 33: first return touching base VA (inside val..vah) with bullish close
+    o[33], c[33], h[33], lo[33] = 101.4, 101.8, 102.0, 100.25
 
     vol = np.full(n, 100.0, dtype=np.float64)
     ohlcv = OHLCVArrays(

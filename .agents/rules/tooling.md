@@ -51,4 +51,4 @@ Applies to all agent sessions in `/opt/pt-platform` alongside `AGENTS.md` (witho
 ## 10. Reporting & Operational Safety
 - **Evidence-only reporting**: Every technical report must list the specific tools and commands actually invoked and their observed outputs — never list installed plugin names as if they were executed.
 - **Data & runtime hygiene**: Never add dependencies to production Python runtime (`[project.dependencies]`). Never send secrets, tokens, `.env` contents, or SQLite database data to external MCP/web services.
-- **Execution freeze**: Do not modify frozen `pt_platform/execution/**` or start `pt-executor` unless the user explicitly authorizes an execution-layer task.
+- **Execution guardrail**: Do not modify `pt_platform/execution/**` or start `pt-executor` unless the user explicitly authorizes an execution-layer task.

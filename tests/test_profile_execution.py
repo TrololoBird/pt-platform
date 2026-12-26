@@ -61,7 +61,7 @@ def _risk(plan: TradePlan, pct: float = 0.05) -> RiskEvaluation:
         has_symbol_position=False,
         min_qty=0.01,
         min_notional=5,
-        cfg=ExecutionConfig(kill_switch=False, risk_pct=pct),
+        cfg=ExecutionConfig(kill_switch=False, risk_usdt=25.0, risk_pct=pct),
         tradable_on_bingx=True,
         now_ms=now,
         live_volume_24h_usdt=10_000_000.0,
@@ -193,7 +193,7 @@ def test_refuse_untrusted_or_unsafe_plan(plan: TradePlan) -> None:
 def _reserve(writer: DBWriter, plan: TradePlan, account: str, status: str, filled: float) -> None:
     from pt_platform.storage.trade_journal import record_entry_plan
 
-    record_entry_plan(writer, plan, account_id=account, mode="VST")
+    record_entry_plan(writer, plan, account_id=account, mode="LIVE")
     writer.execute(
         """INSERT INTO orders
             (client_order_id, account_id, plan_id, symbol, side, order_type, owner,
@@ -222,13 +222,13 @@ def test_intraday_persists_across_restart(tmp_path: Path, status: str, filled: i
         ensure_execution_schema(writer)
         _reserve(writer, _plan(), "A", status, filled)
     with DBWriter(path) as writer:
-        assert intraday_occupied(writer, account_id="A", mode="VST")
-        assert not intraday_occupied(writer, account_id="A", mode="LIVE")
-        assert not intraday_occupied(writer, account_id="B", mode="VST")
+        assert intraday_occupied(writer, account_id="A", mode="LIVE")
+        assert not intraday_occupied(writer, account_id="A", mode="OTHER")
+        assert not intraday_occupied(writer, account_id="B", mode="LIVE")
         writer.execute("UPDATE entry_journal SET tf='4h'")
-        assert not intraday_occupied(writer, account_id="A", mode="VST")
+        assert not intraday_occupied(writer, account_id="A", mode="LIVE")
         writer.execute("DELETE FROM entry_journal")
-        assert intraday_occupied(writer, account_id="A", mode="VST")
+        assert intraday_occupied(writer, account_id="A", mode="LIVE")
 
 
 def test_slot_release_needs_complete_fifo_close(tmp_path: Path) -> None:
@@ -252,7 +252,7 @@ def test_slot_release_needs_complete_fifo_close(tmp_path: Path) -> None:
                     closed_at_ms=3,
                     account_id="A",
                 )
-            assert intraday_occupied(writer, account_id="A", mode="VST") == (trade_id == "first")
+            assert intraday_occupied(writer, account_id="A", mode="LIVE") == (trade_id == "first")
 
 
 def test_entry_on_another_symbol_during_quote_blocks_send(tmp_path: Path) -> None:
@@ -303,13 +303,13 @@ def test_late_fill_on_cancelled_entry_reserves_slot(tmp_path: Path) -> None:
         ensure_execution_schema(writer)
         plan = _plan()
         _reserve(writer, plan, "A", "CANCELLED", 0)
-        assert not intraday_occupied(writer, account_id="A", mode="VST")
+        assert not intraday_occupied(writer, account_id="A", mode="LIVE")
         writer.execute(
             """INSERT INTO fills(fill_id,account_id,client_order_id,symbol,
             side,price,amount,fee,ts_ms) VALUES ('f','A','entry',?,'BUY',100,1,0,3)""",
             (plan.symbol,),
         )
-        assert intraday_occupied(writer, account_id="A", mode="VST")
+        assert intraday_occupied(writer, account_id="A", mode="LIVE")
 
 
 def test_oms_blocks_legacy_before_quote(tmp_path: Path) -> None:

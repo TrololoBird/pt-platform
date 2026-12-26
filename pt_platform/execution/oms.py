@@ -10,7 +10,7 @@ import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -63,7 +63,7 @@ class ExchangeGatewayProtocol(Protocol):
 
     hedged: bool
     position_mode_synced: bool
-    mode_label: Literal["VST", "LIVE"]
+    mode_label: Literal["LIVE"]
     account_id: str
 
     def format_price(self, symbol: str, price: float) -> float: ...
@@ -142,10 +142,12 @@ class OrderManagementSystem:
         enable_tp1_breakeven: bool = True,
         single_intraday_slot: bool = False,
         leverage: int = 5,
+        cancel_unfilled_grid_on_be: bool = True,
     ) -> None:
         self.enable_tp1_breakeven = enable_tp1_breakeven
         self.single_intraday_slot = single_intraday_slot
         self._leverage = leverage
+        self.cancel_unfilled_grid_on_be = cancel_unfilled_grid_on_be
         self._writer = writer
         self._gw = gateway
         self._on_p0_alert = on_p0_alert
@@ -192,7 +194,7 @@ class OrderManagementSystem:
         return self._gw.account_id
 
     @property
-    def mode(self) -> Literal["VST", "LIVE"]:
+    def mode(self) -> Literal["LIVE"]:
         return self._gw.mode_label
 
     def symbol_lock(self, symbol: str) -> asyncio.Lock:
@@ -1602,6 +1604,77 @@ class OrderManagementSystem:
         has_conflict = target_slot in occupied_slots
         return True, len(occupied_slots), total_exposure, has_conflict
 
+    def compute_portfolio_risk(self, *, now_ms: int) -> tuple[float, float]:
+        """Compute non-BE concurrent risk USDT and 7-day realized loss USDT from execution.db."""
+        pos_rows = self._writer.fetchall(
+            """SELECT p.symbol, p.side, p.amount, p.entry_price,
+                      COALESCE(
+                          NULLIF(p.sl_price, 0),
+                          (
+                              SELECT o.sl_price FROM orders o
+                              WHERE o.account_id = p.account_id AND o.mode = p.mode
+                                AND o.symbol = p.symbol AND o.position_side = p.position_side
+                                AND o.owner = 'BOT' AND o.role = 'ENTRY' AND o.filled > 0
+                                AND o.sl_price > 0
+                              ORDER BY o.updated_at_ms DESC LIMIT 1
+                          ),
+                          (
+                              SELECT o.price FROM orders o
+                              WHERE o.account_id = p.account_id AND o.mode = p.mode
+                                AND o.symbol = p.symbol AND o.position_side = p.position_side
+                                AND o.role = 'SL'
+                                AND o.status IN ('WORKING', 'SUBMITTED', 'IN_FLIGHT')
+                                AND o.price > 0
+                              ORDER BY o.updated_at_ms DESC LIMIT 1
+                          )
+                      ) AS sl_price
+               FROM positions p
+               WHERE p.account_id = ? AND p.mode = ? AND p.amount > 0;""",
+            (self.account_id, self.mode),
+        )
+        ord_rows = self._writer.fetchall(
+            """SELECT amount, filled, price, sl_price
+               FROM orders
+               WHERE account_id = ? AND mode = ? AND role = 'ENTRY'
+                 AND status IN (
+                     'QUEUED', 'IN_FLIGHT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED'
+                 );""",
+            (self.account_id, self.mode),
+        )
+        open_risk = 0.0
+        for r in pos_rows:
+            amt = abs(float(r["amount"]))
+            entry = parse_positive_float(r["entry_price"])
+            if entry is None:
+                continue
+            sl = parse_positive_float(r["sl_price"])
+            side = str(r["side"] or "").upper()
+            if sl is None:
+                open_risk += amt * entry
+                continue
+            in_be = (side == "LONG" and sl >= entry) or (side == "SHORT" and sl <= entry)
+            if not in_be:
+                open_risk += amt * abs(entry - sl)
+        for r in ord_rows:
+            amt_val = parse_finite_float(r["amount"], 0.0)
+            filled_val = parse_finite_float(r["filled"], 0.0)
+            rem = max(amt_val - filled_val, 0.0)
+            px = parse_positive_float(r["price"])
+            if rem <= 0.0 or px is None:
+                continue
+            sl = parse_positive_float(r["sl_price"])
+            open_risk += rem * (abs(px - sl) if sl is not None else px)
+
+        week_ago_ms = max(now_ms - 7 * 86_400_000, 0)
+        pnl_row = self._writer.fetchone(
+            """SELECT COALESCE(SUM(net_pnl), 0.0) AS net_sum
+               FROM trades_pnl WHERE account_id = ? AND mode = ? AND closed_at_ms >= ?;""",
+            (self.account_id, self.mode, week_ago_ms),
+        )
+        weekly_net = float(pnl_row["net_sum"]) if pnl_row is not None else 0.0
+        weekly_loss = max(-weekly_net, 0.0)
+        return open_risk, weekly_loss
+
     async def _fill_direction(
         self, symbol: str, order_id: str, side: str, ps: str
     ) -> tuple[str, str]:
@@ -2205,12 +2278,7 @@ class OrderManagementSystem:
                         orig_sl = float(row["sl_price"])
                         tp1_price = float(row["tp1_price"])
                         policy = StrategyPolicy()
-                        fee_floor = 2.0 * (
-                            policy.maker_fee_rate
-                            + policy.taker_fee_rate
-                            + policy.spread_cost_rate
-                        )
-                        be_buffer = fee_floor + 0.0012
+                        be_buffer = policy.fee_floor + 0.0012
                         be_stop = self._gw.format_be_price(
                             symbol,
                             avg_entry * (1 + sign * be_buffer),
@@ -2240,6 +2308,8 @@ class OrderManagementSystem:
                                     AND symbol=? AND position_side=? AND client_order_id=?""",
                                 (be_stop, *args),
                             )
+                            if self.cancel_unfilled_grid_on_be:
+                                await self.cancel_unfilled_grid_legs(plan, held_symbol=symbol)
                         else:
                             self._writer.execute(
                                 """UPDATE orders SET tp1_sent=1,sl_price=?,protection_pending=?
@@ -2247,3 +2317,309 @@ class OrderManagementSystem:
                                     AND symbol=? AND position_side=? AND client_order_id=?""",
                                 (orig_sl, 0 if ok else 1, *args),
                             )
+
+    async def process_recovery_be(self, broken_plan_ids: Set[str]) -> int:
+        """Arm BE exit on retest (TP when underwater, SL when past BE) after zone break."""
+        if not broken_plan_ids:
+            return 0
+        rows = self._writer.fetchall(
+            """SELECT o.*, p.amount AS live_qty, p.mark_price FROM orders o
+            JOIN positions p USING(account_id, mode, symbol, position_side)
+            WHERE o.account_id=? AND o.mode=? AND o.owner='BOT' AND o.role='ENTRY'
+              AND p.amount > 0 AND o.tp1_sent < 2 AND o.recovery_be_sent < 2
+              AND o.protection_pending = 0 AND o.avg_price > 0""",
+            (self.account_id, self.mode),
+        )
+        rows = [r for r in rows if str(r["plan_id"] or "") in broken_plan_ids]
+        actions = 0
+        policy = StrategyPolicy()
+        for row in rows:
+            symbol, ps, plan, coid = (
+                str(row["symbol"]),
+                str(row["position_side"]),
+                str(row["plan_id"]),
+                str(row["client_order_id"]),
+            )
+            direction: Literal["LONG", "SHORT"] = "LONG" if row["side"] == "BUY" else "SHORT"
+            sign = 1 if direction == "LONG" else -1
+            async with self.symbol_lock(symbol):
+                await self.sync_recent_fills(symbol)
+                if symbol in self.fill_gaps:
+                    continue
+                pos = next(
+                    (
+                        item
+                        for item in await self._gw.fetch_positions([symbol])
+                        if item.get("symbol") == symbol
+                        and position_direction_and_side(item, hedged=self._gw.hedged)
+                        == (direction, ps, parse_positive_float(item.get("contracts")) or 0.0)
+                    ),
+                    None,
+                )
+                if pos is None:
+                    continue
+                _, side_parsed, qty = position_direction_and_side(pos, hedged=self._gw.hedged)
+                if side_parsed != ps or not qty:
+                    continue
+                _, meta = self._prove_position_ownership(
+                    symbol=symbol, position_side=ps, direction=direction, contracts=qty
+                )
+                if meta is None or meta[3] != coid:
+                    continue
+                mark = parse_positive_float(pos.get("markPrice"))
+                if mark is None:
+                    continue
+                avg_entry = float(row["avg_price"])
+                orig_sl = float(row["sl_price"])
+                orig_tp = float(row["tp_price"])
+                recovery_sent = int(row["recovery_be_sent"])
+                be_raw = avg_entry * (1.0 + sign * policy.round_trip_cost_rate)
+                now_ms = int(time.time() * 1000)
+                if sign * (mark - be_raw) > 0:
+                    be_stop = self._gw.format_be_price(symbol, be_raw, direction=direction)
+                    target_tp = orig_tp
+                    if sign * (orig_tp - mark) <= 0:
+                        risk_dist = max(abs(avg_entry - orig_sl), avg_entry * 0.005)
+                        target_tp = self._gw.format_price(symbol, mark + sign * 3.0 * risk_dist)
+                    ok = await self.verify_or_repair_protection(
+                        symbol=symbol,
+                        direction=direction,
+                        expected_qty=qty,
+                        sl_price=be_stop,
+                        tp_price=target_tp,
+                        plan_id=plan,
+                        entry_coid=coid,
+                        fallback_sl_price=orig_sl,
+                    )
+                    if ok and (symbol, plan) not in self._used_fallback_sl:
+                        self._writer.execute(
+                            """UPDATE orders SET recovery_be_sent=2, sl_price=?, tp_price=?,
+                                                 updated_at_ms=?
+                            WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                              AND client_order_id=?""",
+                            (
+                                be_stop,
+                                target_tp,
+                                now_ms,
+                                self.account_id,
+                                self.mode,
+                                symbol,
+                                ps,
+                                coid,
+                            ),
+                        )
+                        record_oms_event(
+                            self._writer,
+                            account_id=self.account_id,
+                            mode=self.mode,
+                            severity="INFO",
+                            event_type="RECOVERY_BE_ON_RETEST",
+                            symbol=symbol,
+                            message=f"{plan} promoted SL to BE={be_stop} (mark={mark})",
+                            now_ms=now_ms,
+                        )
+                        actions += 1
+                    continue
+                if recovery_sent >= 1:
+                    continue
+                be_tp = self._gw.format_price(symbol, be_raw)
+                ok = await self.verify_or_repair_protection(
+                    symbol=symbol,
+                    direction=direction,
+                    expected_qty=qty,
+                    sl_price=orig_sl,
+                    tp_price=be_tp,
+                    plan_id=plan,
+                    entry_coid=coid,
+                )
+                if ok:
+                    self._writer.execute(
+                        """UPDATE orders SET recovery_be_sent=1, tp_price=?, updated_at_ms=?
+                        WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                          AND client_order_id=?""",
+                        (be_tp, now_ms, self.account_id, self.mode, symbol, ps, coid),
+                    )
+                    record_oms_event(
+                        self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        severity="INFO",
+                        event_type="RECOVERY_BE_ON_RETEST",
+                        symbol=symbol,
+                        message=f"{plan} armed BE TP={be_tp} keeping SL={orig_sl} (mark={mark})",
+                        now_ms=now_ms,
+                    )
+                    actions += 1
+        return actions
+
+    async def _cancel_entry_row_locked(
+        self,
+        *,
+        sym: str,
+        ps: str,
+        coid: str,
+        event_type: str,
+        log_reason: str,
+    ) -> bool:
+        """Fill-safe cancel of an unfilled WORKING/SUBMITTED BOT ENTRY under symbol_lock."""
+        cur = self._writer.fetchone(
+            """SELECT status, filled, exchange_order_id, sl_price, tp_price, side, plan_id
+               FROM orders
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                 AND client_order_id=?""",
+            (self.account_id, self.mode, sym, ps, coid),
+        )
+        if cur is None:
+            return False
+        cur_filled = float(cur["filled"] or 0.0)
+        cur_status = str(cur["status"] or "")
+        if cur_filled > 0.0 or cur_status not in ("WORKING", "SUBMITTED"):
+            return False
+        ex_id = str(cur["exchange_order_id"] or "")
+        if not ex_id:
+            LOGGER.warning(
+                "Skipping blind local cancel for %s (%s): missing exchange_order_id",
+                coid,
+                sym,
+            )
+            return False
+        try:
+            await self._gw.cancel_order(ex_id, sym)
+        except ccxt.OrderNotFound:
+            LOGGER.info("Order %s already absent on %s (%s)", ex_id, sym, event_type)
+        except _EXCHANGE_ERRORS as exc:
+            LOGGER.warning("Cancel order %s on %s failed (%s): %s", ex_id, sym, event_type, exc)
+        now_ms = int(time.time() * 1000)
+        try:
+            final_ord = await self._gw.fetch_order(ex_id, sym)
+            with self._writer.transaction() as conn:
+                _, final_filled, _ = upsert_order_conn(
+                    conn,
+                    final_ord,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    now_ms=now_ms,
+                    hedged=self._gw.hedged,
+                )
+        except _RECONCILIATION_ERRORS as f_exc:
+            self.reconciled = False
+            LOGGER.warning(
+                "Post-cancel fetch failed for %s (%s); keeping IN_FLIGHT: %s",
+                coid,
+                sym,
+                f_exc,
+            )
+            update_order_status(
+                self._writer,
+                account_id=self.account_id,
+                mode=self.mode,
+                symbol=sym,
+                position_side=ps,
+                client_order_id=coid,
+                status=OrderStatus.IN_FLIGHT,
+                now_ms=now_ms,
+                raw_error=f"cancel_fetch_uncertain: {f_exc}",
+            )
+            return False
+        updated = self._writer.fetchone(
+            """SELECT status, filled FROM orders
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                 AND client_order_id=?""",
+            (self.account_id, self.mode, sym, ps, coid),
+        )
+        final_status = str(updated["status"]) if updated is not None else ""
+        final_filled = float(updated["filled"] or 0.0) if updated is not None else final_filled
+        sl_p = parse_positive_float(cur["sl_price"])
+        tp_p = parse_positive_float(cur["tp_price"])
+        if final_filled > 0.0:
+            if sl_p is None or tp_p is None:
+                self.reconciled = False
+            else:
+                direction: Literal["LONG", "SHORT"] = (
+                    "LONG" if str(cur["side"] or "").upper() == "BUY" else "SHORT"
+                )
+                if not await self.verify_or_repair_protection(
+                    symbol=sym,
+                    direction=direction,
+                    expected_qty=final_filled,
+                    sl_price=sl_p,
+                    tp_price=tp_p,
+                    plan_id=str(cur["plan_id"] or coid),
+                    entry_coid=coid,
+                ):
+                    self.reconciled = False
+            return False
+        if final_status not in (OrderStatus.CANCELLED.value, OrderStatus.EXPIRED.value):
+            return False
+        record_oms_event(
+            self._writer,
+            account_id=self.account_id,
+            mode=self.mode,
+            severity="INFO",
+            event_type=event_type,
+            symbol=sym,
+            message=log_reason,
+            now_ms=now_ms,
+        )
+        return True
+
+    async def cancel_unfilled_grid_legs(
+        self, base_plan_id: str, *, held_symbol: str | None = None
+    ) -> int:
+        """Cancel unfilled grid ENTRY legs belonging to `base_plan_id` when leg 1 moves to BE."""
+        rows = self._writer.fetchall(
+            """SELECT client_order_id, symbol, position_side, plan_id
+               FROM orders
+               WHERE account_id=? AND mode=? AND owner='BOT' AND role='ENTRY'
+                 AND filled = 0 AND status IN ('WORKING', 'SUBMITTED')""",
+            (self.account_id, self.mode),
+        )
+        prefix = f"{base_plan_id}:leg"
+        cancelled = 0
+        for row in rows:
+            pid = str(row["plan_id"] or "")
+            if not pid.startswith(prefix):
+                continue
+            sym = str(row["symbol"])
+            ps = str(row["position_side"])
+            coid = str(row["client_order_id"])
+            reason = f"Cancelled unfilled grid leg {pid} ({coid}) on BE transition"
+            if held_symbol is not None and sym == held_symbol:
+                ok = await self._cancel_entry_row_locked(
+                    sym=sym, ps=ps, coid=coid, event_type="GRID_BE_CANCEL", log_reason=reason
+                )
+            else:
+                async with self.symbol_lock(sym):
+                    ok = await self._cancel_entry_row_locked(
+                        sym=sym, ps=ps, coid=coid, event_type="GRID_BE_CANCEL", log_reason=reason
+                    )
+            if ok:
+                cancelled += 1
+        return cancelled
+
+    async def cancel_weekend_cme_orders(self, *, cme_schedule: Mapping[str, Any]) -> int:
+        """Cancel unfilled BOT ENTRY orders ahead of 5-day CME Sunday open (R-19)."""
+        if not bool(cme_schedule.get("cancel_weekend_orders")):
+            return 0
+        rows = self._writer.fetchall(
+            """SELECT client_order_id, symbol, position_side, plan_id
+               FROM orders
+               WHERE account_id=? AND mode=? AND owner='BOT' AND role='ENTRY'
+                 AND filled = 0 AND status IN ('WORKING', 'SUBMITTED')""",
+            (self.account_id, self.mode),
+        )
+        cancelled = 0
+        epoch_start = self.reconcile_epoch
+        for row in rows:
+            if self.auth_locked or self.reconcile_epoch != epoch_start:
+                break
+            sym = str(row["symbol"])
+            ps = str(row["position_side"])
+            coid = str(row["client_order_id"])
+            reason = f"Cancelled weekend entry {row['plan_id']} ahead of 5-day CME open"
+            async with self.symbol_lock(sym):
+                if await self._cancel_entry_row_locked(
+                    sym=sym, ps=ps, coid=coid, event_type="CME_WEEKEND_CANCEL", log_reason=reason
+                ):
+                    cancelled += 1
+        return cancelled

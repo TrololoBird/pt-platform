@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -24,11 +24,12 @@ from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyEvaluation,
     StrategyPolicy,
+    build_price_grid_legs,
     check_stop_and_net_rr,
     round_tick,
     stop_too_few_ticks,
 )
-from pt_platform.strategies.higher_timeframes import Context
+from pt_platform.strategies.higher_timeframes import Context, htf_structural_trend
 
 STRATEGY_NAME = "profile_strategy"
 ALLOWED_TFS: tuple[Timeframe, ...] = ("15m", "1h", "4h", "1d")
@@ -66,6 +67,7 @@ def structural_target(
     close: float | None = None,
     bar_close_ts: int | None = None,
     atr: float | None = None,
+    include_pp_early: bool = False,
 ) -> Target | None:
     """Select by executable structural price alone, before computing reward."""
     sign = 1 if direction == "LONG" else -1
@@ -78,7 +80,7 @@ def structural_target(
         for z in levels:
             if (
                 z.kind == "WICK_REJECTION"
-                or z.construct == "PP_EARLY"
+                or (z.construct == "PP_EARLY" and not include_pp_early)
                 or z.state
                 not in (
                     "ACTIVE",
@@ -137,6 +139,8 @@ def _local_obstacles(
     zones: tuple[LiquidityZone, ...],
     box: Accumulation | None,
     sign: int,
+    *,
+    include_pp_early: bool = False,
 ) -> tuple[tuple[float, str], ...]:
     """Still-unbroken nearby structural zone edges and current forming range boundary."""
     t = len(bars) - 1
@@ -146,7 +150,7 @@ def _local_obstacles(
         if (
             (zone.direction == "BEAR") != (sign > 0)
             or zone.kind == "WICK_REJECTION"
-            or zone.construct == "PP_EARLY"
+            or (zone.construct == "PP_EARLY" and not include_pp_early)
             or zone.state not in ("CHOPPED", "MITIGATED")
         ):
             continue
@@ -170,6 +174,8 @@ def _htf_obstacles(
     tf: str,
     sign: int,
     bar_close_ts: int | None,
+    *,
+    include_pp_early: bool = False,
 ) -> tuple[tuple[float, str, str], ...]:
     """Opposing active untouched HTF zones (`TF+2+` and any aged `TF+1`) in context."""
     obstacles: list[tuple[float, str, str]] = []
@@ -180,7 +186,7 @@ def _htf_obstacles(
         for z in frame.zones:
             if (
                 z.kind == "WICK_REJECTION"
-                or z.construct == "PP_EARLY"
+                or (z.construct == "PP_EARLY" and not include_pp_early)
                 or z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
                 or (z.direction == "BEAR") != (sign > 0)
                 or not _untouched_target(z, sign)
@@ -260,6 +266,8 @@ def intermediate_target(
     sign: int,
     lower: tuple[LiquidityZone, ...],
     tick_size: float = 0,
+    *,
+    include_pp_early: bool = False,
 ) -> tuple[float | None, str | None]:
     """Only structural prices strictly between the market and the final objective."""
     min_tp_gap = 0.15 * abs(target.price - entry)
@@ -268,7 +276,7 @@ def intermediate_target(
         ((z.bottom if sign > 0 else z.top) if z.kind == "PP" else z.poc, z.zone_id)
         for z in lower
         if z.kind != "WICK_REJECTION"
-        and z.construct != "PP_EARLY"
+        and (include_pp_early or z.construct != "PP_EARLY")
         and _untouched_target(z, sign)
         and z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
         and (z.direction == "BEAR") == (sign > 0)
@@ -287,6 +295,264 @@ def intermediate_target(
     if not valid:
         return None, None
     return min(valid, key=lambda item: abs(item[0] - entry))
+
+
+def _ath_fibo_confluence(
+    bars: OHLCVArrays, price: float, atr_val: float
+) -> dict[str, Any] | None:
+    """Compute causal Fibo retracement ratios from closed window [min_low, max_high] <= t."""
+    if not len(bars) or not math.isfinite(atr_val) or atr_val <= 0.0:
+        return None
+    peak = float(np.max(bars.high))
+    trough = float(np.min(bars.low))
+    span = peak - trough
+    if span <= 0.0 or not math.isfinite(span):
+        return None
+    nearest_ratio: float | None = None
+    nearest_price: float | None = None
+    best_dist = float("inf")
+    for r in (0.382, 0.5, 0.618, 0.786):
+        lvl = peak - r * span
+        dist = abs(price - lvl)
+        if dist < best_dist:
+            best_dist = dist
+            nearest_ratio = r
+            nearest_price = lvl
+    if nearest_price is None or nearest_ratio is None:
+        return None
+    return {
+        "ath_high": peak,
+        "window_low": trough,
+        "nearest_ratio": nearest_ratio,
+        "nearest_level": nearest_price,
+        "in_cluster": best_dist <= 0.5 * atr_val,
+    }
+
+
+def _mtf_defensive_sl(
+    direction: Direction,
+    entry: float,
+    outer_sl: float,
+    lower: tuple[LiquidityZone, ...],
+    min_stop_pct: float,
+    tick_size: float,
+) -> float | None:
+    """Select intact TF-1 structural SL inside [outer_sl, entry] when tighter and >= min_stop."""
+    sign = 1 if direction == "LONG" else -1
+    candidates: list[float] = []
+    for z in lower:
+        if z.kind == "WICK_REJECTION" or z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
+            continue
+        if (z.direction == "BULL") != (sign > 0):
+            continue
+        raw = structural_stop(z)
+        if not math.isfinite(raw) or raw <= 0.0:
+            continue
+        cand = round_tick(raw, tick_size, mode="floor" if sign > 0 else "ceil")
+        if (
+            sign * (entry - cand) > 0.0
+            and sign * (cand - outer_sl) > 0.0
+            and abs(entry - cand) / entry >= min_stop_pct - 1e-12
+        ):
+            candidates.append(cand)
+    if not candidates:
+        return None
+    return max(candidates) if sign > 0 else min(candidates)
+
+
+def _evaluate_setup2_range(
+    *,
+    symbol: str,
+    tf: Timeframe,
+    bars: OHLCVArrays,
+    box: Accumulation,
+    zones: tuple[LiquidityZone, ...],
+    price: float,
+    atr_val: float,
+    volume_24h_usdt: float,
+    bar_close_ts: int,
+    pol: StrategyPolicy,
+    ctx: Context,
+    tick_size: float,
+    occupied: Container[str],
+    registered: dict[tuple[str, str], tuple[str, str, float]] | None,
+    ticker_age_ms: int | None,
+    now_ms: int,
+) -> StrategyEvaluation | None:
+    """Standalone Setup 2: confirmed range boundary -> opposite boundary (RR >= setup2_min_rr)."""
+    if box.stage != "CONFIRMED_RANGE":
+        return None
+    span = box.top - box.bottom
+    if span <= 0.0 or not math.isfinite(span):
+        return None
+    pos = (price - box.bottom) / span
+    if 0.15 < pos < 0.85:
+        return None
+    direction: Direction = "LONG" if pos <= 0.15 else "SHORT"
+    sign = 1 if direction == "LONG" else -1
+    if direction in occupied:
+        return None
+    start_ts = int(bars.open_ts[box.start_idx])
+    zone_id = f"futures:{symbol}:{tf}:SETUP2:{box.start_idx}:{start_ts}"
+    if registered and (zone_id, direction) in registered:
+        return None
+    entry = round_tick(box.bottom if direction == "LONG" else box.top, tick_size)
+    target_price = round_tick(box.top if direction == "LONG" else box.bottom, tick_size)
+    ext = box.bottom if direction == "LONG" else box.top
+    buf = min(0.15 * span, 0.05 * ext)
+    raw_sl = ext - buf if direction == "LONG" else ext + buf
+    sl = round_tick(raw_sl, tick_size, mode="floor" if sign > 0 else "ceil")
+    if (
+        not math.isfinite(entry)
+        or entry <= 0.0
+        or (sign > 0 and bars.low[-1] <= sl)
+        or (sign < 0 and bars.high[-1] >= sl)
+    ):
+        return None
+    risk = abs(entry - sl)
+    if risk <= 0.0 or stop_too_few_ticks(risk, tick_size):
+        return None
+    stop_pct = risk / entry
+    if stop_pct < pol.min_stop_pct - 1e-12 or stop_pct > pol.max_stop_pct + 1e-12:
+        return None
+    setup2_pol = replace(pol, min_net_rr=pol.setup2_min_rr)
+    ok, stop, rr = check_stop_and_net_rr(
+        direction=direction, entry_price=entry, sl_price=sl, tp_price=target_price,
+        is_maker=True, policy=setup2_pol,
+    )
+    if not ok:
+        return None
+    if ctx.missing:
+        return None
+    native_obs = tuple(
+        (p, source, tf)
+        for p, source in _local_obstacles(
+            bars, zones, box, sign, include_pp_early=pol.enable_pp_early
+        )
+    )
+    all_obs = native_obs + _htf_obstacles(
+        ctx, tf, sign, bar_close_ts, include_pp_early=pol.enable_pp_early
+    )
+    obstacle_price, obstacle_source, obstacle_tf = min(
+        (
+            (rounded, source, obs_tf)
+            for p, source, obs_tf in all_obs
+            if math.isfinite(p) and p > 0
+            for rounded in (round_tick(p, tick_size),)
+            if sign * (rounded - price) > 0 and sign * (target_price - rounded) > 0
+        ),
+        key=lambda item: abs(item[0] - price),
+        default=(target_price, "RANGE_BOUNDARY", tf),
+    )
+    obs_ok, _, obs_rr = check_stop_and_net_rr(
+        direction=direction, entry_price=entry, sl_price=sl, tp_price=obstacle_price,
+        is_maker=True, policy=setup2_pol,
+    )
+    if not obs_ok:
+        return StrategyEvaluation(
+            strategy=STRATEGY_NAME,
+            status="REJECTED",
+            reason_code="NEAR_OBSTACLE",
+            direction=direction,
+            best_candidate_zone_id=zone_id,
+            trigger_type="RANGE_BOUNDARY",
+            nearest_obstacle_price=obstacle_price,
+            nearest_obstacle_r=obs_rr,
+            detail=(
+                f"Setup 2 заблокирован встречным уровнем {obstacle_price} "
+                f"({obstacle_source} {obstacle_tf}): {obs_rr:.2f}R < {pol.setup2_min_rr:.2f}R"
+            ),
+        )
+    htf_trend = htf_structural_trend(ctx, tf)
+    trend_alignment = (
+        "NEUTRAL"
+        if htf_trend == "NEUTRAL"
+        else ("WITH" if (direction == "LONG") == (htf_trend == "BULL") else "COUNTER")
+    )
+    if trend_alignment == "COUNTER" and pol.counter_trend_risk_scale <= 0.0:
+        return None
+    base_scale = 0.5 if tf in ("15m", "1h") else 1.0
+    scale = (
+        round(base_scale * pol.counter_trend_risk_scale, 4)
+        if trend_alignment == "COUNTER"
+        else base_scale
+    )
+    tp1_cand = round_tick(0.5 * (box.bottom + box.top), tick_size)
+    tp1 = tp1_cand if sign * (tp1_cand - entry) >= risk else None
+    ts = int(bars.open_ts[-1])
+    fibo = _ath_fibo_confluence(bars, price, atr_val)
+    ma = course_factors(bars.close)
+    t = len(bars) - 1
+    pid = TradePlan.make_plan_id(
+        symbol=symbol, tf=tf, strategy="profile_strategy", strategy_bar_ts=ts, direction=direction
+    )
+    meta = {
+        "policy_version": "profile-2026",
+        "setup_type": "SETUP2_RANGE",
+        "entry_origin": "RANGE_BOUNDARY",
+        "setup_class": "AUTO_LIMIT",
+        "entry_mode": "AUTO_LIMIT",
+        "range_stage": box.stage,
+        "zone_id": zone_id,
+        "zone_epoch": "",
+        "kind": "RANGE",
+        "zone_kind": "RANGE",
+        "zone_bottom": box.bottom,
+        "zone_top": box.top,
+        "zone_poc": 0.5 * (box.bottom + box.top),
+        "structure": "SETUP2_RANGE",
+        "structure_type": "SETUP2_RANGE",
+        "state": "ACTIVE",
+        "trigger_type": "RANGE_BOUNDARY",
+        "tp_source": "RANGE_BOUNDARY",
+        "target_source": "RANGE_BOUNDARY",
+        "target_tf": tf,
+        "target_zone_id": zone_id,
+        "tp1_price": tp1,
+        "risk_scale": scale,
+        "htf_trend": htf_trend,
+        "trend_alignment": trend_alignment,
+        "counter_trend_risk_scale": pol.counter_trend_risk_scale,
+        "net_rr": rr,
+        "planned_net_rr": rr,
+        "stop_pct": stop * 100,
+        "volume_24h_usdt": volume_24h_usdt,
+        "ticker_ts_ms": now_ms - ticker_age_ms if ticker_age_ms is not None else None,
+        "fibo_confluence": fibo,
+        "ma_confluence": list(
+            ma_confluence(ma, t, box.bottom, box.top, target_price, atr_val)
+        ),
+    }
+    reason = f"SETUP2_RANGE · граница {tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"
+    plan = TradePlan(
+        plan_id=pid,
+        symbol=symbol,
+        tf=tf,
+        strategy="profile_strategy",
+        strategy_bar_ts=ts,
+        direction=direction,
+        entry_mode="POST_ONLY",
+        entry_price=entry,
+        sl_price=sl,
+        tp_price=target_price,
+        created_at_ms=bar_close_ts,
+        expires_at_ms=0,
+        risk_scale=scale,
+        reason=reason,
+        meta_json=dumps_str(meta),
+    )
+    return StrategyEvaluation(
+        strategy="profile_strategy",
+        status="PLAN_FORMED",
+        reason_code="PLAN_FORMED",
+        direction=direction,
+        best_candidate_zone_id=zone_id,
+        trigger_type="RANGE_BOUNDARY",
+        linked_plan_id=pid,
+        detail=reason,
+        plan=plan,
+        observed={"entry": entry, "sl": sl, "target": target_price, "net_rr": rr, "tp1": tp1},
+    )
 
 
 def evaluate_profile_strategy_detailed(
@@ -340,7 +606,7 @@ def evaluate_profile_strategy_detailed(
         if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
         and z.kind != "WICK_REJECTION"
         and z.first_touch_idx is None
-        and z.construct != "PP_EARLY"
+        and (z.construct != "PP_EARLY" or pol.enable_pp_early)
     ]
     box = current_accumulation(bars)
     opened = [
@@ -365,6 +631,27 @@ def evaluate_profile_strategy_detailed(
     if not candidates and existing:
         return existing
     if not candidates:
+        if pol.enable_setup2_range and box and box.bottom <= price <= box.top:
+            s2 = _evaluate_setup2_range(
+                symbol=symbol,
+                tf=tf,
+                bars=bars,
+                box=box,
+                zones=liq.zones,
+                price=price,
+                atr_val=float(atr[t]),
+                volume_24h_usdt=volume_24h_usdt,
+                bar_close_ts=bar_close_ts,
+                pol=pol,
+                ctx=ctx,
+                tick_size=tick_size,
+                occupied=occupied,
+                registered=registered,
+                ticker_age_ms=ticker_age_ms,
+                now_ms=now_ms,
+            )
+            if s2 is not None:
+                return s2
         if box and box.bottom <= price <= box.top:
             pos = (price - box.bottom) / (box.top - box.bottom)
             middle = 0.2 < pos < 0.8
@@ -409,7 +696,15 @@ def evaluate_profile_strategy_detailed(
             continue
         trigger = "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
-        if direction in occupied or (registered and (z.zone_id, direction) in registered):
+        zone_epoch = (
+            f"DOUBLE_TRAP:{int(bars.open_ts[z.double_trap_idx])}"
+            if z.state == "DOUBLE_TRAP"
+            and z.double_trap_idx is not None
+            and 0 <= z.double_trap_idx < len(bars)
+            else ("DOUBLE_TRAP" if z.state == "DOUBLE_TRAP" else "")
+        )
+        reg_key = f"{z.zone_id}@{zone_epoch}" if zone_epoch else z.zone_id
+        if direction in occupied or (registered and (reg_key, direction) in registered):
             continue
         candidate = dict(
             structure=z.state if "TRAP" in z.state else z.construct,
@@ -455,6 +750,21 @@ def evaluate_profile_strategy_detailed(
             fields["parent"] = parent
         if ctx.missing:
             best = reject("MISSING_HTF", "Нет закрытых свечей " + ", ".join(ctx.missing), **fields)
+            continue
+        htf_trend = htf_structural_trend(ctx, tf)
+        trend_alignment = (
+            "NEUTRAL"
+            if htf_trend == "NEUTRAL"
+            else ("WITH" if (direction == "LONG") == (htf_trend == "BULL") else "COUNTER")
+        )
+        candidate.update(htf_trend=htf_trend, trend_alignment=trend_alignment)
+        if trend_alignment == "COUNTER" and pol.counter_trend_risk_scale <= 0.0:
+            best = reject(
+                "COUNTER_HTF_TREND",
+                f"Вход {direction} против структурного ПП СТФ ({htf_trend})",
+                "REJECTED",
+                **fields,
+            )
             continue
         raw_sl = structural_stop(outer)
         if not math.isfinite(raw_sl) or raw_sl <= 0:
@@ -517,6 +827,7 @@ def evaluate_profile_strategy_detailed(
             close=price,
             bar_close_ts=bar_close_ts,
             atr=float(atr[t]),
+            include_pp_early=pol.enable_pp_early,
         )
         if not target:
             best = reject("NO_TARGET", "Нет встречного структурного уровня", **fields)
@@ -535,9 +846,14 @@ def evaluate_profile_strategy_detailed(
         )
         if sign not in obstacles:
             native_obs = tuple(
-                (p, source, tf) for p, source in _local_obstacles(bars, liq.zones, box, sign)
+                (p, source, tf)
+                for p, source in _local_obstacles(
+                    bars, liq.zones, box, sign, include_pp_early=pol.enable_pp_early
+                )
             )
-            obstacles[sign] = native_obs + _htf_obstacles(ctx, tf, sign, bar_close_ts)
+            obstacles[sign] = native_obs + _htf_obstacles(
+                ctx, tf, sign, bar_close_ts, include_pp_early=pol.enable_pp_early
+            )
         obstacle_price, obstacle_source, obstacle_tf = min(
             (
                 (rounded, source, obs_tf)
@@ -585,9 +901,48 @@ def evaluate_profile_strategy_detailed(
             continue
         if selected is not None:
             continue
-        scale = 0.5 if tf in ("15m", "1h") else 1.0
+        base_scale = 0.5 if tf in ("15m", "1h") else 1.0
+        scale = (
+            round(base_scale * pol.counter_trend_risk_scale, 4)
+            if trend_alignment == "COUNTER"
+            else base_scale
+        )
+        pp_split_with_true = False
+        if z.construct == "PP_EARLY":
+            atr_t = max(float(atr[t]), 1e-12)
+            has_near_true = any(
+                other.kind == "PP"
+                and other.construct == "PP_TRUE"
+                and other.direction == z.direction
+                and other.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                and other.first_touch_idx is None
+                and (
+                    abs(_entry(other) - entry) <= max(0.5 * atr_t, 0.01 * entry)
+                )
+                for other in liq.zones
+            )
+            if has_near_true:
+                pp_split_with_true = True
+                scale = round(0.5 * scale, 4)
+        lz_tuple = lower_zones() if lower_zones else ()
         tp1, tp1_id = intermediate_target(
-            target, entry, price, risk, sign, lower_zones() if lower_zones else (), tick_size
+            target, entry, price, risk, sign, lz_tuple, tick_size,
+            include_pp_early=pol.enable_pp_early,
+        )
+        mtf_defensive = (
+            _mtf_defensive_sl(direction, entry, sl, lz_tuple, pol.min_stop_pct, tick_size)
+            if pol.enable_mtf_defensive_sl and lz_tuple
+            else None
+        )
+        fibo_info = _ath_fibo_confluence(bars, price, float(atr[t]))
+        grid_legs = build_price_grid_legs(
+            entry_price=entry,
+            anchor_price=z.poc if z.kind != "PP" else (z.bottom if sign > 0 else z.top),
+            sl_price=sl,
+            tf=tf,
+            tick_size=tick_size,
+            weighting_mode=pol.grid_weighting_mode,
+            enable_multi_order_grid=pol.enable_multi_order_grid,
         )
         setup = (
             z.state
@@ -615,7 +970,17 @@ def evaluate_profile_strategy_detailed(
             distance_pct=candidate["distance_pct"],
             atr=float(atr[t]),
             risk_scale=scale,
+            htf_trend=htf_trend,
+            trend_alignment=trend_alignment,
+            counter_trend_risk_scale=pol.counter_trend_risk_scale,
+            pp_split_with_true=pp_split_with_true,
+            mtf_defensive_sl=mtf_defensive,
+            fibo_confluence=fibo_info,
+            grid_weighting_mode=pol.grid_weighting_mode,
+            grid_legs=list(grid_legs),
             zone_id=z.zone_id,
+            zone_epoch=zone_epoch,
+            volume_source_tf=z.volume_source_tf or tf,
             kind=z.kind,
             zone_kind=z.kind,
             zone_bottom=z.bottom,

@@ -423,7 +423,7 @@ def test_chart_png_hides_early_pp_and_mitigated_by_default(monkeypatch: pytest.M
         )
     )
     assert default_liq_png == base_png
-    assert early_png != base_png
+    assert early_png == base_png  # PP_EARLY is excluded from working zones in PNG
 
 
 def test_chart_png_renders_peak_dump_thresholds_and_reversal_markers(
@@ -568,7 +568,7 @@ def test_oms_cursor_init_recovers_unresolved_old_p0_without_spamming_old_info(
         ew.execute(
             """INSERT INTO orders (client_order_id, account_id, mode, symbol, side, order_type,
                status, amount, created_at_ms, updated_at_ms, owner, role, protection_pending)
-               VALUES ('c_pend', 'acc', 'VST', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
+               VALUES ('c_pend', 'acc', 'LIVE', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
                        'FILLED', 1.0, ?, ?, 'BOT', 'ENTRY', 1)""",
             (now_ms - 125_000, now_ms - 121_000),
         )

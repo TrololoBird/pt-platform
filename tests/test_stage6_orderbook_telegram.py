@@ -142,12 +142,12 @@ def test_async_chart_png_renderer_in_process_pool() -> None:
 
 
 def test_telegram_rate_limiter_priorities_batching_and_delivery_db(tmp_path: Path) -> None:
-    # 1. Rate limiter strictly enforces <= 16 msg/min and 429 retry_after
+    # 1. Rate limiter strictly enforces >= 1s non-P0 pacing, <= 16 msg/min and 429 retry_after
     lim = SlidingWindowRateLimiter(max_per_window=16, window_s=60.0)
     for i in range(16):
-        assert lim.wait_time_s(now_s=100.0 + i * 0.1) == 0.0
-        lim.record_send(now_s=100.0 + i * 0.1)
-    assert lim.wait_time_s(now_s=105.0) > 50.0
+        assert lim.wait_time_s(now_s=100.0 + i * 1.0) == 0.0
+        lim.record_send(now_s=100.0 + i * 1.0)
+    assert lim.wait_time_s(now_s=120.0) > 39.0
     lim.apply_retry_after(12.0, now_s=200.0)
     assert lim.wait_time_s(now_s=205.0) >= 6.9
 

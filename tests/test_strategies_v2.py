@@ -44,8 +44,8 @@ def _make_base_breakout_and_retest() -> OHLCVArrays:
     # Bars 31..32: cleanly above base
     o[31], c[31], h[31], lo[31] = 101.8, 102.1, 102.5, 101.5
     o[32], c[32], h[32], lo[32] = 102.1, 101.9, 102.3, 101.4
-    # Bar 33: FIRST TOUCH into base top (100.5) with bullish reaction
-    o[33], c[33], h[33], lo[33] = 101.2, 101.8, 102.0, 100.4
+    # Bar 33: FIRST TOUCH into base VA (inside val..vah) with bullish reaction
+    o[33], c[33], h[33], lo[33] = 101.2, 101.8, 102.0, 100.25
     # Bar 34: subsequent bar after zone became MITIGATED
     o[34], c[34], h[34], lo[34] = 101.5, 101.6, 101.9, 100.6
 
@@ -294,3 +294,435 @@ def test_rsi_fact_always_present_when_finite_and_15m_trendline() -> None:
     assert metrics["rsi_trendline"] is not None
     assert metrics["rsi_trendline"]["rsi_value"] == pytest.approx(float(div.rsi[-1]))
     assert StrategyPolicy().min_stop_pct == 0.005
+
+
+def test_task7a_structural_htf_pp_trend_closed_only_and_counter_policy(tmp_path: Path) -> None:
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+    from pt_platform.storage.market_store import write_candles
+    from pt_platform.strategies.higher_timeframes import (
+        HigherTimeframes,
+        frame,
+        htf_structural_trend,
+    )
+    from tests.test_structures import bars
+
+    tf_1h_bars = bars([(100.0, 100.5, 99.5, 100.0)] * 40)
+    tf_1h_bars = replace(tf_1h_bars, close_ts=tf_1h_bars.open_ts + TF_MS["4h"] - 1)
+    pp_bear = LiquidityZone(
+        "4h-pp-bear",
+        "PP",
+        "PP_TRUE",
+        "BEAR",
+        "ACTIVE",
+        5,
+        5,
+        10,
+        1_699_900_000_000,
+        1_699_900_000_000,
+        1_700_000_000_000,
+        110.0,
+        108.0,
+        109.0,
+        1,
+        structure_low=108.0,
+        structure_high=112.0,
+    )
+    pp_early_bull = replace(
+        pp_bear,
+        zone_id="4h-pp-early",
+        construct="PP_EARLY",
+        direction="BULL",
+        confirmed_idx=12,
+        confirmed_ts=1_700_020_000_000,
+    )
+    dummy_liq = LiquidityDetectorResult(
+        zones=(pp_bear, pp_early_bull),
+        active_bull_count=np.zeros(40, dtype=np.int64),
+        active_bear_count=np.zeros(40, dtype=np.int64),
+        pp_signal=np.zeros(40, dtype=np.int64),
+        trap_signal=np.zeros(40, dtype=np.int64),
+        double_trap_signal=np.zeros(40, dtype=np.int64),
+        mitigated_signal=np.zeros(40, dtype=np.bool_),
+        wick_poke_signal=np.zeros(40, dtype=np.int64),
+    )
+    f4h = frame("BTC/USDT:USDT", "4h", tf_1h_bars, liquidity=dummy_liq)
+    assert f4h.structural_trend == "BEAR"
+    ctx_bear = Context((f4h,))
+    assert htf_structural_trend(ctx_bear, "1h") == "BEAR"
+
+    # Build a valid 1h LONG setup that targets a far 4h BEAR POC, testing WITH vs COUNTER.
+    setup_bars = _make_base_breakout_and_retest().slice_prefix(33)
+    bear_target = LiquidityZone(
+        "4h-bear-target",
+        "BASE",
+        "PURE_BASE",
+        "BEAR",
+        "ACTIVE",
+        1,
+        6,
+        7,
+        1_699_971_200_000,
+        1_699_985_600_000,
+        1_700_000_000_000,
+        112.0,
+        110.0,
+        111.0,
+        4,
+    )
+    assert setup_bars.close_ts is not None
+    # 1) WITH trend: 4h structural_trend == BULL -> full 1h base scale (0.5)
+    f4h_bull = Frame("4h", 1_700_014_399_999, (bear_target,), structural_trend="BULL")
+    res_with = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=setup_bars,
+        volume_24h_usdt=5e8,
+        now_ms=int(setup_bars.close_ts[-1]) + 1,
+        context=Context((f4h_bull,)),
+    )
+    assert res_with.plan is not None
+    assert res_with.plan.risk_scale == pytest.approx(0.5)
+    assert loads(res_with.plan.meta_json)["trend_alignment"] == "WITH"
+    assert loads(res_with.plan.meta_json)["htf_trend"] == "BULL"
+
+    # 2) COUNTER trend with default policy (counter_trend_risk_scale=0.5): scaled down, NOT banned
+    f4h_bear = Frame("4h", 1_700_014_399_999, (bear_target,), structural_trend="BEAR")
+    res_counter = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=setup_bars,
+        volume_24h_usdt=5e8,
+        now_ms=int(setup_bars.close_ts[-1]) + 1,
+        context=Context((f4h_bear,)),
+    )
+    assert res_counter.plan is not None
+    assert res_counter.plan.risk_scale == pytest.approx(0.25)
+    assert loads(res_counter.plan.meta_json)["trend_alignment"] == "COUNTER"
+    assert loads(res_counter.plan.meta_json)["htf_trend"] == "BEAR"
+
+    # 3) Configurable filter mode: counter_trend_risk_scale=0.0 blocks counter-trend cleanly
+    res_blocked = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=setup_bars,
+        volume_24h_usdt=5e8,
+        now_ms=int(setup_bars.close_ts[-1]) + 1,
+        policy=StrategyPolicy(counter_trend_risk_scale=0.0),
+        context=Context((f4h_bear,)),
+    )
+    assert res_blocked.plan is None
+    assert res_blocked.reason_code == "COUNTER_HTF_TREND"
+
+    # 4) Closed HTF bar guarantee: unclosed 4h bar is never read before its close_ts
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        from pt_platform.core.types import Candle
+
+        h4_ms = TF_MS["4h"]
+        h1_ms = TF_MS["1h"]
+        d1_ms = TF_MS["1d"]
+        t0 = 1_700_000_000_000 // d1_ms * d1_ms
+        candles_1h = [
+            Candle(
+                "BTC/USDT:USDT", "1h", t0 + i * h1_ms, t0 + (i + 1) * h1_ms - 1,
+                100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0, True,
+            )
+            for i in range(100)
+        ]
+        candles_4h = [
+            Candle(
+                "BTC/USDT:USDT", "4h", t0 + i * h4_ms, t0 + (i + 1) * h4_ms - 1,
+                100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0, i < 24,
+            )
+            for i in range(25)
+        ]
+        candles_1d = [
+            Candle(
+                "BTC/USDT:USDT", "1d", t0 + i * d1_ms, t0 + (i + 1) * d1_ms - 1,
+                100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0, True,
+            )
+            for i in range(25)
+        ]
+        write_candles(db, [*candles_1h, *candles_4h, *candles_1d])
+        htf = HigherTimeframes(db)
+        mid_unclosed_4h_close = t0 + 24 * h4_ms + h1_ms - 1  # only 1h into unfinished 4h bar #24
+        ctx_mid = htf.load("BTC/USDT:USDT", "1h", mid_unclosed_4h_close)
+        f4h_loaded = next(f for f in ctx_mid.frames if f.tf == "4h")
+        assert f4h_loaded.close_ms == t0 + 24 * h4_ms - 1  # closed bar #23, NOT unclosed #24
+
+        # Finding #3 regression: native_liquidity with tick_size > 0 still persists htf_cache.
+        from pt_platform.storage.market_store import load_market_snapshot
+
+        snap4h = load_market_snapshot(db, "BTC/USDT:USDT", "4h", include_oi=False)
+        assert snap4h is not None
+        bars4h = OHLCVArrays.from_snapshot(snap4h, include_oi=False)
+        assert bars4h.close_ts is not None
+        db.execute("DELETE FROM htf_cache WHERE symbol='BTC/USDT:USDT' AND tf='4h'")
+        htf.cache.invalidate("BTC/USDT:USDT", "4h")
+        htf.native_liquidity("BTC/USDT:USDT", "4h", bars4h, tick_size=0.1)
+        cached_row = db.fetchone(
+            "SELECT close_ms FROM htf_cache WHERE symbol='BTC/USDT:USDT' AND tf='4h'"
+        )
+        assert cached_row is not None and cached_row[0] == int(bars4h.close_ts[-1])
+
+        # Judge regression: repeat native_liquidity is cache-hit; older prefix never evicts latest.
+        latest_ctx = htf.cache.get("BTC/USDT:USDT", "4h", int(bars4h.open_ts[-1]))
+        assert latest_ctx is not None
+        liq_repeat = htf.native_liquidity("BTC/USDT:USDT", "4h", bars4h, tick_size=0.1)
+        assert liq_repeat is latest_ctx.liquidity
+        htf.native_liquidity("BTC/USDT:USDT", "4h", bars4h.slice_prefix(20), tick_size=0.1)
+        assert htf.cache.get("BTC/USDT:USDT", "4h", int(bars4h.open_ts[-1])) is latest_ctx
+        cached_after = db.fetchone(
+            "SELECT close_ms FROM htf_cache WHERE symbol='BTC/USDT:USDT' AND tf='4h'"
+        )
+        assert cached_after is not None and cached_after[0] == int(bars4h.close_ts[-1])
+
+
+def test_setup2_range_boundary_requires_rr_3_and_rejects_middle() -> None:
+    from tests.test_structures import bars
+
+    # Clean range [100.0 .. 104.0] after warmup, alternating bottom/top/bottom + >=50% pullback,
+    # ending right at bottom boundary (close=100.3 <= 15% of range) with no breakout yet.
+    tf_ms = TF_MS["1h"]
+    warmup = [(102.0, 103.2, 100.8, 102.0)] * 26
+    seq = [
+        *warmup,
+        (101.0, 102.0, 100.0, 101.5),
+        (101.5, 104.0, 101.4, 103.5),
+        (103.5, 103.6, 100.0, 100.5),
+        (100.5, 103.0, 100.4, 102.5),
+        (102.5, 102.6, 100.1, 100.3),
+    ]
+    data = bars(seq)
+    data = replace(
+        data,
+        open_ts=1_700_000_000_000 + np.arange(len(seq), dtype=np.int64) * tf_ms,
+        close_ts=1_700_000_000_000 + np.arange(len(seq), dtype=np.int64) * tf_ms + tf_ms - 1,
+    )
+    assert data.close_ts is not None
+    f4h = Frame("4h", int(data.close_ts[-1]), (), structural_trend="BULL")
+    res_ok = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=data,
+        volume_24h_usdt=5e8,
+        now_ms=int(data.close_ts[-1]) + 1,
+        policy=StrategyPolicy(enable_setup2_range=True, setup2_min_rr=3.0),
+        context=Context((f4h,)),
+    )
+    assert res_ok.plan is not None
+    meta = loads(res_ok.plan.meta_json)
+    assert meta["setup_type"] == "SETUP2_RANGE"
+    assert meta["entry_origin"] == "RANGE_BOUNDARY"
+    assert meta["net_rr"] >= 3.0
+
+    # Requiring RR >= 100 rejects Setup 2 cleanly rather than taking weak R:R
+    res_high_rr = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=data,
+        volume_24h_usdt=5e8,
+        now_ms=int(data.close_ts[-1]) + 1,
+        policy=StrategyPolicy(enable_setup2_range=True, setup2_min_rr=100.0),
+        context=Context((f4h,)),
+    )
+    assert res_high_rr.plan is None
+
+
+def test_pp_early_configurable_split_and_ath_fibo_mtf_sl() -> None:
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+
+    full = _make_base_breakout_and_retest().slice_prefix(33)
+    assert full.close_ts is not None
+    early_bull = LiquidityZone(
+        "early-1",
+        "PP",
+        "PP_EARLY",
+        "BULL",
+        "ACTIVE",
+        10,
+        10,
+        15,
+        int(full.open_ts[10]),
+        int(full.open_ts[10]),
+        int(full.open_ts[15]),
+        101.0,
+        100.0,
+        100.5,
+        1,
+        structure_low=99.0,
+        structure_high=101.0,
+    )
+    true_bull = replace(early_bull, zone_id="true-1", construct="PP_TRUE", top=100.8, bottom=99.8)
+    bear_target = LiquidityZone(
+        "4h-bear-far",
+        "BASE",
+        "PURE_BASE",
+        "BEAR",
+        "ACTIVE",
+        1,
+        6,
+        7,
+        1_699_971_200_000,
+        1_699_985_600_000,
+        1_700_000_000_000,
+        112.0,
+        110.0,
+        111.0,
+        4,
+    )
+    # 15m protective base strictly inside [sl=98.85, entry=101.0]
+    ltf_base = replace(
+        early_bull,
+        zone_id="15m-def",
+        kind="BASE",
+        construct="PURE_BASE",
+        bottom=99.6,
+        top=100.3,
+        poc=99.9,
+        structure_low=99.5,
+        structure_high=100.3,
+    )
+    dummy_liq = LiquidityDetectorResult(
+        zones=(early_bull, true_bull),
+        active_bull_count=np.zeros(len(full), dtype=np.int64),
+        active_bear_count=np.zeros(len(full), dtype=np.int64),
+        pp_signal=np.zeros(len(full), dtype=np.int64),
+        trap_signal=np.zeros(len(full), dtype=np.int64),
+        double_trap_signal=np.zeros(len(full), dtype=np.int64),
+        mitigated_signal=np.zeros(len(full), dtype=np.bool_),
+        wick_poke_signal=np.zeros(len(full), dtype=np.int64),
+    )
+    res = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT",
+        tf="1h",
+        ohlcv=full,
+        volume_24h_usdt=5e8,
+        now_ms=int(full.close_ts[-1]) + 1,
+        policy=StrategyPolicy(enable_pp_early=True, enable_mtf_defensive_sl=True),
+        context=Context((Frame("4h", int(full.close_ts[-1]), (bear_target,)),)),
+        precomputed_liq=dummy_liq,
+        lower_zones=lambda: (ltf_base,),
+    )
+    assert res.plan is not None
+    meta = loads(res.plan.meta_json)
+    assert meta["pp_split_with_true"] is True
+    assert res.plan.risk_scale == pytest.approx(0.25)  # 0.5 (1h) * 0.5 (split near PP_TRUE)
+    assert "fibo_confluence" in meta
+    assert meta["mtf_defensive_sl"] is not None
+    assert res.plan.sl_price < meta["mtf_defensive_sl"] < res.plan.entry_price
+
+
+def test_breaker_setup2_requires_confirmed_range_and_respects_htf_obstacles() -> None:
+    from pt_platform.indicators.accumulation import Accumulation
+    from pt_platform.strategies.profile_strategy import (
+        Target,
+        _evaluate_setup2_range,
+        _local_obstacles,
+        intermediate_target,
+    )
+
+    n = 40
+    ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * TF_MS["1h"]
+    bars = OHLCVArrays(
+        open_ts=ts,
+        open=np.full(n, 102.0),
+        high=np.full(n, 110.0),
+        low=np.full(n, 100.0),
+        close=np.full(n, 100.5),
+        volume=np.full(n, 1000.0),
+        quote_volume=np.full(n, 1000.0),
+        taker_buy_quote_volume=np.full(n, 500.0),
+        close_ts=ts + TF_MS["1h"] - 1,
+    )
+    opp_4h = LiquidityZone(
+        "4h-opp", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 0, 5, 6,
+        int(ts[0]), int(ts[5]), int(ts[6]), 101.5, 100.8, 101.0, 1,
+    )
+    ctx = Context((Frame("4h", int(ts[-1]) + TF_MS["1h"] - 1, (opp_4h,)),))
+
+    # 3-touch POTENTIAL_RANGE -> must NOT trigger Setup 2
+    box_stage_a = Accumulation(start_idx=5, end_idx=38, bottom=100.0, top=110.0, touches=3)
+    assert (
+        _evaluate_setup2_range(
+            symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_stage_a, zones=(),
+            price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+            bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=ctx,
+            tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+            now_ms=int(ts[-1]) + TF_MS["1h"],
+        )
+        is None
+    )
+
+    # 4-touch CONFIRMED_RANGE with close opposing 4h BEAR obstacle at 101.0 (0.67R) -> blocked
+    box_stage_b = Accumulation(start_idx=5, end_idx=38, bottom=100.0, top=110.0, touches=4)
+    ev_blocked = _evaluate_setup2_range(
+        symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_stage_b, zones=(),
+        price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+        bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=ctx,
+        tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+        now_ms=int(ts[-1]) + TF_MS["1h"],
+    )
+    assert ev_blocked is not None and ev_blocked.plan is None
+    assert ev_blocked.reason_code == "NEAR_OBSTACLE"
+
+    # _local_obstacles & intermediate_target honor include_pp_early; touched PP_TRUE no split
+    pp_early_obs = LiquidityZone(
+        "e-obs", "PP", "PP_EARLY", "BEAR", "CHOPPED", 2, 2, 5,
+        int(ts[2]), int(ts[2]), int(ts[5]), 104.0, 103.0, 103.5, 1,
+    )
+    assert _local_obstacles(bars, (pp_early_obs,), None, 1, include_pp_early=False) == ()
+    assert len(_local_obstacles(bars, (pp_early_obs,), None, 1, include_pp_early=True)) >= 1
+    pp_early_ltf = replace(
+        pp_early_obs, zone_id="ltf-e", state="ACTIVE", bottom=104.0, top=105.0, poc=104.5
+    )
+    tgt = Target(
+        110.0, 110.0, "HTF_POC", "4h", "z4h", 109.5, 110.5, 110.0, int(ts[0]), int(ts[5])
+    )
+    assert (
+        intermediate_target(tgt, 100.0, 101.0, 1.5, 1, (pp_early_ltf,), 0.1, include_pp_early=False)
+        == (None, None)
+    )
+    assert (
+        intermediate_target(tgt, 100.0, 101.0, 1.5, 1, (pp_early_ltf,), 0.1, include_pp_early=True)
+        == (104.0, "ltf-e")
+    )
+
+    # Touched PP_TRUE must NOT halve PP_EARLY risk
+    full = _make_base_breakout_and_retest().slice_prefix(33)
+    assert full.close_ts is not None
+    early_bull = LiquidityZone(
+        "early-1", "PP", "PP_EARLY", "BULL", "ACTIVE", 10, 10, 15,
+        int(full.open_ts[10]), int(full.open_ts[10]), int(full.open_ts[15]),
+        101.0, 100.0, 100.5, 1, structure_low=99.0, structure_high=101.0,
+    )
+    touched_true_bull = replace(
+        early_bull, zone_id="true-touched", construct="PP_TRUE", state="ACTIVE",
+        top=101.2, bottom=100.2, poc=100.7, first_touch_idx=20,
+    )
+    bear_target = LiquidityZone(
+        "4h-bear", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 5, 10, 12,
+        int(full.open_ts[5]), int(full.open_ts[10]), int(full.open_ts[12]),
+        118.0, 114.0, 116.0, 1, structure_low=114.0, structure_high=119.0,
+    )
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+    dummy_liq = LiquidityDetectorResult(
+        zones=(early_bull, touched_true_bull),
+        active_bull_count=np.zeros(len(full), dtype=np.int64),
+        active_bear_count=np.zeros(len(full), dtype=np.int64),
+        pp_signal=np.zeros(len(full), dtype=np.int64),
+        trap_signal=np.zeros(len(full), dtype=np.int64),
+        double_trap_signal=np.zeros(len(full), dtype=np.int64),
+        mitigated_signal=np.zeros(len(full), dtype=np.bool_),
+        wick_poke_signal=np.zeros(len(full), dtype=np.int64),
+    )
+    res_no_split = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT", tf="1h", ohlcv=full, volume_24h_usdt=5e8,
+        now_ms=int(full.close_ts[-1]) + 1,
+        policy=StrategyPolicy(enable_pp_early=True),
+        context=Context((Frame("4h", int(full.close_ts[-1]), (bear_target,)),)),
+        precomputed_liq=dummy_liq,
+    )
+    assert res_no_split.plan is not None
+    assert loads(res_no_split.plan.meta_json)["pp_split_with_true"] is False
+    assert res_no_split.plan.risk_scale == pytest.approx(0.5)
