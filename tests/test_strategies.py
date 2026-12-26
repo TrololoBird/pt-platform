@@ -909,3 +909,131 @@ def test_setup1_mtf_retest_and_setup3_pp_early_split() -> None:
         tick_size=0.01, context=ctx, precomputed_liq=liq_pp,
     )
     assert ev_no_early.best_candidate_zone_id != "z_pp_early"
+
+
+def test_spot_planner_excludes_macro_floor_only_and_uses_real_levels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+    from pt_platform.strategies import spot_planner
+
+    spot_db = tmp_path / "spot.db"
+    d1 = TF_MS["1d"]
+    t0 = 1_700_000_000_000 // d1 * d1
+    with DBWriter(spot_db) as mdb:
+        mdb.init_schema(MARKET_SCHEMA_SQL)
+        with mdb.transaction() as conn:
+            conn.execute(
+                "INSERT INTO spot_instruments VALUES "
+                "('NOZONE/USDT','NOZONEUSDT','NOZONE','USDT','NOZONE/USDT:USDT',1,1000),"
+                "('REAL/USDT','REALUSDT','REAL','USDT','REAL/USDT:USDT',1,1000)"
+            )
+            for sym in ("NOZONE/USDT", "REAL/USDT"):
+                for i in range(120):
+                    px = 100.0 if i < 100 else 50.0
+                    conn.execute(
+                        "INSERT INTO spot_candles_1d VALUES "
+                        "(?,?,?, ?,?,?,?, 1000.0,25000000.0,12000000.0,1)",
+                        (sym, t0 + i * d1, t0 + (i + 1) * d1 - 1, px, px + 1.0, px - 1.0, px),
+                    )
+
+    orig_detector = spot_planner.compute_liquidity_detector
+
+    def _fake_detector(
+        bars: OHLCVArrays, *, market: str = "futures", symbol: str = "", tf: str = ""
+    ) -> LiquidityDetectorResult:
+        z_i = np.zeros(len(bars), dtype=np.int64)
+        z_b = np.zeros(len(bars), dtype=bool)
+        if symbol == "NOZONE/USDT":
+            return LiquidityDetectorResult((), z_i, z_i, z_i, z_i, z_i, z_b, z_i)
+        if symbol == "REAL/USDT" and tf == "1d":
+            z1 = LiquidityZone(
+                "z1", "BASE", "PURE_BASE", "BULL", "ACTIVE", 0, 5, 6,
+                t0, t0 + 5 * d1, t0 + 6 * d1, 41.0, 39.0, 40.0, 4,
+            )
+            z2 = LiquidityZone(
+                "z2", "BASE", "PURE_BASE", "BULL", "ACTIVE", 10, 15, 16,
+                t0 + 10 * d1, t0 + 15 * d1, t0 + 16 * d1, 31.0, 29.0, 30.0, 4,
+            )
+            return LiquidityDetectorResult((z1, z2), z_i, z_i, z_i, z_i, z_i, z_b, z_i)
+        if symbol == "REAL/USDT" and tf == "1w":
+            return LiquidityDetectorResult((), z_i, z_i, z_i, z_i, z_i, z_b, z_i)
+        return orig_detector(bars, market=market, symbol=symbol, tf=tf)
+
+    monkeypatch.setattr(spot_planner, "compute_liquidity_detector", _fake_detector)
+    plans = spot_planner.build_spot_pool_plans(
+        spot_db, capital_usdt=1_000.0, pool_weights=(0.3, 0.3, 0.4), monitoring_denylist=()
+    )
+    assert [p["symbol"] for p in plans] == ["REAL/USDT"]
+    real = plans[0]
+    assert real["status"] == "NO_DEEPER_STRUCTURAL_LEVELS"
+    assert [(p["target_price"], p["level_source"]) for p in real["pools"]] == [
+        (40.0, "1D_BASE"),
+        (30.0, "1D_BASE"),
+    ]
+    assert real["cash_reserve_pct"] == pytest.approx(40.0)
+
+
+def test_higher_timeframes_frvp_cache_invalidates_on_close_ts_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pt_platform.strategies import higher_timeframes as htf_mod
+
+    n = 30
+    h1 = TF_MS["1h"]
+    m5 = TF_MS["5m"]
+    t0 = 1_700_000_000_000 // h1 * h1
+    open_ts = t0 + np.arange(n, dtype=np.int64) * h1
+    bars = OHLCVArrays(
+        open_ts=open_ts,
+        open=np.full(n, 100.0),
+        high=np.full(n, 101.0),
+        low=np.full(n, 99.0),
+        close=np.full(n, 100.0),
+        volume=np.full(n, 10.0),
+        quote_volume=np.full(n, 1000.0),
+        taker_buy_quote_volume=np.full(n, 500.0),
+        close_ts=open_ts + h1 - 1,
+    )
+    v_open = t0 + np.arange(n * 12, dtype=np.int64) * m5
+    vol_bars = OHLCVArrays(
+        open_ts=v_open,
+        open=np.full(n * 12, 100.0),
+        high=np.full(n * 12, 101.0),
+        low=np.full(n * 12, 99.0),
+        close=np.full(n * 12, 100.0),
+        volume=np.full(n * 12, 1.0),
+        quote_volume=np.full(n * 12, 100.0),
+        taker_buy_quote_volume=np.full(n * 12, 50.0),
+        close_ts=v_open + m5 - 1,
+    )
+    from unittest.mock import Mock
+
+    detector = Mock(wraps=htf_mod.compute_liquidity_detector)
+    monkeypatch.setattr(htf_mod, "compute_liquidity_detector", detector)
+    monkeypatch.setattr(htf_mod, "load_frvp_source_bars", lambda *_a, **_k: (vol_bars, "5m"))
+    with DBWriter(tmp_path / "m.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        htf = htf_mod.HigherTimeframes(db)
+        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
+        assert detector.call_count == 1
+        # Same bars + vol_bars hits cache.
+        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
+        assert detector.call_count == 1
+        # Shifting interior vol_bars.close_ts by -1 ms invalidates frvp_sig.
+        assert vol_bars.close_ts is not None
+        shifted_vol_close = vol_bars.close_ts.copy()
+        shifted_vol_close[5] -= 1
+        vol_bars_shifted = replace(vol_bars, close_ts=shifted_vol_close)
+        monkeypatch.setattr(
+            htf_mod, "load_frvp_source_bars", lambda *_a, **_k: (vol_bars_shifted, "5m")
+        )
+        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
+        assert detector.call_count == 2
+        # Shifting interior bars.close_ts by -1 ms also invalidates frvp_sig.
+        assert bars.close_ts is not None
+        shifted_bar_close = bars.close_ts.copy()
+        shifted_bar_close[5] -= 1
+        bars_shifted = replace(bars, close_ts=shifted_bar_close)
+        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars_shifted, tick_size=0.1)
+        assert detector.call_count == 3

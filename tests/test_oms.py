@@ -2178,3 +2178,166 @@ def test_f15_recovery_trigger_gap_fails_closed_and_unverified_tp_keeps_flag_zero
             "SELECT recovery_be_sent, tp_price FROM orders WHERE client_order_id='entry'"
         )
         assert row is not None and row["recovery_be_sent"] == 0 and row["tp_price"] == 3300.0
+
+
+def test_ws_position_without_mark_does_not_refresh_mark_ttl_and_migration(tmp_path: Path) -> None:
+    import time
+
+    from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
+
+    now_ms = int(time.time() * 1000)
+    old_ts = now_ms - 300_000
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        oms.handle_ws_positions([
+            {
+                "symbol": "ETH/USDT:USDT",
+                "side": "long",
+                "contracts": 2.0,
+                "entryPrice": 100.0,
+                "markPrice": 105.0,
+                "timestamp": old_ts,
+            }
+        ])
+        # Fresh WS update without markPrice must NOT make stale 105.0 mark look fresh.
+        oms.handle_ws_positions([
+            {
+                "symbol": "ETH/USDT:USDT",
+                "side": "long",
+                "contracts": 2.0,
+                "entryPrice": 100.0,
+                "markPrice": None,
+                "timestamp": now_ms,
+            }
+        ])
+        known, slots, _, _ = oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )
+        assert known is False and slots == 1
+        row = writer.fetchone(
+            "SELECT mark_price, mark_updated_at_ms, event_ts_ms FROM positions"
+        )
+        assert row is not None and row[0] == 105.0 and row[1] == old_ts and row[2] == now_ms
+
+        # Subsequent WS update with fresh markPrice=150 restores known exposure.
+        oms.handle_ws_positions([
+            {
+                "symbol": "ETH/USDT:USDT",
+                "side": "long",
+                "contracts": 2.0,
+                "entryPrice": 100.0,
+                "markPrice": 150.0,
+                "timestamp": now_ms + 1_000,
+            }
+        ])
+        known2, slots2, exp2, conflict2 = oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )
+        assert known2 is True and slots2 == 1 and exp2 == pytest.approx(300.0)
+        assert conflict2 is False
+
+    # Idempotent migration adds mark_updated_at_ms to an existing v5 positions table.
+    mig_path = tmp_path / "exec_v5.db"
+    with DBWriter(mig_path) as writer:
+        writer.init_schema(EXECUTION_SCHEMA_SQL)
+        writer.execute("ALTER TABLE positions DROP COLUMN mark_updated_at_ms")
+        writer.execute(
+            """INSERT INTO positions (symbol, side, amount, entry_price, mark_price,
+                                      event_ts_ms, updated_at_ms)
+               VALUES ('ETH/USDT:USDT', 'LONG', 2, 100, 105, ?, ?)""",
+            (now_ms, now_ms),
+        )
+        writer.execute("PRAGMA user_version = 5")
+        writer.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
+        writer.init_schema(EXECUTION_SCHEMA_SQL, migrate_fn=migrate_execution_schema)
+        cols = {str(r[1]) for r in writer.fetchall("PRAGMA table_info(positions)")}
+        assert "mark_updated_at_ms" in cols
+        migrated = writer.fetchone("SELECT mark_price, mark_updated_at_ms FROM positions")
+        assert migrated is not None and tuple(migrated) == (105.0, 0)
+
+
+def test_compute_portfolio_risk_strict_sl_ownership_side_and_coverage(tmp_path: Path) -> None:
+    now_ms = 1_700_000_000_000
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO positions (
+                    account_id, mode, symbol, position_side, side, amount, entry_price,
+                    sl_price, origin, event_ts_ms, updated_at_ms
+                ) VALUES (?, ?, 'ETH/USDT:USDT', 'BOTH', 'LONG', 2.0, 100.0, NULL,
+                          'INTERNAL', ?, ?)""",
+                (oms.account_id, oms.mode, now_ms, now_ms),
+            )
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, exchange_order_id, plan_id, symbol,
+                    side, order_type, owner, role, reduce_only, position_side, status,
+                    price, amount, filled, sl_price, tp_price, created_at_ms, updated_at_ms
+                ) VALUES (
+                    'e_a', ?, ?, 'ex_e_a', 'plan_a', 'ETH/USDT:USDT',
+                    'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'FILLED',
+                    100.0, 2.0, 2.0, 95.0, 120.0, ?, ?
+                )""",
+                (oms.account_id, oms.mode, now_ms, now_ms),
+            )
+            conn.execute(
+                """INSERT INTO fills (
+                    fill_id, account_id, mode, client_order_id, exchange_order_id, symbol,
+                    position_side, side, price, amount, fee, fee_currency, ts_ms
+                ) VALUES (
+                    'f_a', ?, ?, 'e_a', 'ex_e_a', 'ETH/USDT:USDT',
+                    'BOTH', 'BUY', 100.0, 2.0, 0.0, 'USDT', ?
+                )""",
+                (oms.account_id, oms.mode, now_ms),
+            )
+            # Foreign / wrong-side / wrong-plan WORKING SL order must NOT reduce risk to 0.
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, plan_id, symbol, side, order_type,
+                    owner, role, reduce_only, position_side, status, price, amount, filled,
+                    created_at_ms, updated_at_ms
+                ) VALUES (
+                    'sl_foreign', ?, ?, 'plan_b', 'ETH/USDT:USDT', 'BUY', 'STOP_MARKET',
+                    'EXTERNAL', 'SL', 0, 'BOTH', 'WORKING', 101.0, 0.1, 0.0, ?, ?
+                )""",
+                (oms.account_id, oms.mode, now_ms + 100, now_ms + 100),
+            )
+        for owner, side, plan, reduce_only in (
+            ("EXTERNAL", "SELL", "plan_a", 1),
+            ("BOT", "BUY", "plan_a", 1),
+            ("BOT", "SELL", "plan_b", 1),
+            ("BOT", "SELL", "plan_a", 0),
+        ):
+            writer.execute(
+                """UPDATE orders SET owner=?, side=?, plan_id=?, reduce_only=?
+                   WHERE client_order_id='sl_foreign'""",
+                (owner, side, plan, reduce_only),
+            )
+            open_risk_bad, _ = oms.compute_portfolio_risk(now_ms=now_ms + 1_000)
+            assert open_risk_bad == pytest.approx(200.0), (owner, side, plan, reduce_only)
+
+        # Partial valid closing BOT SL covers 0.5 at BE; remaining 1.5 stays full notional (150.0).
+        writer.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, plan_id, symbol, side, order_type,
+                owner, role, reduce_only, position_side, status, price, amount, filled,
+                created_at_ms, updated_at_ms
+            ) VALUES (
+                'sl_valid', ?, ?, 'plan_a', 'ETH/USDT:USDT', 'SELL', 'STOP_MARKET',
+                'BOT', 'SL', 1, 'BOTH', 'WORKING', 101.0, 0.75, 0.25, ?, ?
+            )""",
+            (oms.account_id, oms.mode, now_ms + 200, now_ms + 200),
+        )
+        open_risk_partial, _ = oms.compute_portfolio_risk(now_ms=now_ms + 1_000)
+        assert open_risk_partial == pytest.approx(150.0)
+
+        # Full closing BOT SL for same plan_a at BE reduces open risk to 0.0.
+        writer.execute(
+            "UPDATE orders SET amount=2.25, updated_at_ms=? WHERE client_order_id='sl_valid'",
+            (now_ms + 300,),
+        )
+        open_risk_ok, _ = oms.compute_portfolio_risk(now_ms=now_ms + 1_000)
+        assert open_risk_ok == pytest.approx(0.0)

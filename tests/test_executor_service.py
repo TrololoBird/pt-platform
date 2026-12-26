@@ -864,3 +864,10 @@ def test_f10_empty_collector_health_fails_closed(service: ExecutorService) -> No
         market.execute("DELETE FROM collector_health")
     assert service._collector_stale(_now()) is True
     assert service._can_accept_new_entries(_now()) == (False, "COLLECTOR_STALE")
+
+
+def test_f10_missing_collector_health_table_fails_closed(service: ExecutorService) -> None:
+    with DBWriter(service._cfg.dbs.market_db) as market:
+        market.execute("DROP TABLE collector_health")
+    assert service._collector_stale(_now()) is True
+    assert service._can_accept_new_entries(_now()) == (False, "COLLECTOR_STALE")

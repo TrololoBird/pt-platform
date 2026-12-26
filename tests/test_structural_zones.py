@@ -295,3 +295,100 @@ def test_structural_zones_persists_beyond_500_bars_and_records_chopped(tmp_path:
             "SELECT state, swept_ts FROM structural_zones WHERE zone_id=?", (zone.zone_id,)
         )
         assert row is not None and row[0] == "CHOPPED" and row[1] is not None
+
+
+def test_historical_replay_preserves_trap_state_across_later_updates(tmp_path: Path) -> None:
+    """F11 replay chain: t1 ACTIVE/BULL -> t2 TRAP/BEAR -> t3 TRAP/BEAR -> t4 MITIGATED."""
+    from pt_platform.storage.structural_zones import (
+        load_active_structural_zones,
+        sync_structural_zones,
+    )
+
+    path = tmp_path / "market.db"
+    seq = [*BASE, BREAK, *([(103.0, 104.0, 102.0, 103.0)] * 510)]
+    with DBWriter(path) as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        htf = HigherTimeframes(db)
+        first = htf.native_liquidity("BTC", "1h", _hourly(seq[:500]))
+        zone = first.zones[0]
+        zid = zone.zone_id
+
+        # t1: aged ACTIVE/BULL beyond 500-bar window.
+        t1_bars = _hourly(seq[-500:], len(seq) - 500)
+        assert t1_bars.close_ts is not None
+        t1_ms = int(t1_bars.close_ts[-1])
+        r1 = htf.native_liquidity("BTC", "1h", t1_bars)
+        assert any(
+            z.zone_id == zid and z.state == "ACTIVE" and z.direction == "BULL"
+            for z in r1.zones
+        )
+
+        # t2: impulsive breakdown flips aged zone to TRAP/BEAR.
+        seq_t2 = [*seq, (103.0, 103.2, 97.0, 97.5)]
+        t2_bars = _hourly(seq_t2[-500:], len(seq_t2) - 500)
+        assert t2_bars.close_ts is not None
+        t2_ms = int(t2_bars.close_ts[-1])
+        r2 = htf.native_liquidity("BTC", "1h", t2_bars)
+        t2_z = next(z for z in r2.zones if z.zone_id == zid)
+        assert t2_z.state == "TRAP" and t2_z.direction == "BEAR"
+
+        # Replay t1 while DB holds TRAP/BEAR -> ACTIVE/BULL and DB untouched.
+        replay_t1 = load_active_structural_zones(
+            db, "BTC", "1h", max_confirmed_ts=t1_ms, max_updated_ts=t1_ms
+        )
+        assert [(z.zone_id, z.state, z.direction) for z, *_ in replay_t1] == [
+            (zid, "ACTIVE", "BULL")
+        ]
+        sync_structural_zones(
+            db, "BTC", "1h", compute_liquidity_detector(t1_bars, tf="1h"), t1_bars, now_ms=t1_ms
+        )
+        row_after_t1 = db.fetchone(
+            "SELECT state, direction FROM structural_zones WHERE zone_id=?", (zid,)
+        )
+        assert row_after_t1 is not None and (row_after_t1[0], row_after_t1[1]) == ("TRAP", "BEAR")
+
+        # t3: quiet bar advances updated_at_ms to t3 while remaining TRAP/BEAR.
+        seq_t3 = [*seq_t2, (97.5, 98.0, 97.0, 97.2)]
+        t3_bars = _hourly(seq_t3[-500:], len(seq_t3) - 500)
+        assert t3_bars.close_ts is not None
+        t3_ms = int(t3_bars.close_ts[-1])
+        htf.native_liquidity("BTC", "1h", t3_bars)
+        row_t3 = db.fetchone(
+            "SELECT state, updated_at_ms, trap_ts FROM structural_zones WHERE zone_id=?", (zid,)
+        )
+        assert row_t3 is not None and row_t3[0] == "TRAP" and int(row_t3[1]) == t3_ms
+        assert row_t3[2] is not None
+
+        # Replay t2 while DB updated_at_ms == t3 -> TRAP/BEAR with exact zone_id.
+        replay_t2_at_t3 = load_active_structural_zones(
+            db, "BTC", "1h", max_confirmed_ts=t2_ms, max_updated_ts=t2_ms
+        )
+        assert [
+            (z.zone_id, z.state, z.direction, z.impulsive_break, z.first_touch_idx)
+            for z, *_ in replay_t2_at_t3
+        ] == [(zid, "TRAP", "BEAR", True, None)]
+
+        # t4: retest from below and rejection mitigates the BEAR TRAP.
+        seq_t4 = [*seq_t3, (97.2, 100.5, 96.8, 97.0)]
+        t4_bars = _hourly(seq_t4[-500:], len(seq_t4) - 500)
+        htf.native_liquidity("BTC", "1h", t4_bars)
+        row_t4 = db.fetchone(
+            "SELECT state, swept_ts FROM structural_zones WHERE zone_id=?", (zid,)
+        )
+        assert row_t4 is not None and row_t4[0] == "MITIGATED" and row_t4[1] is not None
+
+        # Replaying t2 and t1 after t4 MITIGATED still returns TRAP/BEAR and ACTIVE/BULL.
+        replay_t2_after_t4 = load_active_structural_zones(
+            db, "BTC", "1h", max_confirmed_ts=t2_ms, max_updated_ts=t2_ms
+        )
+        assert [(z.zone_id, z.state, z.direction) for z, *_ in replay_t2_after_t4] == [
+            (zid, "TRAP", "BEAR")
+        ]
+        replay_t1_after_t4 = load_active_structural_zones(
+            db, "BTC", "1h", max_confirmed_ts=t1_ms, max_updated_ts=t1_ms
+        )
+        assert [(z.zone_id, z.state, z.direction) for z, *_ in replay_t1_after_t4] == [
+            (zid, "ACTIVE", "BULL")
+        ]
+        final_row = db.fetchone("SELECT state FROM structural_zones WHERE zone_id=?", (zid,))
+        assert final_row is not None and final_row[0] == "MITIGATED"
