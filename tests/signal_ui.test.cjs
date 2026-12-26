@@ -258,6 +258,18 @@ test("renderSpotPlansPanel formats cash_reserve_pct as percentage points without
   assert.doesNotMatch(rendered, /7000%/);
 });
 
+test("spot pool error and empty result are distinct", () => {
+  const panel = {}, state = {tabData:{spotPlans:{error:true}}};
+  const {renderSpotPlansPanel} = terminalFunctions(["renderSpotPlansPanel"], {
+    state, document:{getElementById:()=>panel},
+  });
+  renderSpotPlansPanel();
+  assert.match(panel.innerHTML, /Ошибка загрузки спот-пулов/);
+  state.tabData.spotPlans = {items:[]};
+  renderSpotPlansPanel();
+  assert.match(panel.innerHTML, /Нет реальных нетестированных/);
+});
+
 test("only historical traces carry the archive label", () => {
   const el = {};
   const {renderBarTime} = terminalFunctions(["renderBarTime"], {
@@ -406,9 +418,12 @@ test("source zone label and range are drawn from persisted geometry",()=>{
   const calls=[];
   const context=new Proxy({measureText:()=>({width:90})},{get:(o,k)=>o[k]||((...args)=>calls.push([k,...args]))});
   p.attached({series:{priceToCoordinate:v=>150-v,priceFormatter:()=>({format:String})},chart:{timeScale:()=>({timeToCoordinate:v=>v})}});
-  p.setData({entry_price:90,tp_price:100,created_at_ms:3700000},[],{tf:"1h",source:"HTF_POC",bottom:95,top:105,poc:100,start_time:60,confirmed_time:100});
+  p.setData({entry_price:90,tp_price:100,created_at_ms:3700000,
+    meta:{zone_bottom:89,zone_top:91,zone_poc:90}},[{time:390,price:89,label:"SL ✗ -1.0R"}],{tf:"1h",source:"HTF_POC",bottom:95,top:105,poc:100,start_time:60,confirmed_time:100});
   for (const view of p.paneViews()) view.renderer().draw({useBitmapCoordinateSpace:fn=>fn({context,horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400,height:200},bitmapSize:{width:400,height:200}})});
   assert.ok(calls.some(([fn,x,y,w,h])=>fn==="strokeRect"&&x===60&&y===45&&w===340&&h===10));
+  assert.ok(calls.some(([fn,label])=>fn==="fillText"&&label.includes("Исходная зона плана")));
+  assert.ok(calls.some(([fn,label,x])=>fn==="fillText"&&label.startsWith("SL")&&x+90<240));
   assert.ok(calls.some(([fn,label])=>fn==="fillText"&&label.includes("Цель · 1h POC")));
 });
 

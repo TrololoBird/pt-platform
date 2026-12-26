@@ -78,11 +78,12 @@
     },
   };
 
+  const courseDefaults = {ma200:false, ema200:false, bb:false, rsi:false, macd:false};
   const PRESETS = {
-    structure: { liquidity: true, early_pp: false, htf_1d: false, vrvp: true, heatmap: false, neon: false, disbalance: false, peak_dump: false, reversal: false, divergences: false },
-    exhaustion: { liquidity: false, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: false, disbalance: false, peak_dump: true, reversal: false, divergences: false },
-    neon: { liquidity: false, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: false, divergences: false },
-    bottom1d: { liquidity: true, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
+    structure: { ...courseDefaults, liquidity: true, early_pp: false, htf_1d: false, vrvp: true, heatmap: false, neon: false, disbalance: false, peak_dump: false, reversal: false, divergences: false },
+    exhaustion: { ...courseDefaults, liquidity: false, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: false, disbalance: false, peak_dump: true, reversal: false, divergences: false },
+    neon: { ...courseDefaults, liquidity: false, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: false, divergences: false },
+    bottom1d: { ...courseDefaults, liquidity: true, early_pp: false, htf_1d: false, vrvp: false, heatmap: false, neon: true, disbalance: false, peak_dump: false, reversal: true, divergences: false },
   };
 
   const ENUM_RU = {
@@ -316,7 +317,7 @@
         planInRange = !(planEnd < vr.from - step || planStart > vr.to + step);
       }
     }
-    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras, { planInRange });
+    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras, { planInRange, historical: Boolean(state.historicalPlanId) });
   }
 
   const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
@@ -425,6 +426,57 @@
   let capEmaSeries = null;
   let panesSig = "";
 
+  const courseSeries = {};
+  function createCourseSeries() {
+    const line = (color, pane = 0, options = {}) => chart.addSeries(LightweightCharts.LineSeries, {
+      color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false,
+      crosshairMarkerVisible: false, ...options,
+    }, pane);
+    courseSeries.ma200 = line("#f59e0b");
+    courseSeries.ema200 = line("#06b6d4");
+    courseSeries.bb_upper = line("#8b5cf6");
+    courseSeries.bb_lower = line("#8b5cf6");
+    courseSeries.rsi = line("#a78bfa", 4, {
+      title:"RSI 14", lastValueVisible:true, lineWidth:2,
+      autoscaleInfoProvider: () => ({priceRange:{minValue:0, maxValue:100}}),
+    });
+    for (const price of [30,70]) {
+      courseSeries.rsi.createPriceLine({price, color:"#64748b", lineWidth:1, lineStyle:2, axisLabelVisible:false});
+    }
+    courseSeries.rsi_trend = line("#f59e0b", 4, {lineWidth:2});
+    courseSeries.histogram = chart.addSeries(LightweightCharts.HistogramSeries, {
+      priceLineVisible:false, lastValueVisible:false,
+    }, 5);
+    courseSeries.macd = line("#38bdf8", 5, {title:"MACD", lastValueVisible:true, lineWidth:2});
+    courseSeries.signal = line("#f59e0b", 5);
+    configureSubPaneScale(4);
+    configureSubPaneScale(5);
+  }
+
+  function applyCourseLayers(course) {
+    const precision = state.instBySymbol.get(state.symbol)?.price_precision ?? 4;
+    const group = {bb_upper:"bb", bb_lower:"bb", rsi_trend:"rsi", signal:"macd", histogram:"macd"};
+    for (const [key, series] of Object.entries(courseSeries)) {
+      const layer = group[key] || key;
+      const values = state.layers[layer] && course?.[key];
+      const points = [];
+      if (values) {
+        if (layer !== "rsi") {
+          series.applyOptions({priceFormat:calcPriceFormat(precision + (layer === "macd" ? 2 : 0))});
+        }
+        values.forEach((value, i) => {
+          if (!Number.isFinite(value)) return;
+          const point = {time:course.time[i], value};
+          if (key === "histogram") point.color = value >= 0 ? "#0d9488" : "#dc5262";
+          // A native line would otherwise connect distinct runs across missing confirmations.
+          if (key === "rsi_trend" && !Number.isFinite(values[i+1])) point.color = "transparent";
+          points.push(point);
+        });
+      }
+      series.setData(points);
+    }
+  }
+
   function configureSubPaneScale(paneIdx) {
     // A small volume pane needs the full height for at least two readable ticks.
     const margins = [{}, { top: 0.18, bottom: 0.18 }, { top: 0.13, bottom: 0.13 }, { top: 0.2, bottom: 0.2 }];
@@ -433,7 +485,7 @@
       entireTextOnly: true,
       tickMarkDensity: paneIdx === 1 ? 1.5 : 2.5,
       ensureEdgeTickMarksVisible: paneIdx === 1,
-      scaleMargins: margins[paneIdx],
+      scaleMargins: margins[paneIdx] || {top:0.12, bottom:0.12},
     });
   }
 
@@ -496,7 +548,8 @@
       configureSubPaneScale(nextPane);
     }
 
-    const visible = [true, showVol, showDisb, showRev];
+    if (!courseSeries.rsi) createCourseSeries();
+    const visible = [true, showVol, showDisb, showRev, state.layers.rsi, state.layers.macd];
     const sig = visible.join() + state.oscHidden;
     if (sig === panesSig) return;
     panesSig = sig;
@@ -637,7 +690,7 @@
   }
 
   function syncPlanPriceLines(plan, planStatus) {
-    if (!plan || planStatus === "ARCHIVED" || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
+    if (!plan || (planStatus === "ARCHIVED" && !state.historicalPlanId) || !Number.isFinite(plan.entry_price) || state.marketMode !== "futures") {
       clearPlanLines();
       return;
     }
@@ -914,6 +967,7 @@
     candleSeries.setData([]);
     if (volSeries) volSeries.setData([]);
     if (disbSeries) disbSeries.setData([]);
+    applyCourseLayers(null);
     if (capAreaSeries) capAreaSeries.setData([]);
     if (capEmaSeries) capEmaSeries.setData([]);
     liqPrim.setData([], false, [], false);
@@ -1406,6 +1460,7 @@
     }
 
     if (!ind) return;
+    applyCourseLayers(ind.course);
     profile.setData(state.layers.vrvp ? state.lastBars : []);
     const htfVisible = state.marketMode === "futures" && (state.tf === "1h" || state.tf === "4h") && Boolean(state.layers.htf_1d);
     liqPrim.setData(ind.liquidity_zones || [], state.layers.liquidity, ind.htf_liquidity_zones || [], htfVisible, Boolean(state.layers.early_pp));
@@ -1623,6 +1678,12 @@
     const data = await apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${mkt}&tf=${tf}&limit=500&layers=${layerKey}`);
     if (seq !== state.chartSeq || !state.lastIndicators || data.market !== mkt ||
         data.symbol !== sym || data.tf !== tf || data.bar_open_ts !== state.lastIndicators.bar_open_ts) return;
+    if (data.course) {
+      const course = state.lastIndicators.course ??= {};
+      for (const [field, samples] of Object.entries(data.course)) {
+        if (samples) course[field] = samples;
+      }
+    }
     if (layerKey === "liquidity") state.lastIndicators.liquidity_zones = data.liquidity_zones;
     if (layerKey === "htf_1d") state.lastIndicators.htf_liquidity_zones = data.htf_liquidity_zones;
     if (layerKey === "heatmap") state.lastIndicators.heatmap_bands = data.heatmap_bands;
@@ -1936,13 +1997,17 @@
     const panel = document.getElementById("spot-plans-panel");
     if (!panel) return;
     const data = state.tabData.spotPlans;
-    if (!data || !Array.isArray(data.items) || data.items.length === 0) {
-      panel.innerHTML = '<div class="spot-plans-empty">Спот-пулы (1D / 1W уровни · шаг ≥ 20%): нет реальных подтверждённых уровней</div>';
+    if (!data) {
+      panel.textContent = "Загрузка спот-пулов…";
       return;
     }
-    const items = data.items.filter((it) => !state.filters.bingxOnly || isBingxSymbol(it.futures_symbol));
-    if (items.length === 0) {
-      panel.innerHTML = '<div class="spot-plans-empty">Нет спот-планов по текущему фильтру BingX</div>';
+    if (!Array.isArray(data.items)) {
+      panel.innerHTML = '<div class="spot-plans-empty">Ошибка загрузки спот-пулов</div>';
+      return;
+    }
+    const items = data.items;
+    if (!items.length) {
+      panel.innerHTML = '<div class="spot-plans-empty">Нет реальных нетестированных 1D/1W уровней</div>';
       return;
     }
     const statusLabel = (st) => {
@@ -2257,13 +2322,19 @@
     state.tabSeq.reversal += 1;
     const seq = state.tabSeq.reversal;
     try {
-      const [data, spotPlans] = await Promise.all([
+      const [scanner, plans] = await Promise.allSettled([
         apiJson("/api/scanners/reversal?limit=120", { signal: ac.signal }),
-        apiJson("/api/spot-plans", { signal: ac.signal }).catch(() => null),
+        apiJson(`/api/spot-plans?bingx_only=${state.filters.bingxOnly}`, { signal: ac.signal }),
       ]);
-      if (seq !== state.tabSeq.reversal) return;
+      if (seq !== state.tabSeq.reversal || ac.signal.aborted) return;
+      if (plans.status === "rejected") console.error(plans.reason);
+      state.tabData.spotPlans = plans.status === "fulfilled" && plans.value ? plans.value : {error:true};
+      if (scanner.status === "rejected") {
+        renderSpotPlansPanel();
+        throw scanner.reason;
+      }
+      const data = scanner.value;
       state.tabData.reversal = data.items || [];
-      state.tabData.spotPlans = spotPlans;
       state.tabMeta.reversal = {
         scanned_symbols: data.scanned_symbols || 0,
         total_symbols: data.total_symbols || 0,
@@ -2827,7 +2898,7 @@
     btn.addEventListener("click", () => selectView({ tf: btn.dataset.tf, market: "futures" }));
   });
 
-  ["vrvp", "liquidity", "early_pp", "htf_1d", "heatmap", "neon", "disbalance", "peak_dump", "reversal", "divergences"].forEach((key) => {
+  Object.keys(PRESETS.structure).forEach((key) => {
     const el = document.getElementById(`layer-${key}`);
     if (!el) return;
     el.addEventListener("change", () => {
@@ -3122,6 +3193,8 @@
   });
   fltBingxEl.addEventListener("change", (e) => {
     state.filters.bingxOnly = e.target.checked;
+    state.tabData.spotPlans = null;
+    loadReversalTab();
     loadPeakDumpTab(state.tf);
     loadDivergencesTab(state.tf);
     persistState();

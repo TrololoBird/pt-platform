@@ -861,6 +861,8 @@ def test_ws_disconnect_during_reconcile_or_balance_refresh_never_exposes_entry_a
 
 def test_f10_empty_collector_health_fails_closed(service: ExecutorService) -> None:
     with DBWriter(service._cfg.dbs.market_db) as market:
+        market.execute("UPDATE collector_health SET pending_evaluations=50")
+        assert service._collector_stale(_now()) is True
         market.execute("DELETE FROM collector_health")
     assert service._collector_stale(_now()) is True
     assert service._can_accept_new_entries(_now()) == (False, "COLLECTOR_STALE")

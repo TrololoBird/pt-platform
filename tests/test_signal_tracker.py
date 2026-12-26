@@ -870,3 +870,10 @@ def test_signal_tracker_recovery_be_and_chopped_parity(tmp_path: Path) -> None:
         assert out is not None and out["status"] == "HIT_SL"
         assert float(out["result_r"]) < -0.9 and int(out["oms_be_hit"]) == 1
         assert abs(float(out["oms_result_r"])) < 0.05
+
+
+def test_native_prefix_gap_before_entry(db: DBWriter) -> None:
+    row = check(
+        db, 12 * M, bar(3, 101, 104, 102, "15m"), bar(9, 99, 102, 101, "15m"), catch_up=True
+    )
+    assert (row["status"], row["cancel_reason"]) == ("INCOMPLETE", "MISSING_PREFIX_BARS")

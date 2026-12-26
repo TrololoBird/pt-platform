@@ -868,7 +868,7 @@ def test_missing_order_keeps_reservation_with_fill_or_history_gap(tmp_path: Path
         assert writer.fetchall("SELECT status FROM orders")[0][0] == "IN_FLIGHT"
 
 
-def test_stop_risk_survives_restart_and_allows_proportional_reduction(tmp_path: Path) -> None:
+def test_stop_risk_survives_restart_and_blocks_widening_after_reduction(tmp_path: Path) -> None:
     symbol = "ETH/USDT:USDT"
     gw = _StubGateway()
     gw.positions = [{"symbol": symbol, "side": "long", "contracts": 1}]
@@ -905,7 +905,7 @@ def test_stop_risk_survives_restart_and_allows_proportional_reduction(tmp_path: 
         )
         assert not verify(oms, 2899)
         assert not gw.cancelled
-        assert verify(oms, 2900)
+        assert not verify(oms, 2900)
         assert verify(oms, 3001)
         assert not verify(oms, 2999)
 

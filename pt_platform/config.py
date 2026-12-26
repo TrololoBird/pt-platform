@@ -21,6 +21,9 @@ from pt_platform.core.types import (
     is_timeframe,
 )
 
+COLLECTOR_MAX_FUTURE_MS = 5_000
+COLLECTOR_PENDING_LIMIT = 50
+
 _LOGGER = logging.getLogger("pt_platform.config")
 
 DEFAULT_ENV_PATH = Path("/etc/pt-platform.env")

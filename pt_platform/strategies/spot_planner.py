@@ -76,6 +76,7 @@ def build_spot_pool_plans(
     capital_usdt: float = 3_000.0,
     pool_weights: tuple[float, float, float] = (0.333, 0.333, 0.334),
     limit: int = 20,
+    bingx_only: bool = False,
     monitoring_denylist: Collection[str] = DEFAULT_MONITORING_DENYLIST,
 ) -> list[dict[str, Any]]:
     """Build Spot 1D/1W accumulation allocations strictly from real supports (no SL or UTA)."""
@@ -83,8 +84,12 @@ def build_spot_pool_plans(
     pool = ReadOnlyPool(db) if own_pool else db
     try:
         inst_rows = pool.fetchall(
-            """SELECT symbol, futures_symbol FROM spot_instruments
-               WHERE is_active = 1 ORDER BY symbol;""",
+            """SELECT s.symbol, s.futures_symbol FROM spot_instruments s
+               WHERE s.is_active = 1 AND (? = 0 OR EXISTS (
+                   SELECT 1 FROM instruments i WHERE i.symbol = s.futures_symbol
+                   AND i.is_active = 1 AND (i.tradable_on_bingx = 1 OR i.tradable_on_bingx_live = 1)
+               )) ORDER BY s.symbol;""",
+            (bingx_only,),
         )
         if not inst_rows or capital_usdt <= 0.0 or not math.isfinite(capital_usdt):
             return []

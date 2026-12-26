@@ -302,6 +302,7 @@ def test_delivery_api_read_only_and_endpoints(
                 async with session.get(
                     f"{base_url}/api/indicators?symbol=BTC/USDT:USDT&tf=1h&limit=120"
                     "&layers=liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal"
+                    ",ma200,ema200,bb,rsi,macd"
                 ) as r:
                     assert r.status == 200
                     ind = await r.json()
@@ -315,6 +316,12 @@ def test_delivery_api_read_only_and_endpoints(
                     assert ind["neon_channel"] is not None
                     assert ind["disbalance"] is not None
                     assert ind["peak_dump"] is not None
+                    course = ind["course"]
+                    assert course["time"][-1] == ind["bar_open_ts"] // 1000
+                    assert course["ma200"][-1] is course["ema200"][-1] is None
+                    assert course["bb_upper"][19] >= course["bb_lower"][19]
+                    assert len(course["rsi"]) == len(course["rsi_trend"]) == len(course["time"])
+                    assert course["histogram"][-1] == course["macd"][-1] - course["signal"][-1]
                     assert ind["reversal"] is None
 
                 # Without a collector trace/plan, delivery must NEVER invent PLAN_FORMED

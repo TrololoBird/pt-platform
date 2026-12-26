@@ -264,3 +264,7 @@ def test_htf_cache_invalidates_after_mid_window_heal(tmp_path: Path) -> None:
         c1 = cache.compute("BTC", "4h", gapped_bars)
         c2 = cache.compute("BTC", "4h", full_bars)
         assert c2.native == clean_4h and c2.native.zones != c1.native.zones
+        corrected = replace(full_bars, low=full_bars.low.copy())
+        corrected.low[-1] = 100.
+        assert cache.compute("BTC", "4h", corrected).liquidity.mitigated_signal[-1]
+        assert htf.native_liquidity("BTC", "4h", corrected).mitigated_signal[-1]

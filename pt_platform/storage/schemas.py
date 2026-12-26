@@ -13,6 +13,30 @@ import sqlite3
 from pt_platform.storage.outcome_context import backfill_excursions, backfill_outcomes
 from pt_platform.storage.trade_journal import JOURNAL_SCHEMA_SQL
 
+_ZONE_HISTORY_SQL = """
+CREATE TABLE IF NOT EXISTS structural_zone_history (
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    zone_id TEXT NOT NULL,
+    effective_ts INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    bottom REAL NOT NULL,
+    top REAL NOT NULL,
+    poc REAL NOT NULL,
+    val REAL,
+    vah REAL,
+    structure_low REAL,
+    structure_high REAL,
+    first_touch_ts INTEGER,
+    flipped_direction TEXT,
+    impulsive_break INTEGER NOT NULL,
+    PRIMARY KEY (symbol, tf, zone_id, effective_ts),
+    FOREIGN KEY (symbol, tf, zone_id)
+        REFERENCES structural_zones (symbol, tf, zone_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+"""
+
 MARKET_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS instruments (
     symbol TEXT PRIMARY KEY,
@@ -411,7 +435,7 @@ CREATE TABLE IF NOT EXISTS structural_zones (
 
 CREATE INDEX IF NOT EXISTS idx_structural_zones_active
     ON structural_zones (symbol, tf, state);
-"""
+""" + _ZONE_HISTORY_SQL
 
 EXECUTION_SCHEMA_SQL = (
     JOURNAL_SCHEMA_SQL
@@ -437,6 +461,9 @@ CREATE TABLE IF NOT EXISTS orders (
     tp1_price REAL,
     tp1_sent INTEGER NOT NULL DEFAULT 0,
     recovery_be_sent INTEGER NOT NULL DEFAULT 0,
+    planned_sl_price REAL,
+    confirmed_sl REAL,
+    confirmed_qty REAL,
     confirmed_money_risk TEXT,
     plan_id TEXT,
     symbol TEXT NOT NULL,
@@ -738,6 +765,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
         ) WITHOUT ROWID;
         """
     )
+    conn.execute(_ZONE_HISTORY_SQL)
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_structural_zones_active

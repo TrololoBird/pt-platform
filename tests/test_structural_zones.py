@@ -241,7 +241,7 @@ def test_f12_first_touch_ts_preserved_across_window_shift(tmp_path: Path) -> Non
         assert len(loaded) == 1
         assert loaded[0][0].first_touch_idx == -10
         assert loaded[0][4] == orig_touch_ts
-        shifted = _hourly([(103.0, 104.0, 102.0, 103.0)] * 20, start=50)
+        shifted = _hourly([(103.0, 104.0, 102.0, 103.0)] * 20, start=1)
         assert shifted.close_ts is not None
         empty_liq = compute_liquidity_detector(shifted, tf="1h")
         sync_structural_zones(db, "BTC", "1h", empty_liq, shifted, now_ms=int(shifted.close_ts[-1]))
@@ -284,6 +284,10 @@ def test_structural_zones_persists_beyond_500_bars_and_records_chopped(tmp_path:
         assert sync_structural_zones(
             writer, "BTC/USDT:USDT", "15m", _res((zone,)), b0, now_ms=int(b0.close_ts[-1])
         ) == ()
+        for start in range(10, 600, 10):
+            sync_structural_zones(
+                writer, "BTC/USDT:USDT", "15m", _res(()), _mk(start, 108.), now_ms=0
+            )
         aged = sync_structural_zones(
             writer, "BTC/USDT:USDT", "15m", _res(()), b_far, now_ms=int(b_far.close_ts[-1])
         )
@@ -295,6 +299,9 @@ def test_structural_zones_persists_beyond_500_bars_and_records_chopped(tmp_path:
             "SELECT state, swept_ts FROM structural_zones WHERE zone_id=?", (zone.zone_id,)
         )
         assert row is not None and row[0] == "CHOPPED" and row[1] is not None
+        assert sync_structural_zones(
+            writer, "BTC/USDT:USDT", "15m", _res(()), b_far, now_ms=int(b_far.close_ts[-1])
+        ) == aged
 
 
 def test_historical_replay_preserves_trap_state_across_later_updates(tmp_path: Path) -> None:
@@ -392,3 +399,32 @@ def test_historical_replay_preserves_trap_state_across_later_updates(tmp_path: P
         ]
         final_row = db.fetchone("SELECT state FROM structural_zones WHERE zone_id=?", (zid,))
         assert final_row is not None and final_row[0] == "MITIGATED"
+
+
+def test_zone_snapshot_before_repeated_flip_and_gap(tmp_path: Path) -> None:
+    from pt_platform.storage.structural_zones import (
+        load_active_structural_zones,
+        prune_terminal_structural_zones,
+        sync_structural_zones,
+        upsert_structural_zones,
+    )
+
+    data = _hourly([*BASE, BREAK, (103., 104., 102., 103.)])
+    zone = compute_liquidity_detector(data, tf="1h").zones[0]
+    trap = replace(zone, state="TRAP", direction="BEAR", trap_idx=6)
+    later = replace(trap, direction="BULL", trap_idx=7, poc=trap.poc + 0.1)
+    with DBWriter(tmp_path / "market.db") as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        for i, z in enumerate((trap, trap, later), 30):
+            upsert_structural_zones(
+                db, "BTC", "1h", [z], data.open_ts.tolist(), as_of_close_ms=i * TF_MS["1h"] - 1
+            )
+        old = load_active_structural_zones(db, "BTC", "1h", max_updated_ts=31 * TF_MS["1h"] - 1)
+        assert [(z.state, z.direction, z.poc) for z, *_ in old] == [("TRAP", "BEAR", trap.poc)]
+        assert len(db.fetchall("SELECT * FROM structural_zone_history")) == 2
+        far = _hourly([(103., 104., 102., 103.)] * 20, start=1000)
+        empty = compute_liquidity_detector(far, tf="1h")
+        assert not sync_structural_zones(db, "BTC", "1h", empty, far, now_ms=0)
+        assert not load_active_structural_zones(db, "BTC", "1h")
+        assert prune_terminal_structural_zones(db, cutoff_ms=1021 * TF_MS["1h"]) == 1
+        assert not db.fetchall("SELECT * FROM structural_zone_history")
