@@ -60,6 +60,7 @@ from pt_platform.delivery.signal_stats import load_signal_stats
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+LOGGER = logging.getLogger("pt_platform.delivery.web_api")
 _T = TypeVar("_T")
 
 
@@ -348,6 +349,7 @@ def create_app(
 ) -> FastAPI:
     """Create configured FastAPI application for pt-delivery."""
     state: dict[str, DeliveryRuntime] = {}
+    last_denylist_warn: list[float] = [0.0]
     owns_runtime = runtime is None
     work_sem = asyncio.Semaphore(4)
 
@@ -397,6 +399,20 @@ def create_app(
                 if focus_row is not None
                 else None
             )
+            denylist_age = monitoring_denylist_age_days(
+                rt.cfg.execution.monitoring_denylist_updated_at
+            )
+            denylist_stale = denylist_age is None or denylist_age > 14
+            if denylist_stale:
+                now_mono = time.monotonic()
+                if last_denylist_warn[0] <= 0.0 or now_mono - last_denylist_warn[0] >= 3600.0:
+                    last_denylist_warn[0] = now_mono
+                    age_label = "unknown" if denylist_age is None else f"{denylist_age} > 14"
+                    LOGGER.warning(
+                        "monitoring_denylist is stale (updated_at=%r age_days=%s)",
+                        rt.cfg.execution.monitoring_denylist_updated_at,
+                        age_label,
+                    )
             return HealthResponse(
                 status="ok",
                 api_build=API_BUILD,
@@ -418,9 +434,8 @@ def create_app(
                 telegram_failed=tg_failed,
                 telegram_worker=rt.load_telegram_health(),
                 monitoring_denylist_count=len(rt.cfg.execution.monitoring_denylist),
-                monitoring_denylist_age_days=monitoring_denylist_age_days(
-                    rt.cfg.execution.monitoring_denylist_updated_at
-                ),
+                monitoring_denylist_age_days=denylist_age,
+                monitoring_denylist_stale=denylist_stale,
             )
 
         return await asyncio.to_thread(_build)

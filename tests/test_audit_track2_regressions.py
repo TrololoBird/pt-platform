@@ -265,7 +265,7 @@ def test_process_tp1_recovers_fill_without_client_order_id_and_falls_back_on_be_
 
         async def reject_be(**kw: Any) -> dict[str, Any]:
             if kw["kind"] == "STOP_MARKET" and kw["trigger_price"] == 3009.0:
-                raise RuntimeError("would trigger immediately")
+                raise ccxt.InvalidOrder("would trigger immediately")
             return await orig_place(**kw)
 
         gw.place_protection_order = reject_be

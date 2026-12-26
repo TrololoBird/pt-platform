@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from typing import Any, Literal
@@ -42,9 +43,11 @@ class StrategyPolicy:
     counter_trend_risk_scale: float = 0.5
     enable_setup2_range: bool = False
     setup2_min_rr: float = 3.0
+    setup2_enforce_first_touch_side: bool = True
     enable_pp_early: bool = False
     enable_mtf_retest_entry: bool = False
     enable_multi_order_grid: bool = True
+    cancel_unfilled_grid_on_be: bool = True
     grid_weighting_mode: GridWeightingMode = "notional_asymmetric"
 
     @property
@@ -70,6 +73,101 @@ def round_tick(
     rounding = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING, "nearest": ROUND_HALF_EVEN}[mode]
     rounded = float((Decimal(str(price)) / tick).to_integral_value(rounding=rounding) * tick)
     return max(rounded, tick_size) if price > 0 else rounded
+
+
+@dataclass(frozen=True, slots=True)
+class GridAllocation:
+    """Single entry leg allocation with exact risk and notional contributions."""
+
+    leg: int
+    price: float
+    qty: float
+    notional_usdt: float
+    risk_usdt: float
+
+
+def compute_grid_allocations(
+    *,
+    legs: Sequence[Mapping[str, float | int]],
+    sl_price: float,
+    direction: Direction,
+    total_risk_usdt: float,
+    round_trip_cost_rate: float,
+    stop_slippage_rate: float,
+    weighting_mode: GridWeightingMode,
+) -> list[GridAllocation]:
+    """Compute grid leg quantities under 'equal_risk' vs 'notional_asymmetric' (non-equivalent)."""
+    if (
+        not legs
+        or not math.isfinite(sl_price)
+        or sl_price <= 0.0
+        or not math.isfinite(total_risk_usdt)
+        or total_risk_usdt <= 0.0
+        or not math.isfinite(round_trip_cost_rate)
+        or round_trip_cost_rate < 0.0
+        or not math.isfinite(stop_slippage_rate)
+        or stop_slippage_rate < 0.0
+        or stop_slippage_rate >= 1.0
+    ):
+        return []
+    sign = 1 if direction == "LONG" else -1
+    eff_sl = sl_price * (1.0 - sign * stop_slippage_rate)
+    risk_per_unit: list[float] = []
+    prices: list[float] = []
+    weights: list[float] = []
+    for item in legs:
+        p = float(item["price"])
+        raw_w = item.get("weight", 1.0)
+        if isinstance(raw_w, bool):
+            return []
+        w = float(raw_w)
+        if (
+            not math.isfinite(p)
+            or p <= 0.0
+            or sign * (p - sl_price) <= 0.0
+            or not math.isfinite(w)
+            or w <= 0.0
+        ):
+            return []
+        per_unit = abs(p - eff_sl) + p * round_trip_cost_rate
+        if per_unit <= 0.0 or not math.isfinite(per_unit):
+            return []
+        prices.append(p)
+        risk_per_unit.append(per_unit)
+        weights.append(w)
+
+    k = len(prices)
+    if weighting_mode == "equal_risk":
+        leg_risk = total_risk_usdt / k
+        return [
+            GridAllocation(
+                leg=idx + 1,
+                price=prices[idx],
+                qty=leg_risk / risk_per_unit[idx],
+                notional_usdt=(leg_risk / risk_per_unit[idx]) * prices[idx],
+                risk_usdt=leg_risk,
+            )
+            for idx in range(k)
+        ]
+
+    w_sum = sum(weights)
+    if w_sum <= 0.0:
+        return []
+    norm_w = [w / w_sum for w in weights]
+    loss_per_dollar = sum(norm_w[i] * (risk_per_unit[i] / prices[i]) for i in range(k))
+    if loss_per_dollar <= 0.0:
+        return []
+    total_notional = total_risk_usdt / loss_per_dollar
+    return [
+        GridAllocation(
+            leg=i + 1,
+            price=prices[i],
+            qty=(total_notional * norm_w[i]) / prices[i],
+            notional_usdt=total_notional * norm_w[i],
+            risk_usdt=((total_notional * norm_w[i]) / prices[i]) * risk_per_unit[i],
+        )
+        for i in range(k)
+    ]
 
 
 def build_price_grid_legs(

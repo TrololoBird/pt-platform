@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from dataclasses import replace
 from typing import Any
 
@@ -247,23 +247,38 @@ def load_active_structural_zones(
     tf: Timeframe,
     *,
     before_open_ts: int | None = None,
+    max_confirmed_ts: int | None = None,
+    max_updated_ts: int | None = None,
 ) -> list[tuple[LiquidityZone, int, int | None, int | None, int | None]]:
-    """Load persisted active/trap zones (optionally strictly older than `before_open_ts`)."""
-    if before_open_ts is None:
-        raw_rows = db.fetchall(
-            """SELECT * FROM structural_zones
-               WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
-               ORDER BY confirmed_ts ASC""",
-            (symbol, tf),
-        )
-    else:
-        raw_rows = db.fetchall(
-            """SELECT * FROM structural_zones
-               WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
-                 AND start_ts < ?
-               ORDER BY confirmed_ts ASC""",
-            (symbol, tf, before_open_ts),
-        )
+    """Load persisted active/trap zones with optional causal time bounds."""
+    raw_rows = db.fetchall(
+        """SELECT * FROM structural_zones
+           WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
+             AND (? IS NULL OR start_ts < ?)
+             AND (? IS NULL OR confirmed_ts <= ?)
+             AND (
+                 ? IS NULL
+                 OR updated_at_ms <= ?
+                 OR (
+                     state = 'ACTIVE'
+                     AND swept_ts IS NULL
+                     AND trap_ts IS NULL
+                     AND double_trap_ts IS NULL
+                     AND first_touch_ts IS NULL
+                 )
+             )
+           ORDER BY confirmed_ts ASC""",
+        (
+            symbol,
+            tf,
+            before_open_ts,
+            before_open_ts,
+            max_confirmed_ts,
+            max_confirmed_ts,
+            max_updated_ts,
+            max_updated_ts,
+        ),
+    )
     out: list[tuple[LiquidityZone, int, int | None, int | None, int | None]] = []
     for row in raw_rows:
         vals: dict[str, Any] = dict(row)
@@ -278,6 +293,46 @@ def load_active_structural_zones(
             )
         )
     return out
+
+
+_EMPTY_ZONES: frozenset[str] = frozenset()
+
+
+def prune_terminal_structural_zones(
+    writer: DBWriter,
+    *,
+    cutoff_ms: int,
+    keep_zone_ids: Set[str] = _EMPTY_ZONES,
+) -> int:
+    """Delete old terminal structural zones while keeping active/trap & pinned zones."""
+    keep_set = {z for z in keep_zone_ids if z}
+    with writer.transaction(defer_checkpoint=True) as conn:
+        if not keep_set:
+            cur = conn.execute(
+                """DELETE FROM structural_zones
+                   WHERE state IN ('MITIGATED', 'INVALIDATED', 'CHOPPED')
+                     AND updated_at_ms < ?""",
+                (cutoff_ms,),
+            )
+            return int(cur.rowcount or 0)
+        cand_rows = conn.execute(
+            """SELECT symbol, tf, zone_id FROM structural_zones
+               WHERE state IN ('MITIGATED', 'INVALIDATED', 'CHOPPED')
+                 AND updated_at_ms < ?""",
+            (cutoff_ms,),
+        ).fetchall()
+        to_delete = [
+            (str(r[0]), str(r[1]), str(r[2]))
+            for r in cand_rows
+            if str(r[2]) not in keep_set
+        ]
+        if not to_delete:
+            return 0
+        conn.executemany(
+            "DELETE FROM structural_zones WHERE symbol=? AND tf=? AND zone_id=?",
+            to_delete,
+        )
+        return len(to_delete)
 
 
 def sync_structural_zones(
@@ -300,10 +355,27 @@ def sync_structural_zones(
     )
     as_of_ms = max(last_close_ts, 0)
     del now_ms
+    # Never mutate DB or leak future states when evaluating an older historical bar.
+    latest_row = writer.fetchone(
+        "SELECT MAX(updated_at_ms) FROM structural_zones WHERE symbol=? AND tf=?",
+        (symbol, tf),
+    )
+    latest_updated = (
+        int(latest_row[0]) if latest_row is not None and latest_row[0] is not None else 0
+    )
+    is_historical = latest_updated > as_of_ms
     current_ids = {z.zone_id for z in liq.zones}
-    upsert_structural_zones(writer, symbol, tf, liq.zones, ts_list, as_of_close_ms=as_of_ms)
+    if not is_historical:
+        upsert_structural_zones(writer, symbol, tf, liq.zones, ts_list, as_of_close_ms=as_of_ms)
 
-    aged_entries = load_active_structural_zones(writer, symbol, tf, before_open_ts=ts_list[0])
+    aged_entries = load_active_structural_zones(
+        writer,
+        symbol,
+        tf,
+        before_open_ts=ts_list[0],
+        max_confirmed_ts=as_of_ms,
+        max_updated_ts=as_of_ms,
+    )
     if not aged_entries:
         return ()
 
@@ -319,18 +391,19 @@ def sync_structural_zones(
             advanced = advance_zone_across_bars(
                 zone, ohlcv, after_ts_ms=advance_after, stop_on_flip=False
             )
-            updated_rows.append(
-                _zone_row(
-                    symbol,
-                    tf,
-                    advanced,
-                    ts_list,
-                    as_of_ms,
-                    preserved_trap_ts=trap_ts,
-                    preserved_double_trap_ts=dt_ts,
-                    preserved_first_touch_ts=ft_ts,
+            if not is_historical:
+                updated_rows.append(
+                    _zone_row(
+                        symbol,
+                        tf,
+                        advanced,
+                        ts_list,
+                        as_of_ms,
+                        preserved_trap_ts=trap_ts,
+                        preserved_double_trap_ts=dt_ts,
+                        preserved_first_touch_ts=ft_ts,
+                    )
                 )
-            )
             current = advanced
         if current.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") or (
             prev_state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and current.state == "MITIGATED"

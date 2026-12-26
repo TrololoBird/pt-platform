@@ -648,20 +648,30 @@ def list_expired_bot_entries(
         """,
         (account_id, mode),
     )
-    return [
-        (
-            str(r["client_order_id"]),
-            str(r["exchange_order_id"]),
-            str(r["symbol"]),
-            float(r["filled"]),
-            str(r["side"]),
-            float(r["sl_price"]) if r["sl_price"] is not None else None,
-            float(r["tp_price"]) if r["tp_price"] is not None else None,
-            str(r["plan_id"]) if r["plan_id"] is not None else None,
-        )
-        for r in rows
-        if r["plan_id"] in cancelled_plans or 0 < (r["expires_at_ms"] or 0) <= now_ms
-    ]
+    out: list[tuple[str, str, str, float, str, float | None, float | None, str | None]] = []
+    for r in rows:
+        vals: dict[str, Any] = dict(r)
+        raw_pid = str(vals["plan_id"]) if vals["plan_id"] is not None else None
+        base_pid = raw_pid.split(":leg", 1)[0] if raw_pid is not None else None
+        exp = int(vals["expires_at_ms"] or 0)
+        if (
+            (raw_pid is not None and raw_pid in cancelled_plans)
+            or (base_pid is not None and base_pid in cancelled_plans)
+            or 0 < exp <= now_ms
+        ):
+            out.append(
+                (
+                    str(vals["client_order_id"]),
+                    str(vals["exchange_order_id"]),
+                    str(vals["symbol"]),
+                    float(vals["filled"]),
+                    str(vals["side"]),
+                    float(vals["sl_price"]) if vals["sl_price"] is not None else None,
+                    float(vals["tp_price"]) if vals["tp_price"] is not None else None,
+                    raw_pid,
+                )
+            )
+    return out
 
 
 def update_order_status(

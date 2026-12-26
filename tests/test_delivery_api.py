@@ -600,3 +600,101 @@ def test_indicator_cache_invalidates_on_late_oi_or_force_orders_and_provisional_
         assert prov is not None and prov.provisional is True and prov.volume == 0.0
     finally:
         rt.close()
+
+
+def test_delivery_aged_structural_zones_and_quote_delta_cache_key(tmp_path: Path) -> None:
+    """Web UI loads aged active structural_zones; taker delta invalidates indicator cache."""
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        first_row = writer.fetchone("SELECT MIN(open_ts) FROM candles WHERE symbol='BTC/USDT:USDT'")
+        assert first_row is not None and first_row[0] is not None
+        older_ts = int(first_row[0]) - 10 * TF_MS["1h"]
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO structural_zones (
+                    symbol, tf, zone_id, kind, construct, direction, state,
+                    bottom, top, poc, start_ts, end_ts, confirmed_ts, touches, updated_at_ms
+                ) VALUES (
+                    'BTC/USDT:USDT', '1h', 'aged_zone_1', 'BASE', 'PURE_BASE', 'BULL', 'ACTIVE',
+                    100.0, 102.0, 101.0, ?, ?, ?, 4, ?
+                )""",
+                (
+                    older_ts,
+                    older_ts + TF_MS["1h"],
+                    older_ts + 2 * TF_MS["1h"],
+                    older_ts + 3 * TF_MS["1h"],
+                ),
+            )
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        b1 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert any(z.zone_id == "aged_zone_1" and z.confirmed_idx == -1 for z in b1.liq.zones)
+
+        # Updating only taker_buy_quote_volume must invalidate cache and update disbalance score.
+        with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+            conn.execute(
+                "UPDATE candles SET quote_volume = 1000000.0, taker_buy_quote_volume = 990000.0 "
+                "WHERE symbol = 'BTC/USDT:USDT'"
+            )
+        b2 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b2 is not b1
+        assert float(b2.disb.score[-1]) != float(b1.disb.score[-1])
+    finally:
+        rt.close()
+
+
+def test_health_marks_stale_monitoring_denylist_and_logs_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """monitoring_denylist_stale is True (>14d) with warning log; False when fresh."""
+    from dataclasses import replace
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    base_cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    stale_cfg = replace(
+        base_cfg,
+        execution=replace(base_cfg.execution, monitoring_denylist_updated_at="2020-01-01"),
+    )
+
+    async def _get_health(cfg: PlatformConfig) -> dict[str, object]:
+        app = create_app(cfg)
+        port = _free_port()
+        started = asyncio.Event()
+
+        class _EventServer(uvicorn.Server):
+            async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+                await super().startup(sockets=sockets)
+                started.set()
+
+        server = _EventServer(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        )
+        task = asyncio.create_task(server.serve())
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        try:
+            async with (
+                aiohttp.ClientSession() as session,
+                session.get(f"http://127.0.0.1:{port}/api/health") as resp,
+            ):
+                assert resp.status == 200
+                return await resp.json()
+        finally:
+            server.should_exit = True
+            await task
+
+    with caplog.at_level("WARNING", logger="pt_platform.delivery.web_api"):
+        data_stale = asyncio.run(_get_health(stale_cfg))
+    assert data_stale["monitoring_denylist_stale"] is True
+    assert any("monitoring_denylist is stale" in rec.message for rec in caplog.records)
+
+    fresh_cfg = replace(
+        base_cfg,
+        execution=replace(
+            base_cfg.execution,
+            monitoring_denylist_updated_at=time.strftime("%Y-%m-%d", time.gmtime()),
+        ),
+    )
+    data_fresh = asyncio.run(_get_health(fresh_cfg))
+    assert data_fresh["monitoring_denylist_stale"] is False

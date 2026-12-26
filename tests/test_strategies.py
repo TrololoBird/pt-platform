@@ -613,7 +613,7 @@ def test_pp_early_configurable_split_and_ath_fibo_mtf_sl() -> None:
     assert res.plan.sl_price < ltf_base.bottom < res.plan.entry_price
 
 
-def test_breaker_setup2_requires_confirmed_range_and_respects_htf_obstacles() -> None:
+def test_setup2_allows_potential_range_and_respects_htf_obstacles() -> None:
     from pt_platform.indicators.accumulation import Accumulation
     from pt_platform.strategies.profile_strategy import (
         Target,
@@ -776,3 +776,63 @@ def test_setup2_zone_id_is_invariant_under_window_shift() -> None:
     z1 = loads(ev1.plan.meta_json)["zone_id"]
     z2 = loads(ev2.plan.meta_json)["zone_id"]
     assert z1 == z2 == f"futures:BTC/USDT:USDT:1h:SETUP2:{int(ts[5])}"
+
+
+def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> None:
+    """first_touch_side filters Setup 2 direction; tp1_net_rr != tp_net_rr when extended."""
+    from pt_platform.indicators.accumulation import Accumulation
+    from pt_platform.strategies.profile_strategy import _evaluate_setup2_range
+
+    n = 40
+    ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * TF_MS["1h"]
+    bars = OHLCVArrays(
+        open_ts=ts,
+        open=np.full(n, 102.0),
+        high=np.full(n, 110.0),
+        low=np.full(n, 100.0),
+        close=np.full(n, 100.5),
+        volume=np.full(n, 1000.0),
+        quote_volume=np.full(n, 1000.0),
+        taker_buy_quote_volume=np.full(n, 500.0),
+        close_ts=ts + TF_MS["1h"] - 1,
+    )
+    # first_touch_side == -1 requires SHORT, so a LONG near box bottom must be rejected.
+    box_wrong_dir = Accumulation(
+        start_idx=5, end_idx=38, bottom=100.0, top=110.0, touches=3, first_touch_side=-1
+    )
+    assert (
+        _evaluate_setup2_range(
+            symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_wrong_dir, zones=(),
+            price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+            bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=Context(()),
+            tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+            now_ms=int(ts[-1]) + TF_MS["1h"],
+        )
+        is None
+    )
+
+    # first_touch_side == 1 allows LONG; opposing 4h BEAR at 118 extends final_tp beyond tp1=110.
+    box_ok = Accumulation(
+        start_idx=5, end_idx=38, bottom=100.0, top=110.0, touches=3, first_touch_side=1
+    )
+    target_4h = LiquidityZone(
+        "4h-tgt", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 0, 5, 6,
+        int(ts[0]), int(ts[5]), int(ts[6]), 119.0, 117.0, 118.0, 2,
+    )
+    ctx = Context((Frame("4h", int(ts[-1]) + TF_MS["1h"] - 1, (target_4h,)),))
+    ev = _evaluate_setup2_range(
+        symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_ok, zones=(),
+        price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+        bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=ctx,
+        tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+        now_ms=int(ts[-1]) + TF_MS["1h"],
+    )
+    assert ev is not None and ev.plan is not None
+    meta = loads(ev.plan.meta_json)
+    assert meta["tp1_price"] == pytest.approx(110.0)
+    assert ev.plan.tp_price == pytest.approx(118.0)
+    assert meta["tp1_net_rr"] >= 3.0
+    assert meta["tp_net_rr"] > meta["tp1_net_rr"]
+    assert meta["net_rr"] == pytest.approx(meta["tp_net_rr"])
+    assert ev.observed["tp1_net_rr"] == pytest.approx(meta["tp1_net_rr"])
+    assert ev.observed["tp_net_rr"] == pytest.approx(meta["tp_net_rr"])

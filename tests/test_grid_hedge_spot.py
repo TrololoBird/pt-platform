@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import ccxt
@@ -12,11 +13,10 @@ import pytest
 from pt_platform.collector.external_feeds import cme_market_schedule
 from pt_platform.config import DatabasePaths, PlatformConfig
 from pt_platform.core.json_codec import dumps_str
-from pt_platform.core.types import TF_MS
+from pt_platform.core.types import TF_MS, TradePlan
 from pt_platform.delivery.runtime import DeliveryRuntime
 from pt_platform.execution.entry_policy import profile_rejection
 from pt_platform.execution.grid_planner import (
-    compute_grid_allocations,
     compute_safe_add_qty,
     evaluate_hedge_or_pyramid_admission,
 )
@@ -24,7 +24,7 @@ from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.storage.db import DBWriter
 from pt_platform.storage.execution_store import ensure_execution_schema
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
-from pt_platform.strategies.common import build_price_grid_legs
+from pt_platform.strategies.common import build_price_grid_legs, compute_grid_allocations
 from pt_platform.strategies.spot_planner import build_spot_pool_plans
 from tests.test_profile_execution import _plan
 from tests.test_wave4_oms_hardening import _StubGateway
@@ -548,3 +548,301 @@ def test_judge_process_tp1_cancels_grid_leg_without_deadlock_and_nan_scale_rejec
         row2 = writer.fetchone("SELECT status FROM orders WHERE client_order_id='pt_leg2'")
         assert row1 is not None and row1["tp1_sent"] == 2 and row1["sl_price"] > 100.0
         assert row2 is not None and row2["status"] == "CANCELLED"
+
+
+def test_p0_1_grid_rechecks_gate_per_leg_and_breaks_on_sl_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1: pre_send_gate runs before every leg; SL failure on leg1 aborts leg2/leg3."""
+
+    def _grid_plan(pid: str) -> TradePlan:
+        return TradePlan(
+            plan_id=pid,
+            symbol="BTC/USDT:USDT",
+            tf="4h",
+            strategy="profile_strategy",
+            strategy_bar_ts=1_700_000_000_000,
+            direction="LONG",
+            entry_mode="POST_ONLY",
+            entry_price=100.0,
+            sl_price=95.0,
+            tp_price=115.0,
+            created_at_ms=1_700_000_000_000,
+            expires_at_ms=0,
+            risk_scale=1.0,
+            reason="grid",
+            meta_json=dumps_str(
+                {
+                    "policy_version": "profile-2026",
+                    "setup_class": "AUTO_LIMIT",
+                    "entry_origin": "FRVP_POC",
+                    "setup_type": "PURE_BASE",
+                    "target_source": "HTF_POC",
+                    "risk_scale": 1.0,
+                    "grid_legs": [
+                        {"leg": 1, "price": 100.0, "weight": 0.3},
+                        {"leg": 2, "price": 98.0, "weight": 0.7},
+                    ],
+                }
+            ),
+        )
+
+    with DBWriter(tmp_path / "exec.db") as writer:
+        ensure_execution_schema(writer)
+        gw = _StubGateway()
+        sent_coids: list[str] = []
+
+        async def fake_entry(**kwargs: Any) -> dict[str, Any]:
+            coid = str(kwargs["client_order_id"])
+            sent_coids.append(coid)
+            return {
+                "id": f"ex_{len(sent_coids)}",
+                "clientOrderId": coid,
+                "symbol": kwargs["symbol"],
+                "side": kwargs["side"],
+                "type": "limit",
+                "status": "open",
+                "price": kwargs["price"],
+                "amount": kwargs["amount"],
+                "filled": 0.0,
+                "remaining": kwargs["amount"],
+                "info": {"positionSide": "BOTH"},
+            }
+
+        monkeypatch.setattr(gw, "create_entry_order", fake_entry)
+        oms = OrderManagementSystem(writer=writer, gateway=gw, enable_multi_order_grid=True)
+        plan = _grid_plan("grid_gate_1")
+        gate_calls = 0
+
+        def gate() -> str | None:
+            nonlocal gate_calls
+            gate_calls += 1
+            return None if gate_calls == 1 else "KILL_SWITCH"
+
+        async def recheck_ok() -> tuple[float, str]:
+            return 1.0, "OK"
+
+        asyncio.run(
+            oms.execute_plan(
+                plan=plan,
+                recheck_before_send=recheck_ok,
+                pre_send_gate=gate,
+            )
+        )
+        assert len(sent_coids) == 1
+        assert gate_calls >= 2
+        leg2_row = writer.fetchone(
+            "SELECT status, raw_error FROM orders WHERE plan_id='grid_gate_1:leg2'"
+        )
+        assert leg2_row is not None and leg2_row["status"] == "REJECTED"
+
+    # Case B: leg 1 fills and protection verification fails -> leg 2 MUST NOT be sent.
+    with DBWriter(tmp_path / "exec_sl.db") as writer2:
+        ensure_execution_schema(writer2)
+        gw2 = _StubGateway()
+        sent2: list[str] = []
+
+        async def fake_entry_filled(**kwargs: Any) -> dict[str, Any]:
+            coid = str(kwargs["client_order_id"])
+            sent2.append(coid)
+            return {
+                "id": f"ex_{len(sent2)}",
+                "clientOrderId": coid,
+                "symbol": kwargs["symbol"],
+                "side": kwargs["side"],
+                "type": "limit",
+                "status": "closed",
+                "price": kwargs["price"],
+                "amount": kwargs["amount"],
+                "filled": kwargs["amount"],
+                "remaining": 0.0,
+                "average": kwargs["price"],
+                "info": {"positionSide": "BOTH"},
+            }
+
+        monkeypatch.setattr(gw2, "create_entry_order", fake_entry_filled)
+        oms2 = OrderManagementSystem(writer=writer2, gateway=gw2, enable_multi_order_grid=True)
+        monkeypatch.setattr(oms2, "verify_or_repair_protection", AsyncMock(return_value=False))
+        plan2 = _grid_plan("grid_sl_fail")
+        async def recheck_ok2() -> tuple[float, str]:
+            return 1.0, "OK"
+
+        asyncio.run(
+            oms2.execute_plan(plan=plan2, recheck_before_send=recheck_ok2)
+        )
+        assert len(sent2) == 1
+        assert oms2.reconciled is False
+        leg2_row2 = writer2.fetchone(
+            "SELECT status FROM orders WHERE plan_id='grid_sl_fail:leg2'"
+        )
+        assert leg2_row2 is not None and leg2_row2["status"] == "REJECTED"
+
+
+def test_p0_2_cancel_child_grid_legs_by_base_plan_id(tmp_path: Path) -> None:
+    """P0-2: :leg2/:leg3 orders match base plan_id in cancelled_plans and _recovery_be."""
+    from pt_platform.storage.execution_store import list_expired_bot_entries
+
+    with DBWriter(tmp_path / "exec.db") as writer:
+        ensure_execution_schema(writer)
+        now_ms = 1_700_000_000_000
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, exchange_order_id, plan_id, symbol,
+                    side, order_type, owner, role, reduce_only, position_side, status,
+                    price, amount, filled, created_at_ms, updated_at_ms
+                ) VALUES
+                  ('c1', 'a', 'LIVE', 'ex1', 'base_p1', 'BTC/USDT:USDT',
+                   'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'WORKING', 100.0, 1.0, 0.0, ?, ?),
+                  ('c2', 'a', 'LIVE', 'ex2', 'base_p1:leg2', 'BTC/USDT:USDT',
+                   'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'WORKING', 98.0, 1.0, 0.0, ?, ?),
+                  ('c3', 'a', 'LIVE', 'ex3', 'base_p1:leg3', 'BTC/USDT:USDT',
+                   'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'WORKING', 96.0, 1.0, 0.0, ?, ?)""",
+                (now_ms, now_ms, now_ms, now_ms, now_ms, now_ms),
+            )
+        expired = list_expired_bot_entries(
+            writer,
+            now_ms,
+            account_id="a",
+            mode="LIVE",
+            cancelled_plans=frozenset({"base_p1"}),
+        )
+        assert {item[7] for item in expired} == {"base_p1", "base_p1:leg2", "base_p1:leg3"}
+
+
+def test_p0_3_sl_in_flight_before_post_and_no_fallback_on_network_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-3: durable IN_FLIGHT written before SL POST; no fallback POST on NetworkError."""
+    from tests.test_wave4_oms_hardening import _seed_entry
+
+    symbol = "ETH/USDT:USDT"
+    with DBWriter(tmp_path / "exec.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gw = _StubGateway()
+        gw.positions = [{"symbol": symbol, "side": "long", "contracts": 1.0}]
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        attempts: list[float] = []
+        in_flight_seen_during_post = False
+        reconcile_calls = 0
+        orig_fetch = gw.fetch_open_orders
+
+        async def tracked_fetch(sym: str) -> list[dict[str, Any]]:
+            nonlocal reconcile_calls
+            reconcile_calls += 1
+            return await orig_fetch(sym)
+
+        async def timeout_on_sl(**kwargs: Any) -> dict[str, Any]:
+            nonlocal in_flight_seen_during_post
+            if kwargs["kind"] == "STOP_MARKET":
+                attempts.append(kwargs["trigger_price"])
+                row = writer.fetchone(
+                    "SELECT status FROM orders WHERE client_order_id=? AND role='SL'",
+                    (kwargs["client_order_id"],),
+                )
+                in_flight_seen_during_post = row is not None and row["status"] == "IN_FLIGHT"
+                raise ccxt.RequestTimeout("simulated timeout")
+            return {
+                "id": "tp_1",
+                "clientOrderId": kwargs["client_order_id"],
+                "symbol": kwargs["symbol"],
+                "side": kwargs["close_side"],
+                "type": kwargs["kind"],
+                "status": "open",
+                "amount": kwargs["amount"],
+                "filled": 0.0,
+                "remaining": kwargs["amount"],
+                "stopPrice": kwargs["trigger_price"],
+                "triggerPrice": kwargs["trigger_price"],
+                "info": {"positionSide": "BOTH", "type": kwargs["kind"]},
+            }
+
+        monkeypatch.setattr(gw, "fetch_open_orders", tracked_fetch)
+        monkeypatch.setattr(gw, "place_protection_order", timeout_on_sl)
+        ok = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+                fallback_sl_price=2950.0,
+            )
+        )
+        assert ok is False
+        assert in_flight_seen_during_post is True
+        # Network timeout MUST NOT send fallback POST before reconciliation!
+        assert attempts == [2900.0]
+        assert reconcile_calls >= 2
+
+    # Explicit REJECT (InvalidOrder) IS allowed to try fallback SL with durable IN_FLIGHT.
+    with DBWriter(tmp_path / "exec_rej.db") as writer2:
+        ensure_execution_schema(writer2)
+        _seed_entry(writer2)
+        gw2 = _StubGateway()
+        gw2.positions = [{"symbol": symbol, "side": "long", "contracts": 1.0}]
+        oms2 = OrderManagementSystem(writer=writer2, gateway=gw2)
+        rej_attempts: list[float] = []
+        fb_in_flight = False
+
+        async def reject_first_sl(**kwargs: Any) -> dict[str, Any]:
+            nonlocal fb_in_flight
+            if kwargs["kind"] == "STOP_MARKET":
+                rej_attempts.append(kwargs["trigger_price"])
+                row = writer2.fetchone(
+                    "SELECT status FROM orders WHERE client_order_id=? AND role='SL'",
+                    (kwargs["client_order_id"],),
+                )
+                if len(rej_attempts) == 1:
+                    assert row is not None and row["status"] == "IN_FLIGHT"
+                    raise ccxt.InvalidOrder("would trigger immediately")
+                fb_in_flight = row is not None and row["status"] == "IN_FLIGHT"
+            oid = f"prot_{len(rej_attempts)}_{kwargs['kind']}"
+            ord_obj = {
+                "id": oid,
+                "clientOrderId": kwargs["client_order_id"],
+                "symbol": kwargs["symbol"],
+                "side": kwargs["close_side"],
+                "type": kwargs["kind"].lower(),
+                "status": "open",
+                "amount": kwargs["amount"],
+                "filled": 0.0,
+                "remaining": kwargs["amount"],
+                "stopPrice": kwargs["trigger_price"],
+                "triggerPrice": kwargs["trigger_price"],
+                "reduceOnly": True,
+                "info": {
+                    "orderId": oid,
+                    "positionSide": "BOTH",
+                    "type": kwargs["kind"],
+                    "workingType": "MARK_PRICE",
+                    "stopPrice": str(kwargs["trigger_price"]),
+                    "reduceOnly": True,
+                },
+            }
+            gw2.open_orders.append(ord_obj)
+            return ord_obj
+
+        monkeypatch.setattr(gw2, "place_protection_order", reject_first_sl)
+        ok2 = asyncio.run(
+            oms2.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+                fallback_sl_price=2950.0,
+            )
+        )
+        assert ok2 is True
+        assert rej_attempts == [2900.0, 2950.0]
+        assert fb_in_flight is True
+        orphan_sl = writer2.fetchone(
+            "SELECT COUNT(*) FROM orders WHERE status='IN_FLIGHT' AND role='SL'"
+        )
+        assert orphan_sl is not None and int(orphan_sl[0]) == 0

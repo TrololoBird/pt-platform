@@ -358,6 +358,11 @@ def _evaluate_setup2_range(
     if 0.15 < pos < 0.85:
         return None
     direction: Direction = "LONG" if pos <= 0.15 else "SHORT"
+    if pol.setup2_enforce_first_touch_side:
+        if box.first_touch_side == 1 and direction != "LONG":
+            return None
+        if box.first_touch_side == -1 and direction != "SHORT":
+            return None
     sign = 1 if direction == "LONG" else -1
     if direction in occupied:
         return None
@@ -447,6 +452,7 @@ def _evaluate_setup2_range(
         else base_scale
     )
     tp1 = target_price
+    tp1_rr = rr
     beyond_candidates = [
         round_tick(p, tick_size)
         for p, _source, _obs_tf in all_obs
@@ -477,6 +483,13 @@ def _evaluate_setup2_range(
         else target_price
     )
     tp_source = "NEXT_STRUCTURE" if final_tp != target_price else "RANGE_BOUNDARY"
+    if final_tp != target_price:
+        _, _, tp_rr = check_stop_and_net_rr(
+            direction=direction, entry_price=entry, sl_price=sl, tp_price=final_tp,
+            is_maker=True, policy=setup2_pol,
+        )
+    else:
+        tp_rr = tp1_rr
     ts = int(bars.open_ts[-1])
     fibo = _ath_fibo_confluence(bars, price, atr_val)
     ma = course_factors(bars.close)
@@ -512,8 +525,10 @@ def _evaluate_setup2_range(
         "htf_trend": htf_trend,
         "trend_alignment": trend_alignment,
         "counter_trend_risk_scale": pol.counter_trend_risk_scale,
-        "net_rr": rr,
-        "planned_net_rr": rr,
+        "tp1_net_rr": tp1_rr,
+        "tp_net_rr": tp_rr,
+        "net_rr": tp_rr,
+        "planned_net_rr": tp_rr,
         "stop_pct": stop * 100,
         "volume_24h_usdt": volume_24h_usdt,
         "ticker_ts_ms": now_ms - ticker_age_ms if ticker_age_ms is not None else None,
@@ -523,7 +538,8 @@ def _evaluate_setup2_range(
         ),
     }
     reason = (
-        f"SETUP2_RANGE ({box.range_status}) · граница {tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"
+        f"SETUP2_RANGE ({box.range_status}) · граница {tf}"
+        f" · стоп {stop * 100:.2f}% · R:R {tp_rr:.2f}"
     )
     plan = TradePlan(
         plan_id=pid,
@@ -552,7 +568,15 @@ def _evaluate_setup2_range(
         linked_plan_id=pid,
         detail=reason,
         plan=plan,
-        observed={"entry": entry, "sl": sl, "target": final_tp, "net_rr": rr, "tp1": tp1},
+        observed={
+            "entry": entry,
+            "sl": sl,
+            "target": final_tp,
+            "tp1": tp1,
+            "tp1_net_rr": tp1_rr,
+            "tp_net_rr": tp_rr,
+            "net_rr": tp_rr,
+        },
     )
 
 

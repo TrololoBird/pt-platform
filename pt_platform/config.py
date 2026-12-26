@@ -153,6 +153,7 @@ class ExecutionConfig:
     liquidation_safety_margin: float = 0.02
     enable_setup2_range: bool = False
     setup2_min_rr: float = 3.0
+    setup2_enforce_first_touch_side: bool = True
     enable_pp_early: bool = False
     enable_mtf_retest_entry: bool = False
     enable_multi_order_grid: bool = True
@@ -706,6 +707,12 @@ def load_config(
                 name="setup2_min_rr",
             ),
             1.0,
+        ),
+        setup2_enforce_first_touch_side=_parse_bool_setting(
+            "PT_SETUP2_ENFORCE_FIRST_TOUCH_SIDE",
+            env_map,
+            ex_cfg.get("setup2_enforce_first_touch_side"),
+            default=True,
         ),
         enable_pp_early=_parse_bool_setting(
             "PT_ENABLE_PP_EARLY", env_map, ex_cfg.get("enable_pp_early"), default=False
