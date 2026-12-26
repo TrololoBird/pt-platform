@@ -278,18 +278,30 @@ def _reconstruct_zone_at(
     """Deterministically reconstruct a structural zone strictly as of `as_of_ms`."""
     if sw_ts is not None and sw_ts <= as_of_ms:
         return None
+    if (
+        sw_ts is None and updated <= as_of_ms
+        and zone.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+    ):
+        return None
     original = zone.original_direction or zone.direction
     if dt_ts is not None and dt_ts > as_of_ms:
         dt_ts = None
     if tr_ts is not None and tr_ts > as_of_ms:
         tr_ts = None
+    # The registry retains the previous double trap even after a new flip.
+    if dt_ts is not None and tr_ts is not None and tr_ts > dt_ts:
+        dt_ts = None
     epoch = dt_ts if dt_ts is not None else tr_ts
     if ft_ts is not None and (ft_ts > as_of_ms or (epoch is not None and ft_ts < epoch)):
         ft_ts = None
     state: ZoneState = "DOUBLE_TRAP" if dt_ts is not None else (
         "TRAP" if tr_ts is not None else "ACTIVE"
     )
+    # Repeated flips can return to the initial direction. Use the recorded
+    # polarity only for the transition that is already visible at this cutoff.
     flipped: ZoneDirection = "BEAR" if original == "BULL" else "BULL"
+    if state == "TRAP" and zone.state == "TRAP":
+        flipped = zone.flipped_direction or zone.direction
     low = zone.original_structure_low
     high = zone.original_structure_high
     zone = replace(
