@@ -94,9 +94,9 @@
 
 ---
 
-## Pre-Canary Hardening Caveats (Track Before Scaling)
+## Pre-Canary Hardening Caveats (Status After Follow-Up)
 
-1. Verify `/etc/pt-executor.env` explicitly before starting `pt-executor`: `PT_KILL_SWITCH=true` initially, minimal `PT_RISK_USDT` / `PT_RISK_PCT`, `PT_MAX_CONCURRENT_RISK_PCT`, `PT_MAX_WEEKLY_LOSS_PCT`, `PT_SINGLE_INTRADAY_SLOT=true`, and `PT_MIN_PLAN_CREATED_AT_MS >= <deploy_ts>`.
-2. `execution/oms.py::OrderManagementSystem.startup_reconciliation` sets `self.reconciled = all_ok` before `ExecutorService._reconcile_after_disconnect` finishes `await self._refresh_balance()`; guard with expected epoch before production scale-up.
-3. `execution/oms.py::OrderManagementSystem.verify_or_repair_protection` calls `emergency_close_position` before persisting an `IN_FLIGHT` row; add pre-POST durable intent before scaling beyond micro-risk.
+1. **`/etc/pt-executor.env` pre-canary audit (action required before starting `pt-executor`):** file exists with `PT_KILL_SWITCH=true`, **but** still carries stale `PT_MIN_PLAN_CREATED_AT_MS=1798090986385`, non-canary sizing (`PT_RISK_USDT=25`, `PT_RISK_PCT=0.01`, `PT_MAX_OPEN_POSITIONS=10`, `PT_SINGLE_INTRADAY_SLOT=false`), legacy VST keys (`BINGX_VST_API_KEY`, `BINGX_VST_API_SECRET`, `PT_BINGX_VST`), and **no** `BINGX_LIVE_*` keys (`has_bingx_live_keys=False`). Update `/etc/pt-executor.env` before ever enabling `pt-executor`.
+2. **RESOLVED — Atomic `reconciled`-epoch commit:** `execution/oms.py::OrderManagementSystem.startup_reconciliation` accepts `expected_epoch` + `commit_reconciled=False`, and `ExecutorService._reconcile_after_disconnect` / `_protection_and_ttl_loop` commit `reconciled=True` strictly via `OrderManagementSystem.commit_reconciled` after `await self._refresh_balance()` only when `(admission_epoch, reconcile_epoch)` is unchanged. Verified by `tests/test_executor_service.py::test_ws_disconnect_during_reconcile_or_balance_refresh_never_exposes_entry_allowed`.
+3. **RESOLVED — Pre-POST durable `IN_FLIGHT` intent for `emergency_close_position`:** `execution/oms.py::OrderManagementSystem.verify_or_repair_protection` persists a deterministic `IN_FLIGHT` `EMERGENCY` row (`_make_deterministic_coid`) strictly before `POST` and blocks duplicate retries until `_reconcile_emergency_in_flight` verifies zero order/fill and intact qty on exchange. Verified by `tests/test_oms_v2.py::test_emergency_close_timeout_persists_in_flight_and_blocks_duplicate_post_until_reconciled`.
 4. Accumulate live `MITIGATED` cancellations and closed micro-risk USDT trades (`Winrate`, `PF`, `Max DD`, `STOP_MARKET` slippage in `execution.db` aggregated per cycle) before scaling risk.

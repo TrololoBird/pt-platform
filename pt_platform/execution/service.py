@@ -208,17 +208,34 @@ class ExecutorService:
     async def _reconcile_after_disconnect(self, reason: str) -> None:
         self._invalidate_admission(reason=reason)
         async with self._reconcile_run_lock:
-            epoch_before = self._admission_epoch
+            adm_before, rec_before = self._admission_snapshot_epoch()
             self._last_error = reason
             await asyncio.to_thread(self._write_heartbeat)
             try:
-                ok = await self._oms.startup_reconciliation()
-                await self._refresh_balance()
-                if self._admission_epoch != epoch_before:
+                ok = await self._oms.startup_reconciliation(
+                    expected_epoch=rec_before, commit_reconciled=False
+                )
+                if ok:
+                    await self._refresh_balance()
+                if not ok:
                     self._oms.reconciled = False
-                    self._last_error = "reconcile_superseded_by_disconnect"
+                    self._last_error = (
+                        "auth_locked"
+                        if self._oms.auth_locked
+                        else "protection_unverified"
+                    )
+                elif self._admission_snapshot_epoch() != (
+                    adm_before,
+                    rec_before,
+                ) or not self._oms.commit_reconciled(expected_epoch=rec_before):
+                    self._oms.reconciled = False
+                    self._last_error = (
+                        "auth_locked"
+                        if self._oms.auth_locked
+                        else "reconcile_superseded_by_disconnect"
+                    )
                 else:
-                    self._last_error = "" if ok else "protection_unverified"
+                    self._last_error = ""
             except _SERVICE_ERRORS as exc:
                 self._oms.reconciled = False
                 self._last_error = f"reconcile: {exc}"
@@ -458,10 +475,22 @@ class ExecutorService:
                     and not self._reconcile_run_lock.locked()
                 ):
                     async with self._reconcile_run_lock:
-                        epoch_before = self._admission_epoch
-                        ok = await self._oms.startup_reconciliation()
-                        if self._admission_epoch != epoch_before or not ok:
+                        adm_before, rec_before = self._admission_snapshot_epoch()
+                        ok = await self._oms.startup_reconciliation(
+                            expected_epoch=rec_before, commit_reconciled=False
+                        )
+                        if ok:
+                            await self._refresh_balance()
+                        if (
+                            not ok
+                            or self._admission_snapshot_epoch() != (adm_before, rec_before)
+                            or not self._oms.commit_reconciled(expected_epoch=rec_before)
+                        ):
                             self._oms.reconciled = False
+                            if self._admission_snapshot_epoch() != (adm_before, rec_before):
+                                self._last_error = "reconcile_superseded_by_disconnect"
+                        else:
+                            self._last_error = ""
                 if int(time.time() * 1000) - self._balance_updated_ms > 60_000:
                     await self._refresh_balance()
                 if time.monotonic() - last_fill_sync >= 30.0:

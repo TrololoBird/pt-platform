@@ -181,7 +181,7 @@ def test_invalid_protection_remaining() -> None:
 def test_failed_balance_refresh_blocks_reconciliation(
     service: ExecutorService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def reconcile() -> bool:
+    async def reconcile(**_kw: object) -> bool:
         service._oms.reconciled = True
         return True
 

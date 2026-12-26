@@ -454,7 +454,7 @@ def test_protection_loop_retains_ttl_when_outcome_query_fails(
     partial = AsyncMock()
     monkeypatch.setattr(svc._oms, "process_tp1", partial)
 
-    async def reconcile() -> bool:
+    async def reconcile(**_kw: object) -> bool:
         assert not svc._oms.reconciled
         svc._oms.reconciled = True
         return True
@@ -788,3 +788,56 @@ def test_clean_startup_without_cutoff_skips_historical_pending_plans(
     assert _consumed(svc, "old_pending_backlog") is None
     assert _consumed(svc, "fresh_after_start") == ("WORKING", "")
     _mock(svc._gw.create_entry_order).assert_awaited_once()
+
+
+def test_ws_disconnect_during_reconcile_or_balance_refresh_never_exposes_entry_allowed(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = service
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = True
+
+    # Case 1: WS disconnects during startup_reconciliation.
+    reconciled_seen_during_balance: list[bool] = []
+
+    async def rec_with_disconnect(
+        *, expected_epoch: int | None = None, commit_reconciled: bool = True
+    ) -> bool:
+        assert commit_reconciled is False
+        assert expected_epoch is not None
+        svc._invalidate_admission(orders_ok=False, reason="ws_drop_during_reconcile")
+        return False
+
+    async def bal_probe() -> None:
+        reconciled_seen_during_balance.append(svc._oms.reconciled)
+
+    orig_startup_rec = svc._oms.startup_reconciliation
+    monkeypatch.setattr(svc._oms, "startup_reconciliation", rec_with_disconnect)
+    monkeypatch.setattr(svc, "_refresh_balance", bal_probe)
+    asyncio.run(svc._reconcile_after_disconnect("init_drop"))
+    assert svc._oms.reconciled is False
+    assert svc._can_accept_new_entries(_now())[0] is False
+    assert svc._last_error in ("reconcile_superseded_by_disconnect", "protection_unverified")
+    assert reconciled_seen_during_balance == []
+
+    # Case 2: real startup_reconciliation succeeds, WS drops during _refresh_balance().
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = True
+    monkeypatch.setattr(svc._oms, "startup_reconciliation", orig_startup_rec)
+    monkeypatch.setattr(svc._oms, "resolve_non_terminal_orders", AsyncMock(return_value=True))
+    monkeypatch.setattr(svc._oms, "sync_recent_fills", AsyncMock())
+    monkeypatch.setattr(svc._oms, "process_protection_pending", AsyncMock(return_value=True))
+    monkeypatch.setattr(svc._gw, "fetch_open_orders", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc._gw, "fetch_positions", AsyncMock(return_value=[]))
+
+    async def bal_with_disconnect() -> None:
+        # Must NEVER observe reconciled=True before commit_reconciled runs!
+        reconciled_seen_during_balance.append(svc._oms.reconciled)
+        svc._invalidate_admission(positions_ok=False, reason="ws_drop_during_balance")
+
+    monkeypatch.setattr(svc, "_refresh_balance", bal_with_disconnect)
+    asyncio.run(svc._reconcile_after_disconnect("second_drop"))
+    assert reconciled_seen_during_balance == [False]
+    assert svc._oms.reconciled is False
+    assert svc._can_accept_new_entries(_now())[0] is False
+    assert svc._last_error in ("reconcile_superseded_by_disconnect", "protection_unverified")

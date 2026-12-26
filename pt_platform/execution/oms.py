@@ -5,6 +5,7 @@ restart recovery (P0.7), atomic risk reservation (P0.8), P0 isolation (P0.9), an
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import sqlite3
@@ -127,6 +128,15 @@ def _make_unique_coid(plan_id: str, tag: str) -> str:
     clean = plan_id.replace("-", "")[:16]
     uid = uuid.uuid4().hex[:8]
     return f"pt_{clean}_{tag}_{uid}"[:36]
+
+
+def _make_deterministic_coid(plan_id: str, tag: str) -> str:
+    """Deterministic clientOrderId for idempotent pre-POST IN_FLIGHT intents."""
+    clean = plan_id.replace("-", "")
+    if len(clean) > 14 or ":" in plan_id:
+        digest = hashlib.sha256(plan_id.encode()).hexdigest()[:14]
+        clean = digest
+    return f"pt_{clean}_{tag}"[:36]
 
 
 class OrderManagementSystem:
@@ -328,11 +338,26 @@ class OrderManagementSystem:
             entry,
         )
 
-    async def startup_reconciliation(self) -> bool:
+    def commit_reconciled(self, *, expected_epoch: int) -> bool:
+        """Atomically enable `reconciled` only if epoch is unchanged and auth is unlocked."""
+        if self.reconcile_epoch != expected_epoch or self.auth_locked:
+            return False
+        self._reconciled = True
+        self.last_reconcile_ms = int(time.time() * 1000)
+        return True
+
+    async def startup_reconciliation(
+        self,
+        *,
+        expected_epoch: int | None = None,
+        commit_reconciled: bool = True,
+    ) -> bool:
         """Reconcile ALL non-terminal orders, positions, protection & fills before enabling entries.
 
-        Returns True ONLY if all BOT positions are verified protected (P0.6 & P0.7).
+        Returns True ONLY if all BOT positions are verified protected (P0.6 & P0.7) and the
+        reconciliation epoch was not superseded while awaiting exchange I/O.
         """
+        start_epoch = self.reconcile_epoch if expected_epoch is None else expected_epoch
         now_ms = int(time.time() * 1000)
 
         # 1. Resolve ALL non-terminal BOT orders first (QUEUED/IN_FLIGHT/SUBMITTED/WORKING/PARTIAL)
@@ -471,9 +496,16 @@ class OrderManagementSystem:
         if not pending_ok:
             all_ok = False
 
-        self.reconciled = all_ok
-        self.last_reconcile_ms = int(time.time() * 1000)
-        return all_ok
+        if self.reconcile_epoch != start_epoch or self.auth_locked:
+            self.reconciled = False
+            return False
+        if not all_ok:
+            self.reconciled = False
+            return False
+        if commit_reconciled:
+            self._reconciled = True
+            self.last_reconcile_ms = int(time.time() * 1000)
+        return True
 
     async def resolve_non_terminal_orders(self) -> bool:
         """Resolve QUEUED/IN_FLIGHT/SUBMITTED/WORKING/PARTIALLY_FILLED orders by both IDs (P0.7)."""
@@ -897,7 +929,72 @@ class OrderManagementSystem:
                     return False
                 remaining = await current_qty()
                 if remaining:
-                    emergency_id = _make_unique_coid(plan_id, "emg")
+                    prior_emgs = self._writer.fetchall(
+                        """SELECT client_order_id, status FROM orders
+                           WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                             AND plan_id=? AND owner='BOT' AND role='EMERGENCY'
+                           ORDER BY created_at_ms ASC, client_order_id ASC""",
+                        (*scope, plan_id),
+                    )
+                    non_term = (
+                        "IN_FLIGHT",
+                        "QUEUED",
+                        "SUBMITTED",
+                        "WORKING",
+                        "PARTIALLY_FILLED",
+                    )
+                    for prow in prior_emgs:
+                        p_status = str(prow["status"])
+                        if p_status == "IN_FLIGHT":
+                            can_retry = await self._reconcile_emergency_in_flight(
+                                symbol=symbol,
+                                ps=ps,
+                                plan_id=plan_id,
+                                attempt=str(prow["client_order_id"]),
+                                expected_qty=remaining,
+                            )
+                            if not can_retry:
+                                self._safe_emit_p0(
+                                    f"Emergency close pending reconciliation on {symbol}",
+                                    symbol=symbol,
+                                )
+                                return False
+                            remaining = await current_qty()
+                            if not remaining:
+                                return False
+                        elif p_status in non_term:
+                            self._safe_emit_p0(
+                                f"Emergency close already {p_status} on {symbol}",
+                                symbol=symbol,
+                            )
+                            return False
+                    next_seq = len(prior_emgs) + 1
+                    emergency_id = _make_deterministic_coid(
+                        plan_id, f"emg_{ps.lower()}_{next_seq}"
+                    )
+                    now_emg = int(time.time() * 1000)
+                    with self._writer.transaction() as conn:
+                        conn.execute(
+                            """INSERT INTO orders (
+                                client_order_id, account_id, mode, exchange_order_id,
+                                plan_id, symbol, side, order_type, owner, role,
+                                reduce_only, position_side, status, price, amount, filled,
+                                created_at_ms, updated_at_ms, raw_error
+                            ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'MARKET', 'BOT', 'EMERGENCY', 1, ?,
+                                      'IN_FLIGHT', NULL, ?, 0.0, ?, ?, '')""",
+                            (
+                                emergency_id,
+                                self.account_id,
+                                self.mode,
+                                plan_id,
+                                symbol,
+                                close_side.upper(),
+                                ps,
+                                remaining,
+                                now_emg,
+                                now_emg,
+                            ),
+                        )
                     response = await self._gw.emergency_close_position(
                         symbol=symbol,
                         close_side=close_side,
@@ -2009,6 +2106,105 @@ class OrderManagementSystem:
             refreshed_qty,
             Decimal(str(updated["filled"])),
             parse_positive_float(updated["avg_price"]),
+        )
+
+    async def _reconcile_emergency_in_flight(
+        self,
+        *,
+        symbol: str,
+        ps: str,
+        plan_id: str,
+        attempt: str,
+        expected_qty: float,
+    ) -> bool:
+        """Verify an IN_FLIGHT EMERGENCY close order on exchange before allowing any retry.
+
+        Returns True ONLY when exchange proves zero emergency order/fill and full qty intact.
+        """
+        try:
+            fetched = await self._gw.fetch_order_by_client_id(attempt, symbol)
+        except ccxt.OrderNotFound:
+            await self.sync_recent_fills(symbol)
+            if symbol in self.fill_gaps:
+                return False
+            emg_fill = self._writer.fetchone(
+                """SELECT SUM(amount) AS qty FROM fills WHERE account_id=? AND mode=? AND symbol=?
+                   AND position_side=? AND client_order_id=?""",
+                (self.account_id, self.mode, symbol, ps, attempt),
+            )
+            fill_qty = (
+                float(emg_fill["qty"])
+                if emg_fill is not None and emg_fill["qty"] is not None
+                else 0.0
+            )
+            if fill_qty > 0.0:
+                now_ms = int(time.time() * 1000)
+                with self._writer.transaction() as conn:
+                    conn.execute(
+                        """UPDATE orders SET status='FILLED',
+                           filled=MAX(filled, ?), updated_at_ms=?,
+                           raw_error='EMERGENCY IN_FLIGHT matched fill on exchange'
+                           WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                             AND client_order_id=? AND owner='BOT' AND role='EMERGENCY'""",
+                        (fill_qty, now_ms, self.account_id, self.mode, symbol, ps, attempt),
+                    )
+                return False
+            matched_pos = False
+            for pos in await self._gw.fetch_positions([symbol]):
+                _, side, q = parse_position_state(pos, hedged=self._gw.hedged)
+                if pos.get("symbol") == symbol and side == ps:
+                    matched_pos = True
+                    if q is None or q < expected_qty:
+                        return False
+            if not matched_pos:
+                return False
+            now_ms = int(time.time() * 1000)
+            with self._writer.transaction() as conn:
+                conn.execute(
+                    """UPDATE orders SET status='REJECTED', updated_at_ms=?,
+                       raw_error='EMERGENCY IN_FLIGHT verified absent on exchange'
+                       WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                         AND client_order_id=? AND owner='BOT' AND role='EMERGENCY'
+                         AND status='IN_FLIGHT'""",
+                    (now_ms, self.account_id, self.mode, symbol, ps, attempt),
+                )
+            return True
+        except _RECONCILIATION_ERRORS as exc:
+            LOGGER.warning(
+                "EMERGENCY in-flight reconciliation deferred for %s (%s): %s",
+                attempt,
+                symbol,
+                exc,
+            )
+            return False
+
+        now_ms = int(time.time() * 1000)
+        with self._writer.transaction() as conn:
+            _, _, key = upsert_order_conn(
+                conn,
+                {**fetched, "symbol": symbol, "clientOrderId": attempt, "positionSide": ps},
+                account_id=self.account_id,
+                mode=self.mode,
+                plan_id=plan_id,
+                now_ms=now_ms,
+                hedged=self._gw.hedged,
+            )
+            conn.execute(
+                """UPDATE orders SET owner='BOT', role='EMERGENCY', reduce_only=1, plan_id=?
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                     AND client_order_id=? AND owner='BOT'""",
+                (plan_id, self.account_id, self.mode, symbol, ps, key),
+            )
+        row = self._writer.fetchone(
+            """SELECT status, filled FROM orders
+               WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                 AND client_order_id=?""",
+            (self.account_id, self.mode, symbol, ps, key),
+        )
+        return (
+            row is not None
+            and str(row["status"]) in ("CANCELLED", "EXPIRED", "REJECTED")
+            and float(row["filled"] or 0.0) == 0.0
         )
 
     async def _reconcile_tp1_in_flight(

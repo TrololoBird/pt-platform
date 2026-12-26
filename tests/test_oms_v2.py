@@ -1426,3 +1426,212 @@ def test_tp1_timeout_persists_intent_and_second_cycle_never_double_sends(tmp_pat
         # Second cycle must NOT send a second MARKET 50% order while exchange state is uncertain!
         asyncio.run(oms.process_tp1())
         assert calls == 1
+
+
+def test_emergency_close_timeout_persists_in_flight_and_blocks_duplicate_post_until_reconciled(
+    tmp_path: Path,
+) -> None:
+    import ccxt
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [
+            {"symbol": symbol, "side": "long", "contracts": 1.0, "markPrice": 3000.0}
+        ]
+        gateway.fail_sl = True
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+
+        emg_calls = 0
+
+        async def emergency_send(**kw: Any) -> dict[str, Any]:
+            nonlocal emg_calls
+            emg_calls += 1
+            if emg_calls == 1:
+                raise ccxt.RequestTimeout("emergency close timeout")
+            return {
+                "id": "emg_ex_2",
+                "clientOrderId": kw["client_order_id"],
+                "symbol": kw["symbol"],
+                "side": kw["close_side"],
+                "type": "market",
+                "status": "closed",
+                "amount": kw["amount"],
+                "filled": kw["amount"],
+                "reduceOnly": True,
+                "positionSide": "BOTH",
+            }
+
+        lookup_calls = 0
+
+        async def lookup_order(coid: str, symbol: str) -> dict[str, Any]:
+            nonlocal lookup_calls
+            lookup_calls += 1
+            _ = (coid, symbol)
+            if lookup_calls == 1:
+                raise ccxt.RequestTimeout("lookup uncertain")
+            raise ccxt.OrderNotFound("verified absent")
+
+        gateway.emergency_close_position = emergency_send
+        gateway.fetch_order_by_client_id = lookup_order
+
+        # 1st attempt: IN_FLIGHT row persisted before POST; POST raises RequestTimeout.
+        ok1 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok1 is False
+        assert emg_calls == 1
+        row = writer.fetchone(
+            "SELECT status, owner, role, client_order_id FROM orders WHERE role='EMERGENCY'"
+        )
+        assert row is not None
+        assert (str(row["status"]), str(row["owner"]), str(row["role"])) == (
+            "IN_FLIGHT",
+            "BOT",
+            "EMERGENCY",
+        )
+        coid_emg = str(row["client_order_id"])
+
+        # 2nd attempt: uncertain lookup MUST block duplicate POST.
+        ok2 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok2 is False
+        assert emg_calls == 1
+
+        # 3rd attempt: OrderNotFound + zero fills + full qty intact reconciles #1 -> REJECTED
+        # and allocates a FRESH sequenced client_order_id (#2 -> FILLED).
+        ok3 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok3 is False
+        assert emg_calls == 2
+        all_emg = writer.fetchall(
+            """SELECT client_order_id, status, exchange_order_id FROM orders
+               WHERE role='EMERGENCY' ORDER BY created_at_ms ASC, client_order_id ASC"""
+        )
+        assert len(all_emg) == 2
+        assert str(all_emg[0]["client_order_id"]) == coid_emg
+        assert str(all_emg[0]["status"]) == "REJECTED"
+        assert str(all_emg[1]["client_order_id"]) != coid_emg
+        assert str(all_emg[1]["status"]) == "FILLED"
+        assert str(all_emg[1]["exchange_order_id"]) == "emg_ex_2"
+
+
+def test_emergency_close_empty_position_snapshot_and_working_row_block_retry(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import ccxt
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [
+            {"symbol": symbol, "side": "long", "contracts": 1.0, "markPrice": 3000.0}
+        ]
+        gateway.fail_sl = True
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+
+        # Seed an IN_FLIGHT EMERGENCY row
+        writer.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, exchange_order_id,
+                plan_id, symbol, side, order_type, owner, role,
+                reduce_only, position_side, status, price, amount, filled,
+                created_at_ms, updated_at_ms, raw_error
+            ) VALUES ('pt_emg_1', ?, ?, NULL, 'plan_eth_1', ?, 'SELL', 'MARKET',
+                      'BOT', 'EMERGENCY', 1, 'BOTH', 'IN_FLIGHT', NULL, 1.0, 0.0, 1, 1, '')""",
+            (oms.account_id, oms.mode, symbol),
+        )
+        gateway.fetch_order_by_client_id = AsyncMock(side_effect=ccxt.OrderNotFound("missing"))
+        orig_fetch_positions = gateway.fetch_positions
+        pos_calls = 0
+
+        async def flaky_positions(symbols: list[str] | None = None) -> list[dict[str, Any]]:
+            nonlocal pos_calls
+            pos_calls += 1
+            # Call 1 is repair() initial qty, call 2 is current_qty(), call 3 is inside
+            # _reconcile_emergency_in_flight() after OrderNotFound.
+            if pos_calls == 3:
+                return []
+            return await orig_fetch_positions(symbols)
+
+        emg_calls = 0
+
+        async def count_emg(**_kw: Any) -> dict[str, Any]:
+            nonlocal emg_calls
+            emg_calls += 1
+            return {}
+
+        gateway.fetch_positions = flaky_positions
+        gateway.emergency_close_position = count_emg
+        ok = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok is False
+        assert emg_calls == 0
+        assert pos_calls >= 3
+        gateway.fetch_order_by_client_id.assert_awaited_once()
+        row = writer.fetchone("SELECT status FROM orders WHERE client_order_id='pt_emg_1'")
+        assert row is not None and str(row["status"]) == "IN_FLIGHT"
+
+        # Transitioning prior EMERGENCY to WORKING must ALSO block duplicate POST.
+        writer.execute("UPDATE orders SET status='WORKING' WHERE client_order_id='pt_emg_1'")
+        gateway.fetch_positions = orig_fetch_positions
+        ok_w = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok_w is False
+        assert emg_calls == 0
