@@ -41,7 +41,6 @@ OrderOwner = Literal["BOT", "EXTERNAL"]
 OrderRole = Literal["ENTRY", "SL", "TP", "TP1", "EMERGENCY"]
 ExecMode = Literal["LIVE"]
 MarketKind = Literal["futures", "spot"]
-GridWeightingMode = Literal["equal_risk", "notional_asymmetric"]
 CmeSessionMode = Literal["5-day", "7-day"]
 DecisionVerdict = Literal[
     "PLAN_FORMED",
@@ -367,7 +366,6 @@ def cme_market_schedule(
     now_ms: int,
     *,
     session_mode: CmeSessionMode = "7-day",
-    weekend_cancel_before_open_hours: float = 3.0,
 ) -> dict[str, Any]:
     """Evaluate America/Chicago CME trading session state for 5-day vs 7-day schedules."""
     now_ct = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).astimezone(_CME_CT)
@@ -383,7 +381,6 @@ def cme_market_schedule(
                 "is_closed": True,
                 "break_kind": "WEEKEND_MAINT",
                 "reopen_ms": int(reopen.astimezone(UTC).timestamp() * 1000),
-                "cancel_weekend_orders": False,
             }
         if wd <= 4 and 960 <= hm < 962:
             reopen = now_ct.replace(hour=16, minute=2, second=0, microsecond=0)
@@ -393,7 +390,6 @@ def cme_market_schedule(
                 "is_closed": True,
                 "break_kind": "DAILY_MAINT",
                 "reopen_ms": int(reopen.astimezone(UTC).timestamp() * 1000),
-                "cancel_weekend_orders": False,
             }
         return {
             "session_mode": "7-day",
@@ -401,7 +397,6 @@ def cme_market_schedule(
             "is_closed": False,
             "break_kind": "OPEN",
             "reopen_ms": now_ms,
-            "cancel_weekend_orders": False,
         }
 
     is_weekend = (wd == 4 and hm >= 960) or wd == 5 or (wd == 6 and hm < 1020)
@@ -419,7 +414,6 @@ def cme_market_schedule(
             "break_kind": "WEEKEND_CLOSE",
             "reopen_ms": reopen_ms,
             "hours_to_open": round(hours_to_open, 3),
-            "cancel_weekend_orders": hours_to_open <= weekend_cancel_before_open_hours,
         }
     if wd <= 3 and 960 <= hm < 1020:
         reopen = now_ct.replace(hour=17, minute=0, second=0, microsecond=0)

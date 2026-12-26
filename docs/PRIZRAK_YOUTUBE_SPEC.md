@@ -406,7 +406,7 @@
 | `setup2_min_rr` | Мин. `R:R` для Сетапа 2 (флет от границы к границе) | `3.0` (`SOURCE_CONFIRMED`, `1:3`, оптимум `5.0`) | `R-27` |
 | `setup1_min_rr_hint` | Целевой ориентир `R:R` для Сетапа 1 (ПОК-уровни) | `3.0` gross (`SOURCE_CONFIRMED` рекомендация PDF стр. 9, не жёсткое вето в **Ролик 9**) | `R-10`, `R-27` |
 | `cme_session_mode` | Тип торговой сессии подключённого фида CME (`"5-day"` vs `"7-day"`) | `"7-day"` (`24/7` на CME с 29.05.2026) или `"5-day"` (при пятидневном графике как в **Ролик 15**; `HISTORICAL_EXTERNAL_CONTRACT` для правил выходного дня **Ролик 10**) | `R-17`, `R-18`, `R-19`, `R-41`, `R-42`, `R-50` |
-| `weekend_cancel_before_open_hours` | Снятие отложек выходного дня до открытия `5-day` CME | `2–4` ч (`DISCRETIONARY`, без жёсткой константы `3 ч`; только при `cme_session_mode="5-day"`) | `R-19` |
+| `cme_session_mode` | Календарь сессии CME (`7-day` с 29.05.2026 vs исторический `5-day`) | `"7-day"` / `"5-day"` (`HISTORICAL_EXTERNAL_CONTRACT`; автоматическая отмена выходных заявок удалена) | `R-19` |
 | `cme_tz` / `cme_basis_normalized` | Таймзона календаря CME и проверка касаний в координатах CME | `"America/Chicago"` / `true` (`SOURCE_CONFIRMED`) | `R-17`, `R-18`, `R-41`, `R-42`, `R-50` |
 | `max_concurrent_risk_pct` | Макс. одномоментный риск открытых позиций вне БУ + активных отложек при дампе `-50…99%` | `0.05`–`0.10` (`ENGINEERING_CALIBRATION`, `<=` остатку `max_weekly_loss_pct`) | `R-47` |
 | `max_weekly_loss_pct` | Лимит реализованного убытка за неделю | `0.15` (`ENGINEERING_CALIBRATION`; диапазон `0.10–0.20` у автора в **Ролик 23** — `DISCRETIONARY`) | `R-47` |

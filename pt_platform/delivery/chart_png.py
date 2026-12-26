@@ -17,7 +17,7 @@ import logging
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import matplotlib
 
@@ -31,7 +31,7 @@ from matplotlib.patches import Rectangle
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.disbalance_zones import compute_disbalance_zones
 from pt_platform.indicators.liq_heatmap import compute_liq_heatmap
-from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liquidity_detector
 from pt_platform.indicators.neon_channel import compute_neon_channel
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
@@ -63,6 +63,10 @@ class ChartRenderRequest:
     sl_price: float | None = None
     tp_price: float | None = None
     tp1_price: float | None = None
+    tick_size: float = 0.0
+    volume_bars: OHLCVArrays | None = None
+    volume_source_tf: str = ""
+    aged_zones: tuple[LiquidityZone, ...] = ()
 
 
 def _slice_tail(ohlcv: OHLCVArrays, max_bars: int) -> OHLCVArrays:
@@ -131,9 +135,22 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     show_rev = ("reversal" in layer_set) if layer_set is not None else is_spot
 
     ld_res = (
-        compute_liquidity_detector(full, market=req.market, symbol=req.symbol, tf=req.tf)
+        compute_liquidity_detector(
+            full,
+            market=req.market,
+            symbol=req.symbol,
+            tf=req.tf,
+            volume_bars=req.volume_bars,
+            volume_source_tf=req.volume_source_tf,
+            tick_size=req.tick_size,
+        )
         if show_liq else None
     )
+    if ld_res is not None and req.aged_zones:
+        existing_ids = {z.zone_id for z in ld_res.zones}
+        extra = tuple(z for z in req.aged_zones if z.zone_id not in existing_ids)
+        if extra:
+            ld_res = replace(ld_res, zones=extra + ld_res.zones)
     hm_res = compute_liq_heatmap(full, force_orders=req.force_orders) if show_hm else None
     nc_res = compute_neon_channel(full) if show_neon else None
     pd_res = compute_peak_dump(full) if show_pd else None
@@ -214,16 +231,10 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     or z.construct == "PP_EARLY"
                 ):
                     continue
-                is_early_pp = False
                 z_start = max(z.start_idx - start_off, 0)
                 z_end = n - 1
                 w = max(z_end - z_start + 1, 1)
-                if is_early_pp:
-                    col, alpha = "#64748b", 0.08
-                elif z.direction == "BULL":
-                    col, alpha = "#149e63", 0.18
-                else:
-                    col, alpha = "#dc4444", 0.18
+                col, alpha = ("#149e63", 0.18) if z.direction == "BULL" else ("#dc4444", 0.18)
                 ax.add_patch(
                     Rectangle(
                         (z_start - 0.4, z.bottom),
@@ -231,7 +242,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                         max(z.top - z.bottom, p_span * 0.002),
                         facecolor=col,
                         edgecolor=col,
-                        linestyle="--" if is_early_pp else "-",
+                        linestyle="-",
                         alpha=alpha,
                         linewidth=0.8,
                         zorder=2,
@@ -241,9 +252,9 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                     [z_start, z_end],
                     [z.poc, z.poc],
                     color=col,
-                    linestyle="--" if (z.kind == "PP" or is_early_pp) else "-",
+                    linestyle="--" if z.kind == "PP" else "-",
                     linewidth=1.2,
-                    alpha=0.55 if is_early_pp else 0.85,
+                    alpha=0.85,
                     zorder=3,
                 )
 

@@ -199,6 +199,65 @@ test("closed outcomes and HTF map have no timer or cooldown", () => {
   assert.doesNotMatch(render(),/Peak & Dump/);
 });
 
+test("signal stats summary separates incomplete_count, expired_no_fill_count, and oms_covered_count", () => {
+  require("../pt_platform/delivery/static/signal-stats.js");
+  const html = window.PTSignalStats.summary({
+    total_signals: 10, filled_count: 5, fill_rate_pct: 50, active_count: 1,
+    winrate_pct: 60, total_net_r: 2.5, oms_total_net_r: 1.8, avg_net_r: 0.5, oms_avg_net_r: 0.45,
+    tp1_hit_count: 2, tp1_rate_pct: 40, oms_be_saved_count: 1, avg_mfe_r: 1.5, avg_mae_r: 0.6,
+    pending_count: 2, cancelled_before_fill_count: 1, expired_no_fill_count: 1,
+    incomplete_count: 1, closed_count: 4, tp_count: 2, sl_count: 2,
+    oms_covered_count: 3, five_minute_count: 3, native_count: 1, excursion_count: 4,
+    same_bar_conflict_count: 0, profit_factor_r: 2.0, oms_profit_factor_r: 1.8,
+  });
+  assert.match(html, /Не забраны 1/);
+  assert.match(html, /Неполные данные 1/);
+  assert.match(html, /Охват OMS 3/);
+});
+
+test("index splits layers into Prizrak core and auxiliary analysis with spot plans container", () => {
+  const html = require("node:fs").readFileSync("pt_platform/delivery/static/index.html", "utf8");
+  assert.match(html, /Основа Prizrak_Trade/);
+  assert.match(html, /Вспомогательный анализ терминала/);
+  assert.match(html, /id="spot-plans-panel"/);
+  const app = require("node:fs").readFileSync("pt_platform/delivery/static/app.js", "utf8");
+  assert.match(app, /\/api\/spot-plans/);
+  assert.match(app, /chip-stale/);
+});
+
+test("renderSpotPlansPanel formats cash_reserve_pct as percentage points without double x100", () => {
+  let rendered = "";
+  const panel = {
+    set innerHTML(v) { rendered = v; },
+    get innerHTML() { return rendered; },
+    querySelectorAll() { return []; },
+  };
+  const api = terminalFunctions(["renderSpotPlansPanel"], {
+    state: {
+      filters: { bingxOnly: false },
+      tabData: {
+        spotPlans: {
+          items: [{
+            symbol: "ETH/USDT", futures_symbol: "ETH/USDT:USDT", status: "NO_DEEPER_STRUCTURAL_LEVELS",
+            pools: [{ pool: 1, target_price: 2000, level_source: "1D", weight: 0.3 }],
+            target_x2_price: 4000, cash_reserve_pct: 70.0,
+          }],
+        },
+      },
+    },
+    document: { getElementById: (id) => (id === "spot-plans-panel" ? panel : null) },
+    isBingxSymbol: () => true,
+    tickerHtml: (s) => s,
+    fmtNum: String,
+    escapeHtml: String,
+    selectView() {},
+  });
+  api.renderSpotPlansPanel();
+  assert.match(rendered, /30%/);
+  assert.match(rendered, /Кэш-резерв: <strong>70%<\/strong>/);
+  assert.doesNotMatch(rendered, /7000%/);
+});
+
 test("only historical traces carry the archive label", () => {
   const el = {};
   const {renderBarTime} = terminalFunctions(["renderBarTime"], {
@@ -539,7 +598,7 @@ test("renderReversalTab BingX filter checks futures_symbol rather than spot symb
       ["ALT/USDT:USDT", { tradable_on_bingx: false }],
     ]),
   };
-  const api = terminalFunctions(["isBingxSymbol", "renderReversalTab"], {
+  const api = terminalFunctions(["isBingxSymbol", "renderSpotPlansPanel", "renderReversalTab"], {
     state,
     MOBILE_PAGE_SIZE: 50,
     document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },

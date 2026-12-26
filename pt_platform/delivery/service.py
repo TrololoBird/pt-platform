@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import time
+from dataclasses import replace
 from typing import cast
 
 import aiohttp
@@ -29,7 +30,11 @@ from pt_platform.delivery.telegram import (
     truncate_safe_html,
 )
 from pt_platform.delivery.web_api import create_app
+from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.liquidity_detector import LiquidityZone
 from pt_platform.storage.db import ReadOnlyPool
+from pt_platform.storage.market_store import load_frvp_source_bars
+from pt_platform.storage.structural_zones import load_active_structural_zones
 
 LOGGER = logging.getLogger("pt_platform.delivery.service")
 
@@ -351,6 +356,42 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
             raw_tp1 = meta.get("tp1_price")
             if isinstance(raw_tp1, (int, float)) and not isinstance(raw_tp1, bool) and raw_tp1 > 0:
                 tp1 = float(raw_tp1)
+    tick_size = 0.0
+    vol_bars: OHLCVArrays | None = None
+    vol_tf = ""
+    aged_zones: tuple[LiquidityZone, ...] = ()
+    if market == "futures" and len(ohlcv) > 0:
+        inst_row = runtime.market_pool.fetchone(
+            "SELECT tick_size FROM instruments WHERE symbol = ?;", (symbol,)
+        )
+        if inst_row is not None and inst_row[0]:
+            tick_size = float(inst_row[0])
+        bar_close_ts = (
+            int(ohlcv.close_ts[-1])
+            if ohlcv.close_ts is not None
+            else int(ohlcv.open_ts[-1]) + TF_MS[tf] - 1
+        )
+        if tf in ("15m", "1h", "4h", "1d"):
+            vol_bars, vol_tf = load_frvp_source_bars(
+                runtime.market_pool,
+                symbol,
+                tf,
+                min_open_ts=int(ohlcv.open_ts[0]),
+                max_close_ts=bar_close_ts,
+            )
+        try:
+            aged_entries = load_active_structural_zones(
+                runtime.market_pool,
+                symbol,
+                tf,
+                before_open_ts=int(ohlcv.open_ts[0]),
+                max_confirmed_ts=bar_close_ts,
+                max_updated_ts=bar_close_ts,
+            )
+            aged_zones = tuple(replace(z, confirmed_idx=-1) for z, *_ in aged_entries)
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                LOGGER.warning("structural_zones lookup failed for %s %s: %s", symbol, tf, exc)
     return ChartRenderRequest(
         symbol=symbol,
         tf=tf,
@@ -364,6 +405,10 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
         sl_price=sl,
         tp_price=tp,
         tp1_price=tp1,
+        tick_size=tick_size,
+        volume_bars=vol_bars,
+        volume_source_tf=vol_tf,
+        aged_zones=aged_zones,
         layers=("reversal",)
         if market == "spot"
         else ("liquidity", "heatmap", "peak_dump", "disbalance"),

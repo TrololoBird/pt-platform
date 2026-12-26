@@ -698,3 +698,288 @@ def test_health_marks_stale_monitoring_denylist_and_logs_warning(
     )
     data_fresh = asyncio.run(_get_health(fresh_cfg))
     assert data_fresh["monitoring_denylist_stale"] is False
+
+
+def test_f13_chart_request_passes_frvp_and_aged_zones_and_renders_png(tmp_path: Path) -> None:
+    """F13: _load_chart_request forwards tick_size/volume_bars/aged_zones; PNG renders them."""
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.core.types import TF_MS
+    from pt_platform.delivery.chart_png import render_chart_png_sync
+    from pt_platform.delivery.service import _load_chart_request
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        bounds = writer.fetchone("SELECT MIN(open_ts), MAX(open_ts), MAX(close_ts) FROM candles")
+        assert bounds is not None
+        first_open, bar_open, bar_close = int(bounds[0]), int(bounds[1]), int(bounds[2])
+        writer.execute("UPDATE instruments SET tick_size=0.5 WHERE symbol='BTC/USDT:USDT'")
+        m5_step = TF_MS["5m"]
+        rows_5m = [
+            (
+                "BTC/USDT:USDT", "5m", t, t + m5_step - 1,
+                100.0, 101.0, 99.0, 100.5, 50.0, 5000.0, 2500.0, 10,
+            )
+            for t in range(first_open, bar_close + 1, m5_step)
+        ]
+        with writer.transaction() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows_5m
+            )
+            conn.execute(
+                """INSERT INTO structural_zones (
+                    symbol, tf, zone_id, kind, construct, direction, state,
+                    bottom, top, poc, val, vah, start_ts, end_ts, confirmed_ts,
+                    touches, updated_at_ms
+                ) VALUES (
+                    'BTC/USDT:USDT', '1h', 'z_aged_f13', 'BASE', 'PURE_BASE', 'BULL', 'ACTIVE',
+                    99.0, 101.0, 100.0, 99.2, 100.8, -100000, -50000, -40000, 4, ?
+                )""",
+                (bar_close,),
+            )
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        raw = dumps_str(
+            {"market": "futures", "symbol": "BTC/USDT:USDT", "tf": "1h", "bar_open_ms": bar_open}
+        )
+        req = _load_chart_request(rt, raw, "signals")
+        assert req.tick_size == 0.5
+        assert req.volume_source_tf == "5m" and req.volume_bars is not None
+        assert [z.zone_id for z in req.aged_zones] == ["z_aged_f13"]
+        png = render_chart_png_sync(req)
+        assert png.startswith(b"\x89PNG") and len(png) > 1000
+    finally:
+        rt.close()
+
+
+def test_f18_cache_keys_invalidate_on_mid_window_mutation_and_lru_evicts(tmp_path: Path) -> None:
+    """F18: mid-window bar/volume mutations invalidate HigherTimeframes & DeliveryRuntime caches."""
+    import numpy as np
+
+    from pt_platform.core.types import TF_MS
+    from pt_platform.indicators.common import OHLCVArrays
+    from pt_platform.strategies.higher_timeframes import HigherTimeframes
+
+    def _mk_arr(mid_vol: float) -> OHLCVArrays:
+        n = 30
+        step = TF_MS["1h"]
+        opens = np.arange(n, dtype=np.int64) * step
+        vals = np.full(n, 100.0, dtype=np.float64)
+        vol = np.full(n, 100.0, dtype=np.float64)
+        vol[10] = mid_vol
+        return OHLCVArrays(
+            open_ts=opens, close_ts=opens + step - 1, open=vals, high=vals + 1.0,
+            low=vals - 1.0, close=vals, volume=vol, quote_volume=vol * 100.0,
+            taker_buy_quote_volume=vol * 50.0,
+        )
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        htf = HigherTimeframes(writer)
+        r1 = htf.native_liquidity("BTC/USDT:USDT", "1h", _mk_arr(100.0), tick_size=0.01)
+        r2 = htf.native_liquidity("BTC/USDT:USDT", "1h", _mk_arr(100.0), tick_size=0.01)
+        r3 = htf.native_liquidity("BTC/USDT:USDT", "1h", _mk_arr(999.0), tick_size=0.01)
+        assert r1 is r2
+        assert r3 is not r1
+
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        with DBWriter(dbs.market_db) as writer:
+            bounds = writer.fetchone(
+                "SELECT MIN(open_ts), MAX(close_ts) FROM candles WHERE tf='1h'"
+            )
+            assert bounds is not None
+            first_open, bar_close = int(bounds[0]), int(bounds[1])
+            m5_step = TF_MS["5m"]
+            rows_5m = [
+                (
+                    "BTC/USDT:USDT", "5m", t, t + m5_step - 1,
+                    100.0, 101.0, 99.0, 100.5, 50.0, 5000.0, 2500.0, 10,
+                )
+                for t in range(first_open, bar_close + 1, m5_step)
+            ]
+            with writer.transaction() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows_5m
+                )
+        ind1 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        ind2 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert ind1 is ind2
+        with DBWriter(dbs.market_db) as writer:
+            writer.execute(
+                "UPDATE candles SET high=109.0 "
+                "WHERE symbol='BTC/USDT:USDT' AND tf='5m' AND open_ts=?",
+                (first_open + m5_step * 2,),
+            )
+        ind3 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert ind3 is not ind1
+        # OrderedDict LRU keeps most-recently-used entry when capacity (64) is exceeded.
+        for i in range(70):
+            sym = f"SYM{i}/USDT:USDT"
+            with DBWriter(dbs.market_db) as writer:
+                writer.execute(
+                    "INSERT OR IGNORE INTO instruments SELECT ?,?,?,?,tick_size,step_size,"
+                    "min_qty,min_notional,price_precision,amount_precision,volume_24h_usdt,"
+                    "tradable_on_bingx,tradable_on_bingx_live,bingx_checked_ms,is_active,"
+                    "updated_at_ms FROM instruments WHERE symbol='BTC/USDT:USDT'",
+                    (sym, f"SYM{i}USDT", f"SYM{i}", "USDT"),
+                )
+                writer.execute(
+                    "INSERT OR REPLACE INTO candles "
+                    "SELECT ?,tf,open_ts,close_ts,open,high,low,close,"
+                    "volume,quote_volume,taker_buy_quote_volume,trades_count FROM candles "
+                    "WHERE symbol='BTC/USDT:USDT' AND tf='1h'",
+                    (sym,),
+                )
+            rt.get_or_compute_indicators(sym, "1h")
+        assert len(rt._ind_cache) == 64
+        assert any(k[0] == "SYM69/USDT:USDT" for k in rt._ind_cache)
+        assert not any(k[0] == "SYM0/USDT:USDT" for k in rt._ind_cache)
+    finally:
+        rt.close()
+
+
+def test_pre_publication_gate_and_spot_planner_no_synthetic_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pt_platform.collector.service as col_svc_mod
+    from pt_platform.collector.close_batch import CloseBatch
+    from pt_platform.collector.service import CollectorService
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.core.types import TF_MS, Candle, Instrument, TickerSnapshot, TradePlan
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+    from pt_platform.strategies.common import StrategyEvaluation
+    from pt_platform.strategies.spot_planner import build_spot_pool_plans
+
+    dbs = DatabasePaths(tmp_path / "m.db", tmp_path / "e.db", tmp_path / "d.db")
+    cfg = PlatformConfig(base_dir=tmp_path, dbs=dbs)
+    svc = CollectorService(cfg)
+    svc._writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+    try:
+        step = TF_MS["15m"]
+        t0 = 1_700_000_000_000 // step * step
+        c_rows = [
+            ("LOW/USDT:USDT", "15m", t0 + i * step, t0 + (i + 1) * step - 1,
+             100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0, 5)
+            for i in range(40)
+        ]
+        with svc._writer.transaction() as conn:
+            conn.executemany(
+                "INSERT INTO candles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", c_rows
+            )
+            conn.executemany(
+                "INSERT INTO candles VALUES ('BB/USDT:USDT',?,?,?,?,?,?,?,?,?,?,?)",
+                [r[1:] for r in c_rows],
+            )
+            conn.execute(
+                """INSERT INTO instruments (
+                    symbol, exchange_id, base, quote, tick_size, step_size,
+                    min_qty, min_notional, price_precision, amount_precision,
+                    volume_24h_usdt, tradable_on_bingx, is_active, updated_at_ms
+                ) VALUES ('LOW/USDT:USDT', 'LOWUSDT', 'LOW', 'USDT', 0.01, 0.1,
+                          0.1, 5.0, 2, 1, 1000000.0, 1, 1, ?)""",
+                (t0,),
+            )
+
+        def _fake_eval(**kwargs: object) -> StrategyEvaluation:
+            sym = str(kwargs["symbol"])
+            bo = t0 + 39 * step
+            return StrategyEvaluation(
+                strategy="profile_strategy", status="PLAN_FORMED", reason_code="OK",
+                direction="LONG",
+                plan=TradePlan(
+                    plan_id=f"p_{sym}", symbol=sym, tf="15m", strategy="profile_strategy",
+                    strategy_bar_ts=bo, direction="LONG", entry_mode="POST_ONLY",
+                    entry_price=100.0, sl_price=98.0, tp_price=106.0, created_at_ms=bo + step - 1,
+                    expires_at_ms=0, risk_scale=0.5, reason="test",
+                    meta_json=dumps_str({"zone_id": f"z_{sym}", "ma_confluence": []}),
+                ),
+            )
+
+        monkeypatch.setattr(col_svc_mod, "evaluate_profile_strategy_detailed", _fake_eval)
+
+        def _tk(sym: str, vol: float, ts: int) -> TickerSnapshot:
+            return TickerSnapshot(
+                symbol=sym, ts_ms=ts, last_price=100.0, mark_price=100.0, index_price=100.0,
+                funding_rate=0.0, next_funding_ts=ts + 3_600_000, volume_24h_usdt=vol,
+                price_change_pct_24h=0.0, ts_ticker_ms=ts, ts_mark_ms=ts,
+            )
+
+        last_low = Candle(
+            "LOW/USDT:USDT", "15m", t0 + 39 * step, t0 + 40 * step - 1,
+            100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0, 5,
+        )
+        svc._inst_map["LOW/USDT:USDT"] = Instrument(
+            "LOW/USDT:USDT", "LOWUSDT", "LOW", "USDT", 0.01, 0.1, 0.1, 5.0,
+            2, 1, 1_000_000.0, tradable_on_bingx=True, tradable_on_bingx_live=True,
+            is_active=True, updated_at_ms=t0,
+        )
+        svc._latest_tickers["LOW/USDT:USDT"] = _tk("LOW/USDT:USDT", 1_000_000.0, last_low.close_ts)
+        svc._batch = CloseBatch()
+        svc._batch.prepare(svc._writer, svc._analysis, last_low)
+        assert svc._evaluate_single_bar_sync(last_low, last_low.close_ts)[0] == 0
+        assert "LOW_VOLUME" in svc._batch.traces[-1].reasons_json
+
+        svc._inst_map["LOW/USDT:USDT"] = Instrument(
+            "LOW/USDT:USDT", "LOWUSDT", "LOW", "USDT", 0.01, 0.1, 0.1, 5.0,
+            2, 1, 50_000_000.0, tradable_on_bingx=False, tradable_on_bingx_live=False,
+            is_active=True, updated_at_ms=t0,
+        )
+        svc._batch = CloseBatch()
+        svc._batch.prepare(svc._writer, svc._analysis, last_low)
+        assert svc._evaluate_single_bar_sync(last_low, last_low.close_ts)[0] == 0
+        assert "NOT_ON_BINGX" in svc._batch.traces[-1].reasons_json
+
+        mon_c = Candle(
+            "BB/USDT:USDT", "15m", t0 + 39 * step, t0 + 40 * step - 1,
+            100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 500.0, 5,
+        )
+        svc._inst_map["BB/USDT:USDT"] = Instrument(
+            "BB/USDT:USDT", "BBUSDT", "BB", "USDT", 0.01, 0.1, 0.1, 5.0,
+            2, 1, 50_000_000.0, tradable_on_bingx=True, tradable_on_bingx_live=True,
+            is_active=True, updated_at_ms=t0,
+        )
+        svc._latest_tickers["BB/USDT:USDT"] = _tk("BB/USDT:USDT", 50_000_000.0, mon_c.close_ts)
+        svc._batch = CloseBatch()
+        svc._batch.prepare(svc._writer, svc._analysis, mon_c)
+        assert svc._evaluate_single_bar_sync(mon_c, mon_c.close_ts)[0] == 0
+        assert "MONITORING_TAG" in svc._batch.traces[-1].reasons_json
+    finally:
+        svc._writer.close()
+
+    # Spot planner: real 1D/1W/Macro Floor levels only — zero STEP_25PCT or CURRENT_ZONE.
+    spot_db = tmp_path / "spot.db"
+    d1 = TF_MS["1d"]
+    t_s = 1_700_000_000_000 // d1 * d1
+    with DBWriter(spot_db) as mdb:
+        mdb.init_schema(MARKET_SCHEMA_SQL)
+        with mdb.transaction() as conn:
+            conn.execute(
+                "INSERT INTO spot_instruments VALUES "
+                "('ETH/USDT','ETHUSDT','ETH','USDT','ETH/USDT:USDT',1,1000),"
+                "('BB/USDT','BBUSDT','BB','USDT','BB/USDT:USDT',1,1000)"
+            )
+            for sym in ("ETH/USDT", "BB/USDT"):
+                for i in range(200):
+                    px = 3_000.0 if i < 185 else 1_800.0
+                    conn.execute(
+                        "INSERT INTO spot_candles_1d VALUES "
+                        "(?,?,?, ?,?,?,?, 1000.0,25000000.0,12000000.0,1)",
+                        (sym, t_s + i * d1, t_s + (i + 1) * d1 - 1, px, px + 80.0, px - 80.0, px),
+                    )
+    plans = build_spot_pool_plans(
+        spot_db, capital_usdt=3_000.0, pool_weights=(0.30, 0.30, 0.30), monitoring_denylist=("BB",)
+    )
+    assert all(p["symbol"] != "BB/USDT" for p in plans)
+    for p in plans:
+        assert p["sl_price"] is None
+        assert p["margin_mode"] == "SPOT_ISOLATED_NO_UTA"
+        for pool in p["pools"]:
+            assert pool["level_source"] not in ("STEP_25PCT", "CURRENT_ZONE")
+        if len(p["pools"]) < 3:
+            assert p["status"] == "NO_DEEPER_STRUCTURAL_LEVELS"
+            assert p["cash_reserve_pct"] > 0.10
+        if len(p["pools"]) >= 2:
+            assert p["pools"][1]["target_price"] <= p["pools"][0]["target_price"] * 0.80 + 1e-6
+    assert build_spot_pool_plans(spot_db, pool_weights=(float("nan"), 0.2, 0.2)) == []

@@ -224,4 +224,34 @@ def test_signal_stats_handles_incomplete_status_without_crashing(tmp_path: Path)
     with ReadOnlyPool(path) as pool:
         page = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=10)
         assert page.summary.total_signals >= 1
-        assert page.summary.expired_no_fill_count >= 1
+        assert page.summary.incomplete_count == 1
+        assert page.summary.expired_no_fill_count == 0
+
+
+def test_f26_oms_metrics_exclude_null_oms_result_r(tmp_path: Path) -> None:
+    """F26: oms_total_net_r/avg/pf must NOT fall back via COALESCE(oms_result_r, result_r)."""
+    path = tmp_path / "market.db"
+    _seed_market_db(path)
+    with DBWriter(path) as writer, writer.transaction() as conn:
+        for pid, res_r, oms_r in [("c1", 2.0, 1.5), ("c2", -1.0, None)]:
+            conn.execute(
+                """INSERT INTO trade_plans VALUES
+                (?, 'BTC', '1h', 'profile_strategy', 12, 'LONG', 'LIMIT', 100, 98, 106,
+                1, 12, 1, '', '{}')""",
+                (pid,),
+            )
+            conn.execute(
+                """INSERT INTO signal_outcomes (
+                plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
+                entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,
+                tp1_hit,same_bar_conflict,result_r,oms_result_r,oms_be_hit,updated_at_ms)
+                VALUES (?, 'BTC', '1h', 'LONG', 'profile_strategy', 'BASE', 1,
+                100,98,106,1,12,'HIT_TP',0,0,?,?,0,12)""",
+                (pid, res_r, oms_r),
+            )
+    with ReadOnlyPool(path) as pool:
+        s = load_signal_stats(pool, since_ms=0, tf="all", bingx_only=False, limit=10).summary
+        assert s.closed_count == 2
+        assert s.oms_covered_count == 1
+        assert s.oms_total_net_r == pytest.approx(1.5)
+        assert s.oms_avg_net_r == pytest.approx(1.5)

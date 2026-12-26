@@ -136,7 +136,7 @@ def inspect_coverage(
             verified_price = stop
     if len(owned) != 1:
         verified_price = None
-    return Coverage(verified_price == price, tuple(owned), foreign, verified_price)
+    return Coverage(verified_price == price and not foreign, tuple(owned), foreign, verified_price)
 
 
 @dataclass
@@ -160,13 +160,11 @@ class StopRisk:
         risk = self.money(stop)
         if risk > self.ceiling:
             raise ValueError("R-46: stop would increase confirmed monetary risk")
-        base_pid = self.scope[4].split(":leg", 1)[0]
         cursor = self.writer.execute(
             """UPDATE orders SET confirmed_money_risk=?,sl_price=?
                WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
-                 AND (plan_id=? OR plan_id LIKE ?)
-                 AND role='ENTRY' AND owner='BOT'""",
-            (str(risk), stop, *self.scope[:4], base_pid, f"{base_pid}:leg%"),
+                 AND plan_id=? AND role='ENTRY' AND owner='BOT'""",
+            (str(risk), stop, *self.scope),
         )
         if not cursor.rowcount:
             raise ValueError("Missing BOT entry for confirmed stop")
@@ -181,18 +179,17 @@ def load_stop_risk(
     sign: int,
     format_stop: Callable[[float, float], float],
 ) -> StopRisk:
-    base_pid = scope[4].split(":leg", 1)[0]
     rows = writer.fetchall(
         """SELECT o.confirmed_money_risk, o.sl_price, o.avg_price,
                   SUM(f.price * f.amount) / SUM(f.amount) AS fill_avg
            FROM orders o JOIN fills f USING(account_id, mode, symbol, position_side)
            WHERE o.account_id=? AND o.mode=? AND o.symbol=? AND o.position_side=?
-             AND (o.plan_id=? OR o.plan_id LIKE ?) AND o.role='ENTRY' AND o.owner='BOT'
+             AND o.plan_id=? AND o.role='ENTRY' AND o.owner='BOT'
              AND (o.exchange_order_id=f.exchange_order_id OR
                   ((f.exchange_order_id IS NULL OR o.exchange_order_id IS NULL)
                    AND o.client_order_id=f.client_order_id))
            GROUP BY o.client_order_id""",
-        (*scope[:4], base_pid, f"{base_pid}:leg%"),
+        scope,
     )
     if not rows:
         raise ValueError("Missing linked entry fills for stop risk")

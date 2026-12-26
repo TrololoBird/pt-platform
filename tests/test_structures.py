@@ -875,6 +875,18 @@ def test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback(tmp_path: Path) 
     m5_lo = np.where((np.arange(m5_cnt) % 12) == 0, 100.1, 100.15)
     m5_hi = np.where((np.arange(m5_cnt) % 12) == 0, 100.4, 101.9)
     m5_vol = np.where((np.arange(m5_cnt) % 12) == 0, 10_000.0, 10.0)
+    # Match native 1h volume sum (10_000 + 11 * 10 = 10_110) so F17 volume parity passes.
+    bars_1h_matched = OHLCVArrays(
+        open_ts=open_ts,
+        close_ts=close_ts,
+        open=bars_1h.open,
+        high=bars_1h.high,
+        low=bars_1h.low,
+        close=bars_1h.close,
+        volume=ones * 10_110.0,
+        quote_volume=ones * 10_110.0 * 100.5,
+        taker_buy_quote_volume=ones * 10_110.0 * 50.25,
+    )
     bars_5m = OHLCVArrays(
         open_ts=m5_open,
         close_ts=m5_close,
@@ -887,7 +899,7 @@ def test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback(tmp_path: Path) 
         taker_buy_quote_volume=m5_vol * m5_hi * 0.5,
     )
     p_ltf = fixed_range_profile(
-        bars_1h,
+        bars_1h_matched,
         box,
         rows=64,
         tick_size=tick,
@@ -898,6 +910,43 @@ def test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback(tmp_path: Path) 
     assert p_ltf is not None
     assert p_ltf.volume_source_tf == "5m"
     assert 100.1 <= p_ltf.poc <= 100.45
+
+    # F17 counterexample: 1h volume 1110 vs 5m missing first bar (vol 1000) -> fallback to 1h.
+    bars_1h_one = bars_1h_matched.slice_prefix(1)
+    bars_1h_one.volume[:] = [1110.0]
+    m5_miss_first = OHLCVArrays(
+        open_ts=m5_open[1:12],
+        close_ts=m5_close[1:12],
+        open=m5_lo[1:12],
+        high=m5_hi[1:12],
+        low=m5_lo[1:12],
+        close=m5_hi[1:12],
+        volume=np.full(11, 10.0, dtype=np.float64),
+        quote_volume=np.full(11, 1000.0, dtype=np.float64),
+        taker_buy_quote_volume=np.full(11, 500.0, dtype=np.float64),
+    )
+    p_f17 = fixed_range_profile(
+        bars_1h_one,
+        Accumulation(0, 0, 100.0, 102.0, 4),
+        rows=64,
+        tick_size=tick,
+        volume_bars=m5_miss_first,
+        volume_source_tf="5m",
+        native_tf="1h",
+    )
+    assert p_f17 is not None and p_f17.volume_source_tf == "1h"
+
+    # F17 volume mismatch (>2%) with full edge coverage also falls back to native 1h.
+    p_vol_mismatch = fixed_range_profile(
+        bars_1h,
+        box,
+        rows=64,
+        tick_size=tick,
+        volume_bars=bars_5m,
+        volume_source_tf="5m",
+        native_tf="1h",
+    )
+    assert p_vol_mismatch is not None and p_vol_mismatch.volume_source_tf == "1h"
 
     # Incomplete 5m window transparently falls back to native 1h
     partial_5m = bars_5m.slice_prefix(10)
@@ -995,6 +1044,35 @@ def test_confirmed_breaks_supports_canonical_2_to_3_full_body_confirmation() -> 
     data = bars(seq)
     hits = list(confirmed_breaks(data))
     assert any(not brk.bull and t == 29 for t, brk in hits)
+
+
+def test_accumulation_range_expanded_drift_and_double_trap_va_squeeze() -> None:
+    from pt_platform.indicators.accumulation import Accumulation, compact_body_range
+    from pt_platform.indicators.liquidity_detector import LiquidityZone, _find_squeeze_in_direction
+
+    pot = Accumulation(0, 10, 95.0, 105.0, touches=3, expanded=False, first_touch_side=1)
+    assert pot.stage == "POTENTIAL_RANGE" and pot.range_status == "POTENTIAL_RANGE"
+    exp = Accumulation(0, 12, 94.0, 106.0, touches=3, expanded=True, first_touch_side=-1)
+    assert exp.stage == "POTENTIAL_RANGE" and exp.range_status == "RANGE_EXPANDED"
+    conf = Accumulation(0, 15, 95.0, 105.0, touches=4, expanded=False, first_touch_side=1)
+    assert conf.stage == "CONFIRMED_RANGE" and conf.range_status == "CONFIRMED_RANGE"
+
+    opens = [100.0 + i * 0.2 for i in range(12)]
+    closes = [100.1 + i * 0.2 for i in range(12)]
+    assert compact_body_range(opens, closes, 11, 0, atr=5.0, min_touches=3) is None
+
+    upper = LiquidityZone(
+        zone_id="u", kind="BASE", construct="PURE_BASE", direction="BULL", state="ACTIVE",
+        start_idx=20, end_idx=25, confirmed_idx=26, start_ts=20, end_ts=25, confirmed_ts=26,
+        top=110.0, bottom=105.0, poc=108.0, touches=4, val=107.0, vah=109.0,
+    )
+    deep = LiquidityZone(
+        zone_id="d", kind="BASE", construct="PURE_BASE", direction="BULL", state="ACTIVE",
+        start_idx=1, end_idx=5, confirmed_idx=6, start_ts=1, end_ts=5, confirmed_ts=6,
+        top=104.0, bottom=95.0, poc=99.0, touches=4, val=98.0, vah=100.0,
+    )
+    assert _find_squeeze_in_direction(upper, [deep], 106.0, 102.0, "BULL", 30) is None
+    assert _find_squeeze_in_direction(upper, [deep], 106.0, 99.5, "BULL", 30) == 0
 
 
 @pytest.mark.parametrize("mirror", [False, True])
