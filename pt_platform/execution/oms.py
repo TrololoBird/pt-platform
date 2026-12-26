@@ -2204,7 +2204,7 @@ class OrderManagementSystem:
         return (
             row is not None
             and str(row["status"]) in ("CANCELLED", "EXPIRED", "REJECTED")
-            and float(row["filled"] or 0.0) == 0.0
+            and float(row["filled"] or 0.0) <= 0.0
         )
 
     async def _reconcile_tp1_in_flight(

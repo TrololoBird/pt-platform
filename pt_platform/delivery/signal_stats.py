@@ -69,17 +69,18 @@ class _Totals:
             case other:
                 raise ValueError(f"Unknown outcome status {other}")
         if row["status"] != "ACTIVE":
-            self.five += row["five"]
-            self.native += row["native"]
-            self.gains += row["gains"]
-            self.losses += row["losses"]
-            self.oms_gains += row["oms_gains"]
-            self.oms_losses += row["oms_losses"]
-            self.oms_be_saved += row["oms_be_saved"]
-            self.mfe += row["mfe"]
-            self.mae += row["mae"]
-            self.excursion_count += row["excursion_count"]
-            self.legacy_excursion_count += row["legacy_excursion_count"]
+            vals = dict(row)
+            self.five += int(vals["five"])
+            self.native += int(vals["native"])
+            self.gains += float(vals["gains"])
+            self.losses += float(vals["losses"])
+            self.oms_gains += float(vals["oms_gains"])
+            self.oms_losses += float(vals["oms_losses"])
+            self.oms_be_saved += int(vals["oms_be_saved"])
+            self.mfe += float(vals["mfe"])
+            self.mae += float(vals["mae"])
+            self.excursion_count += int(vals["excursion_count"])
+            self.legacy_excursion_count += int(vals["legacy_excursion_count"])
         self.tp1 += row["tp1"]
         self.conflicts += row["conflicts"]
 

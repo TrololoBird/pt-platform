@@ -467,7 +467,7 @@ def compute_liquidity_detector(
     start_at = 0
     if (
         prefix is not None
-        and tick_size == 0.0
+        and tick_size <= 0.0
         and volume_bars is None
         and n > 1
         and prefix.identity == (market, symbol, tf)

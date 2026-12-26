@@ -410,7 +410,7 @@ class HigherTimeframes:
         ):
             matching = (
                 self._matching_prefix(symbol, tf, bars, prefix)
-                if vol_bars is None and tick_size == 0.0
+                if vol_bars is None and tick_size <= 0.0
                 else None
             )
             result = compute_liquidity_detector(
