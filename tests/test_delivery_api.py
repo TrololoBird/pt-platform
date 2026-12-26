@@ -976,10 +976,75 @@ def test_pre_publication_gate_and_spot_planner_no_synthetic_steps(
         assert p["sl_price"] is None
         assert p["margin_mode"] == "SPOT_ISOLATED_NO_UTA"
         for pool in p["pools"]:
-            assert pool["level_source"] not in ("STEP_25PCT", "CURRENT_ZONE")
+            assert pool["level_source"] not in ("STEP_25PCT", "CURRENT_ZONE", "MACRO_FLOOR")
         if len(p["pools"]) < 3:
             assert p["status"] == "NO_DEEPER_STRUCTURAL_LEVELS"
             assert p["cash_reserve_pct"] > 0.10
         if len(p["pools"]) >= 2:
             assert p["pools"][1]["target_price"] <= p["pools"][0]["target_price"] * 0.80 + 1e-6
     assert build_spot_pool_plans(spot_db, pool_weights=(float("nan"), 0.2, 0.2)) == []
+
+
+def test_load_market_counts_active_only_and_vol_bars_close_ts_cache_key(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.storage.schemas import migrate_market_schema
+
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    _seed_market_db(dbs.market_db)
+    with DBWriter(dbs.market_db) as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO instruments (
+                    symbol, exchange_id, base, quote, tick_size, step_size, min_qty,
+                    min_notional, price_precision, amount_precision, volume_24h_usdt,
+                    tradable_on_bingx, is_active, updated_at_ms
+                ) VALUES (
+                    'DEAD/USDT:USDT', 'DEADUSDT', 'DEAD', 'USDT', 0.1, 0.001, 0.001,
+                    5.0, 2, 3, 0.0, 0, 0, 1700000000000
+                )"""
+            )
+            h_rows = conn.execute(
+                "SELECT open_ts, close_ts, open, high, low, close, volume "
+                "FROM candles WHERE symbol='BTC/USDT:USDT' AND tf='1h' ORDER BY open_ts ASC"
+            ).fetchall()
+            m5 = TF_MS["5m"]
+            m5_rows = []
+            for hr in h_rows:
+                base_ts = int(hr["open_ts"])
+                op, hi, lo, cl, vol = (
+                    float(hr["open"]),
+                    float(hr["high"]),
+                    float(hr["low"]),
+                    float(hr["close"]),
+                    float(hr["volume"]) / 12.0,
+                )
+                for k in range(12):
+                    ots = base_ts + k * m5
+                    m5_rows.append(
+                        ("BTC/USDT:USDT", "5m", ots, ots + m5 - 1, op, hi, lo, cl, vol, vol * cl,
+                         vol * cl * 0.5, 10)
+                    )
+            conn.executemany("INSERT INTO candles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", m5_rows)
+
+    rt = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        # P2 #2: deactivated instrument (is_active = 0) does not inflate market_symbols.
+        assert rt.load_market_counts()[0] == 1
+
+        # P2 #1: shifting a 5m vol_bar close_ts by -1 ms invalidates indicator cache.
+        b1 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        b1_hit = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b1_hit is b1
+        target_open = m5_rows[5][2]
+        with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+            conn.execute(
+                "UPDATE candles SET close_ts = close_ts - 1 "
+                "WHERE symbol='BTC/USDT:USDT' AND tf='5m' AND open_ts=?",
+                (target_open,),
+            )
+        b2 = rt.get_or_compute_indicators("BTC/USDT:USDT", "1h")
+        assert b2 is not b1
+    finally:
+        rt.close()
