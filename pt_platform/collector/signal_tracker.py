@@ -23,11 +23,12 @@ from pt_platform.storage.market_store import (
     seed_signal_outcomes,
 )
 from pt_platform.storage.outcome_context import (
-    LEGACY_EXCURSION_FORMULA,
+    FEE_DENOM_FORMULA,
     PRICE_RISK_FORMULA,
     price_excursions,
 )
-from pt_platform.strategies.common import StrategyPolicy
+from pt_platform.storage.recovery import recovery_trigger
+from pt_platform.strategies.common import StrategyPolicy, round_tick
 
 # Reconnect catch-up and live flushes may overlap on different collector threads.
 _tracking = Lock()
@@ -135,7 +136,14 @@ def _closed_bars(
         expected_open = close_ts + 1
 
 
-def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) -> bool:
+def _advance(
+    state: dict[str, Any],
+    bar: sqlite3.Row,
+    policy: StrategyPolicy,
+    *,
+    recovery_ts: int | None = None,
+    tick_size: float = 0.0,
+) -> bool:
     """Apply one close, returning True for a terminal outcome."""
     ts, end, low, high, close, opening = bar
     entry, sl, tp = state["entry_price"], state["sl_price"], state["tp_price"]
@@ -163,12 +171,12 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     cost = entry * (policy.maker_fee_rate + policy.spread_cost_rate)
     risk = abs(entry - sl) + cost + sl * policy.taker_fee_rate
     confirmed = close if filling else favorable
-    # Incomplete legacy active histories cannot be mixed with new gross excursions.
+    # Incomplete historical active histories cannot be mixed with new gross excursions.
     # Preserve their last recorded values and finish tracking the outcome normally.
     if state["excursion_formula"] == PRICE_RISK_FORMULA:
         excursion = price_excursions(entry, sl, state["direction"], confirmed, adverse)
         if excursion is None:
-            state["excursion_formula"] = LEGACY_EXCURSION_FORMULA
+            state["excursion_formula"] = FEE_DENOM_FORMULA
         else:
             state["mfe_r"] = max(state["mfe_r"] or 0, excursion[0])
             state["mae_r"] = max(state["mae_r"] or 0, excursion[1])
@@ -197,7 +205,41 @@ def _advance(state: dict[str, Any], bar: sqlite3.Row, policy: StrategyPolicy) ->
     state["result_r"] = static_r
     be_stop = entry * (1.0 + sign * (policy.fee_floor + 0.0012))
     tp_hit = sign * (confirmed - tp) >= 0
-    if tp1 is not None and had_tp1 and sign * (tp1 - be_stop) > 0:
+    if state.get("oms_be_hit") and state.get("oms_result_r") is not None:
+        state["oms_result_r"] = float(state["oms_result_r"])
+    elif (
+        recovery_ts is not None
+        and end >= recovery_ts
+        and not had_tp1
+        and not state["tp1_hit"]
+        and not stop
+    ):
+        rec_be_raw = entry * (1.0 + sign * policy.round_trip_cost_rate)
+        rec_be = (
+            round_tick(rec_be_raw, tick_size, mode="ceil" if sign == 1 else "floor")
+            if tick_size > 0.0
+            else rec_be_raw
+        )
+        past_be = sign * (close - rec_be) > 0
+        if end == recovery_ts and past_be:
+            state["_recovery_be_mode"] = "STOP"
+            state["oms_result_r"] = static_r
+        elif end == recovery_ts:
+            state["_recovery_be_mode"] = "TP"
+            state["oms_result_r"] = static_r
+        else:
+            mode = state.get("_recovery_be_mode") or ("STOP" if past_be else "TP")
+            be_hit = (
+                sign * (adverse - rec_be) <= 0
+                if mode == "STOP"
+                else sign * (favorable - rec_be) >= 0
+            )
+            if be_hit:
+                state["oms_be_hit"] = 1
+                state["oms_result_r"] = _net_r(rec_be)
+            else:
+                state["oms_result_r"] = static_r
+    elif tp1 is not None and had_tp1 and sign * (tp1 - be_stop) > 0:
         if not state.get("oms_be_hit") and sign * (adverse - be_stop) <= 0:
             state["oms_be_hit"] = 1
         second_price = be_stop if state.get("oms_be_hit") else (tp if tp_hit else close)
@@ -417,8 +459,43 @@ def _advance_closed(
         return
     bars = _closed_bars(writer, plan, now_ms, catch_up)
     if state["status"] != "PENDING" or not state["zone_id"]:
+        rec_ts: int | None = None
+        tick_size = 0.0
+        if (
+            state["status"] == "ACTIVE"
+            and not state.get("tp1_hit")
+            and state.get("filled_at_ms")
+            and state.get("meta_json")
+        ):
+            inst_row = writer.fetchone(
+                "SELECT tick_size FROM instruments WHERE symbol=?", (str(state["symbol"]),)
+            )
+            if inst_row is not None and inst_row[0] is not None and float(inst_row[0]) > 0.0:
+                tick_size = float(inst_row[0])
+            trig = recovery_trigger(
+                writer,
+                symbol=str(state["symbol"]),
+                tf=str(state["tf"]),
+                meta_json=str(state["meta_json"]),
+                filled_at_ms=int(state["filled_at_ms"]),
+                as_of_ms=now_ms,
+                is_long=(state["direction"] == "LONG"),
+                stop=float(state["sl_price"]),
+            )
+            if trig is not None:
+                rec_ts = trig.close_ts
+                sign = 1 if state["direction"] == "LONG" else -1
+                rec_be_raw = float(state["entry_price"]) * (
+                    1.0 + sign * policy.round_trip_cost_rate
+                )
+                rec_be = (
+                    round_tick(rec_be_raw, tick_size, mode="ceil" if sign == 1 else "floor")
+                    if tick_size > 0.0
+                    else rec_be_raw
+                )
+                state["_recovery_be_mode"] = "STOP" if sign * (trig.close - rec_be) > 0 else "TP"
         for bar in bars:
-            if _advance(state, bar, policy):
+            if _advance(state, bar, policy, recovery_ts=rec_ts, tick_size=tick_size):
                 break
         return
     step = TF_MS[state["tf"]]

@@ -7,7 +7,7 @@ Base: main 0a7538747e7575b7f6a31a288160e7e06fdec2ef. Implements user-specified b
 - A: one/two-bar and multilevel DOUBLE_TRAP, causal inversion timestamps, only deepest squeezed zone consumed; exclude flip/squeeze bar from new stop invalidation; finite ATR, unfinished wide range cap 6 ATR, safe FRVP VA tie and bounds, CHOPPED nested parent, PP shadow/outer HTF stop.
 - B: HTF target age 120/120/90 higher bars, 18/20/25 working-timeframe ATR distance (1D unbounded within window), no future confirmation, confirmed local swings and opposite structural edges as nearest-obstacle veto, retained exact target zone metadata, valid TP1 spacing. No invented targets or fee changes.
 - C: scale-independent RSI, period and finite-data safeguards, CVD clipping, consistent missing OI, protected swing break precedence, directional exact tick rounding, cache prefix and native/week atomic projection, one-bar lower-timeframe lag, corrupt JSON and empty frame handling.
-- D: market schema v8 excursion_formula, idempotent migration with exact retained contiguous candles, explicit legacy/unknown units, exclude legacy and unavailable metrics from averages, preserve status/prices/PnL. Existing live schema remains v7; migration runs only in collector on a future authorized restart.
+- D: market schema v8 excursion_formula, idempotent migration with exact retained contiguous candles, explicit fee-based/unknown units, exclude fee-based and unavailable metrics from averages, preserve status/prices/PnL. Existing live schema remains v7; migration runs only in collector on a future authorized restart.
 - E: visible candle + Entry/SL scaling, explicit expand/collapse distant TP control, exact IN/TP1/SL/TP markers, historic timeline fit including later exits, old API warning, target provenance band and historical exact-ID/price recovery, safe text rendering. Revised JS supports old running API with missing metadata.
 
 TradingView tie-break confirmation: https://www.tradingview.com/support/solutions/43000502040-volume-profile-indicators-basic-concepts/ (equal adjacent volume: nearer POC, then upper row). The local OHLCV VA coverage rule remains >=70% per canon.
@@ -26,7 +26,7 @@ All five old target IDs and prices reproduced in baseline before changes. These 
 
 ## Excursion and UI verification
 
-Read-only extraction into a separate in-memory SQLite: 427 filled rows (250 HIT_SL, 28 HIT_TP, 149 ACTIVE), 21,028 retained candle rows. All reconstructed as price_risk_v2; 0/250 HIT_SL with MAE < 1 after reconstruction. No update of live records. Exact legacy target ID/price recovery validated on LA, LIGHT, BTC and HOME; missing geometry is explicitly unavailable, not fabricated.
+Read-only extraction into a separate in-memory SQLite: 427 filled rows (250 HIT_SL, 28 HIT_TP, 149 ACTIVE), 21,028 retained candle rows. All reconstructed using price-based risk; 0/250 HIT_SL with MAE < 1 after reconstruction. No update of live records. Exact historical target ID/price recovery validated on LA, LIGHT, BTC and HOME; missing geometry is explicitly unavailable, not fabricated.
 
 ## Gates (exit 0)
 

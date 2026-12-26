@@ -1,4 +1,4 @@
-"""TDD tests for Track B grids, safe q1 add, hedge/pyramid, R-45 cancel, & spot 3-pool."""
+"""TDD tests for grids, safe q1 add, hedge/pyramid, R-45 cancel, & spot 3-pool."""
 
 from __future__ import annotations
 
@@ -174,8 +174,9 @@ def test_hedge_on_be_pyramiding_and_entry_policy_setup2_admission() -> None:
     assert profile_rejection(valid_s2) == ""
 
 
+@pytest.mark.parametrize("base, expected", [("BTC", 1), ("ETH", 1), ("ETHFI", 0), ("SOL", 0)])
 def test_oms_r45_grid_cancel_on_be_and_r19_weekend_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str, expected: int
 ) -> None:
     with DBWriter(tmp_path / "exec.db") as writer:
         ensure_execution_schema(writer)
@@ -213,13 +214,13 @@ def test_oms_r45_grid_cancel_on_be_and_r19_weekend_cancel(
                     'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'WORKING',
                     98.0, 1.0, 0.0, ?, ?
                 ), (
-                    'pt_other', ?, ?, 'ex_other', 'other_plan', 'ETH/USDT:USDT',
+                    'pt_other', ?, ?, 'ex_other', 'other_plan', ?,
                     'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'WORKING',
                     3000.0, 0.5, 0.0, ?, ?
                 )""",
                 (
                     oms.account_id, oms.mode, now_ms, now_ms,
-                    oms.account_id, oms.mode, now_ms, now_ms,
+                    oms.account_id, oms.mode, f"{base}/USDT:USDT", now_ms, now_ms,
                 ),
             )
         cancelled_grid = asyncio.run(oms.cancel_unfilled_grid_legs("p1"))
@@ -227,7 +228,7 @@ def test_oms_r45_grid_cancel_on_be_and_r19_weekend_cancel(
         st = writer.fetchone("SELECT status FROM orders WHERE client_order_id='pt_leg2'")
         assert st is not None and st[0] == "CANCELLED"
 
-        # Now R-19 CME 5-day weekend cutoff cancels remaining working BOT ENTRY orders
+        # R-19 applies only to the two CME underlyings.
         weekend_cme = cme_market_schedule(
             # Sun Jun 7 2026 14:30 CT -> 2.5h before 17:00 CT open
             1_780_860_600_000,
@@ -235,9 +236,9 @@ def test_oms_r45_grid_cancel_on_be_and_r19_weekend_cancel(
             weekend_cancel_before_open_hours=3.0,
         )
         cancelled_wk = asyncio.run(oms.cancel_weekend_cme_orders(cme_schedule=weekend_cme))
-        assert cancelled_wk == 1
+        assert cancelled_wk == expected
         st2 = writer.fetchone("SELECT status FROM orders WHERE client_order_id='pt_other'")
-        assert st2 is not None and st2[0] == "CANCELLED"
+        assert st2 is not None and st2[0] == ("CANCELLED" if expected else "WORKING")
 
 
 def test_spot_3_pool_planner_and_delivery_endpoints(tmp_path: Path) -> None:
@@ -259,7 +260,7 @@ def test_spot_3_pool_planner_and_delivery_endpoints(tmp_path: Path) -> None:
                     (t0 + i * d1, t0 + (i + 1) * d1 - 1, px, px + 500.0, px - 500.0, px),
                 )
             cap_json = (
-                '{"btc_dominance_pct":55.0,"stable_dominance_pct":7.5,"supply_stable":true}'
+                '{"btc_dominance_pct":55.0,"stable_dominance_pct":7.5,"stable_mcap_delta_pct":-1.5}'
             )
             cme_json = '{"session_mode":"7-day","is_closed":false,"cme_basis_pct":0.25}'
             conn.execute(
@@ -275,6 +276,7 @@ def test_spot_3_pool_planner_and_delivery_endpoints(tmp_path: Path) -> None:
     )
     assert len(plans) >= 1
     assert plans[0]["symbol"] == "BTC/USDT"
+    assert "stable_mcap_delta_pct" not in plans[0]
     assert plans[0]["sl_price"] is None
     assert len(plans[0]["pools"]) == 3
     assert plans[0]["pools"][0]["allocation_usdt"] == pytest.approx(900.0)

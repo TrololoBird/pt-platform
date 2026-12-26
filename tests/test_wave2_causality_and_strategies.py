@@ -27,7 +27,7 @@ from pt_platform.strategies.profile_strategy import (
     evaluate_profile_strategy_detailed,
     structural_target,
 )
-from tests.test_indicators_v2 import _make_rich_ohlcv
+from tests.test_indicators import _make_rich_ohlcv
 
 
 def _peak_with_invalid_future_oi() -> OHLCVArrays:

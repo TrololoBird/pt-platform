@@ -1,4 +1,6 @@
-# Release Readiness Report — Stage 3 Autonomous Verification
+# Release Readiness Report
+
+> This report records a deployment audit at the baseline below. Its test counts, environment observations and verdict apply to that audit only.
 
 **Date:** 2026-12-26 (UTC)
 **Baseline commit:** `a599e5d` (audited live on VPS) → Stage 3 hardening committed on top of `a599e5d` on `main`.
@@ -20,14 +22,14 @@
   - `pt-delivery`: `active`, `MemoryCurrent = 119 MB / MemoryMax = 768 MB` (`db_modes: market=ro, execution=ro, delivery=rw`).
   - `pt-executor`: `inactive` (`status = OFFLINE`, `entry_allowed = false`, `block_reason = EXECUTOR_OFFLINE`, `kill_switch = True`).
 - **WAL sizes:** `market.db-wal = 12.2 MB`, `delivery.db-wal = 536 KB`, `execution.db-wal = 136 KB`.
-- **`external_feeds` / `CRYPTOCAP`:** healthy (`coingecko` row present: `total_market_cap_usd = 1.81T`, `btc_dominance_pct = 54.34%`, `supply_stable = true`; `cme_schedule` row present; zero `429`/timeout/error logs in `journalctl`). Yahoo Finance CME scraper remains completely removed.
+- **`external_feeds` / `CRYPTOCAP`:** healthy (`coingecko` row present: `total_market_cap_usd = 1.81T`, `btc_dominance_pct = 54.34%`; `cme_schedule` row present; zero `429`/timeout/error logs in `journalctl`). Yahoo Finance CME scraper remains completely removed. These aggregate figures do not establish circulating supply for individual assets.
 - **New cohort (`created_at_ms >= 1798260932896`, `117` plans: `1h: 44`, `15m: 73`):**
   - Structure mix: `PURE_BASE: 72`, `PP: 17`, `TRAP: 16`, `RANGE: 5`, `BASE_ON_BASE: 4`, `BASE_IN_BASE: 2`, `BASE_PLUS_BASE: 1`.
   - **PT-CANON-01 live replay** (`compute_liquidity_detector` on real candles for all `BASE`/`RANGE` plans): **72/72 matched, `unmatched = 0`, `touches < 4 = 0`** (`{4: 43, 5: 22, 6: 4, 7: 3}`).
   - **Geometry & `meta_json`:** `0` bad price/VA orderings, `0` `net_rr < 1.0`, `0` HTF `COUNTER` violations (`WITH: risk_scale=0.5`, `COUNTER: risk_scale=0.25`). The only 17 plans without `zone_val`/`zone_vah` are `('PP', 'PP')` zones.
   - **Lower-TF `FRVP` coverage:** `66/117` (**56.4%**) used `5m` (`1h->5m: 20/44`, `15m->5m: 46/73`); remaining used native TF fallback.
   - **`MITIGATED` check:** `0` `MITIGATED` outcomes occurred yet on `a599e5d` (by `05:10Z`: `115 PENDING`, `2 CANCELLED_BEFORE_FILL/TP_BEFORE_FILL`). Must be re-verified once live `MITIGATED` events accumulate.
-  - **API parity & VST:** `/api/signals?limit=200`, `/api/signal-stats`, `/api/trades` all returned `200` with **`0` VST hits**. Note: live SQLite `instruments` retains legacy unused column `tradable_on_bingx_vst` (no production reads remain; only `storage/schemas.py::migrate_market_schema` references it for old DB migration).
+  - **API parity.** `/api/signals?limit=200`, `/api/signal-stats` and `/api/trades` returned `200`. The collector removes the obsolete instrument flag in `storage/schemas.py::migrate_market_schema` when it opens an existing database.
 - **Historical `profile_2026` cohort stats (`data/market.db`, read-only audit):**
   - `PENDING: 752`, `ACTIVE: 70`, `CANCELLED_BEFORE_FILL: 1178` (`TP_BEFORE_FILL: 736`), `HIT_SL: 196`, `HIT_TP: 21` → closed WR **`9.68%`** (`21/217`).
   - Profit Factor: `coalesce(oms_result_r, result_r)` all 217 = **`0.444`**; `tradable_on_bingx=1` (192) = **`0.465`** (`result_r` = **`0.493`**); `oms_result_r IS NOT NULL` subset (90) = **`0.766`**.
@@ -37,7 +39,7 @@
 
 ## Phase B — Ground-Truth `FRVP` vs Binance Futures `aggTrades`
 
-23 public REST requests (`GET /fapi/v1/aggTrades`, total IP weight ~`460 < 600`). **`0` `agg_id` gaps** and **`0.00%` volume error** vs SQLite `candles` across all 6 bases:
+23 public REST requests (Binance USDⓈ-M aggregate trades endpoint, `aggTrades`, total IP weight ~`460 < 600`). **`0` `agg_id` gaps** and **`0.00%` volume error** vs SQLite `candles` across all 6 bases:
 
 | Symbol | TF | Bars | Trades | Gaps | Vol err | H/tick | `dPOC(5m)` | `dPOC(native)` | Entry in GT VA | `net R:R` at GT POC |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|---:|
@@ -56,7 +58,7 @@
 ## Phase C — Autonomous Visual Inspection (Playwright + Vision)
 
 - **18 PNGs captured and visually inspected** (16 live Web UI screenshots in `/tmp/pt_stage3_visual/` + 2 `render_chart_png_sync` PNGs), compared against `docs/references/03_pt_reversal_zones.jpg` and `docs/references/07_pt_liquidity_detector.jpg`.
-- **10 plan views (`1920x1080`):** `BTC 1h PURE_BASE`, `ETH 15m PURE_BASE`, `W 1h PURE_BASE`, `POWR 1h PP`, `1000PEPE 1h TRAP`, `XTZ 1h BASE_ON_BASE`, `COOKIE 1h RANGE`, `RVN 1h BASE_IN_BASE`, `JCT 4h TRAP ACTIVE`, `PONS 1h`. All showed clean 4+ touch boxes, logical SL/TP placement, `D2-17` off-range badges (`ETH 15m`, `JCT 4h`), and zero VST text.
+- **10 plan views (`1920x1080`):** `BTC 1h PURE_BASE`, `ETH 15m PURE_BASE`, `W 1h PURE_BASE`, `POWR 1h PP`, `1000PEPE 1h TRAP`, `XTZ 1h BASE_ON_BASE`, `COOKIE 1h RANGE`, `RVN 1h BASE_IN_BASE`, `JCT 4h TRAP ACTIVE`, `PONS 1h`. All showed clean 4+ touch boxes, logical SL/TP placement, `D2-17` off-range badges (`ETH 15m`, `JCT 4h`).
 - **Additional views:** `Stats` tab displays both `Static Full` and `OMS 50% TP1 + БУ` columns; `ETH 4h` with `Neon` + `Peak & Dump` is uncompressed (`D2-17`); `Spot 1D` hides `PP_EARLY` noise; mobile `390x844` has full Russian translations and fullscreen chart height `758px` on `844px` viewport (`D2-19`).
 - **Defect found & fixed:** right-edge `Peak & Dump` labels (`"Порог ★"`, `"Интерес"`) slightly clipped in `pt_platform/delivery/chart_png.py::render_chart_png_sync` → moved inside right edge (`x = n - 0.85`, `ha = "right"`, translucent `bg` pill, `clip_on = True`), visually re-verified on `17_render_spot_1d_0g_fixed.png`.
 
@@ -94,9 +96,22 @@
 
 ---
 
+## Canonical Unification Addendum (2026-12-26)
+
+- **Single project & clean nomenclature:** UI/API build labels unified to `"canonical"`; zero version splits, obsolete sandbox flags, or unwired config flags remain.
+- **Core & OMS fixes verified:**
+  - Pre-publication gate in `collector/service.py::CollectorService._evaluate_single_bar_sync` blocks `LOW_VOLUME` (`<$5M` LONG / `<$25M` SHORT), `NOT_ON_BINGX`, and `MONITORING_TAG` before inserting into `trade_plans`/`signal_outcomes` (recorded as `REJECTED` decision traces).
+  - Configurable `monitoring_denylist` (`BB`, `JOE`, `MANTRA`, `RVN`, `SAGA`, `STRAX`, `TNSR`, `WAXP`) + `monitoring_denylist_updated_at` in `config.py::ExecutionConfig`, enforced in `collector/backfill.py::BinanceRestBackfill.discover_instruments`, `collector/service.py::CollectorService._evaluate_single_bar_sync`, and `execution/bingx_gateway.py::BingXGateway.is_market_delisting_or_monitoring`, exposed in `/api/health`.
+  - Persistent `structural_zones` table & incremental lifecycle (`storage/structural_zones.py::sync_structural_zones` invoked via `strategies/higher_timeframes.py::HigherTimeframes.native_liquidity`) lifting the 500-bar window cap and feeding `CHOPPED` transitions to `storage/recovery.py::recovery_trigger`.
+  - `htf_structural_trend` excludes `INVALIDATED` PP; `_find_squeeze_in_direction` verifies deep `VA` contact; `compact_body_range` applies `_is_horizontal_range` anti-drift.
+  - `collector/signal_tracker.py` wired with `recovery_trigger` for `RECOVERY_BE_ON_RETEST` + `CHOPPED` parity (`oms_result_r`, `oms_be_hit`).
+  - `Accumulation.range_status` (`RANGE_EXPANDED`), `first_touch_side`, optional `enable_mtf_retest_entry` (`MTF_RETEST_CONFIRM`), Setup 2 `POTENTIAL_RANGE` 4th-point entry with `TP1` at opposite boundary and runner target at next opposing level.
+  - `OrderManagementSystem.execute_plan` wired with `compute_grid_allocations` multi-leg `POST_ONLY` submission (single order when disabled); `ExecutorService._evaluate_existing_position_admission` wired with `evaluate_hedge_or_pyramid_admission` and `compute_safe_add_qty`.
+  - `strategies/spot_planner.py::build_spot_pool_plans` uses untested `1D`/`1W` structural supports with `>=20%` spacing, `target_x2_price`, `take_profit_50pct_free_coins=True`, `sl_price=None`, and `SPOT_ISOLATED_NO_UTA`.
+
 ## Pre-Canary Hardening Caveats (Status After Follow-Up)
 
-1. **`/etc/pt-executor.env` pre-canary audit (action required before starting `pt-executor`):** file exists with `PT_KILL_SWITCH=true`, **but** still carries stale `PT_MIN_PLAN_CREATED_AT_MS=1798090986385`, non-canary sizing (`PT_RISK_USDT=25`, `PT_RISK_PCT=0.01`, `PT_MAX_OPEN_POSITIONS=10`, `PT_SINGLE_INTRADAY_SLOT=false`), legacy VST keys (`BINGX_VST_API_KEY`, `BINGX_VST_API_SECRET`, `PT_BINGX_VST`), and **no** `BINGX_LIVE_*` keys (`has_bingx_live_keys=False`). Update `/etc/pt-executor.env` before ever enabling `pt-executor`.
+1. **Executor remains blocked.** The deployment audit found stale plan admission settings, non-canary sizing and missing live credentials. Keep `pt-executor` inactive and `kill_switch=True` until the environment and admission checks have been reviewed.
 2. **RESOLVED — Atomic `reconciled`-epoch commit:** `execution/oms.py::OrderManagementSystem.startup_reconciliation` accepts `expected_epoch` + `commit_reconciled=False`, and `ExecutorService._reconcile_after_disconnect` / `_protection_and_ttl_loop` commit `reconciled=True` strictly via `OrderManagementSystem.commit_reconciled` after `await self._refresh_balance()` only when `(admission_epoch, reconcile_epoch)` is unchanged. Verified by `tests/test_executor_service.py::test_ws_disconnect_during_reconcile_or_balance_refresh_never_exposes_entry_allowed`.
-3. **RESOLVED — Pre-POST durable `IN_FLIGHT` intent for `emergency_close_position`:** `execution/oms.py::OrderManagementSystem.verify_or_repair_protection` persists a deterministic `IN_FLIGHT` `EMERGENCY` row (`_make_deterministic_coid`) strictly before `POST` and blocks duplicate retries until `_reconcile_emergency_in_flight` verifies zero order/fill and intact qty on exchange. Verified by `tests/test_oms_v2.py::test_emergency_close_timeout_persists_in_flight_and_blocks_duplicate_post_until_reconciled`.
+3. **RESOLVED — Pre-POST durable `IN_FLIGHT` intent for `emergency_close_position`:** `execution/oms.py::OrderManagementSystem.verify_or_repair_protection` persists a deterministic `IN_FLIGHT` `EMERGENCY` row (`_make_deterministic_coid`) strictly before `POST` and blocks duplicate retries until `_reconcile_emergency_in_flight` verifies zero order/fill and intact qty on exchange. Verified by `tests/test_oms.py::test_emergency_close_timeout_persists_in_flight_and_blocks_duplicate_post_until_reconciled`.
 4. Accumulate live `MITIGATED` cancellations and closed micro-risk USDT trades (`Winrate`, `PF`, `Max DD`, `STOP_MARKET` slippage in `execution.db` aggregated per cycle) before scaling risk.

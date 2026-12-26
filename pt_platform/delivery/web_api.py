@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from pt_platform.config import PlatformConfig
+from pt_platform.config import PlatformConfig, monitoring_denylist_age_days
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.decision_trace import (
     build_decision_trace,
@@ -417,6 +417,10 @@ def create_app(
                 telegram_pending=tg_pending,
                 telegram_failed=tg_failed,
                 telegram_worker=rt.load_telegram_health(),
+                monitoring_denylist_count=len(rt.cfg.execution.monitoring_denylist),
+                monitoring_denylist_age_days=monitoring_denylist_age_days(
+                    rt.cfg.execution.monitoring_denylist_updated_at
+                ),
             )
 
         return await asyncio.to_thread(_build)

@@ -1,4 +1,4 @@
-/* Lightweight Charts v5.4.0 ISeriesPrimitive overlays for Prizrak Trade UI v3 */
+/* Lightweight Charts v5.4.0 ISeriesPrimitive overlays for Prizrak Trade UI */
 
 function toX(chart, series, timeSec, fallbackWidth) {
   const ts = chart.timeScale();

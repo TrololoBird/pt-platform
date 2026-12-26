@@ -9,7 +9,7 @@ from pt_platform.strategies.profile_strategy import (
     evaluate_profile_strategy_detailed,
     structural_target,
 )
-from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+from tests.test_strategies import _context, _make_base_breakout_and_retest
 
 
 def test_nearest_price() -> None:
@@ -268,7 +268,7 @@ def test_double_trap_epoch_allows_reentry_and_db_uniqueness(tmp_path: Path) -> N
 
     db_path = tmp_path / "mkt.db"
     with DBWriter(db_path) as writer:
-        # Simulate legacy idx_profile_zone without zone_epoch then migrate
+        # Simulate historical idx_profile_zone without zone_epoch then migrate
         writer.init_schema(
             MARKET_SCHEMA_SQL.replace(
                 "COALESCE(json_extract(meta_json,'$.zone_epoch'), ''),\n", ""

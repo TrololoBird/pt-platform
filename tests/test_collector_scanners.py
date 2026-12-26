@@ -207,7 +207,7 @@ def test_warmup_projects_same_recent_divergences_as_full_window(tmp_path: Path) 
     from pt_platform.indicators.divergences import compute_divergences
     from pt_platform.indicators.peak_dump import compute_peak_dump
     from pt_platform.storage.market_store import load_market_snapshot
-    from tests.test_indicators_v2 import _make_rich_ohlcv
+    from tests.test_indicators import _make_rich_ohlcv
 
     svc = _service(tmp_path)
     d = _make_rich_ohlcv(500, seed=1)

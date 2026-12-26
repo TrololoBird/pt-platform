@@ -41,7 +41,7 @@ class _Totals:
     mfe: float = 0
     mae: float = 0
     excursion_count: int = 0
-    legacy_excursion_count: int = 0
+    fee_denom_excursion_count: int = 0
 
     def add(self, row: sqlite3.Row) -> None:
         count = row["n"]
@@ -80,7 +80,7 @@ class _Totals:
             self.mfe += float(vals["mfe"])
             self.mae += float(vals["mae"])
             self.excursion_count += int(vals["excursion_count"])
-            self.legacy_excursion_count += int(vals["legacy_excursion_count"])
+            self.fee_denom_excursion_count += int(vals["fee_denom_excursion_count"])
         self.tp1 += row["tp1"]
         self.conflicts += row["conflicts"]
 
@@ -125,7 +125,7 @@ class _Totals:
             avg_mfe_r=g.avg_mfe_r,
             avg_mae_r=_ratio(self.mae, self.excursion_count),
             excursion_count=self.excursion_count,
-            legacy_excursion_count=self.legacy_excursion_count,
+            fee_denom_excursion_count=self.fee_denom_excursion_count,
             oms_total_net_r=self.oms_gains - self.oms_losses,
             oms_avg_net_r=_ratio(self.oms_gains - self.oms_losses, g.closed),
             oms_profit_factor_r=_ratio(self.oms_gains, self.oms_losses),
@@ -163,7 +163,7 @@ def load_signal_stats(
                                  AND coalesce(
                                      json_extract(p.meta_json, '$.target_source'),
                                      json_extract(p.meta_json, '$.tp_source')
-                                 ) IN ('SAME_TF_POC', 'HTF_POC', 'PP')
+                                 ) IN ('SAME_TF_POC', 'HTF_POC', 'PP', 'RANGE_BOUNDARY')
                             THEN coalesce(
                                 json_extract(p.meta_json, '$.target_source'),
                                 json_extract(p.meta_json, '$.tp_source')
@@ -197,13 +197,13 @@ def load_signal_stats(
                        COALESCE(SUM(MAX(COALESCE(o.oms_result_r, o.result_r), 0)),0) AS oms_gains,
                        COALESCE(SUM(MAX(-COALESCE(o.oms_result_r, o.result_r), 0)),0) AS oms_losses,
                        COALESCE(SUM(COALESCE(o.oms_be_hit, 0)),0) AS oms_be_saved,
-                       COUNT(*) FILTER(WHERE o.excursion_formula='price_risk_v2'
+                       COUNT(*) FILTER(WHERE o.excursion_formula='price_risk'
                            AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL) AS excursion_count,
-                       COUNT(*) FILTER(WHERE o.excursion_formula!='price_risk_v2')
-                           AS legacy_excursion_count,
-                       COALESCE(SUM(o.mfe_r) FILTER(WHERE o.excursion_formula='price_risk_v2'
+                       COUNT(*) FILTER(WHERE o.excursion_formula!='price_risk')
+                           AS fee_denom_excursion_count,
+                       COALESCE(SUM(o.mfe_r) FILTER(WHERE o.excursion_formula='price_risk'
                            AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL),0) AS mfe,
-                       COALESCE(SUM(o.mae_r) FILTER(WHERE o.excursion_formula='price_risk_v2'
+                       COALESCE(SUM(o.mae_r) FILTER(WHERE o.excursion_formula='price_risk'
                            AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL),0) AS mae
                 FROM signal_outcomes o
                 LEFT JOIN trade_plans p USING(plan_id)

@@ -37,7 +37,7 @@ def _bar(symbol: str, start: int, low: float, high: float, close: float,
 
 
 def _old_schema(db: DBWriter) -> None:
-    # Simulate a v7 legacy table on a temporary DB; production files are never accessed.
+    # Simulate a v7 historical table on a temporary DB; production files are never accessed.
     if any(r[1] == "excursion_formula" for r in db.fetchall("PRAGMA table_info(signal_outcomes)")):
         db.execute("ALTER TABLE signal_outcomes DROP COLUMN excursion_formula")
     db.execute("PRAGMA user_version=7")
@@ -56,7 +56,7 @@ def _set_outcome(
     )
 
 
-def test_migration_reconstructs_complete_history_once_and_excludes_legacy(tmp_path: Path) -> None:
+def test_migration_reconstructs_history_once_and_excludes_fee_denom(tmp_path: Path) -> None:
     path = tmp_path / "market.db"
     with DBWriter(path) as db:
         db.init_schema(MARKET_SCHEMA_SQL)
@@ -88,10 +88,10 @@ def test_migration_reconstructs_complete_history_once_and_excludes_legacy(tmp_pa
                    FROM signal_outcomes ORDER BY plan_id"""
             )
             assert [tuple(r) for r in result] == [
-                ("ACTIVE", "price_risk_v2", 0.5, 0.5),
-                ("COMPLETE", "price_risk_v2", 2.0, 1.5),
-                ("GAP", "legacy_fee_denom", 0.4, 0.96),
-                ("PRUNED", "legacy_fee_denom", 0.4, 0.96),
+                ("ACTIVE", "price_risk", 0.5, 0.5),
+                ("COMPLETE", "price_risk", 2.0, 1.5),
+                ("GAP", "fee_denom", 0.4, 0.96),
+                ("PRUNED", "fee_denom", 0.4, 0.96),
             ]
             assert [tuple(r) for r in db.fetchall(immutable)] == [tuple(r) for r in original]
             integrity = db.fetchone("PRAGMA integrity_check")
@@ -102,10 +102,10 @@ def test_migration_reconstructs_complete_history_once_and_excludes_legacy(tmp_pa
             3, 2.0, 1.5,
         )
         assert stats.summary.excursion_count == 1
-        assert stats.summary.legacy_excursion_count == 2
+        assert stats.summary.fee_denom_excursion_count == 2
         assert stats.by_tf[0].avg_mfe_r == 2
         assert {item.excursion_formula for item in stats.items} == {
-            "price_risk_v2", "legacy_fee_denom",
+            "price_risk", "fee_denom",
         }
 
 
@@ -121,7 +121,7 @@ def test_native_fill_short_and_mixed_resolution_migration(tmp_path: Path) -> Non
         _old_schema(db)
         db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
         row = db.fetchone("SELECT excursion_formula,mfe_r,mae_r FROM signal_outcomes")
-        assert row and tuple(row) == ("price_risk_v2", 3.0, 1.5)
+        assert row and tuple(row) == ("price_risk", 3.0, 1.5)
 
 
 def test_active_without_history_never_mixes_old_and_new_units(tmp_path: Path) -> None:
@@ -136,7 +136,7 @@ def test_active_without_history_never_mixes_old_and_new_units(tmp_path: Path) ->
         row = db.fetchone(
             "SELECT status,excursion_formula,mfe_r,mae_r FROM signal_outcomes"
         )
-        assert row and tuple(row) == ("HIT_SL", "legacy_fee_denom", 0.4, 0.96)
+        assert row and tuple(row) == ("HIT_SL", "fee_denom", 0.4, 0.96)
 
 
 def test_price_risk_has_no_absolute_epsilon_floor() -> None:

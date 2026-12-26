@@ -43,8 +43,8 @@ def service(tmp_path: Path) -> Iterator[ExecutorService]:
 def test_live_invalid_balance_excludes_virtual_cash(invalid: object) -> None:
     gateway = BingXGateway(ExecutionConfig())
     try:
-        assert gateway.free_balance({"USDT": {"free": invalid}, "VST": {"free": 42}}) is None
-        assert gateway.free_balance({"free": {"VST": 42, "USDT": invalid}}) is None
+        assert gateway.free_balance({"USDT": {"free": invalid}, "OTHER": {"free": 42}}) is None
+        assert gateway.free_balance({"free": {"OTHER": 42, "USDT": invalid}}) is None
     finally:
         asyncio.run(gateway.close())
 
@@ -804,7 +804,7 @@ def test_execute_plan_blocks_entry_when_live_set_leverage_fails(
     create.assert_not_awaited()
 
 
-def test_account_fingerprint_matches_legacy_sha256_and_never_leaks_raw_key() -> None:
+def test_account_fingerprint_matches_sha256_and_never_leaks_raw_key() -> None:
     import hashlib
 
     from pt_platform.execution.bingx_gateway import account_fingerprint
@@ -853,7 +853,8 @@ def test_recovery_be_on_retest_atom_15m_short_counterexample(
                 """INSERT INTO trade_plans VALUES
                 ('atom-15m-short', ?, '15m', 'profile_strategy', ?, 'SHORT', 'POST_ONLY',
                  4.50, 4.65, 4.10, ?, ?, 1.0, 'trap',
-                 '{"zone_bottom":4.46,"zone_top":4.52,"zone_id":"atom-zone"}')""",
+                 '{"zone_bottom":4.46,"zone_top":4.52,"zone_val":4.48,"zone_vah":4.51,
+                   "zone_id":"atom-zone"}')""",
                 (sym, t0, t0 + tf_ms - 1, t0 + 4 * tf_ms),
             )
         # Bar after entry closes strictly above zone_top=4.52 without hitting SL=4.65.
@@ -921,6 +922,22 @@ def test_recovery_be_on_retest_atom_15m_short_counterexample(
             (svc._oms.account_id, svc._oms.mode, sym, t0 + 1500, t0 + tf_ms, t0 + tf_ms),
         )
 
+    assert not svc._recovery_be_plan_ids()  # The first bar straddles VAH.
+    with DBWriter(svc._cfg.dbs.market_db) as mdb:
+        def held(i: int, high: float = 4.56) -> Candle:
+            return Candle(
+                sym, "15m", t0 + i * tf_ms, t0 + (i + 1) * tf_ms - 1,
+                4.515, high, 4.50, 4.54, 100.0, 456.0, 220.0, True,
+            )
+
+        write_candles(mdb, [held(2)])
+        assert not svc._recovery_be_plan_ids()
+        write_candles(mdb, [held(3, 4.65)])
+        assert not svc._recovery_be_plan_ids()
+        mdb.execute("UPDATE candles SET high=4.56 WHERE open_ts=?", (t0 + 3 * tf_ms,))
+        svc._writer.execute("UPDATE fills SET ts_ms=?", (t0 + 2 * tf_ms + 1,))
+        assert not svc._recovery_be_plan_ids()  # First body predated actual fill.
+        svc._writer.execute("UPDATE fills SET ts_ms=?", (t0 + 1500,))
     broken = svc._recovery_be_plan_ids()
     assert broken == frozenset({"atom-15m-short"})
 

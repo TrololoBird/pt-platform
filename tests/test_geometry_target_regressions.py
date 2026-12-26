@@ -14,7 +14,7 @@ from pt_platform.strategies.profile_strategy import (
     structural_stop,
     structural_target,
 )
-from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+from tests.test_strategies import _context, _make_base_breakout_and_retest
 from tests.test_structures import BASE, BREAK, Bar, bars
 
 

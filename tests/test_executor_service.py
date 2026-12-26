@@ -332,8 +332,8 @@ def test_cancelled_profile_limit_checks_final_fill(
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        ({"VST": {"free": 42}, "USDT": {"free": 98}}, 98.0),
-        ({"VST": {"free": 42}}, None),
+        ({"OTHER": {"free": 42}, "USDT": {"free": 98}}, 98.0),
+        ({"OTHER": {"free": 42}}, None),
         ({"USDT": {"free": "NaN"}}, None),
     ],
 )

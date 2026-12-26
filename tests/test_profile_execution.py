@@ -312,13 +312,13 @@ def test_late_fill_on_cancelled_entry_reserves_slot(tmp_path: Path) -> None:
         assert intraday_occupied(writer, account_id="A", mode="LIVE")
 
 
-def test_oms_blocks_legacy_before_quote(tmp_path: Path) -> None:
+def test_oms_blocks_historical_plans_before_quote(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)
         oms = OrderManagementSystem(writer=writer, gateway=BingXGateway(ExecutionConfig()))
 
         async def unexpected_quote() -> tuple[float, str]:
-            raise AssertionError("Legacy plan reached quote lookup")
+            raise AssertionError("Historical plan reached quote lookup")
 
         for plan in (
             replace(_plan(), meta_json="{}"),

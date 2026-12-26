@@ -19,11 +19,19 @@ class Accumulation:
     top: float
     touches: int
     expanded: bool = False
+    first_touch_side: int = 0
 
     @property
     def stage(self) -> Literal["POTENTIAL_RANGE", "CONFIRMED_RANGE"]:
         """Stage A (3 pts + 50% pullback) vs Stage B (4+ boundary points)."""
         return "CONFIRMED_RANGE" if self.touches >= 4 else "POTENTIAL_RANGE"
+
+    @property
+    def range_status(self) -> Literal["POTENTIAL_RANGE", "CONFIRMED_RANGE", "RANGE_EXPANDED"]:
+        """Expose RANGE_EXPANDED when boundaries expanded on 3++ touches."""
+        if self.expanded and self.touches >= 3:
+            return "RANGE_EXPANDED"
+        return self.stage
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,13 +201,15 @@ def _is_horizontal_range(
     med_r = right_mids[len(right_mids) // 2]
     if abs(med_r - med_l) <= 0.30 * edge_span:
         return True
-    l_hi = sorted(highs[first:mid])[-2 if mid - first > 3 else -1]
-    r_hi = sorted(highs[mid:end])[-2 if end - mid > 3 else -1]
-    l_lo = sorted(lows[first:mid])[1 if mid - first > 3 else 0]
-    r_lo = sorted(lows[mid:end])[1 if end - mid > 3 else 0]
+    l_hi = sorted(highs[first:mid])[-2 if mid - first > 4 else -1]
+    r_hi = sorted(highs[mid:end])[-2 if end - mid > 4 else -1]
+    l_lo = sorted(lows[first:mid])[1 if mid - first > 4 else 0]
+    r_lo = sorted(lows[mid:end])[1 if end - mid > 4 else 0]
     shift_hi = r_hi - l_hi
     shift_lo = r_lo - l_lo
     min_shift = 0.15 * edge_span
+    if abs(med_r - med_l) > 0.65 * edge_span and max(abs(shift_hi), abs(shift_lo)) > min_shift:
+        return False
     if shift_hi > min_shift and shift_lo > min_shift:
         return False
     return not (shift_hi < -min_shift and shift_lo < -min_shift)
@@ -236,9 +246,16 @@ def compact_body_range(
                     third_idx, third_side = i, side
         if count >= min_touches and third_idx >= 0:
             after = values[third_idx + 1 :]
-            if after and (
-                values[third_idx] - min(after) if third_side > 0 else max(after) - values[third_idx]
-            ) >= (hi - lo) / 2:
+            if (
+                after
+                and _is_horizontal_range(closes, closes, start, end, hi - lo)
+                and (
+                    values[third_idx] - min(after)
+                    if third_side > 0
+                    else max(after) - values[third_idx]
+                )
+                >= (hi - lo) / 2
+            ):
                 return Accumulation(start, end - 1, lo, hi, count)
     return None
 
@@ -310,6 +327,7 @@ def find_accumulation(
             continue
         tol = min(tol, (upper - lower) * 0.25)
         first = -1
+        first_side = 0
         last = touches = 0
         third = -1
         third_side = 0
@@ -320,6 +338,7 @@ def find_accumulation(
             side = 1 if up <= down else -1
             if first < 0:
                 first = i
+                first_side = side
             if side != last:
                 touches += 1
                 last = side
@@ -345,5 +364,6 @@ def find_accumulation(
                 full_hi,
                 touches,
                 expanded=(full_hi > upper or full_lo < lower),
+                first_touch_side=first_side,
             )
     return None

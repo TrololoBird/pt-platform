@@ -197,7 +197,6 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "external_feeds_enabled = false\n"
         "external_feeds_poll_interval_s = 450.0\n"
         'cme_session_mode = "5-day"\n'
-        'mcap_symbol_map = { HYPE = "HYPEH", TEST = "TESTX" }\n\n'
         "[execution]\n"
         "hedged = true\n"
         "risk_usdt = 40.0\n"
@@ -222,17 +221,19 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "max_concurrent_risk_pct = 0.04\n"
         "max_weekly_loss_pct = 0.12\n"
         "delisting_filter_enabled = false\n"
+        'monitoring_denylist = ["BB", "RVN"]\n'
+        'monitoring_denylist_updated_at = "2026-12-20"\n'
         "leverage_mmr = 0.008\n"
         "liquidation_safety_margin = 0.03\n"
         "enable_setup2_range = false\n"
         "setup2_min_rr = 4.0\n"
         "enable_pp_early = true\n"
+        "enable_mtf_retest_entry = true\n"
         "enable_multi_order_grid = false\n"
         'grid_weighting_mode = "equal_risk"\n'
         "cancel_unfilled_grid_on_be = false\n"
         "weekend_cancel_before_open_hours = 2.0\n"
         "enable_hedge_on_be = false\n"
-        "enable_mtf_defensive_sl = false\n"
         "spot_pool_weights = [0.25, 0.35, 0.40]\n",
         encoding="utf-8",
     )
@@ -271,20 +272,21 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg.execution.max_concurrent_risk_pct == 0.04
     assert cfg.execution.max_weekly_loss_pct == 0.12
     assert cfg.execution.delisting_filter_enabled is False
+    assert cfg.execution.monitoring_denylist == ("BB", "RVN")
+    assert cfg.execution.monitoring_denylist_updated_at == "2026-12-20"
     assert cfg.execution.leverage_mmr == 0.008
     assert cfg.execution.liquidation_safety_margin == 0.03
     assert cfg.collector.external_feeds_enabled is False
     assert cfg.collector.cme_session_mode == "5-day"
-    assert cfg.collector.mcap_symbol_map["TEST"] == "TESTX"
     assert cfg.execution.enable_setup2_range is False
     assert cfg.execution.setup2_min_rr == 4.0
     assert cfg.execution.enable_pp_early is True
+    assert cfg.execution.enable_mtf_retest_entry is True
     assert cfg.execution.enable_multi_order_grid is False
     assert cfg.execution.grid_weighting_mode == "equal_risk"
     assert cfg.execution.cancel_unfilled_grid_on_be is False
     assert cfg.execution.weekend_cancel_before_open_hours == 2.0
     assert cfg.execution.enable_hedge_on_be is False
-    assert cfg.execution.enable_mtf_defensive_sl is False
     assert cfg.execution.spot_pool_weights == pytest.approx((0.25, 0.35, 0.40))
     assert cfg.execution.effective_max_stop_pct == 0.10
 
@@ -316,18 +318,20 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "PT_MAX_CONCURRENT_RISK_PCT=0.03\n"
         "PT_MAX_WEEKLY_LOSS_PCT=0.08\n"
         "PT_DELISTING_FILTER_ENABLED=true\n"
+        "PT_MONITORING_DENYLIST=SAGA,TNSR,WAXP\n"
+        "PT_MONITORING_DENYLIST_UPDATED_AT=2026-12-25\n"
         "PT_LEVERAGE_MMR=0.006\n"
         "PT_LIQUIDATION_SAFETY_MARGIN=0.025\n"
         "PT_SQLITE_BUSY_TIMEOUT_MS=8800\n"
         "PT_ENABLE_SETUP2_RANGE=true\n"
         "PT_SETUP2_MIN_RR=3.2\n"
         "PT_ENABLE_PP_EARLY=false\n"
+        "PT_ENABLE_MTF_RETEST_ENTRY=false\n"
         "PT_ENABLE_MULTI_ORDER_GRID=true\n"
         "PT_GRID_WEIGHTING_MODE=notional_asymmetric\n"
         "PT_CANCEL_UNFILLED_GRID_ON_BE=true\n"
         "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=3.5\n"
         "PT_ENABLE_HEDGE_ON_BE=true\n"
-        "PT_ENABLE_MTF_DEFENSIVE_SL=true\n"
         "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n",
         encoding="utf-8",
     )
@@ -359,6 +363,8 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg_env.execution.max_concurrent_risk_pct == 0.03
     assert cfg_env.execution.max_weekly_loss_pct == 0.08
     assert cfg_env.execution.delisting_filter_enabled is True
+    assert cfg_env.execution.monitoring_denylist == ("SAGA", "TNSR", "WAXP")
+    assert cfg_env.execution.monitoring_denylist_updated_at == "2026-12-25"
     assert cfg_env.execution.leverage_mmr == 0.006
     assert cfg_env.execution.liquidation_safety_margin == 0.025
     for f in fields(ExecutionConfig):
@@ -472,30 +478,28 @@ def test_load_config_track_b_fields_and_validation(tmp_path: Path) -> None:
         "PT_ENABLE_SETUP2_RANGE=true\n"
         "PT_SETUP2_MIN_RR=3.5\n"
         "PT_ENABLE_PP_EARLY=true\n"
+        "PT_ENABLE_MTF_RETEST_ENTRY=false\n"
         "PT_ENABLE_MULTI_ORDER_GRID=true\n"
         "PT_GRID_WEIGHTING_MODE=equal_risk\n"
         "PT_CANCEL_UNFILLED_GRID_ON_BE=false\n"
         "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=4.0\n"
         "PT_ENABLE_HEDGE_ON_BE=true\n"
-        "PT_ENABLE_MTF_DEFENSIVE_SL=false\n"
-        "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n"
-        'PT_MCAP_SYMBOL_MAP={"HYPE":"HYPEH","LIT":"LITL","PEPE":"PEPE"}\n',
+        "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n",
         encoding="utf-8",
     )
     cfg = load_config(base_dir=tmp_path, env_path=env_file, toml_path=tmp_path / "missing.toml")
     assert cfg.collector.external_feeds_enabled is False
     assert cfg.collector.external_feeds_poll_interval_s == 600.0
     assert cfg.collector.cme_session_mode == "5-day"
-    assert cfg.collector.mcap_symbol_map["PEPE"] == "PEPE"
     assert cfg.execution.enable_setup2_range is True
     assert cfg.execution.setup2_min_rr == 3.5
     assert cfg.execution.enable_pp_early is True
+    assert cfg.execution.enable_mtf_retest_entry is False
     assert cfg.execution.enable_multi_order_grid is True
     assert cfg.execution.grid_weighting_mode == "equal_risk"
     assert cfg.execution.cancel_unfilled_grid_on_be is False
     assert cfg.execution.weekend_cancel_before_open_hours == 4.0
     assert cfg.execution.enable_hedge_on_be is True
-    assert cfg.execution.enable_mtf_defensive_sl is False
     assert cfg.execution.spot_pool_weights == pytest.approx((0.30, 0.30, 0.30))
 
     bad_mode = tmp_path / "bad_grid.toml"

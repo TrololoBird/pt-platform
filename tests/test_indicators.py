@@ -1,4 +1,4 @@
-"""Strict Stage 2 v2 indicator tests: exact prefix equality n=0..500, OI masks, regimes."""
+"""Strict indicator tests: exact prefix equality n=0..500, OI masks, regimes."""
 
 from __future__ import annotations
 

@@ -63,9 +63,9 @@ window.PTSignalStats = (() => {
       <td>${escapeHtml(trEnum(s.entry_mode))} · ${escapeHtml(trEnum(s.structure_type))}</td>
       <td>${badge(s.status, s.result_r, s.tp1_hit, s.same_bar_conflict, s.oms_result_r, s.oms_be_hit)}</td>
       <td>${[s.entry_price, s.sl_price, s.tp_price].map(v => escapeHtml(signalPrice(s.symbol, v))).join(" / ")}</td>
-      <td>${s.excursion_formula === "legacy_fee_denom"
+      <td>${s.excursion_formula === "fee_denom"
         ? '<span class="tag-warn" title="История свечей неполна: пересчёт в ценовые единицы не подтверждён">Старые единицы</span>'
-        : s.excursion_formula === "price_risk_v2"
+        : s.excursion_formula === "price_risk"
           ? signed(s.mfe_r) + " / " + adverse(s.mae_r)
           : '<span class="tag-warn">Формула не подтверждена</span>'}</td>
       <td>${escapeHtml(fmtTs(s.created_at_ms / 1000))}</td></tr>`).join("");

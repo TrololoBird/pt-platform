@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -161,7 +162,7 @@ class DeliveryRuntime:
             "last_error": "",
             "oms_events_error": "",
         }
-        self._ind_cache: dict[
+        self._ind_cache: OrderedDict[
             tuple[
                 str,
                 str,
@@ -176,7 +177,7 @@ class DeliveryRuntime:
                 bytes,
             ],
             IndicatorBundle,
-        ] = {}
+        ] = OrderedDict()
         self._inst_cache: dict[tuple[str, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
         self._ind_lock = threading.Lock()
@@ -671,13 +672,10 @@ class DeliveryRuntime:
             fo_rev,
             content_digest,
         )
-        cached = self._ind_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
         with self._ind_lock:
             cached = self._ind_cache.get(cache_key)
             if cached is not None:
+                self._ind_cache.move_to_end(cache_key)
                 return cached
             liq = compute_liquidity_detector(
                 ohlcv,
@@ -712,7 +710,7 @@ class DeliveryRuntime:
                 rev=rev,
             )
             if len(self._ind_cache) >= 64:
-                self._ind_cache.clear()
+                self._ind_cache.popitem(last=False)
             self._ind_cache[cache_key] = bundle
             return bundle
 

@@ -36,7 +36,7 @@ def test_map_exhaustion_and_status_priority() -> None:
     from pt_platform.delivery.decision_trace import decision_label
     from pt_platform.delivery.schemas import LiveSignalDto
     from pt_platform.strategies.higher_timeframes import Context, Frame
-    from tests.test_strategies_v2 import _context
+    from tests.test_strategies import _context
 
     z = _context().frames[0].zones[0]
     ctx = Context(
@@ -67,7 +67,7 @@ def test_registry_and_all_rejections_even_after_success() -> None:
     from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
     from pt_platform.strategies.common import RejectionFunnel
     from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
-    from tests.test_strategies_v2 import _context, _make_base_breakout_and_retest
+    from tests.test_strategies import _context, _make_base_breakout_and_retest
 
     b = _make_base_breakout_and_retest().slice_prefix(31)
     liq = compute_liquidity_detector(b)

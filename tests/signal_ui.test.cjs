@@ -393,16 +393,16 @@ test("chart overlay paints actual IN, TP1 and stop marker text at event candles"
   assert.deepEqual(labels.map(([t])=>t),["IN · 100","TP1 · 110","SL ✗ -1.0R · 96"]);
 });
 
-test("stats disclose excluded legacy excursions and old-server unknown units", async () => {
+test("stats disclose excluded fee-based excursions and unknown units", async () => {
   require("../pt_platform/delivery/static/signal-stats.js");
   const root = { addEventListener() {}, elements: { period: {}, tf: {}, bingx_only: {} } };
   global.document = { getElementById: () => root };
   try {
     const item = { symbol: "BTC", tf: "15m", direction: "LONG", created_at_ms: 1,
       mfe_r: 5, mae_r: 0.96, status: "HIT_SL" };
-    const base = { summary: { closed_count: 2, excursion_count: 1, legacy_excursion_count: 1 },
-      items: [{ ...item, excursion_formula: "legacy_fee_denom" },
-        { ...item, excursion_formula: "price_risk_v2", mfe_r: 2, mae_r: 1 }],
+    const base = { summary: { closed_count: 2, excursion_count: 1, fee_denom_excursion_count: 1 },
+      items: [{ ...item, excursion_formula: "fee_denom" },
+        { ...item, excursion_formula: "price_risk", mfe_r: 2, mae_r: 1 }],
       by_liquidity: [], by_tf: [], by_stop: [], by_structure: [], by_direction: [],
       top_losers: [], top_winners: [] };
     let payload = base;

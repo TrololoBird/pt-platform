@@ -18,14 +18,14 @@ import ccxt
 import ccxt.pro as ccxtpro
 from ccxt.base.types import ConstructorArgs
 
-from pt_platform.config import ExecutionConfig
+from pt_platform.config import ExecutionConfig, is_symbol_in_monitoring_denylist
 from pt_platform.strategies.common import round_tick
 
 LOGGER = logging.getLogger("pt_platform.execution.bingx_gateway")
 
 
 def account_fingerprint(mode_label: Literal["LIVE"], api_key: str) -> str:
-    """Derive deterministic account identifier matching legacy SHA-256 prefix format."""
+    """Derive deterministic account identifier matching historical SHA-256 prefix format."""
     # High-entropy API key DB partition ID (not password storage; preserves execution.db keys).
     # codeql[py/weak-sensitive-data-hashing]
     digest = hashlib.sha256(api_key.encode()).hexdigest()[:20]
@@ -327,7 +327,9 @@ class BingXGateway:
         )
 
     def is_market_delisting_or_monitoring(self, symbol: str) -> bool:
-        """Inspect cached exchange market metadata for delisting/monitoring flags without REST."""
+        """Inspect denylist and cached exchange market metadata without REST."""
+        if is_symbol_in_monitoring_denylist(symbol, self._cfg.monitoring_denylist):
+            return True
         markets: object = self._ex.markets
         raw_m: object = (
             cast(dict[str, object], markets).get(symbol) if isinstance(markets, dict) else None

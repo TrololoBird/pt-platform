@@ -12,7 +12,7 @@ Before marking any indicator in `pt_platform/indicators/` complete:
    - Assert exact equality of outputs/signals at bar `t` (`prefix_out[t] == full_out[t]`).
    - Confirm no `center=True`, no look-ahead slicing (`[i+1:]`), and pivots with right-shoulder `R` are emitted strictly at confirmation bar `t`, never back-dated to `t - R`.
 
-2. **Methodology Compliance (`docs/MASTER_PLAN.md`):**
+2. **Methodology Compliance (`docs/PRIZRAK_YOUTUBE_SPEC.md`):**
    - `Liquidity Detector`: 4+ boundary points + full exit on same TF; 1st touch removes zone; Double Trap keeps zone fresh; `ПП` = full wick zone confirmed by 2–3 full bodies of same TF.
    - `Heatmap`: bar terminates strictly on the first candle intersecting `[L_t, H_t]` (`SWEPT`).
    - `Neon Channel`: strictly one-sided causal Nadaraya-Watson kernel (`k in [0, W-1]`).

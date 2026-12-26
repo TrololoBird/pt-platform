@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, computed_field
 
-API_BUILD = "v3.1"
+API_BUILD = "canonical"
 
 
 class InstrumentItem(BaseModel):
@@ -427,6 +427,8 @@ class HealthResponse(BaseModel):
     telegram_pending: int = 0
     telegram_failed: int = 0
     telegram_worker: dict[str, Any] = {}
+    monitoring_denylist_count: int = 0
+    monitoring_denylist_age_days: int | None = None
 
 
 class DecisionFactDto(BaseModel):
@@ -542,7 +544,7 @@ class SignalOutcomeDto(BaseModel):
     oms_be_hit: bool = False
     mfe_r: float | None
     mae_r: float | None
-    excursion_formula: str = "price_risk_v2"
+    excursion_formula: str = "price_risk"
     filled_bar_ts: int | None = None
     filled_at_ms: int | None = None
     resolved_price: float | None = None
@@ -590,7 +592,7 @@ class SignalSummaryDto(BaseModel):
     avg_mfe_r: float | None
     avg_mae_r: float | None
     excursion_count: int = 0
-    legacy_excursion_count: int = 0
+    fee_denom_excursion_count: int = 0
     oms_total_net_r: float = 0.0
     oms_avg_net_r: float | None = None
     oms_profit_factor_r: float | None = None
@@ -626,6 +628,7 @@ class SpotPoolTrancheDto(BaseModel):
     weight: float
     allocation_usdt: float
     target_price: float
+    level_source: str = ""
 
 
 class SpotPoolPlanDto(BaseModel):
@@ -638,9 +641,12 @@ class SpotPoolPlanDto(BaseModel):
     capitulation: float
     sl_price: float | None = None
     horizon: str
+    margin_mode: str = "SPOT_ISOLATED_NO_UTA"
+    avg_entry_price: float = 0.0
+    target_x2_price: float = 0.0
+    take_profit_50pct_free_coins: bool = True
     pools: list[SpotPoolTrancheDto]
     cash_reserve_usdt: float
-    cryptocap_supply_stable: bool | None = None
 
 
 class SpotPlansResponse(BaseModel):

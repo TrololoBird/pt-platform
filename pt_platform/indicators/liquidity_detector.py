@@ -201,10 +201,16 @@ def _find_squeeze_in_direction(
         reacted = (
             deep.state == "MITIGATED" and deep.swept_idx is not None and deep.swept_idx >= start
         )
+        deep_lo = (
+            deep.val if deep.val is not None and deep.vah is not None else deep.bottom
+        )
+        deep_hi = (
+            deep.vah if deep.val is not None and deep.vah is not None else deep.top
+        )
         contacted = deep.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and (
             crossed_during_squeeze
             or deep.first_touch_idx is not None
-            or (low <= deep.top and h >= deep.bottom)
+            or (low <= deep_hi and h >= deep_lo)
         )
         if reacted or contacted:
             candidates.append(idx)
@@ -370,7 +376,11 @@ def _advance(
 
 
 def advance_zone_across_bars(
-    zone: LiquidityZone, ohlcv: OHLCVArrays, *, after_ts_ms: int
+    zone: LiquidityZone,
+    ohlcv: OHLCVArrays,
+    *,
+    after_ts_ms: int,
+    stop_on_flip: bool = True,
 ) -> LiquidityZone:
     """Advance an immutable zone across closed bars strictly after `after_ts_ms`."""
     n = len(ohlcv)
@@ -399,7 +409,9 @@ def advance_zone_across_bars(
         cur, _ = _advance(
             cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t], closes_l, atr[t]
         )
-        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED") or cur.direction != orig_dir:
+        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED"):
+            break
+        if stop_on_flip and cur.direction != orig_dir:
             break
     return cur
 

@@ -3,7 +3,7 @@
 import logging
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -26,6 +26,7 @@ from pt_platform.storage.market_store import (
     load_frvp_source_bars,
     load_market_snapshot,
 )
+from pt_platform.storage.structural_zones import sync_structural_zones
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,7 +50,11 @@ def _pp_structural_trend(zones: Sequence[LiquidityZone]) -> Literal["BULL", "BEA
     confirmed = [
         z
         for z in zones
-        if z.kind == "PP" and z.construct != "PP_EARLY" and z.state != "CHOPPED"
+        if (
+            z.kind == "PP"
+            and z.construct != "PP_EARLY"
+            and z.state not in ("CHOPPED", "INVALIDATED")
+        )
     ]
     if not confirmed:
         return "NEUTRAL"
@@ -386,10 +391,48 @@ class HigherTimeframes:
         """Prime all required 15m dependencies from closed bars up to the inclusive cutoff."""
         return self.load(symbol, "15m", as_of_close_ms)
 
+    def _merge_structural_zones(
+        self, symbol: str, tf: Timeframe, bars: OHLCVArrays, liq: LiquidityDetectorResult
+    ) -> LiquidityDetectorResult:
+        if len(bars) == 0 or not isinstance(self.db, DBWriter):
+            return liq
+        last_close = (
+            int(bars.close_ts[-1])
+            if bars.close_ts is not None
+            else int(bars.open_ts[-1]) + TF_MS[tf] - 1
+        )
+        restored = sync_structural_zones(self.db, symbol, tf, liq, bars, now_ms=last_close)
+        if not restored:
+            return liq
+        bull = liq.active_bull_count.copy()
+        bear = liq.active_bear_count.copy()
+        mit = liq.mitigated_signal.copy()
+        for z in restored:
+            if z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
+                if z.direction == "BULL":
+                    bull[-1] += 1
+                else:
+                    bear[-1] += 1
+            elif z.state == "MITIGATED":
+                mit[-1] = True
+        return replace(
+            liq,
+            zones=restored + liq.zones,
+            active_bull_count=bull,
+            active_bear_count=bear,
+            mitigated_signal=mit,
+        )
+
     def native_liquidity(
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays, *, tick_size: float = 0.0
     ) -> LiquidityDetectorResult:
         """Share canonical closed native calculations with lower-TF evaluations in either order."""
+        res = self._native_liquidity_raw(symbol, tf, bars, tick_size=tick_size)
+        return self._merge_structural_zones(symbol, tf, bars, res)
+
+    def _native_liquidity_raw(
+        self, symbol: str, tf: Timeframe, bars: OHLCVArrays, *, tick_size: float = 0.0
+    ) -> LiquidityDetectorResult:
         prefix = self._prefix.get((symbol, tf))
         vol_bars: OHLCVArrays | None = None
         vol_tf = ""

@@ -56,6 +56,10 @@ class _StubGateway:
         _ = symbol
         return round(amount, 4)
 
+    def market_rules(self, symbol: str) -> tuple[float, float, float, float]:
+        _ = symbol
+        return (0.001, 0.001, 0.01, 5.0)
+
     async def ensure_leverage(self, symbol: str, leverage: int) -> None:
         _ = (symbol, leverage)
 
@@ -486,14 +490,14 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
 
 
 def test_execution_v1_to_v5_migration_and_order_guards(tmp_path: Path) -> None:
-    """Verify v1 execution.db upgrades cleanly to v5 and order guards reject bad fields."""
+    """Verify initial execution.db upgrades cleanly to v5 and order guards reject bad fields."""
     import sqlite3
 
     from pt_platform.delivery.telegram import truncate_safe_html
     from pt_platform.storage.execution_store import infer_order_meta, position_direction_and_side
     from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
 
-    # 1. v1 execution.db schema (missing position_side, opened_at_ms, owner, role, reduce_only)
+    # 1. initial execution.db schema (missing position_side, opened_at_ms, owner, role, reduce_only)
     db_path = tmp_path / "exec_v1.db"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
@@ -560,9 +564,9 @@ def test_live_balance_ignores_virtual_funds() -> None:
 
     gateway = BingXGateway(ExecutionConfig())
     assert gateway.balance_codes == ("USDT",)
-    assert gateway.free_balance({"VST": {"free": 100000}, "USDT": {"free": 500}}) == 500
-    assert gateway.free_balance({"free": {"VST": 100000}}) is None
-    assert gateway.free_balance({"free": {"VST": 100000, "USDT": 0}}) == 0
+    assert gateway.free_balance({"OTHER": {"free": 100000}, "USDT": {"free": 500}}) == 500
+    assert gateway.free_balance({"free": {"OTHER": 100000}}) is None
+    assert gateway.free_balance({"free": {"OTHER": 100000, "USDT": 0}}) == 0
 
 
 def test_ws_missing_mark_uses_entry_for_other_symbol(tmp_path: Path) -> None:

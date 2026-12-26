@@ -1,4 +1,4 @@
-"""Unit tests for Stage 3 v2 strategies: P0.3 first-touch vs breakout, per-leg fees, registry."""
+"""Unit tests for strategies: P0.3 first-touch vs breakout, per-leg fees, registry."""
 
 from __future__ import annotations
 
@@ -599,7 +599,7 @@ def test_pp_early_configurable_split_and_ath_fibo_mtf_sl() -> None:
         ohlcv=full,
         volume_24h_usdt=5e8,
         now_ms=int(full.close_ts[-1]) + 1,
-        policy=StrategyPolicy(enable_pp_early=True, enable_mtf_defensive_sl=True),
+        policy=StrategyPolicy(enable_pp_early=True),
         context=Context((Frame("4h", int(full.close_ts[-1]), (bear_target,)),)),
         precomputed_liq=dummy_liq,
         lower_zones=lambda: (ltf_base,),
@@ -609,8 +609,8 @@ def test_pp_early_configurable_split_and_ath_fibo_mtf_sl() -> None:
     assert meta["pp_split_with_true"] is True
     assert res.plan.risk_scale == pytest.approx(0.25)  # 0.5 (1h) * 0.5 (split near PP_TRUE)
     assert "fibo_confluence" in meta
-    assert meta["mtf_defensive_sl"] is not None
-    assert res.plan.sl_price < meta["mtf_defensive_sl"] < res.plan.entry_price
+    assert "mtf_defensive_sl" not in meta
+    assert res.plan.sl_price < ltf_base.bottom < res.plan.entry_price
 
 
 def test_breaker_setup2_requires_confirmed_range_and_respects_htf_obstacles() -> None:
@@ -641,18 +641,17 @@ def test_breaker_setup2_requires_confirmed_range_and_respects_htf_obstacles() ->
     )
     ctx = Context((Frame("4h", int(ts[-1]) + TF_MS["1h"] - 1, (opp_4h,)),))
 
-    # 3-touch POTENTIAL_RANGE -> must NOT trigger Setup 2
+    # 3-touch POTENTIAL_RANGE is eligible for Setup 2 (4th-point entry) and blocked
+    # cleanly by the close opposing 4h BEAR obstacle at 101.0 (0.67R < 3.00R).
     box_stage_a = Accumulation(start_idx=5, end_idx=38, bottom=100.0, top=110.0, touches=3)
-    assert (
-        _evaluate_setup2_range(
-            symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_stage_a, zones=(),
-            price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
-            bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=ctx,
-            tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
-            now_ms=int(ts[-1]) + TF_MS["1h"],
-        )
-        is None
+    ev_stage_a = _evaluate_setup2_range(
+        symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_stage_a, zones=(),
+        price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
+        bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=ctx,
+        tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+        now_ms=int(ts[-1]) + TF_MS["1h"],
     )
+    assert ev_stage_a is not None and ev_stage_a.reason_code == "NEAR_OBSTACLE"
 
     # 4-touch CONFIRMED_RANGE with close opposing 4h BEAR obstacle at 101.0 (0.67R) -> blocked
     box_stage_b = Accumulation(start_idx=5, end_idx=38, bottom=100.0, top=110.0, touches=4)

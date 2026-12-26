@@ -155,7 +155,7 @@ def test_migration_reconstructs_native_fill(db: DBWriter) -> None:
     db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
     db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
     assert dict(check(db, 7 * M)) == dict(row)
-    assert row["engine_cohort"] == "legacy"
+    assert row["engine_cohort"] == "unclassified"
 
 
 def test_backfill_uses_publication_volume(db: DBWriter) -> None:
@@ -676,3 +676,27 @@ def test_zone_retired_passes_tick_size_and_lower_tf_volume_bars(
         "volume_source_tf": "5m",
         "has_volume_bars": True,
     }
+
+
+def test_atom_short_recovery_only_after_two_native_bodies(db: DBWriter) -> None:
+    db.execute("""UPDATE trade_plans SET symbol='ATOM/USDT:USDT',direction='SHORT',
+        entry_price=4.50,sl_price=4.65,tp_price=4.10,
+        meta_json='{"zone_val":4.48,"zone_vah":4.51,"zone_bottom":4.46,"zone_top":4.52}'""")
+
+    def atom(i: int, low: float, close: float, tf: Timeframe = "5m") -> Candle:
+        return Candle(
+            "ATOM/USDT:USDT", tf, i*M, i*M+TF_MS[tf]-1, close, 4.56, low, close, 1, 1, 1, 1, True
+        )
+
+    row = check(
+        db, 9*M, atom(1, 4.49, 4.50), atom(2, 4.49, 4.50),
+        atom(3, 4.50, 4.54, "15m"), atom(6, 4.49, 4.54, "15m"),
+        *(atom(i, 4.49 if i == 7 else 4.50, 4.54) for i in range(3, 9)), catch_up=True,
+    )
+    assert row["oms_be_hit"] == 0  # A wick before the second close cannot exit at BE.
+    row = check(db, 10*M, atom(9, 4.48, 4.52))
+    assert row["oms_be_hit"] == 1
+    assert row["oms_result_r"] == pytest.approx(0, abs=0.0001)
+    later = check(db, 11*M, atom(10, 4.49, 4.55))
+    assert later["oms_result_r"] == row["oms_result_r"]
+    assert later["result_r"] != row["result_r"]

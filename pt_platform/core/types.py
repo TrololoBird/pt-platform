@@ -43,7 +43,6 @@ ExecMode = Literal["LIVE"]
 MarketKind = Literal["futures", "spot"]
 GridWeightingMode = Literal["equal_risk", "notional_asymmetric"]
 CmeSessionMode = Literal["5-day", "7-day"]
-DEFAULT_MCAP_SYMBOL_MAP: dict[str, str] = {"HYPE": "HYPEH", "LIT": "LITL"}
 DecisionVerdict = Literal[
     "PLAN_FORMED",
     "WATCH",

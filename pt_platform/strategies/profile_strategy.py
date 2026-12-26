@@ -329,37 +329,6 @@ def _ath_fibo_confluence(
     }
 
 
-def _mtf_defensive_sl(
-    direction: Direction,
-    entry: float,
-    outer_sl: float,
-    lower: tuple[LiquidityZone, ...],
-    min_stop_pct: float,
-    tick_size: float,
-) -> float | None:
-    """Select intact TF-1 structural SL inside [outer_sl, entry] when tighter and >= min_stop."""
-    sign = 1 if direction == "LONG" else -1
-    candidates: list[float] = []
-    for z in lower:
-        if z.kind == "WICK_REJECTION" or z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
-            continue
-        if (z.direction == "BULL") != (sign > 0):
-            continue
-        raw = structural_stop(z)
-        if not math.isfinite(raw) or raw <= 0.0:
-            continue
-        cand = round_tick(raw, tick_size, mode="floor" if sign > 0 else "ceil")
-        if (
-            sign * (entry - cand) > 0.0
-            and sign * (cand - outer_sl) > 0.0
-            and abs(entry - cand) / entry >= min_stop_pct - 1e-12
-        ):
-            candidates.append(cand)
-    if not candidates:
-        return None
-    return max(candidates) if sign > 0 else min(candidates)
-
-
 def _evaluate_setup2_range(
     *,
     symbol: str,
@@ -379,8 +348,8 @@ def _evaluate_setup2_range(
     ticker_age_ms: int | None,
     now_ms: int,
 ) -> StrategyEvaluation | None:
-    """Standalone Setup 2: confirmed range boundary -> opposite boundary (RR >= setup2_min_rr)."""
-    if box.stage != "CONFIRMED_RANGE":
+    """Setup 2: range boundary -> opposite boundary (TP1) -> trend continuation (RR >= min_rr)."""
+    if box.stage not in ("POTENTIAL_RANGE", "CONFIRMED_RANGE"):
         return None
     span = box.top - box.bottom
     if span <= 0.0 or not math.isfinite(span):
@@ -477,8 +446,37 @@ def _evaluate_setup2_range(
         if trend_alignment == "COUNTER"
         else base_scale
     )
-    tp1_cand = round_tick(0.5 * (box.bottom + box.top), tick_size)
-    tp1 = tp1_cand if sign * (tp1_cand - entry) >= risk else None
+    tp1 = target_price
+    beyond_candidates = [
+        round_tick(p, tick_size)
+        for p, _source, _obs_tf in all_obs
+        if math.isfinite(p)
+        and p > 0
+        and sign * (round_tick(p, tick_size) - target_price) >= 0.5 * risk
+    ]
+    for z_list in (zones, *(f.zones for f in ctx.frames)):
+        for z_cand in z_list:
+            if (
+                z_cand.kind == "WICK_REJECTION"
+                or (z_cand.construct == "PP_EARLY" and not pol.enable_pp_early)
+                or z_cand.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                or (z_cand.direction == "BEAR") != (sign == 1)
+                or not _untouched_target(z_cand, sign)
+            ):
+                continue
+            cand_raw = (
+                (z_cand.bottom if sign == 1 else z_cand.top) if z_cand.kind == "PP" else z_cand.poc
+            )
+            if math.isfinite(cand_raw) and cand_raw > 0:
+                cand_r = round_tick(cand_raw, tick_size)
+                if sign * (cand_r - target_price) >= 0.5 * risk:
+                    beyond_candidates.append(cand_r)
+    final_tp = (
+        min(beyond_candidates, key=lambda p: abs(p - target_price))
+        if beyond_candidates
+        else target_price
+    )
+    tp_source = "NEXT_STRUCTURE" if final_tp != target_price else "RANGE_BOUNDARY"
     ts = int(bars.open_ts[-1])
     fibo = _ath_fibo_confluence(bars, price, atr_val)
     ma = course_factors(bars.close)
@@ -493,6 +491,7 @@ def _evaluate_setup2_range(
         "setup_class": "AUTO_LIMIT",
         "entry_mode": "AUTO_LIMIT",
         "range_stage": box.stage,
+        "range_status": box.range_status,
         "zone_id": zone_id,
         "zone_epoch": "",
         "kind": "RANGE",
@@ -504,7 +503,7 @@ def _evaluate_setup2_range(
         "structure_type": "SETUP2_RANGE",
         "state": "ACTIVE",
         "trigger_type": "RANGE_BOUNDARY",
-        "tp_source": "RANGE_BOUNDARY",
+        "tp_source": tp_source,
         "target_source": "RANGE_BOUNDARY",
         "target_tf": tf,
         "target_zone_id": zone_id,
@@ -520,10 +519,12 @@ def _evaluate_setup2_range(
         "ticker_ts_ms": now_ms - ticker_age_ms if ticker_age_ms is not None else None,
         "fibo_confluence": fibo,
         "ma_confluence": list(
-            ma_confluence(ma, t, box.bottom, box.top, target_price, atr_val)
+            ma_confluence(ma, t, box.bottom, box.top, final_tp, atr_val)
         ),
     }
-    reason = f"SETUP2_RANGE · граница {tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"
+    reason = (
+        f"SETUP2_RANGE ({box.range_status}) · граница {tf} · стоп {stop * 100:.2f}% · R:R {rr:.2f}"
+    )
     plan = TradePlan(
         plan_id=pid,
         symbol=symbol,
@@ -534,7 +535,7 @@ def _evaluate_setup2_range(
         entry_mode="POST_ONLY",
         entry_price=entry,
         sl_price=sl,
-        tp_price=target_price,
+        tp_price=final_tp,
         created_at_ms=bar_close_ts,
         expires_at_ms=0,
         risk_scale=scale,
@@ -551,7 +552,7 @@ def _evaluate_setup2_range(
         linked_plan_id=pid,
         detail=reason,
         plan=plan,
-        observed={"entry": entry, "sl": sl, "target": target_price, "net_rr": rr, "tp1": tp1},
+        observed={"entry": entry, "sl": sl, "target": final_tp, "net_rr": rr, "tp1": tp1},
     )
 
 
@@ -600,6 +601,23 @@ def evaluate_profile_strategy_detailed(
         return skip("INVALID_PRICE", "Некорректная цена закрытия", "NO_SETUP")
     bar_close_ts = close_ts if close_ts is not None else ts + TF_MS[tf] - 1
     atr = atr_wilder(bars.high, bars.low, bars.close)
+    mtf_zones: tuple[LiquidityZone, ...] = ()
+    cached_lower_zones: tuple[LiquidityZone, ...] | None = None
+
+    def _get_lower_zones() -> tuple[LiquidityZone, ...]:
+        nonlocal cached_lower_zones
+        if cached_lower_zones is None:
+            cached_lower_zones = lower_zones() if lower_zones else ()
+        return cached_lower_zones
+
+    if pol.enable_mtf_retest_entry and lower_zones is not None:
+        mtf_zones = _get_lower_zones()
+    mtf_pps = [
+        lz
+        for lz in mtf_zones
+        if lz.kind == "PP" and lz.state == "ACTIVE" and lz.construct != "PP_EARLY"
+    ]
+    mtf_retest_ids: set[str] = set()
     candidates = [
         z
         for z in reversed(liq.zones)
@@ -608,6 +626,36 @@ def evaluate_profile_strategy_detailed(
         and z.first_touch_idx is None
         and (z.construct != "PP_EARLY" or pol.enable_pp_early)
     ]
+    if pol.enable_mtf_retest_entry and mtf_pps:
+        existing_cand_ids = {c_z.zone_id for c_z in candidates}
+        atr_last = max(float(atr[t]), 1e-12)
+        prox_tol = max(1.0 * atr_last, 0.02 * price)
+        for z in reversed(liq.zones):
+            if (
+                z.kind == "WICK_REJECTION"
+                or z.state not in ("ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP")
+                or (z.first_touch_idx is None and z.state != "MITIGATED")
+                or (z.construct == "PP_EARLY" and not pol.enable_pp_early)
+                or z.zone_id in existing_cand_ids
+            ):
+                continue
+            touch_ts = (
+                int(bars.open_ts[z.first_touch_idx])
+                if z.first_touch_idx is not None and 0 <= z.first_touch_idx < len(bars)
+                else z.confirmed_ts
+            )
+            has_local_mtf = any(
+                lz.direction == z.direction
+                and lz.confirmed_ts > z.confirmed_ts
+                and lz.confirmed_ts >= touch_ts
+                and lz.top >= z.bottom - prox_tol
+                and lz.bottom <= z.top + prox_tol
+                for lz in mtf_pps
+            )
+            if has_local_mtf:
+                candidates.append(z)
+                existing_cand_ids.add(z.zone_id)
+                mtf_retest_ids.add(z.zone_id)
     box = current_accumulation(bars)
     opened = [
         (pid, status, entry, direction)
@@ -694,7 +742,7 @@ def evaluate_profile_strategy_detailed(
         entry = round_tick(raw_entry, tick_size)
         if not math.isfinite(entry) or entry <= 0:
             continue
-        trigger = "BREAKOUT_LIMIT"
+        trigger = "MTF_RETEST_CONFIRM" if z.zone_id in mtf_retest_ids else "BREAKOUT_LIMIT"
         distance_atr = abs(price - entry) / max(float(atr[t]), 1e-12)
         zone_epoch = (
             f"DOUBLE_TRAP:{int(bars.open_ts[z.double_trap_idx])}"
@@ -805,7 +853,7 @@ def evaluate_profile_strategy_detailed(
                 **fields,
             )
             continue
-        since = z.confirmed_idx
+        since = max(0, z.confirmed_idx)
         if z.state == "TRAP" and z.trap_idx is not None:
             since = z.trap_idx + 1
         elif z.state == "DOUBLE_TRAP" and z.double_trap_idx is not None:
@@ -924,15 +972,10 @@ def evaluate_profile_strategy_detailed(
             if has_near_true:
                 pp_split_with_true = True
                 scale = round(0.5 * scale, 4)
-        lz_tuple = lower_zones() if lower_zones else ()
+        lz_tuple = _get_lower_zones()
         tp1, tp1_id = intermediate_target(
             target, entry, price, risk, sign, lz_tuple, tick_size,
             include_pp_early=pol.enable_pp_early,
-        )
-        mtf_defensive = (
-            _mtf_defensive_sl(direction, entry, sl, lz_tuple, pol.min_stop_pct, tick_size)
-            if pol.enable_mtf_defensive_sl and lz_tuple
-            else None
         )
         fibo_info = _ath_fibo_confluence(bars, price, float(atr[t]))
         grid_legs = build_price_grid_legs(
@@ -974,7 +1017,6 @@ def evaluate_profile_strategy_detailed(
             trend_alignment=trend_alignment,
             counter_trend_risk_scale=pol.counter_trend_risk_scale,
             pp_split_with_true=pp_split_with_true,
-            mtf_defensive_sl=mtf_defensive,
             fibo_confluence=fibo_info,
             grid_weighting_mode=pol.grid_weighting_mode,
             grid_legs=list(grid_legs),
