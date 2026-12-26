@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Any
 
 from pt_platform.core.types import TF_MS, Timeframe
 from pt_platform.indicators.common import OHLCVArrays
@@ -126,12 +127,13 @@ def _opt_dir(value: object) -> ZoneDirection | None:
 
 
 def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
-    kind = _VALID_KINDS.get(str(row["kind"]), "BASE")
-    construct = _VALID_CONSTRUCTS.get(str(row["construct"]), "PURE_BASE")
-    state = _VALID_STATES.get(str(row["state"]), "ACTIVE")
-    direction: ZoneDirection = "BULL" if str(row["direction"]) == "BULL" else "BEAR"
+    vals: dict[str, Any] = dict(row)
+    kind = _VALID_KINDS.get(str(vals["kind"]), "BASE")
+    construct = _VALID_CONSTRUCTS.get(str(vals["construct"]), "PURE_BASE")
+    state = _VALID_STATES.get(str(vals["state"]), "ACTIVE")
+    direction: ZoneDirection = "BULL" if str(vals["direction"]) == "BULL" else "BEAR"
     zone = LiquidityZone(
-        zone_id=str(row["zone_id"]),
+        zone_id=str(vals["zone_id"]),
         kind=kind,
         construct=construct,
         direction=direction,
@@ -139,32 +141,32 @@ def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
         start_idx=0,
         end_idx=0,
         confirmed_idx=0,
-        start_ts=int(row["start_ts"]),
-        end_ts=int(row["end_ts"]),
-        confirmed_ts=int(row["confirmed_ts"]),
-        top=float(row["top"]),
-        bottom=float(row["bottom"]),
-        poc=float(row["poc"]),
-        touches=int(row["touches"]),
+        start_ts=int(vals["start_ts"]),
+        end_ts=int(vals["end_ts"]),
+        confirmed_ts=int(vals["confirmed_ts"]),
+        top=float(vals["top"]),
+        bottom=float(vals["bottom"]),
+        poc=float(vals["poc"]),
+        touches=int(vals["touches"]),
         swept_idx=None,
-        swept_ts=_opt_int(row["swept_ts"]),
+        swept_ts=_opt_int(vals["swept_ts"]),
         trap_idx=None,
-        original_direction=_opt_dir(row["original_direction"]),
-        flipped_direction=_opt_dir(row["flipped_direction"]),
-        structure_low=_opt_float(row["structure_low"]),
-        structure_high=_opt_float(row["structure_high"]),
-        first_touch_idx=0 if _opt_int(row["first_touch_ts"]) is not None else None,
-        impulsive_break=bool(row["impulsive_break"]),
-        val=_opt_float(row["val"]),
-        vah=_opt_float(row["vah"]),
+        original_direction=_opt_dir(vals["original_direction"]),
+        flipped_direction=_opt_dir(vals["flipped_direction"]),
+        structure_low=_opt_float(vals["structure_low"]),
+        structure_high=_opt_float(vals["structure_high"]),
+        first_touch_idx=0 if _opt_int(vals["first_touch_ts"]) is not None else None,
+        impulsive_break=bool(vals["impulsive_break"]),
+        val=_opt_float(vals["val"]),
+        vah=_opt_float(vals["vah"]),
         wick_poke_idx=None,
-        deepest_contact=_opt_float(row["deepest_contact"]),
+        deepest_contact=_opt_float(vals["deepest_contact"]),
         double_trap_idx=None,
-        original_structure_low=_opt_float(row["original_structure_low"]),
-        original_structure_high=_opt_float(row["original_structure_high"]),
-        volume_source_tf=str(row["volume_source_tf"] or ""),
+        original_structure_low=_opt_float(vals["original_structure_low"]),
+        original_structure_high=_opt_float(vals["original_structure_high"]),
+        volume_source_tf=str(vals["volume_source_tf"] or ""),
     )
-    return zone, int(row["updated_at_ms"])
+    return zone, int(vals["updated_at_ms"])
 
 
 def _zone_row(
@@ -264,14 +266,15 @@ def load_active_structural_zones(
         )
     out: list[tuple[LiquidityZone, int, int | None, int | None, int | None]] = []
     for row in raw_rows:
+        vals: dict[str, Any] = dict(row)
         zone, updated = _row_to_zone(row)
         out.append(
             (
                 zone,
                 updated,
-                _opt_int(row["trap_ts"]),
-                _opt_int(row["double_trap_ts"]),
-                _opt_int(row["first_touch_ts"]),
+                _opt_int(vals["trap_ts"]),
+                _opt_int(vals["double_trap_ts"]),
+                _opt_int(vals["first_touch_ts"]),
             )
         )
     return out
