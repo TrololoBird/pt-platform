@@ -619,7 +619,9 @@ def compute_liquidity_detector(
             # Confirm a close outside every body. Keep all wicks for FRVP and risk.
             body_box = None
             if box is None and tf == "1h" and t >= 7 and t - floor >= 6:
-                body_box = compact_body_range(opens, closes, t, max(0, floor - 1), atr[t])
+                body_box = compact_body_range(
+                    opens, closes, t, max(0, floor - 1), atr[t], min_touches=4
+                )
                 if body_box:
                     start = body_box.start_idx
                     box = replace(body_box, bottom=min(lows[start:t]), top=max(highs[start:t]))

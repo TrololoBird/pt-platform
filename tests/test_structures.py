@@ -475,8 +475,8 @@ def test_compact_hourly_exit_never_closes_inside_zone_bounds() -> None:
         (44806.7, 44902.2, 44573.6, 44693.7),
         (44693.6, 44752.8, 44350.5, 44397.5),
         (44397.5, 44679.0, 44160.4, 44596.4),
-        (44596.5, 44695.4, 44418.2, 44520.0),
-        (44519.9, 44577.8, 44270.0, 44304.6),
+        (44596.5, 44810.0, 44418.2, 44790.0),
+        (44519.9, 44577.8, 44240.0, 44260.0),
     ]
     data = bars(seq)
     result = compute_liquidity_detector(data, tf="1h")
@@ -1080,3 +1080,21 @@ def test_pt_canon_01_three_point_range_is_potential_not_active_poc() -> None:
     ]
     res = compute_liquidity_detector(bars(slx), tf="1h")
     assert not any(z.kind in ("BASE", "RANGE") for z in res.zones)
+
+
+def test_1h_compact_body_range_requires_four_touches() -> None:
+    # 7-bar wick-heavy 1h body range with only 3 alternating closing visits + body breakout
+    # must NOT confirm an ACTIVE_POC zone (PT-CANON-01 requires min_touches=4).
+    seq: list[Bar] = [
+        (100.0, 108.0, 92.0, 100.0),
+        (100.0, 108.0, 92.0, 100.0),
+        (100.0, 109.0, 91.0, 102.0),  # visit 1: high
+        (102.0, 108.0, 92.0, 98.0),   # visit 2: low
+        (98.0, 109.0, 91.0, 102.0),   # visit 3: high
+        (102.0, 106.0, 94.0, 100.0),
+        (100.0, 106.0, 94.0, 100.0),
+        (100.0, 106.0, 94.0, 100.0),
+        (100.0, 114.0, 99.0, 113.0),  # exit above all bodies
+    ]
+    res = compute_liquidity_detector(bars(seq), tf="1h")
+    assert not any(z.kind in ("BASE", "RANGE") and z.touches < 4 for z in res.zones)

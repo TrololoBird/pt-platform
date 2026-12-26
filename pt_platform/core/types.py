@@ -176,7 +176,7 @@ class MarketSnapshot:
     oi_value: FloatArr
     oi_ts_ms: IntArr
     oi_valid: BoolArr
-    force_orders: list[ForceOrderEvent] = field(default_factory=list)
+    force_orders: list[ForceOrderEvent] = field(default_factory=list[ForceOrderEvent])
     closed_through_ms: int = 0
     version: int = 0
     oi_prev_value: FloatArr | None = None

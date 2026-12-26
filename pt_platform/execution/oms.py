@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import replace
 from decimal import Decimal
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 import ccxt
 
@@ -488,18 +488,19 @@ class OrderManagementSystem:
             created_ms = int(r["created_at_ms"])
             async with self.symbol_lock(sym):
                 try:
-                    fetched = (
+                    fetched: dict[str, Any] = (
                         await self._gw.fetch_order(ex_id, sym)
                         if ex_id
                         else await self._gw.fetch_order_by_client_id(coid, sym)
                     )
                     if ex_id is None:
-                        fetched = {
+                        merged: dict[str, Any] = {
                             **fetched,
                             "clientOrderId": coid,
                             "symbol": fetched.get("symbol") or sym,
                             "positionSide": fetched.get("positionSide") or ps,
                         }
+                        fetched = merged
                     with self._writer.transaction() as conn:
                         upsert_order_conn(
                             conn,
@@ -542,15 +543,17 @@ class OrderManagementSystem:
         """Retain the reservation on incomplete evidence, including unattributed fills."""
         for order in await self._gw.fetch_open_orders(sym):
             raw_info = order.get("info")
-            info = raw_info if isinstance(raw_info, dict) else {}
+            info = cast(dict[str, object], raw_info) if isinstance(raw_info, dict) else {}
             if order.get("symbol") not in (None, sym):
                 continue
             side = infer_order_meta(order, known_bot_coids=set(), hedged=self._gw.hedged)[3]
             if side not in ("BOTH", ps):
                 continue
-            client = (
-                order.get("clientOrderId") or info.get("clientOrderID")
-                or info.get("clientOrderId") or info.get("c")
+            client: object = (
+                order.get("clientOrderId")
+                or info.get("clientOrderID")
+                or info.get("clientOrderId")
+                or info.get("c")
             )
             open_id, _ = exchange_ids(order)
             if (ex_id and open_id == ex_id) or str(client) == coid:
@@ -1058,8 +1061,12 @@ class OrderManagementSystem:
             tp1_val: float | None = None
             if self.enable_tp1_breakeven:
                 try:
-                    raw_meta = loads(plan.meta_json)
-                    raw_tp1 = raw_meta.get("tp1_price") if isinstance(raw_meta, dict) else None
+                    raw_meta: object = loads(plan.meta_json)
+                    raw_tp1: object = (
+                        cast(dict[str, object], raw_meta).get("tp1_price")
+                        if isinstance(raw_meta, dict)
+                        else None
+                    )
                 except (ValueError, TypeError) as exc:
                     LOGGER.warning(
                         "Ignoring malformed meta_json tp1_price on %s: %s", plan.plan_id, exc
@@ -1697,7 +1704,7 @@ class OrderManagementSystem:
                 if exchange_ids(order)[0] != order_id or order.get("symbol") != symbol:
                     raise ValueError("Unrelated exchange order for fill")
                 raw_info = order.get("info")
-                info = raw_info if isinstance(raw_info, dict) else {}
+                info = cast(dict[str, object], raw_info) if isinstance(raw_info, dict) else {}
                 actual_side = str(order.get("side") or info.get("side") or "").upper()
                 actual_ps = str(
                     info.get("positionSide")
@@ -1773,7 +1780,7 @@ class OrderManagementSystem:
                 ] = []
                 for tr in trades:
                     raw_info = tr.get("info")
-                    info = raw_info if isinstance(raw_info, dict) else {}
+                    info = cast(dict[str, object], raw_info) if isinstance(raw_info, dict) else {}
                     order_id = str(tr.get("order") or info.get("orderId") or "")
                     side = str(tr.get("side") or info.get("side") or "").upper()
                     ps = str(info.get("positionSide") or tr.get("positionSide") or "").upper()
@@ -1794,9 +1801,9 @@ class OrderManagementSystem:
                     raw_fee = tr.get("fee")
                     if raw_fee is not None and not isinstance(raw_fee, dict):
                         raise ValueError("Malformed fill fee payload")
-                    fee = raw_fee or {}
+                    fee = cast(dict[str, object], raw_fee) if isinstance(raw_fee, dict) else {}
                     currency = str(fee.get("currency") or info.get("currency") or "UNKNOWN")
-                    raw_cost = fee.get("cost")
+                    raw_cost: object = fee.get("cost")
                     if raw_cost is not None:
                         cost_val: float | None = parse_opt_finite_float(raw_cost)
                         if cost_val is None:
@@ -1810,12 +1817,16 @@ class OrderManagementSystem:
                         base = f"{order_id}:{ts_ms}:{side}:{ps}:{price}:{qty}:{currency}:{cost_tag}"
                         occurrences[base] = occurrences.get(base, 0) + 1
                         fid = f"{base}:{occurrences[base]}"
+                    raw_coid: object = (
+                        tr.get("clientOrderId")
+                        or info.get("clientOrderID")
+                        or info.get("clientOrderId")
+                    )
+                    coid_str = str(raw_coid) if raw_coid else None
                     batch.append(
                         (
                             fid,
-                            tr.get("clientOrderId")
-                            or info.get("clientOrderID")
-                            or info.get("clientOrderId"),
+                            coid_str,
                             order_id,
                             sym,
                             ps,

@@ -12,7 +12,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import ccxt
 import ccxt.pro as ccxtpro
@@ -130,7 +130,7 @@ class BingXGateway:
             ) -> Any:
                 holder = _RESP_HDRS_VAR.get()
                 if holder is not None and isinstance(headers, dict):
-                    holder.append(dict(headers))
+                    holder.append(dict(cast(dict[str, Any], headers)))
                 return orig_on_rest(
                     status, reason, url, method, headers, body, req_headers, req_body
                 )
@@ -159,12 +159,18 @@ class BingXGateway:
 
     def _private_ws_client(self) -> Any | None:
         listen_key = self._ex.safe_string(self._ex.options, "listenKey")
-        ws_urls = (self._ex.urls.get("api") or {}).get("ws") or {}
+        raw_api_urls: object = self._ex.urls.get("api")
+        api_urls = cast(dict[str, object], raw_api_urls) if isinstance(raw_api_urls, dict) else {}
+        raw_ws_urls: object = api_urls.get("ws")
+        ws_urls = cast(dict[str, Any], raw_ws_urls) if isinstance(raw_ws_urls, dict) else {}
         base_url = self._ex.safe_string(ws_urls, "linear")
         if not listen_key or not base_url:
             return None
         url = f"{base_url}?listenKey={listen_key}"
-        return (getattr(self._ex, "clients", None) or {}).get(url)
+        raw_clients: object = getattr(self._ex, "clients", None)
+        if not isinstance(raw_clients, dict):
+            return None
+        return cast(dict[str, Any], raw_clients).get(url)
 
     def private_ws_feed_ready(self, feed: Literal["orders", "positions"]) -> bool:
         """Return True when the private WS socket is connected and subscribed for *feed*."""
@@ -184,16 +190,19 @@ class BingXGateway:
             or connected.exception() is not None
         ):
             return False
-        subs = getattr(client, "subscriptions", None) or {}
+        raw_subs: object = getattr(client, "subscriptions", None)
+        subs = cast(dict[str, object], raw_subs) if isinstance(raw_subs, dict) else {}
         if "swap:private" not in subs:
             return False
-        futures = getattr(client, "futures", None) or {}
+        raw_futures: object = getattr(client, "futures", None)
+        futures = cast(dict[str, object], raw_futures) if isinstance(raw_futures, dict) else {}
         prefix = "swap:order" if feed == "orders" else "swap:positions"
         return any(k == prefix or k.startswith(f"{prefix}:") for k in futures)
 
     def private_ws_client_unhealthy(self) -> bool:
         """Return True if an active private WS client is closed or errored."""
-        clients = getattr(self._ex, "clients", None) or {}
+        raw_clients: object = getattr(self._ex, "clients", None)
+        clients = cast(dict[object, object], raw_clients) if isinstance(raw_clients, dict) else {}
         for url, client in list(clients.items()):
             if "?listenKey=" not in str(url):
                 continue
@@ -202,7 +211,7 @@ class BingXGateway:
                 return True
             if getattr(client, "error", None) is not None:
                 return True
-            connected = getattr(client, "connected", None)
+            connected: Any = getattr(client, "connected", None)
             if connected is not None and connected.done() and (
                 connected.cancelled() or connected.exception() is not None
             ):
@@ -221,7 +230,14 @@ class BingXGateway:
                 await ex.userAuthPrivatePutUserDataStream({"listenKey": listen_key})
             except ccxt.BaseError as error:
                 LOGGER.warning("BingX listenKey keepalive failed: %s", error)
-                ws_urls = (ex.urls.get("api") or {}).get("ws") or {}
+                raw_api_urls: object = ex.urls.get("api")
+                api_urls = (
+                    cast(dict[str, object], raw_api_urls)
+                    if isinstance(raw_api_urls, dict)
+                    else {}
+                )
+                raw_ws_urls: object = api_urls.get("ws")
+                ws_urls = cast(dict[str, Any], raw_ws_urls) if isinstance(raw_ws_urls, dict) else {}
                 for ws_type in ("spot", "linear", "inverse"):
                     base_url = ex.safe_string(ws_urls, ws_type)
                     if base_url is None:
@@ -248,8 +264,10 @@ class BingXGateway:
             await self.sync_position_mode(self._cfg.hedged)
 
     async def _read_hedged(self) -> bool:
-        mode = await self._ex.fetch_position_mode()
-        hedged = mode.get("hedged") if isinstance(mode, dict) else None
+        mode: object = await self._ex.fetch_position_mode()
+        hedged: object = (
+            cast(dict[str, object], mode).get("hedged") if isinstance(mode, dict) else None
+        )
         if not isinstance(hedged, bool):
             raise TypeError("Missing or invalid BingX hedged flag")
         return hedged
@@ -278,9 +296,9 @@ class BingXGateway:
         sides: tuple[str, ...] = ("LONG", "SHORT") if self.hedged else ("BOTH",)
         try:
             for side in sides:
-                resp = await self._ex.set_leverage(leverage, symbol, {"side": side})
+                resp: object = await self._ex.set_leverage(leverage, symbol, {"side": side})
                 if isinstance(resp, dict):
-                    code = resp.get("code")
+                    code: object = cast(dict[str, object], resp).get("code")
                     if code is not None and str(code) not in ("0", ""):
                         raise ccxt.ExchangeError(
                             f"BingX set_leverage({symbol}, {leverage}x, {side}) failed: {resp}"
@@ -297,23 +315,32 @@ class BingXGateway:
         self._leverage_cache[cache_key] = leverage
 
     def has_market(self, symbol: str) -> bool:
-        m = (self._ex.markets or {}).get(symbol)
-        if not isinstance(m, dict):
+        markets: object = self._ex.markets
+        raw_m: object = (
+            cast(dict[str, object], markets).get(symbol) if isinstance(markets, dict) else None
+        )
+        if not isinstance(raw_m, dict):
             return False
+        m = cast(dict[str, object], raw_m)
         return bool(
             m.get("active") and m.get("swap") and m.get("linear") and m.get("quote") == "USDT"
         )
 
     def is_market_delisting_or_monitoring(self, symbol: str) -> bool:
         """Inspect cached exchange market metadata for delisting/monitoring flags without REST."""
-        m = (self._ex.markets or {}).get(symbol)
-        if not isinstance(m, dict):
+        markets: object = self._ex.markets
+        raw_m: object = (
+            cast(dict[str, object], markets).get(symbol) if isinstance(markets, dict) else None
+        )
+        if not isinstance(raw_m, dict):
             return False
+        m = cast(dict[str, object], raw_m)
         if m.get("active") is False:
             return True
-        info = m.get("info")
-        if not isinstance(info, dict):
+        raw_info: object = m.get("info")
+        if not isinstance(raw_info, dict):
             return False
+        info = cast(dict[str, object], raw_info)
         for key in ("status", "contractStatus", "symbolStatus"):
             val = str(info.get(key) or "").strip().upper()
             if val in {
@@ -333,9 +360,10 @@ class BingXGateway:
                 return True
         if str(info.get("apiStateOpen") or "").strip().lower() == "false":
             return True
-        tags = info.get("tags")
+        tags: object = info.get("tags")
         if isinstance(tags, (list, tuple, set)):
-            lowered = {str(t).strip().lower() for t in tags}
+            typed_tags = cast(list[object] | tuple[object, ...] | set[object], tags)
+            lowered = {str(t).strip().lower() for t in typed_tags}
             if lowered & {"monitoring", "delist", "delisting"}:
                 return True
         return False
@@ -346,10 +374,14 @@ class BingXGateway:
     def market_rules(self, symbol: str) -> tuple[float, float, float, float]:
         """Return `(min_qty, step_size, tick_size, min_notional)` from BingX market metadata."""
         m = self.market(symbol)
-        precision = m.get("precision") or {}
-        limits = m.get("limits") or {}
-        amt_lim = limits.get("amount") or {}
-        cost_lim = limits.get("cost") or {}
+        raw_prec: object = m.get("precision")
+        raw_lim: object = m.get("limits")
+        precision = cast(dict[str, Any], raw_prec) if isinstance(raw_prec, dict) else {}
+        limits = cast(dict[str, Any], raw_lim) if isinstance(raw_lim, dict) else {}
+        raw_amt: object = limits.get("amount")
+        raw_cost: object = limits.get("cost")
+        amt_lim = cast(dict[str, Any], raw_amt) if isinstance(raw_amt, dict) else {}
+        cost_lim = cast(dict[str, Any], raw_cost) if isinstance(raw_cost, dict) else {}
         min_qty = float(amt_lim.get("min") or 0.0)
         step_size = float(precision.get("amount") or 0.0)
         tick_size = float(precision.get("price") or 0.0)
@@ -393,7 +425,8 @@ class BingXGateway:
     def _parse_http_date_ms(hdrs: Any, symbol: str) -> int:
         if not isinstance(hdrs, dict):
             return 0
-        date_hdr = hdrs.get("Date") or hdrs.get("date")
+        hmap = cast(dict[str, object], hdrs)
+        date_hdr: object = hmap.get("Date") or hmap.get("date")
         if not isinstance(date_hdr, str) or not date_hdr.strip():
             return 0
         try:
@@ -422,18 +455,18 @@ class BingXGateway:
                 else getattr(self._ex, "last_response_headers", None)
             )
         response_ts_ms = self._parse_http_date_ms(hdrs, symbol)
-        raw_info = mp.get("info")
+        raw_info: object = mp.get("info")
         if raw_info is not None and not isinstance(raw_info, dict):
             LOGGER.warning("Invalid raw BingX mark payload for %s", symbol)
             return QuoteSnapshot(0.0, 0.0, 0.0, 0, 0, response_ts_ms)
-        info = raw_info or {}
-        mark_raw = mp.get("markPrice")
+        info = cast(dict[str, Any], raw_info) if isinstance(raw_info, dict) else {}
+        mark_raw: Any = mp.get("markPrice")
         mark_raw = info.get("markPrice") if mark_raw is None else mark_raw
-        ts_mark_raw = mp.get("timestamp")
+        ts_mark_raw: Any = mp.get("timestamp")
         ts_mark_raw = info.get("time") if ts_mark_raw is None else ts_mark_raw
         try:
-            values = (t.get("bid"), t.get("ask"), mark_raw)
-            timestamps = (t.get("timestamp"), ts_mark_raw)
+            values: tuple[Any, Any, Any] = (t.get("bid"), t.get("ask"), mark_raw)
+            timestamps: tuple[Any, Any] = (t.get("timestamp"), ts_mark_raw)
             if any(isinstance(v, bool) for v in (*values, *timestamps)):
                 raise ValueError("Boolean quote field")
             bid, ask, mark = (float(v or 0.0) for v in values)
@@ -465,15 +498,18 @@ class BingXGateway:
         return ("USDT",)
 
     def free_balance(self, bal: dict[str, Any]) -> float | None:
-        free_map = bal.get("free") or {}
+        raw_free: object = bal.get("free")
+        free_map = cast(dict[str, object], raw_free) if isinstance(raw_free, dict) else {}
         for code in self.balance_codes:
-            entry = bal.get(code)
-            raw = entry.get("free") if isinstance(entry, dict) else None
-            if raw is None and isinstance(free_map, dict):
+            entry: object = bal.get(code)
+            raw: object = (
+                cast(dict[str, object], entry).get("free") if isinstance(entry, dict) else None
+            )
+            if raw is None:
                 raw = free_map.get(code)
             if raw is None:
                 continue
-            if isinstance(raw, bool):
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
                 return None
             try:
                 amount = float(raw)
@@ -583,7 +619,10 @@ class BingXGateway:
         client_order_id: str,
     ) -> dict[str, Any]:
         fmt_amt = self.format_amount(symbol, amount)
-        params = {**self._close_params(close_side), "clientOrderId": client_order_id}
+        params: dict[str, Any] = {
+            **self._close_params(close_side),
+            "clientOrderId": client_order_id,
+        }
         return await self._ex.create_order(symbol, "market", close_side, fmt_amt, None, params)
 
     async def fetch_order(self, order_id: str, symbol: str) -> dict[str, Any]:

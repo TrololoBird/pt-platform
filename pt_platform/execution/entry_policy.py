@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import cast
 
 from pt_platform.core.json_codec import JSONDecodeError, loads
 from pt_platform.core.types import TradePlan
@@ -32,12 +33,14 @@ def profile_rejection(plan: TradePlan) -> str:
     ):
         return "INVALID_PROFILE_ENTRY"
     try:
-        meta = loads(plan.meta_json)
+        raw_meta: object = loads(plan.meta_json)
     except JSONDecodeError, TypeError:
         return "INVALID_PROFILE_METADATA"
+    if not isinstance(raw_meta, dict):
+        return "INVALID_PROFILE_METADATA"
+    meta = cast(dict[str, object], raw_meta)
     if (
-        not isinstance(meta, dict)
-        or meta.get("policy_version") != "profile-2026"
+        meta.get("policy_version") != "profile-2026"
         or meta.get("setup_class") != "AUTO_LIMIT"
         or meta.get("entry_origin") not in ("FRVP_POC", "PP", "RANGE_EDGE", "RANGE_BOUNDARY")
         or meta.get("setup_type") not in _SETUP_TYPES

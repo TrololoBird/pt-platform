@@ -490,6 +490,35 @@ def test_chart_png_renders_peak_dump_thresholds_and_reversal_markers(
     assert pd_with_png.startswith(b"\x89PNG")
     assert pd_with_png != pd_none_png
 
+    from collections.abc import Callable
+
+    from matplotlib.axes import Axes
+
+    seen_labels: dict[str, str | None] = {}
+    orig_text: Callable[..., object] = Axes.text
+
+    def _capture_text(self: Axes, x: float, y: float, s: str, **kwargs: object) -> object:
+        if "Порог" in s or "Интерес" in s or "Перегрев" in s:
+            ha_val = kwargs.get("ha")
+            seen_labels[s] = ha_val if isinstance(ha_val, str) else None
+        return orig_text(self, x, y, s, fontdict=None, **kwargs)
+
+    monkeypatch.setattr(Axes, "text", _capture_text)
+    render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT",
+            tf="1h",
+            title="PD",
+            ohlcv=ohlcv,
+            layers=("peak_dump",),
+            entry_price=100.0,
+            sl_price=98.5,
+            tp_price=104.0,
+        )
+    )
+    assert seen_labels
+    assert all(ha == "right" for ha in seen_labels.values())
+
     floor = np.full(n, 97.0, dtype=np.float64)
     cap = np.full(n, 40.0, dtype=np.float64)
     dd = np.full(n, 30.0, dtype=np.float64)

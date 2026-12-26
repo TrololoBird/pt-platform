@@ -358,14 +358,22 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 ax.axhline(lvl, color=col, linestyle=":", linewidth=0.9, alpha=0.55, zorder=2)
                 if all(abs(lvl - py) >= min_label_gap for py in used_right_ys):
                     ax.text(
-                        n - 0.5,
+                        n - 0.85,
                         lvl,
-                        f" {label}",
+                        label,
                         color=col,
                         fontsize=7.0,
                         fontweight="bold",
                         va="center",
-                        alpha=0.9,
+                        ha="right",
+                        bbox={
+                            "boxstyle": "round,pad=0.16",
+                            "facecolor": bg,
+                            "edgecolor": "none",
+                            "alpha": 0.78,
+                        },
+                        clip_on=True,
+                        alpha=0.95,
                         zorder=7,
                     )
                     used_right_ys.append(float(lvl))

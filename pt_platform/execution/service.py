@@ -17,6 +17,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from typing import cast
 
 import ccxt
 
@@ -69,7 +70,9 @@ _TRANSIENT_EXCHANGE_ERRORS = (
 
 
 def _is_ws_account_update(payload: object) -> bool:
-    return isinstance(payload, dict) and isinstance(payload.get("info"), list)
+    return isinstance(payload, dict) and isinstance(
+        cast(dict[str, object], payload).get("info"), list
+    )
 
 
 class ExecutorService:
@@ -377,8 +380,9 @@ class ExecutorService:
                 continue
             if not isinstance(meta, dict):
                 continue
-            z_bottom = meta.get("zone_bottom")
-            z_top = meta.get("zone_top")
+            meta_map = cast(dict[str, object], meta)
+            z_bottom = meta_map.get("zone_bottom")
+            z_top = meta_map.get("zone_top")
             if (
                 isinstance(z_bottom, bool)
                 or isinstance(z_top, bool)

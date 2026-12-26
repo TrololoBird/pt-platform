@@ -45,6 +45,7 @@ test("outcomes distinguish unknown, zero, TP1 and conflicts", () => {
   assert.match(badge("ACTIVE", 0.8, true), /В работе \+0\.8R.*TP1 ✓/);
   assert.match(badge("HIT_SL", -1, false, true), /SL ✗ -1\.0R.*спорная свеча/);
   assert.match(badge("HIT_TP", 3.4), /TP ✓ \+3\.4R/);
+  assert.match(badge("INCOMPLETE", null), /Неполные данные/);
 });
 
 test("Spot zone distance follows the forming close, ignoring the open and Futures ticker", () => {

@@ -11,7 +11,7 @@ window.PTSignalStats = (() => {
   function badge(status, result, tp1, conflict, omsResult, omsBeHit) {
     const labels = {
       PENDING: "Ожидает входа", CANCELLED_BEFORE_FILL: "Отменён до входа", EXPIRED_NO_FILL: "Не забран", ACTIVE: "В работе",
-      HIT_TP: "TP ✓", HIT_SL: "SL ✗", EXPIRED_OPEN: "По сроку",
+      HIT_TP: "TP ✓", HIT_SL: "SL ✗", EXPIRED_OPEN: "По сроку", INCOMPLETE: "Неполные данные",
     };
     const value = Number.isFinite(result) ? " " + signed(result, 1) : "";
     const tone = result > 0 ? "tag-bull" : result < 0 ? "tag-bear" : "";
