@@ -28,14 +28,13 @@ def load_market_context(
     inst = market_pool.fetchone(
         """
         SELECT tradable_on_bingx, tradable_on_bingx_live,
-               tradable_on_bingx_vst, price_precision, updated_at_ms
+               price_precision, updated_at_ms
         FROM instruments WHERE symbol = ?;
         """,
         (lookup_sym,),
     )
     bingx = bool(inst["tradable_on_bingx"]) if inst is not None else False
     bingx_live = bool(inst["tradable_on_bingx_live"]) if inst is not None else False
-    bingx_vst = bool(inst["tradable_on_bingx_vst"]) if inst is not None else False
 
     vol_24h = 0.0
     ts_ticker_ms = 0
@@ -116,5 +115,4 @@ def load_market_context(
         price_precision=int(inst["price_precision"]) if inst else 8,
         tradable_on_bingx=bingx,
         tradable_on_bingx_live=bingx_live,
-        tradable_on_bingx_vst=bingx_vst,
     )

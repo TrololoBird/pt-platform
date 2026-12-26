@@ -4,7 +4,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from pt_platform.indicators.common import BoolArr, FloatArr, OHLCVArrays, ema, rolling_mean
+from pt_platform.indicators.common import BoolArr, FloatArr, OHLCVArrays, rolling_mean
 
 
 class CourseFactors(NamedTuple):
@@ -17,10 +17,25 @@ class CourseFactors(NamedTuple):
     width_percentile: FloatArr
 
 
+def _ema_sma_seed(close: FloatArr, period: int) -> FloatArr:
+    """Causal EMA seeded with SMA(period) at index period - 1 to dampen bar-0 outlier jumps."""
+    out = np.full(len(close), np.nan, dtype=np.float64)
+    if len(close) < period:
+        return out
+    alpha = 2.0 / float(period + 1)
+    vals: list[float] = close.tolist()
+    prev = sum(vals[:period]) / float(period)
+    out[period - 1] = prev
+    for i in range(period, len(vals)):
+        prev = prev + alpha * (vals[i] - prev)
+        out[i] = prev
+    return out
+
+
 def course_factors(close: FloatArr) -> CourseFactors:
     """BB(20,2) using population deviation and inclusive trailing 100-width rank."""
-    ma, exp = rolling_mean(close, 200), ema(close, 200)
-    ma[:199] = exp[:199] = np.nan
+    ma, exp = rolling_mean(close, 200), _ema_sma_seed(close, 200)
+    ma[:199] = np.nan
     mid = np.full(len(close), np.nan)
     half = np.full_like(mid, np.nan)
     percentile = np.full_like(mid, np.nan)

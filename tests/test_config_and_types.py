@@ -20,8 +20,8 @@ def test_load_config_from_env_and_toml_overrides(tmp_path: Path) -> None:
         'PT_WEB_PORT="8877"\n'
         "PT_RISK_USDT='42.5'\n"
         "PT_KILL_SWITCH=true\n"
-        "BINGX_VST_API_KEY=demo_key_123\n"
-        "BINGX_VST_API_SECRET=demo_sec_456\n"
+        "BINGX_LIVE_API_KEY=live_key_123\n"
+        "BINGX_LIVE_API_SECRET=live_sec_456\n"
         "PT_LOG_LEVEL=debug\n",
         encoding="utf-8",
     )
@@ -39,8 +39,8 @@ def test_load_config_from_env_and_toml_overrides(tmp_path: Path) -> None:
     assert cfg.delivery.port == 8877
     assert cfg.execution.risk_usdt == 42.5
     assert cfg.execution.kill_switch is True
-    assert cfg.execution.api_key == "demo_key_123"
-    assert cfg.execution.api_secret == "demo_sec_456"
+    assert cfg.execution.api_key == "live_key_123"
+    assert cfg.execution.api_secret == "live_sec_456"
     assert cfg.bar_limits["5m"] == 576
     assert cfg.bar_limits["1h"] == 720
     assert cfg.bar_limits["15m"] == 500
@@ -147,21 +147,38 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     tmp_path: Path,
 ) -> None:
     from dataclasses import fields
+    from typing import get_args
 
     from pt_platform.collector.service import CollectorService
     from pt_platform.config import ExecutionConfig
+    from pt_platform.core.types import CollectorHealthDict, ExecMode, Instrument
     from pt_platform.execution.risk import BingXQuote, evaluate_pre_trade_risk
     from tests.test_profile_execution import _plan
 
+    assert get_args(ExecMode) == ("LIVE",)
+    assert not hasattr(ExecutionConfig, "vst_sandbox")
+    assert "tradable_on_bingx_vst" not in {f.name for f in fields(Instrument)}
+    assert "symbols_bingx_vst" not in CollectorHealthDict.__annotations__
+
     default_cfg = load_config(base_dir=tmp_path, env_path=None, toml_path=tmp_path / "missing.toml")
+    assert default_cfg.execution.kill_switch is True
+    assert default_cfg.execution.risk_usdt == 5.0
+    assert default_cfg.execution.risk_pct == 0.0025
     assert default_cfg.execution.single_intraday_slot is True
     assert default_cfg.execution.enable_tp1_breakeven is True
-    assert default_cfg.execution.max_exposure_usdt == 5_000.0
+    assert default_cfg.execution.max_exposure_usdt == 25_000.0
     assert default_cfg.execution.min_long_volume_24h_usdt == 5_000_000.0
     assert default_cfg.execution.min_stop_pct == 0.005
     assert default_cfg.execution.max_basis_pct == 0.015
     assert default_cfg.execution.max_collector_stale_s == 120.0
     assert default_cfg.execution.leverage == 5
+    assert default_cfg.execution.stop_slippage_bps == 5.0
+    assert default_cfg.execution.max_concurrent_risk_pct == 0.02
+    assert default_cfg.execution.max_weekly_loss_pct == 0.05
+    assert default_cfg.execution.delisting_filter_enabled is True
+    assert default_cfg.execution.leverage_mmr == 0.005
+    assert default_cfg.execution.liquidation_safety_margin == 0.02
+    assert default_cfg.execution.enable_setup2_range is False
 
     toml_file = tmp_path / "config.local.toml"
     toml_file.write_text(
@@ -176,9 +193,12 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "latest_quotes_flush_interval_s = 4.5\n"
         "candle_flush_interval_s = 0.5\n"
         "prune_interval_s = 420.0\n"
-        "sqlite_busy_timeout_ms = 7500\n\n"
+        "sqlite_busy_timeout_ms = 7500\n"
+        "external_feeds_enabled = false\n"
+        "external_feeds_poll_interval_s = 450.0\n"
+        'cme_session_mode = "5-day"\n'
+        'mcap_symbol_map = { HYPE = "HYPEH", TEST = "TESTX" }\n\n'
         "[execution]\n"
-        "vst_sandbox = false\n"
         "hedged = true\n"
         "risk_usdt = 40.0\n"
         "risk_pct = 0.008\n"
@@ -197,7 +217,23 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "plan_poll_interval_s = 3.5\n"
         "kill_switch = true\n"
         "listen_key_refresh_ms = 900000\n"
-        "ws_keep_alive_ms = 18000\n",
+        "ws_keep_alive_ms = 18000\n"
+        "stop_slippage_bps = 8.0\n"
+        "max_concurrent_risk_pct = 0.04\n"
+        "max_weekly_loss_pct = 0.12\n"
+        "delisting_filter_enabled = false\n"
+        "leverage_mmr = 0.008\n"
+        "liquidation_safety_margin = 0.03\n"
+        "enable_setup2_range = false\n"
+        "setup2_min_rr = 4.0\n"
+        "enable_pp_early = true\n"
+        "enable_multi_order_grid = false\n"
+        'grid_weighting_mode = "equal_risk"\n'
+        "cancel_unfilled_grid_on_be = false\n"
+        "weekend_cancel_before_open_hours = 2.0\n"
+        "enable_hedge_on_be = false\n"
+        "enable_mtf_defensive_sl = false\n"
+        "spot_pool_weights = [0.25, 0.35, 0.40]\n",
         encoding="utf-8",
     )
     cfg = load_config(base_dir=tmp_path, env_path=None, toml_path=toml_file)
@@ -212,7 +248,6 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg.collector.candle_flush_interval_s == 0.5
     assert cfg.collector.prune_interval_s == 420.0
     assert cfg.collector.sqlite_busy_timeout_ms == 7500
-    assert cfg.execution.vst_sandbox is False
     assert cfg.execution.hedged is True
     assert cfg.execution.risk_usdt == 40.0
     assert cfg.execution.risk_pct == 0.008
@@ -232,14 +267,32 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg.execution.kill_switch is True
     assert cfg.execution.listen_key_refresh_ms == 900000
     assert cfg.execution.ws_keep_alive_ms == 18000
+    assert cfg.execution.stop_slippage_bps == 8.0
+    assert cfg.execution.max_concurrent_risk_pct == 0.04
+    assert cfg.execution.max_weekly_loss_pct == 0.12
+    assert cfg.execution.delisting_filter_enabled is False
+    assert cfg.execution.leverage_mmr == 0.008
+    assert cfg.execution.liquidation_safety_margin == 0.03
+    assert cfg.collector.external_feeds_enabled is False
+    assert cfg.collector.cme_session_mode == "5-day"
+    assert cfg.collector.mcap_symbol_map["TEST"] == "TESTX"
+    assert cfg.execution.enable_setup2_range is False
+    assert cfg.execution.setup2_min_rr == 4.0
+    assert cfg.execution.enable_pp_early is True
+    assert cfg.execution.enable_multi_order_grid is False
+    assert cfg.execution.grid_weighting_mode == "equal_risk"
+    assert cfg.execution.cancel_unfilled_grid_on_be is False
+    assert cfg.execution.weekend_cancel_before_open_hours == 2.0
+    assert cfg.execution.enable_hedge_on_be is False
+    assert cfg.execution.enable_mtf_defensive_sl is False
+    assert cfg.execution.spot_pool_weights == pytest.approx((0.25, 0.35, 0.40))
     assert cfg.execution.effective_max_stop_pct == 0.10
 
     env_file = tmp_path / "pt.env"
     env_file.write_text(
         "PT_TIMEFRAMES=5m,1h\n"
-        "PT_BINGX_VST=true\n"
-        "BINGX_VST_API_KEY=k_vst\n"
-        "BINGX_VST_API_SECRET=s_vst\n"
+        "BINGX_LIVE_API_KEY=k_live\n"
+        "BINGX_LIVE_API_SECRET=s_live\n"
         "PT_HEDGED=false\n"
         "PT_RISK_USDT=30.0\n"
         "PT_RISK_PCT=0.005\n"
@@ -259,15 +312,30 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "PT_MIN_PLAN_CREATED_AT_MS=1798050000000\n"
         "PT_LISTEN_KEY_REFRESH_MS=1200000\n"
         "PT_WS_KEEP_ALIVE_MS=21000\n"
-        "PT_SQLITE_BUSY_TIMEOUT_MS=8800\n",
+        "PT_STOP_SLIPPAGE_BPS=6.0\n"
+        "PT_MAX_CONCURRENT_RISK_PCT=0.03\n"
+        "PT_MAX_WEEKLY_LOSS_PCT=0.08\n"
+        "PT_DELISTING_FILTER_ENABLED=true\n"
+        "PT_LEVERAGE_MMR=0.006\n"
+        "PT_LIQUIDATION_SAFETY_MARGIN=0.025\n"
+        "PT_SQLITE_BUSY_TIMEOUT_MS=8800\n"
+        "PT_ENABLE_SETUP2_RANGE=true\n"
+        "PT_SETUP2_MIN_RR=3.2\n"
+        "PT_ENABLE_PP_EARLY=false\n"
+        "PT_ENABLE_MULTI_ORDER_GRID=true\n"
+        "PT_GRID_WEIGHTING_MODE=notional_asymmetric\n"
+        "PT_CANCEL_UNFILLED_GRID_ON_BE=true\n"
+        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=3.5\n"
+        "PT_ENABLE_HEDGE_ON_BE=true\n"
+        "PT_ENABLE_MTF_DEFENSIVE_SL=true\n"
+        "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n",
         encoding="utf-8",
     )
     cfg_env = load_config(base_dir=tmp_path, env_path=env_file, toml_path=toml_file)
     assert cfg_env.collector.timeframes == ("5m", "1h")
     assert cfg_env.collector.sqlite_busy_timeout_ms == 8800
-    assert cfg_env.execution.api_key == "k_vst"
-    assert cfg_env.execution.api_secret == "s_vst"
-    assert cfg_env.execution.vst_sandbox is True
+    assert cfg_env.execution.api_key == "k_live"
+    assert cfg_env.execution.api_secret == "s_live"
     assert cfg_env.execution.hedged is False
     assert cfg_env.execution.risk_usdt == 30.0
     assert cfg_env.execution.risk_pct == 0.005
@@ -287,6 +355,12 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg_env.execution.min_plan_created_at_ms == 1798050000000
     assert cfg_env.execution.listen_key_refresh_ms == 1200000
     assert cfg_env.execution.ws_keep_alive_ms == 21000
+    assert cfg_env.execution.stop_slippage_bps == 6.0
+    assert cfg_env.execution.max_concurrent_risk_pct == 0.03
+    assert cfg_env.execution.max_weekly_loss_pct == 0.08
+    assert cfg_env.execution.delisting_filter_enabled is True
+    assert cfg_env.execution.leverage_mmr == 0.006
+    assert cfg_env.execution.liquidation_safety_margin == 0.025
     for f in fields(ExecutionConfig):
         assert getattr(cfg_env.execution, f.name) != getattr(cfg.execution, f.name) or f.name in (
             "api_key",
@@ -387,3 +461,123 @@ def test_min_plan_created_at_ms_rejects_seconds_and_garbage(
     env_file.write_text(f"PT_MIN_PLAN_CREATED_AT_MS={bad_cutoff}\n", encoding="utf-8")
     with pytest.raises(ValueError):
         load_config(base_dir=tmp_path, env_path=env_file, toml_path=tmp_path / "missing.toml")
+
+
+def test_load_config_track_b_fields_and_validation(tmp_path: Path) -> None:
+    env_file = tmp_path / "tb.env"
+    env_file.write_text(
+        "PT_EXTERNAL_FEEDS_ENABLED=false\n"
+        "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S=600\n"
+        "PT_CME_SESSION_MODE=5-day\n"
+        "PT_ENABLE_SETUP2_RANGE=true\n"
+        "PT_SETUP2_MIN_RR=3.5\n"
+        "PT_ENABLE_PP_EARLY=true\n"
+        "PT_ENABLE_MULTI_ORDER_GRID=true\n"
+        "PT_GRID_WEIGHTING_MODE=equal_risk\n"
+        "PT_CANCEL_UNFILLED_GRID_ON_BE=false\n"
+        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=4.0\n"
+        "PT_ENABLE_HEDGE_ON_BE=true\n"
+        "PT_ENABLE_MTF_DEFENSIVE_SL=false\n"
+        "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n"
+        'PT_MCAP_SYMBOL_MAP={"HYPE":"HYPEH","LIT":"LITL","PEPE":"PEPE"}\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(base_dir=tmp_path, env_path=env_file, toml_path=tmp_path / "missing.toml")
+    assert cfg.collector.external_feeds_enabled is False
+    assert cfg.collector.external_feeds_poll_interval_s == 600.0
+    assert cfg.collector.cme_session_mode == "5-day"
+    assert cfg.collector.mcap_symbol_map["PEPE"] == "PEPE"
+    assert cfg.execution.enable_setup2_range is True
+    assert cfg.execution.setup2_min_rr == 3.5
+    assert cfg.execution.enable_pp_early is True
+    assert cfg.execution.enable_multi_order_grid is True
+    assert cfg.execution.grid_weighting_mode == "equal_risk"
+    assert cfg.execution.cancel_unfilled_grid_on_be is False
+    assert cfg.execution.weekend_cancel_before_open_hours == 4.0
+    assert cfg.execution.enable_hedge_on_be is True
+    assert cfg.execution.enable_mtf_defensive_sl is False
+    assert cfg.execution.spot_pool_weights == pytest.approx((0.30, 0.30, 0.30))
+
+    bad_mode = tmp_path / "bad_grid.toml"
+    bad_mode.write_text('[execution]\ngrid_weighting_mode = "invalid"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="grid_weighting_mode"):
+        load_config(base_dir=tmp_path, env_path=None, toml_path=bad_mode)
+
+    bad_weights = tmp_path / "bad_w.toml"
+    bad_weights.write_text("[execution]\nspot_pool_weights = [0.5, 0.4, 0.4]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="spot_pool_weights"):
+        load_config(base_dir=tmp_path, env_path=None, toml_path=bad_weights)
+
+
+@pytest.mark.parametrize(
+    "env_line",
+    [
+        "PT_SPOT_POOL_WEIGHTS=nan,0.2,0.2",
+        "PT_SPOT_POOL_WEIGHTS=inf,0.2,0.2",
+        "PT_SETUP2_MIN_RR=nan",
+        "PT_SETUP2_MIN_RR=-inf",
+        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=nan",
+        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=inf",
+        "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S=nan",
+        "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S=inf",
+    ],
+)
+def test_track_b_config_rejects_nan_values(tmp_path: Path, env_line: str) -> None:
+    bad_env = tmp_path / "nan.env"
+    bad_env.write_text(f"{env_line}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_config(base_dir=tmp_path, env_path=bad_env, toml_path=tmp_path / "missing.toml")
+
+
+def test_capture_build_info_unknown_on_git_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from pt_platform.config import capture_build_info
+
+    def fail_run(*args, **kwargs):
+        cmd = args[0]
+        if "status" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, "", "fatal")
+        return subprocess.CompletedProcess(cmd, 0, "abc123def456\n", "")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    info = capture_build_info(tmp_path)
+    assert info["git_dirty"] == "UNKNOWN"
+
+
+def test_binance_ws_rejects_bad_kline_and_zero_mark_without_bumping_ts() -> None:
+    from pt_platform.collector.binance_ws import BinanceMarketWS
+
+    bad_series: list[tuple[str, str]] = []
+    candles = []
+    tickers = []
+    ws = BinanceMarketWS(
+        ws_url="wss://example.invalid/ws",
+        exchange_id_to_symbol={"BTCUSDT": "BTC/USDT:USDT"},
+        timeframes=("15m",),
+        on_closed_candle=candles.append,
+        on_ticker_update=tickers.append,
+        on_force_order=lambda _fo: None,
+        on_invalid_candle=lambda s, tf: bad_series.append((s, tf)),
+    )
+    ws._handle_kline(
+        {
+            "e": "kline",
+            "E": 1_000_000,
+            "k": {
+                "s": "BTCUSDT", "i": "15m", "x": True,
+                "t": 0, "T": 899_999, "n": 10,
+                "o": "100", "h": "101", "l": "99", "c": "105",
+                "v": "10", "q": "1000", "Q": "500",
+            },
+        }
+    )
+    assert candles == []
+    assert bad_series == [("BTC/USDT:USDT", "15m")]
+    ws._handle_mark_price({"e": "markPriceUpdate", "E": 1000, "s": "BTCUSDT", "p": "50000"})
+    ws._handle_mark_price({"e": "markPriceUpdate", "E": 2000, "s": "BTCUSDT", "p": "0"})
+    assert len(tickers) == 1
+    assert tickers[0].mark_price == 50000.0
+    assert tickers[0].ts_mark_ms == 1000

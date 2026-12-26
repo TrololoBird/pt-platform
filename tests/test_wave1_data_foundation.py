@@ -166,7 +166,7 @@ def test_d1_batch_dedup_keeps_distinct_open_ts_and_tracks_failed_eval(tmp_path: 
         def _fake_eval(c: Candle, _now_ms: int) -> tuple[int, int]:
             seen_bars.append(c.open_ts)
             if c.open_ts == t2:
-                raise RuntimeError("boom on second bar")
+                raise ValueError("boom on second bar")
             return 0, 0
 
         svc._evaluate_single_bar_sync = _fake_eval  # type: ignore[method-assign]
@@ -212,7 +212,7 @@ def test_d3_latest_quotes_separate_clocks_and_short_freshness_gate(tmp_path: Pat
                     tradable_on_bingx=True,
                     is_active=True,
                     updated_at_ms=stale_ts,
-                    tradable_on_bingx_vst=True,
+                    tradable_on_bingx_live=True,
                 )
             ],
         )

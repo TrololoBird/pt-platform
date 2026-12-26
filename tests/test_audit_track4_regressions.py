@@ -423,7 +423,7 @@ def test_chart_png_hides_early_pp_and_mitigated_by_default(monkeypatch: pytest.M
         )
     )
     assert default_liq_png == base_png
-    assert early_png != base_png
+    assert early_png == base_png  # PP_EARLY is excluded from working zones in PNG
 
 
 def test_chart_png_renders_peak_dump_thresholds_and_reversal_markers(
@@ -489,6 +489,35 @@ def test_chart_png_renders_peak_dump_thresholds_and_reversal_markers(
     assert pd_none_png.startswith(b"\x89PNG")
     assert pd_with_png.startswith(b"\x89PNG")
     assert pd_with_png != pd_none_png
+
+    from collections.abc import Callable
+
+    from matplotlib.axes import Axes
+
+    seen_labels: dict[str, str | None] = {}
+    orig_text: Callable[..., object] = Axes.text
+
+    def _capture_text(self: Axes, x: float, y: float, s: str, **kwargs: object) -> object:
+        if "Порог" in s or "Интерес" in s or "Перегрев" in s:
+            ha_val = kwargs.get("ha")
+            seen_labels[s] = ha_val if isinstance(ha_val, str) else None
+        return orig_text(self, x, y, s, fontdict=None, **kwargs)
+
+    monkeypatch.setattr(Axes, "text", _capture_text)
+    render_chart_png_sync(
+        ChartRenderRequest(
+            symbol="BTC/USDT:USDT",
+            tf="1h",
+            title="PD",
+            ohlcv=ohlcv,
+            layers=("peak_dump",),
+            entry_price=100.0,
+            sl_price=98.5,
+            tp_price=104.0,
+        )
+    )
+    assert seen_labels
+    assert all(ha == "right" for ha in seen_labels.values())
 
     floor = np.full(n, 97.0, dtype=np.float64)
     cap = np.full(n, 40.0, dtype=np.float64)
@@ -568,7 +597,7 @@ def test_oms_cursor_init_recovers_unresolved_old_p0_without_spamming_old_info(
         ew.execute(
             """INSERT INTO orders (client_order_id, account_id, mode, symbol, side, order_type,
                status, amount, created_at_ms, updated_at_ms, owner, role, protection_pending)
-               VALUES ('c_pend', 'acc', 'VST', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
+               VALUES ('c_pend', 'acc', 'LIVE', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
                        'FILLED', 1.0, ?, ?, 'BOT', 'ENTRY', 1)""",
             (now_ms - 125_000, now_ms - 121_000),
         )

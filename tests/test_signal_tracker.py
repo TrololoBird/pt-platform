@@ -68,6 +68,7 @@ def test_migration_causality_expiry_and_pruning(db: DBWriter) -> None:
 
 
 def test_five_minute_order_net_r_and_restart(db: DBWriter) -> None:
+    db.execute("UPDATE trade_plans SET created_at_ms=?", (3 * M - 1,))
     row = check(db, 4 * M, bar(3, 99, 102, 101), catch_up=True)
     assert row["status"] == "ACTIVE" and row["filled_bar_ts"] == 3 * M
     risk = 2 + 100 * 0.0004 + 98 * 0.0005
@@ -175,7 +176,10 @@ def test_backfill_uses_publication_volume(db: DBWriter) -> None:
 
 
 def test_active_daily_plan_survives_publication_retention(db: DBWriter) -> None:
-    db.execute("UPDATE trade_plans SET tf='1d', expires_at_ms=?", (4 * DAY,))
+    db.execute(
+        "UPDATE trade_plans SET tf='1d', created_at_ms=?, expires_at_ms=?",
+        (DAY - 1, 4 * DAY),
+    )
     row = check(db, 2 * DAY, bar(288, 99, 102, 101), catch_up=True)
     assert row["status"] == "ACTIVE"
     prune_auxiliary_tables(db, 14 * DAY + 1000)
@@ -223,8 +227,8 @@ def test_migrate_status_constraint_without_losing_plan(db: DBWriter) -> None:
 
 
 def test_late_native_close_retires_pending_after_five_minute_progress(db: DBWriter) -> None:
-    db.execute("""UPDATE trade_plans SET expires_at_ms=1800000,
-                  meta_json='{"zone_id":"gone"}'""")
+    db.execute("""UPDATE trade_plans SET created_at_ms=?, expires_at_ms=1800000,
+                  meta_json='{"zone_id":"gone"}'""", (2 * M - 1,))
     assert check(db, 3 * M, bar(2, 101, 104, 102), catch_up=True)["status"] == "PENDING"
     row = check(db, 3 * M, bar(0, 101, 104, 102, "15m"))
     assert row["status"] == "CANCELLED_BEFORE_FILL" and row["filled_at_ms"] is None
@@ -389,6 +393,95 @@ def test_pending_plan_survives_left_window_shift_with_saved_geometry(db: DBWrite
     assert row["cancel_reason"] == "INVALIDATED"
 
 
+def test_trap_flip_and_stale_cancel_do_not_mark_untested_zone_mitigated(db: DBWriter) -> None:
+    from pt_platform.collector.signal_tracker import zone_remains_fresh
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.storage.market_store import registered_zones
+    from tests.test_structures import BASE, BREAK
+
+    step = TF_MS["15m"]
+    series = [*BASE, BREAK]
+    created = len(series) * step - 1
+    zone_id = f"futures:BTC:15m:BASE:0:{20 * step}"
+    db.execute(
+        "UPDATE trade_plans SET entry_price=99.1, sl_price=97.0, created_at_ms=?, expires_at_ms=0, "
+        "meta_json=? WHERE plan_id='plan'",
+        (created, dumps_str({"zone_id": zone_id, "policy_version": "profile-2026"})),
+    )
+    db.execute("UPDATE signal_outcomes SET entry_price=99.1, sl_price=97.0 WHERE plan_id='plan'")
+    # Bar 1 enters zone above entry=99.1 (deepest_contact <= val, prev_c <= val);
+    # Bar 2 closes < val with high < entry=99.1 -> triggers TRAP flip (BEAR) before fill!
+    touch_bar = (102.5, 102.6, 99.2, 99.3)
+    trap_bar = (98.8, 99.05, 97.5, 98.0)
+    native = [
+        Candle("BTC", "15m", i * step, (i + 1) * step - 1, o, h, low, c, 1, 1, 1, 1, True)
+        for i, (o, h, low, c) in enumerate([*series, touch_bar, trap_bar])
+    ]
+    end = native[-1].close_ts
+    row = check(db, end, *native, catch_up=True)
+    assert row["status"] == "CANCELLED_BEFORE_FILL"
+    assert row["cancel_reason"] == "TRAP_FLIPPED"
+    assert zone_remains_fresh(row["cancel_reason"]) is True
+
+    # A plan cancelled for STALE_ORDER / CONTEXT_CHANGED frees both registered_zones and
+    # idx_profile_zone so write_trade_plan_and_alert persists a fresh plan on the same zone.
+    db.execute("UPDATE signal_outcomes SET cancel_reason='STALE_ORDER'")
+    assert (zone_id, "LONG") not in registered_zones(db, "BTC", "15m")
+    from pt_platform.core.types import DecisionTraceRecord, TradePlan
+    from pt_platform.storage.market_store import write_trade_plan_and_alert
+
+    reentry_plan = TradePlan(
+        plan_id="plan-reentry",
+        symbol="BTC",
+        tf="15m",
+        strategy="profile",
+        strategy_bar_ts=end + 1,
+        direction="LONG",
+        entry_mode="POST_ONLY",
+        entry_price=99.1,
+        sl_price=97.0,
+        tp_price=106.0,
+        created_at_ms=end + 1,
+        expires_at_ms=0,
+        risk_scale=1.0,
+        reason="reentry",
+        meta_json=dumps_str({"zone_id": zone_id, "policy_version": "profile-2026"}),
+    )
+    reentry_trace = DecisionTraceRecord(
+        trace_id=DecisionTraceRecord.make_trace_id(
+            symbol="BTC", market="futures", tf="15m", bar_open_ts=end + 1
+        ),
+        symbol="BTC",
+        market="futures",
+        tf="15m",
+        bar_open_ts=end + 1,
+        bar_close_ts=end + step,
+        evaluated_at_ms=end + step,
+        verdict="PLAN_FORMED",
+        plan_id="plan-reentry",
+        expires_at_ms=0,
+        observations_json="[]",
+        reasons_json="[]",
+        metrics_json="{}",
+    )
+    assert write_trade_plan_and_alert(
+        db,
+        reentry_plan,
+        alert_id="alert-reentry",
+        module="signals",
+        severity="INFO",
+        title="reentry",
+        body="reentry",
+        payload_json="{}",
+        bar_ts=end + 1,
+        created_at_ms=end + 1,
+        trace=reentry_trace,
+    ) == (True, True)
+    assert zone_remains_fresh("MITIGATED") is False
+    assert zone_remains_fresh("CHOPPED") is False
+    assert zone_remains_fresh("INVALIDATED") is False
+
+
 def test_signal_tracker_stops_strictly_before_5m_gap_and_resumes_after_heal(db: DBWriter) -> None:
     # Fill entry on bar 1 (last_checked_ts = 2*M - 1)
     row = check(db, 2 * M, bar(1, 99, 102, 101), catch_up=True)
@@ -449,3 +542,137 @@ def test_signal_tracker_catch_up_stops_before_missing_first_bar_with_prior_histo
     assert row["status"] == "HIT_SL"
     assert row["filled_bar_ts"] == 2 * M
     assert row["resolved_at_ms"] == 4 * M - 1
+
+
+def test_signal_tracker_oms_tp1_be_parity(db: DBWriter) -> None:
+    entry = 100.0
+    sl = 98.0
+    tp1 = 103.0
+    tp = 106.0
+    cost = entry * (POLICY.maker_fee_rate + POLICY.spread_cost_rate)
+    risk = abs(entry - sl) + cost + sl * POLICY.taker_fee_rate
+    be_stop = entry * (1.0 + POLICY.fee_floor + 0.0012)
+    r_tp1 = ((tp1 - entry) - cost - tp1 * POLICY.taker_fee_rate) / risk
+    r_be = ((be_stop - entry) - cost - be_stop * POLICY.taker_fee_rate) / risk
+    r_tp = ((tp - entry) - cost - tp * POLICY.taker_fee_rate) / risk
+
+    # Bar 3 fills at entry=100; bar 4 reaches tp1=103 (close=102.5, high=103.5);
+    # bar 5 drops through be_stop=100.30 (low=100.0); bar 6 hits original sl=98.
+    db.execute("UPDATE trade_plans SET created_at_ms=?", (3 * M - 1,))
+    row = check(db, 4 * M, bar(3, 99.5, 101.0, 100.5), catch_up=True)
+    assert row["status"] == "ACTIVE"
+    row = check(db, 5 * M, bar(4, 100.5, 103.5, 102.5))
+    assert row["tp1_hit"] == 1
+    assert row["oms_be_hit"] == 0
+    row = check(db, 6 * M, bar(5, 100.0, 102.5, 100.2))
+    assert row["status"] == "ACTIVE"
+    assert row["oms_be_hit"] == 1
+    assert row["oms_result_r"] == pytest.approx(0.5 * r_tp1 + 0.5 * r_be)
+    row = check(db, 7 * M, bar(6, 97.5, 100.5, 98.0))
+    assert row["status"] == "HIT_SL"
+    assert row["result_r"] < 0
+    assert row["oms_be_hit"] == 1
+    assert row["oms_result_r"] == pytest.approx(0.5 * r_tp1 + 0.5 * r_be)
+    assert row["oms_result_r"] > 0
+
+    # When price hits TP1 then TP without hitting BE, OMS matches 50% TP1 + 50% TP.
+    db.execute(
+        "UPDATE signal_outcomes SET status='PENDING', tp1_hit=0, tp1_hit_at_ms=NULL, "
+        "filled_at_ms=NULL, filled_bar_ts=NULL, resolved_at_ms=NULL, resolved_price=NULL, "
+        "result_r=NULL, oms_result_r=NULL, oms_be_hit=0, last_checked_ts=NULL"
+    )
+    db.execute("DELETE FROM candles")
+    row_tp = check(
+        db,
+        7 * M,
+        bar(3, 99.5, 101.0, 100.5),
+        bar(4, 100.8, 103.5, 103.0),
+        bar(5, 102.5, 106.5, 106.0),
+        catch_up=True,
+    )
+    assert row_tp["status"] == "HIT_TP"
+    assert row_tp["oms_be_hit"] == 0
+    assert row_tp["oms_result_r"] == pytest.approx(0.5 * r_tp1 + 0.5 * r_tp)
+
+
+def test_missing_prefix_marks_incomplete_d2_13(db: DBWriter) -> None:
+    # Plan created at ts=1 (expects bar(1)), but earliest bar in DB is bar(5) -> INCOMPLETE
+    row = check(db, 6 * M, bar(5, 97, 107, 102), catch_up=True)
+    assert row["status"] == "INCOMPLETE"
+    assert row["cancel_reason"] == "MISSING_PREFIX_BARS"
+    assert row["filled_at_ms"] is None
+    assert row["result_r"] is None
+
+
+def test_zone_retired_passes_tick_size_and_lower_tf_volume_bars(
+    db: DBWriter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    import pt_platform.collector.signal_tracker as st_mod
+    from pt_platform.core.types import TF_MS
+    from pt_platform.indicators.common import OHLCVArrays
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+
+    step = TF_MS["1h"]
+    ts_list = [1_700_000_000_000 + i * step for i in range(30)]
+    for t in ts_list:
+        db.execute(
+            """INSERT OR REPLACE INTO candles(
+                symbol,tf,open_ts,close_ts,open,high,low,close,volume,quote_volume,
+                taker_buy_quote_volume
+            ) VALUES ('BTC/USDT:USDT','1h',?,?,100,101,99,100,10,1000,500)""",
+            (t, t + step - 1),
+        )
+    # Seed 5m lower-TF candles spanning the 1h window so load_frvp_source_bars resolves '5m'.
+    step5 = TF_MS["5m"]
+    for t5 in range(ts_list[0], ts_list[-1] + step, step5):
+        db.execute(
+            """INSERT OR REPLACE INTO candles(
+                symbol,tf,open_ts,close_ts,open,high,low,close,volume,quote_volume,
+                taker_buy_quote_volume
+            ) VALUES ('BTC/USDT:USDT','5m',?,?,100,101,99,100,2,200,100)""",
+            (t5, t5 + step5 - 1),
+        )
+    db.execute(
+        """INSERT OR REPLACE INTO instruments(symbol,exchange_id,base,quote,tick_size,step_size,
+           min_qty,min_notional,price_precision,amount_precision,volume_24h_usdt,tradable_on_bingx,
+           is_active,updated_at_ms)
+           VALUES ('BTC/USDT:USDT','binanceusdm','BTC','USDT',0.25,0.001,0.001,5.0,2,3,1e8,1,1,1)"""
+    )
+    captured: dict[str, object] = {}
+
+    def fake_detect(
+        ohlcv: OHLCVArrays,
+        *,
+        symbol: str = "",
+        tf: str = "",
+        tick_size: float = 0.0,
+        volume_bars: OHLCVArrays | None = None,
+        volume_source_tf: str = "",
+    ) -> LiquidityDetectorResult:
+        _ = (symbol, tf)
+        captured["tick_size"] = tick_size
+        captured["volume_source_tf"] = volume_source_tf
+        captured["has_volume_bars"] = volume_bars is not None and len(volume_bars) > 0
+        n = len(ohlcv)
+        z = np.zeros(n, dtype=np.int64)
+        return LiquidityDetectorResult(
+            (), z, z, z, z, z, np.zeros(n, dtype=np.bool_), z
+        )
+
+    monkeypatch.setattr(st_mod, "compute_liquidity_detector", fake_detect)
+    state: dict[str, object] = {
+        "symbol": "BTC/USDT:USDT",
+        "tf": "1h",
+        "zone_id": f"futures:BTC/USDT:USDT:1h:BASE:{ts_list[1]}:{ts_list[5]}",
+        "direction": "LONG",
+        "created_at_ms": ts_list[-1] + step - 1,
+        "meta_json": "{}",
+    }
+    st_mod._zone_retired(db, state, ts_list[-1] + step - 1, {})
+    assert captured == {
+        "tick_size": 0.25,
+        "volume_source_tf": "5m",
+        "has_volume_bars": True,
+    }

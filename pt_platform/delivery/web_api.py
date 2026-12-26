@@ -33,6 +33,7 @@ from pt_platform.delivery.schemas import (
     DisbalancePointDto,
     DivergenceDto,
     DivergencesScannerResponse,
+    ExternalFeedDto,
     FocusRequest,
     FocusState,
     FormingBarDto,
@@ -52,6 +53,7 @@ from pt_platform.delivery.schemas import (
     ReversalPointDto,
     ReversalScannerResponse,
     SignalStatsResponse,
+    SpotPlansResponse,
     TradesSummaryResponse,
 )
 from pt_platform.delivery.signal_stats import load_signal_stats
@@ -409,6 +411,7 @@ def create_app(
                     "execution": "ro" if rt.execution_pool is not None else "absent",
                     "delivery": "rw",
                 },
+                wal_bytes=rt.load_wal_sizes(),
                 collector=rt.load_collector_telemetry(),
                 executor=rt.load_executor_telemetry(),
                 telegram_pending=tg_pending,
@@ -422,12 +425,11 @@ def create_app(
     async def get_instruments(
         q: str = "",
         bingx_only: bool = False,
-        vst_only: bool = False,
         limit: Annotated[int, Query(ge=1, le=1000)] = 550,
     ) -> list[InstrumentItem]:
         return await _run_offloaded(
             lambda: _rt().load_instruments(
-                q=q, bingx_only=bingx_only, vst_only=vst_only, limit=limit
+                q=q, bingx_only=bingx_only, limit=limit
             )
         )
 
@@ -519,24 +521,24 @@ def create_app(
     async def get_divergences_scanner(
         tf: str = "1h",
         limit: Annotated[int, Query(ge=10, le=500)] = 200,
-        vst_only: bool = False,
+        bingx_only: bool = False,
     ) -> DivergencesScannerResponse:
         _validate_tf(tf)
         return await _run_offloaded(lambda: DivergencesScannerResponse(
-            tf=tf, **_rt().scanner_page("divergences", tf, limit, vst_only)
+            tf=tf, **_rt().scanner_page("divergences", tf, limit, bingx_only)
         ))
 
     @app.get("/api/scanners/peak-dump", response_model=PeakDumpScannerResponse)
     async def get_peak_dump_scanner(
         tf: str = "15m",
         limit: Annotated[int, Query(ge=10, le=500)] = 150,
-        vst_only: bool = False,
+        bingx_only: bool = False,
         side: Literal["PEAK", "DUMP"] | None = None,
         grade: Literal["DIAMOND", "GOLDEN", "SNIPER"] | None = None,
     ) -> PeakDumpScannerResponse:
         _validate_tf(tf)
         return await _run_offloaded(lambda: PeakDumpScannerResponse(
-            tf=tf, **_rt().scanner_page("peak_dump", tf, limit, vst_only, side, grade)
+            tf=tf, **_rt().scanner_page("peak_dump", tf, limit, bingx_only, side, grade)
         ))
 
     @app.get("/api/scanners/reversal", response_model=ReversalScannerResponse)
@@ -551,13 +553,13 @@ def create_app(
     async def signal_stats(
         period: Literal["24h", "7d", "all"] = "24h",
         tf: Literal["all", "15m", "30m", "1h", "4h", "1d"] = "all",
-        vst_only: bool = False,
+        bingx_only: bool = False,
         limit: Annotated[int, Query(ge=1, le=300)] = 100,
     ) -> SignalStatsResponse:
         days = {"24h": 1, "7d": 7, "all": 0}[period]
         since = int(time.time() * 1000) - days * 86_400_000 if days else 0
         return await _run_offloaded(lambda: load_signal_stats(
-            _rt().market_pool, since_ms=since, tf=tf, vst_only=vst_only, limit=limit,
+            _rt().market_pool, since_ms=since, tf=tf, bingx_only=bingx_only, limit=limit,
         ))
 
     @app.get("/api/signals", response_model=LiveSignalsResponse)
@@ -598,6 +600,16 @@ def create_app(
     @app.get("/api/trades", response_model=TradesSummaryResponse)
     async def get_trades() -> TradesSummaryResponse:
         return await _run_offloaded(lambda: _rt().load_trades_summary())
+
+    @app.get("/api/external-feeds", response_model=dict[str, ExternalFeedDto])
+    async def get_external_feeds() -> dict[str, ExternalFeedDto]:
+        return await _run_offloaded(lambda: _rt().load_external_feeds())
+
+    @app.get("/api/spot-plans", response_model=SpotPlansResponse)
+    async def get_spot_plans(
+        capital_usdt: Annotated[float, Query(gt=0.0, le=100_000_000.0)] = 3_000.0,
+    ) -> SpotPlansResponse:
+        return await _run_offloaded(lambda: _rt().load_spot_plans(capital_usdt=capital_usdt))
 
     @app.post("/api/focus", response_model=FocusState)
     async def set_focus(req: FocusRequest) -> FocusState:

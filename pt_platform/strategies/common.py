@@ -9,7 +9,13 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from typing import Any, Literal
 
 from pt_platform.core.json_codec import dumps_str
-from pt_platform.core.types import DecisionTraceRecord, Direction, TradePlan
+from pt_platform.core.types import (
+    DecisionTraceRecord,
+    Direction,
+    GridWeightingMode,
+    Timeframe,
+    TradePlan,
+)
 from pt_platform.indicators.common import OHLCVArrays, atr_wilder
 from pt_platform.indicators.disbalance_zones import DisbalanceResult
 from pt_platform.indicators.divergences import DivergenceResult, rsi_trendline_last
@@ -33,6 +39,23 @@ class StrategyPolicy:
     taker_fee_rate: float = 0.0005
     spread_cost_rate: float = 0.0002
     min_stop_pct: float = 0.005
+    counter_trend_risk_scale: float = 0.5
+    enable_setup2_range: bool = False
+    setup2_min_rr: float = 3.0
+    enable_pp_early: bool = False
+    enable_mtf_defensive_sl: bool = True
+    enable_multi_order_grid: bool = True
+    grid_weighting_mode: GridWeightingMode = "notional_asymmetric"
+
+    @property
+    def round_trip_cost_rate(self) -> float:
+        """Total 1-round-trip cost: maker entry + spread + taker exit (9 bps)."""
+        return self.maker_fee_rate + self.spread_cost_rate + self.taker_fee_rate
+
+    @property
+    def fee_floor(self) -> float:
+        """Double round-trip threshold (18 bps) separating noise stops from fee erosion."""
+        return 2.0 * self.round_trip_cost_rate
 
 
 def round_tick(
@@ -47,6 +70,54 @@ def round_tick(
     rounding = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING, "nearest": ROUND_HALF_EVEN}[mode]
     rounded = float((Decimal(str(price)) / tick).to_integral_value(rounding=rounding) * tick)
     return max(rounded, tick_size) if price > 0 else rounded
+
+
+def build_price_grid_legs(
+    *,
+    entry_price: float,
+    anchor_price: float,
+    sl_price: float,
+    tf: Timeframe,
+    tick_size: float,
+    weighting_mode: GridWeightingMode,
+    enable_multi_order_grid: bool,
+) -> tuple[dict[str, float | int], ...]:
+    """Build 2-3 leg entry price grid on 4h/1d preserving monotonic prices outside SL."""
+    if not enable_multi_order_grid or tf not in ("4h", "1d"):
+        return ()
+    if abs(entry_price - sl_price) <= 0.0:
+        return ()
+    sign = 1 if entry_price > sl_price else -1
+    deep_bound = anchor_price if sign * (anchor_price - sl_price) > 0 else sl_price
+    mid_raw = 0.5 * (entry_price + deep_bound)
+    e2 = round_tick(mid_raw, tick_size)
+    if sign * (e2 - sl_price) <= 0 or sign * (entry_price - e2) <= 0:
+        e2 = round_tick(entry_price - sign * 0.25 * abs(entry_price - sl_price), tick_size)
+    prices: list[float] = [entry_price]
+    if sign * (e2 - sl_price) > 0 and abs(e2 - entry_price) > tick_size:
+        prices.append(e2)
+    if tf == "1d" and len(prices) == 2:
+        e3_raw = 0.5 * (prices[1] + sl_price + sign * 0.1 * abs(entry_price - sl_price))
+        e3 = round_tick(e3_raw, tick_size)
+        if (
+            sign * (e3 - sl_price) > 0
+            and sign * (prices[1] - e3) > 0
+            and abs(e3 - prices[1]) > tick_size
+        ):
+            prices.append(e3)
+    if len(prices) < 2:
+        return ()
+    k = len(prices)
+    if weighting_mode == "equal_risk":
+        weights = [1.0 / k] * k
+    elif k == 2:
+        weights = [0.30, 0.70]
+    else:
+        weights = [0.20, 0.30, 0.50]
+    return tuple(
+        {"leg": idx + 1, "price": p, "weight": round(w, 6)}
+        for idx, (p, w) in enumerate(zip(prices, weights, strict=True))
+    )
 
 
 def stop_too_few_ticks(distance: float, tick_size: float) -> bool:

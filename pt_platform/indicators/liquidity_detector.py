@@ -71,6 +71,7 @@ class LiquidityZone:
     double_trap_idx: int | None = None
     original_structure_low: float | None = None
     original_structure_high: float | None = None
+    volume_source_tf: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,12 +326,14 @@ def _advance(
         if inside or (alternating and max(abs(a - b), abs(b - c)) < atr):
             return replace(zone, state="CHOPPED", swept_idx=t, swept_ts=ts), None
 
-    contacted = low <= top and h >= bottom
-    # A rejection must close clear of the tested range.
+    contact_bottom = zone.val if zone.val is not None and zone.vah is not None else bottom
+    contact_top = zone.vah if zone.val is not None and zone.vah is not None else top
+    contacted = low <= contact_top and h >= contact_bottom
+    # A rejection must close clear of the tested value area (or full box for PP).
     poke = low < bottom <= min(o, c) if bull else h > top >= max(o, c)
     depth = zone.deepest_contact
     if contacted:
-        price = max(low, bottom) if bull else min(h, top)
+        price = max(low, contact_bottom) if bull else min(h, contact_top)
         if depth is None or (price < depth if bull else price > depth):
             depth = price
             zone = replace(zone, deepest_contact=depth)
@@ -350,12 +353,12 @@ def _advance(
     origin = depth
     if zone.first_touch_idx is None and (c <= o if bull else c >= o):
         origin = top if bull else bottom
+    va_span = contact_top - contact_bottom
     reaction = (
         depth is not None
         and origin is not None
-        and (c > top if bull else c < bottom)
-        and (c - origin if bull else origin - c)
-        >= (min(atr, top - bottom) if top > bottom else atr)
+        and (c > contact_top if bull else c < contact_bottom)
+        and (c - origin if bull else origin - c) >= (min(atr, va_span) if va_span > 0 else atr)
     )
     event = None
     if contacted and zone.first_touch_idx is None:
@@ -440,6 +443,9 @@ def compute_liquidity_detector(
     symbol: str = "",
     tf: str = "",
     prefix: LiquidityPrefix | None = None,
+    tick_size: float = 0.0,
+    volume_bars: OHLCVArrays | None = None,
+    volume_source_tf: str = "",
 ) -> LiquidityDetectorResult:
     """Confirm zones at close and advance only previously established levels."""
     n = len(ohlcv)
@@ -461,6 +467,8 @@ def compute_liquidity_detector(
     start_at = 0
     if (
         prefix is not None
+        and tick_size <= 0.0
+        and volume_bars is None
         and n > 1
         and prefix.identity == (market, symbol, tf)
         and prefix.inputs == _structural_inputs(ohlcv, n - 1)
@@ -584,7 +592,14 @@ def compute_liquidity_detector(
         if abs(c - o) >= 0.45 * atr[t]:
             macro = (
                 find_accumulation(
-                    highs, lows, t, atr[t], floor=macro_floor, min_width=23, exit_close=c
+                    highs,
+                    lows,
+                    t,
+                    atr[t],
+                    floor=macro_floor,
+                    min_width=23,
+                    exit_close=c,
+                    min_touches=4,
                 )
                 if tf in ("4h", "1d", "1w")
                 else None
@@ -598,17 +613,33 @@ def compute_liquidity_detector(
                 exit_close=c,
                 max_width=90 if not tf else 22,
                 exit_margin=0.15 if tf == "1h" else 0.5,
+                min_touches=4,
             )
             # Compact hourly ranges can have isolated, long shadows on both sides.
             # Confirm a close outside every body. Keep all wicks for FRVP and risk.
             body_box = None
             if box is None and tf == "1h" and t >= 7 and t - floor >= 6:
-                body_box = compact_body_range(opens, closes, t, max(0, floor - 1), atr[t])
+                body_box = compact_body_range(
+                    opens, closes, t, max(0, floor - 1), atr[t], min_touches=4
+                )
                 if body_box:
                     start = body_box.start_idx
                     box = replace(body_box, bottom=min(lows[start:t]), top=max(highs[start:t]))
             for confirmed in (macro, box):
-                if confirmed is None or (profile := fixed_range_profile(ohlcv, confirmed)) is None:
+                if (
+                    confirmed is None
+                    or (
+                        profile := fixed_range_profile(
+                            ohlcv,
+                            confirmed,
+                            tick_size=tick_size,
+                            volume_bars=volume_bars,
+                            volume_source_tf=volume_source_tf,
+                            native_tf=tf,
+                        )
+                    )
+                    is None
+                ):
                     continue
                 is_body_box = confirmed is box and body_box is not None
                 boundary = body_box if is_body_box and body_box is not None else confirmed
@@ -654,6 +685,7 @@ def compute_liquidity_detector(
                     val=profile.val,
                     vah=profile.vah,
                     original_direction=direction,
+                    volume_source_tf=profile.volume_source_tf,
                 )
                 zone = _combine(zone, zones, atr[t])
                 add(zone)

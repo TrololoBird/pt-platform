@@ -106,9 +106,14 @@ def _drain_market_alerts(runtime: DeliveryRuntime, tg: TelegramDispatcher) -> in
             prio = _SEVERITY_MAP.get(str(r["severity"]), PRIORITY_P1)
             text = truncate_safe_html(str(r["title"]), str(r["body"]), max_len=1000)
             exp_ms = int(r["expires_at_ms"] or 0)
-            if topic == "signals" and not exp_ms:
-                # Delivery freshness is independent of the lifetime of the limit plan.
-                exp_ms = int(r["created_at_ms"]) + TF_MS["15m"]
+            if not exp_ms:
+                if topic == "signals":
+                    # Delivery freshness is independent of the lifetime of the limit plan.
+                    exp_ms = int(r["created_at_ms"]) + TF_MS["15m"]
+                elif topic == "divergences":
+                    exp_ms = int(r["created_at_ms"]) + TF_MS["1h"]
+                elif topic == "spot_bottom":
+                    exp_ms = int(r["created_at_ms"]) + TF_MS["1d"]
             plan_id = str(r["plan_id"] or "") or None
             bar_open_ms = int(r["bar_ts"] or 0)
             market: MarketKind = "spot" if mod == "spot_bottom" else "futures"
@@ -460,6 +465,10 @@ async def _dispatch_lane(
                     ) as exc:
                         status["png_error"] = str(exc)
                         LOGGER.warning("Skipping chart for outbox id %d: %s", ids[0], exc)
+                    if topic == "signals" and await asyncio.to_thread(
+                        _expire_terminal_signal, runtime, tg, photo, ids,
+                    ):
+                        continue
                 status[prefix + "last_outcome"] = await tg.dispatch_attempt(
                     session,
                     items=items,

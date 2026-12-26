@@ -31,6 +31,7 @@ def size_entry(
     )
     if not known:
         return 0.0, "UNKNOWN_OPEN_EXPOSURE"
+    open_risk_usdt, weekly_loss_usdt = oms.compute_portfolio_risk(now_ms=now_ms)
     decision = evaluate_pre_trade_risk(
         plan=plan,
         quote=quote,
@@ -48,6 +49,9 @@ def size_entry(
         step_size=step_size,
         tick_size=tick_size,
         tradable_on_bingx=gateway.has_market(symbol),
+        open_risk_usdt=open_risk_usdt,
+        weekly_realized_loss_usdt=weekly_loss_usdt,
+        is_monitoring_or_delisting=gateway.is_market_delisting_or_monitoring(symbol),
     )
     if not decision.approved:
         return 0.0, decision.reason

@@ -1,7 +1,7 @@
 [project]
 name = "pt-platform"
 version = "0.1.0"
-description = "Prizrak Trade Platform: analytical terminal, Telegram radar, and autonomous BingX VST executor"
+description = "Prizrak Trade Platform: analytical terminal, Telegram radar, and autonomous BingX Futures executor"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "ccxt @ https://github.com/ccxt/ccxt/archive/88567eda42d16eeb9a9d8a92575afb6d94d39367.tar.gz#sha256=d572f11fb950d23b331ca4584c57bf2ff21c17577428970a783a83653124bbd9",
@@ -14,8 +14,8 @@ dependencies = [
     "uvicorn[standard]==0.58.0",
     "pydantic==2.14.4",
     "matplotlib==3.11.2",
-    "Pillow>=13.0,<14",
-    "yarl>=1.25,<2",
+    "Pillow==13.0.0",
+    "yarl==1.25.1",
 ]
 
 [dependency-groups]
@@ -46,12 +46,15 @@ line-length = 100
 exclude = [".venv", "pt_platform/delivery/static/vendor", "docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "BLE", "S", "ASYNC", "DTZ", "NPY", "TRY", "RET", "ARG", "PLW"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "BLE", "S", "ASYNC", "DTZ", "NPY", "TRY", "RET", "ARG", "PLW", "PGH003", "PGH004", "TID251"]
 ignore = ["RUF001", "RUF002", "RUF003", "TRY003", "TRY301"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "ARG", "PLW", "BLE001", "S105", "S106", "S314"]
 "audit/forensics/*" = ["S101", "PLW3301"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"urllib.request".msg = "Use aiohttp only; urllib.request is forbidden in pt_platform."
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -69,7 +72,20 @@ type = "forbidden"
 source_modules = ["pt_platform.indicators"]
 forbidden_modules = [
     "pt_platform.storage", "pt_platform.delivery", "pt_platform.execution",
-    "aiohttp", "ccxt", "picows",
+    "pt_platform.collector", "pt_platform.strategies",
+    "sqlite3", "asyncio", "aiohttp", "ccxt", "picows",
+]
+
+[[tool.importlinter.contracts]]
+name = "Subsystem layers"
+type = "layers"
+layers = [
+    "pt_platform.delivery | pt_platform.execution | pt_platform.collector",
+    "pt_platform.strategies",
+    "pt_platform.storage",
+    "pt_platform.indicators",
+    "pt_platform.config",
+    "pt_platform.core",
 ]
 
 [[tool.importlinter.contracts]]
@@ -86,5 +102,6 @@ type = "forbidden"
 source_modules = ["pt_platform"]
 forbidden_modules = [
     "talib", "httpx", "py_spy", "pyarrow", "polars",
-    "numba", "requests",
+    "numba", "requests", "pandas",
+    "hypothesis", "beartype", "pytest", "vulture", "radon",
 ]

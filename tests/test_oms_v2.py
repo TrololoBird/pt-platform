@@ -27,8 +27,8 @@ class _StubGateway:
     def __init__(self, *, hedged: bool = False) -> None:
         self.hedged = hedged
         self.position_mode_synced = True
-        self.mode_label: Literal["VST", "LIVE"] = "VST"
-        self.account_id = "bingx_vst"
+        self.mode_label: Literal["LIVE"] = "LIVE"
+        self.account_id = "bingx_live"
         self.positions: list[dict[str, Any]] = []
         self.open_orders: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
@@ -107,7 +107,7 @@ class _StubGateway:
             "status": "open",
             "amount": amount,
             "filled": 0.0,
-            "info": {"type": kind, "reduceOnly": True},
+            "info": {"type": kind, "reduceOnly": True, "workingType": "MARK_PRICE"},
         }
 
     async def emergency_close_position(
@@ -195,7 +195,7 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
             exchange_order_id,account_id,plan_id,symbol,
         side,order_type,status,amount,filled,sl_price,tp_price,
             owner,role,created_at_ms,updated_at_ms)
-        VALUES ('entry','oid','bingx_vst','plan1','BTC/USDT:USDT',
+        VALUES ('entry','oid','bingx_live','plan1','BTC/USDT:USDT',
             'BUY','LIMIT','FILLED',1,1,95,110,'BOT','ENTRY',1,1)""")
         record_fill(
             writer,
@@ -203,8 +203,8 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
             client_order_id="entry",
             exchange_order_id="oid",
             symbol="BTC/USDT:USDT",
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
             side="BUY",
             price=100,
             amount=1,
@@ -234,8 +234,8 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
                 role="SL",
                 reduce_only=True,
                 position_side="BOTH",
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
             )
         )
         gw.positions = [
@@ -259,7 +259,12 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
                 "remaining": 1.0,
                 "stopLossPrice": 95.0,
                 "reduceOnly": True,
-                "info": {"type": "STOP_MARKET", "positionSide": "BOTH", "reduceOnly": True},
+                "info": {
+                    "type": "STOP_MARKET",
+                    "positionSide": "BOTH",
+                    "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
+                },
             },
             {
                 "id": "ex_manual_sl",
@@ -272,7 +277,12 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
                 "remaining": 1.0,
                 "stopLossPrice": 94.0,
                 "reduceOnly": True,
-                "info": {"type": "STOP_MARKET", "positionSide": "BOTH", "reduceOnly": True},
+                "info": {
+                    "type": "STOP_MARKET",
+                    "positionSide": "BOTH",
+                    "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
+                },
             },
         ]
 
@@ -337,8 +347,8 @@ def test_p0_8_atomic_risk_reservation_holds_unreflected_fill(tmp_path: Path) -> 
                 owner="BOT",
                 role="ENTRY",
                 position_side="BOTH",
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
             )
         )
         known, slots, exp, conflict = oms.compute_reserved_risk(
@@ -374,8 +384,8 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
                 updated_at_ms=1000,
                 owner="BOT",
                 role="ENTRY",
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
             )
         )
         oms.persist_queued_order(
@@ -398,8 +408,8 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
                 owner="BOT",
                 role="TP",
                 reduce_only=True,
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
             )
         )
         # BOT fills
@@ -415,8 +425,8 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
             fee=0.4,
             fee_currency="USDT",
             ts_ms=1000,
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
         )
         record_fill(
             writer,
@@ -430,8 +440,8 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
             fee=1.0,
             fee_currency="USDT",
             ts_ms=2000,
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
         )
         # EXTERNAL manual fills (must be excluded from bot trades_pnl!)
         record_fill(
@@ -446,8 +456,8 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
             fee=1.0,
             fee_currency="USDT",
             ts_ms=3000,
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
         )
         record_fill(
             writer,
@@ -461,12 +471,12 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
             fee=1.0,
             fee_currency="USDT",
             ts_ms=4000,
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
         )
 
         written = reconstruct_trades_pnl_from_fills(
-            writer, "ETH/USDT:USDT", account_id="bingx_vst", mode="VST"
+            writer, "ETH/USDT:USDT", account_id="bingx_live", mode="LIVE"
         )
         assert written == 1
         row = writer.fetchone("SELECT net_pnl, plan_id FROM trades_pnl;")
@@ -475,34 +485,15 @@ def test_fifo_pnl_excludes_external_fills(tmp_path: Path) -> None:
         assert row["plan_id"] == "p_bot"
 
 
-def test_execution_v1_to_v3_migration_and_host_guard(tmp_path: Path) -> None:
-    """Verify v1 execution.db upgrades cleanly to v3 and VST host guard rejects invalid hosts."""
+def test_execution_v1_to_v5_migration_and_order_guards(tmp_path: Path) -> None:
+    """Verify v1 execution.db upgrades cleanly to v5 and order guards reject bad fields."""
     import sqlite3
 
-    import pytest
-
     from pt_platform.delivery.telegram import truncate_safe_html
-    from pt_platform.execution.bingx_gateway import _verify_vst_host
     from pt_platform.storage.execution_store import infer_order_meta, position_direction_and_side
     from pt_platform.storage.schemas import EXECUTION_SCHEMA_SQL, migrate_execution_schema
 
-    # 1. Exact VST allowlist host guard
-    _verify_vst_host("swap", "https://open-api-vst.{hostname}/openApi", "bingx.com")
-    _verify_vst_host("ws", "wss://vst-open-api-ws.bingx.com/swap-market", "bingx.com")
-    for bad_label, bad_url in (
-        ("bad", "https://vst.invalid/openApi"),
-        ("swap", "https://open-api-vst.bingx.com:notaport/openApi"),
-        ("swap", "https://open-api-vst.bingx.com:8443/openApi"),
-        ("swap", "http://open-api-vst.bingx.com/openApi"),
-        ("swap", "wss://open-api-vst.bingx.com/openApi"),
-        ("ws", "ws://vst-open-api-ws.bingx.com/swap-market"),
-        ("swap", "https://user:pass@open-api-vst.bingx.com/openApi"),
-        ("swap", "https://@open-api-vst.bingx.com/openApi"),
-    ):
-        with pytest.raises(RuntimeError):
-            _verify_vst_host(bad_label, bad_url, "bingx.com")
-
-    # 2. v1 execution.db schema (missing position_side, opened_at_ms, owner, role, reduce_only)
+    # 1. v1 execution.db schema (missing position_side, opened_at_ms, owner, role, reduce_only)
     db_path = tmp_path / "exec_v1.db"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
@@ -567,7 +558,7 @@ def test_live_balance_ignores_virtual_funds() -> None:
     from pt_platform.config import ExecutionConfig
     from pt_platform.execution.bingx_gateway import BingXGateway
 
-    gateway = BingXGateway(ExecutionConfig(vst_sandbox=False))
+    gateway = BingXGateway(ExecutionConfig())
     assert gateway.balance_codes == ("USDT",)
     assert gateway.free_balance({"VST": {"free": 100000}, "USDT": {"free": 500}}) == 500
     assert gateway.free_balance({"free": {"VST": 100000}}) is None
@@ -638,7 +629,7 @@ def test_tp1_timeout_retry_and_retraced_position_protection(tmp_path: Path) -> N
         assert gateway.emergency_closed == [(symbol, "sell", 0.5)]
         record_fill(
             writer, fill_id="tp1", client_order_id="pt_plan_eth_1_tp1", exchange_order_id="emg_1",
-            symbol=symbol, account_id="test_acc", mode="VST", side="SELL", price=3200,
+            symbol=symbol, account_id="test_acc", mode="LIVE", side="SELL", price=3200,
             amount=0.5, fee=0, fee_currency="USDT", ts_ms=20,
         )
         gateway.positions[0].update(contracts=0.5, markPrice=2999)
@@ -697,7 +688,7 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
                 account_id, mode, protection_pending
             ) VALUES (?, ?, ?, ?, ?, 'LIMIT', 'FILLED',
                       ?, 1.0, 1.0, ?, ?, ?, ?, 0, ?, ?, 'BOT', 'ENTRY', 0, 'BOTH',
-                      'test_acc', 'VST', 0)
+                      'test_acc', 'LIVE', 0)
             """,
             (
                 f"pt_{plan_id}_entry",
@@ -733,7 +724,7 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
             exchange_order_id="ex_entry_1",
             symbol=symbol,
             account_id="test_acc",
-            mode="VST",
+            mode="LIVE",
             side=side,
             price=avg_p,
             amount=1.0,
@@ -758,7 +749,7 @@ def test_tp1_breakeven_buffer_above_fee_floor_long_and_short(
             exchange_order_id="emg_1",
             symbol=symbol,
             account_id="test_acc",
-            mode="VST",
+            mode="LIVE",
             side=close_side.upper(),
             price=tp1_p,
             amount=0.5,
@@ -799,7 +790,7 @@ def test_tp1_lost_response_resolves_existing_partial_exit(tmp_path: Path) -> Non
         writer.execute("UPDATE orders SET tp1_price=3150, avg_price=3000, protection_pending=0")
         record_fill(
             writer, fill_id="tp1", client_order_id="pt_plan_eth_1_tp1", exchange_order_id="close",
-            symbol=symbol, account_id="test_acc", mode="VST", side="SELL", price=3200,
+            symbol=symbol, account_id="test_acc", mode="LIVE", side="SELL", price=3200,
             amount=0.5, fee=0, fee_currency="USDT", ts_ms=20,
         )
         asyncio.run(oms.process_tp1())
@@ -851,13 +842,13 @@ def test_repair_uses_format_sl_and_format_be_instead_of_nearest_round(tmp_path: 
             """INSERT INTO orders(client_order_id,exchange_order_id,account_id,mode,plan_id,
                symbol,side,order_type,status,price,amount,filled,avg_price,sl_price,tp_price,
                owner,role,created_at_ms,updated_at_ms,protection_pending)
-               VALUES ('entry','oid','test_acc','VST','p_round',?,'BUY','LIMIT','FILLED',
+               VALUES ('entry','oid','test_acc','LIVE','p_round',?,'BUY','LIMIT','FILLED',
                        100.0,1.0,1.0,100.0,99.006,110.0,'BOT','ENTRY',1,1,1)""",
             (symbol,),
         )
         record_fill(
             writer, fill_id="f1", client_order_id="entry", exchange_order_id="oid",
-            symbol=symbol, account_id="test_acc", mode="VST", side="BUY",
+            symbol=symbol, account_id="test_acc", mode="LIVE", side="BUY",
             price=100.0, amount=1.0, fee=0.0, fee_currency="USDT", ts_ms=10,
         )
         gateway = ProtectionGateway()
@@ -907,13 +898,13 @@ def test_process_tp1_cancels_partially_filled_entry_before_partial_close(tmp_pat
             """INSERT INTO orders(client_order_id,exchange_order_id,account_id,mode,plan_id,
                symbol,side,order_type,status,price,amount,filled,avg_price,sl_price,tp_price,
                tp1_price,tp1_sent,owner,role,created_at_ms,updated_at_ms,protection_pending)
-               VALUES (?,'oid_p','test_acc','VST',?,?,'BUY','LIMIT','PARTIALLY_FILLED',
+               VALUES (?,'oid_p','test_acc','LIVE',?,?,'BUY','LIMIT','PARTIALLY_FILLED',
                        3000.0,2.0,1.0,3000.0,2900.0,3300.0,3150.0,0,'BOT','ENTRY',1,1,0)""",
             (coid, plan_id, symbol),
         )
         record_fill(
             writer, fill_id="f_part", client_order_id=coid, exchange_order_id="oid_p",
-            symbol=symbol, account_id="test_acc", mode="VST", side="BUY",
+            symbol=symbol, account_id="test_acc", mode="LIVE", side="BUY",
             price=3000.0, amount=1.0, fee=0.0, fee_currency="USDT", ts_ms=10,
         )
         gateway = ProtectionGateway()
@@ -954,7 +945,7 @@ def test_process_tp1_cancels_partially_filled_entry_before_partial_close(tmp_pat
         assert gateway.emergency_closed == [(symbol, "sell", 0.5)]
         record_fill(
             writer, fill_id="f_tp1", client_order_id=make_client_order_id(plan_id, "tp1"),
-            exchange_order_id="emg_1", symbol=symbol, account_id="test_acc", mode="VST",
+            exchange_order_id="emg_1", symbol=symbol, account_id="test_acc", mode="LIVE",
             side="SELL", price=3200.0, amount=0.5, fee=0.0, fee_currency="USDT", ts_ms=20,
         )
         gateway.positions[0].update(contracts=0.5, markPrice=3050.0)
@@ -994,6 +985,7 @@ def test_incomplete_owned_sl_emergency_closes_while_foreign_untouched(tmp_path: 
                     "stopPrice": "2900.0",
                     "positionSide": "BOTH",
                     "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
                 },
             }
         ]
@@ -1073,8 +1065,8 @@ def test_manual_unfilled_order_reserves_full_notional_in_exposure(tmp_path: Path
                     "remaining": None,
                     "price": 100.0,
                 },
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
                 now_ms=1_000,
             )
         oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
@@ -1152,7 +1144,7 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
 
         with writer.transaction() as conn:
             record_position_mark(
-                conn, "bingx_vst", "VST", "ETH/USDT:USDT", "BOTH", "LONG", 2_000, 150.0
+                conn, "bingx_live", "LIVE", "ETH/USDT:USDT", "BOTH", "LONG", 2_000, 150.0
             )
         assert oms.compute_reserved_risk(
             symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
@@ -1161,8 +1153,8 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
         record_snapshot(
             writer,
             [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 2.0, "markPrice": 160.0}],
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
             hedged=False,
             observed_at_ms=3_000,
         )
@@ -1189,8 +1181,8 @@ def test_order_status_never_regresses_from_filled_to_stale_cancelled(tmp_path: P
                     "filled": 1.0,
                     "timestamp": 200,
                 },
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
                 now_ms=200,
             )
             upsert_order_conn(
@@ -1205,8 +1197,8 @@ def test_order_status_never_regresses_from_filled_to_stale_cancelled(tmp_path: P
                     "filled": 0.0,
                     "timestamp": 100,
                 },
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
                 now_ms=300,
             )
         row = writer.fetchone(
@@ -1293,8 +1285,8 @@ def test_late_bot_order_binding_automatically_updates_pnl(tmp_path: Path) -> Non
                 updated_at_ms=1_000,
                 owner="BOT",
                 role="ENTRY",
-                account_id="bingx_vst",
-                mode="VST",
+                account_id="bingx_live",
+                mode="LIVE",
             )
         )
         # Fills arrive first with exchange_order_id='ex_late' (not yet linked to pt_late_entry)
@@ -1308,10 +1300,10 @@ def test_late_bot_order_binding_automatically_updates_pnl(tmp_path: Path) -> Non
             price=100.0,
             amount=1.0,
             fee=0.1,
-            fee_currency="VST",
+            fee_currency="USDT",
             ts_ms=1_100,
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
         )
         record_fill(
             writer,
@@ -1323,15 +1315,15 @@ def test_late_bot_order_binding_automatically_updates_pnl(tmp_path: Path) -> Non
             price=110.0,
             amount=1.0,
             fee=0.1,
-            fee_currency="VST",
+            fee_currency="USDT",
             ts_ms=1_200,
-            account_id="bingx_vst",
-            mode="VST",
+            account_id="bingx_live",
+            mode="LIVE",
         )
-        reconstruct_trades_pnl_from_fills(writer, sym, account_id="bingx_vst", mode="VST")
+        reconstruct_trades_pnl_from_fills(writer, sym, account_id="bingx_live", mode="LIVE")
         assert writer.fetchone("SELECT net_pnl FROM trades_pnl") is None
 
-        # Later resolve_non_terminal_orders binds exchange_order_id -> +9.8 VST appears immediately!
+        # Later resolve_non_terminal_orders binds exchange_order_id -> +9.8 USDT appears!
         async def fetch_by_coid(coid: str, symbol: str) -> dict[str, Any]:
             return {
                 "id": "ex_late",
@@ -1434,3 +1426,265 @@ def test_tp1_timeout_persists_intent_and_second_cycle_never_double_sends(tmp_pat
         # Second cycle must NOT send a second MARKET 50% order while exchange state is uncertain!
         asyncio.run(oms.process_tp1())
         assert calls == 1
+
+
+def test_emergency_close_timeout_persists_in_flight_and_blocks_duplicate_post_until_reconciled(
+    tmp_path: Path,
+) -> None:
+    import ccxt
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [
+            {"symbol": symbol, "side": "long", "contracts": 1.0, "markPrice": 3000.0}
+        ]
+        gateway.fail_sl = True
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+
+        emg_calls = 0
+
+        async def emergency_send(**kw: Any) -> dict[str, Any]:
+            nonlocal emg_calls
+            emg_calls += 1
+            if emg_calls == 1:
+                raise ccxt.RequestTimeout("emergency close timeout")
+            return {
+                "id": "emg_ex_2",
+                "clientOrderId": kw["client_order_id"],
+                "symbol": kw["symbol"],
+                "side": kw["close_side"],
+                "type": "market",
+                "status": "closed",
+                "amount": kw["amount"],
+                "filled": kw["amount"],
+                "reduceOnly": True,
+                "positionSide": "BOTH",
+            }
+
+        lookup_calls = 0
+
+        async def lookup_order(coid: str, symbol: str) -> dict[str, Any]:
+            nonlocal lookup_calls
+            lookup_calls += 1
+            _ = (coid, symbol)
+            if lookup_calls == 1:
+                raise ccxt.RequestTimeout("lookup uncertain")
+            raise ccxt.OrderNotFound("verified absent")
+
+        gateway.emergency_close_position = emergency_send
+        gateway.fetch_order_by_client_id = lookup_order
+
+        # 1st attempt: IN_FLIGHT row persisted before POST; POST raises RequestTimeout.
+        ok1 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok1 is False
+        assert emg_calls == 1
+        row = writer.fetchone(
+            "SELECT status, owner, role, client_order_id FROM orders WHERE role='EMERGENCY'"
+        )
+        assert row is not None
+        assert (str(row["status"]), str(row["owner"]), str(row["role"])) == (
+            "IN_FLIGHT",
+            "BOT",
+            "EMERGENCY",
+        )
+        coid_emg = str(row["client_order_id"])
+
+        # 2nd attempt: uncertain lookup MUST block duplicate POST.
+        ok2 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok2 is False
+        assert emg_calls == 1
+
+        # 3rd attempt: OrderNotFound + zero fills + full qty intact reconciles #1 -> REJECTED
+        # and allocates a FRESH sequenced client_order_id (#2 -> FILLED).
+        ok3 = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok3 is False
+        assert emg_calls == 2
+        all_emg = writer.fetchall(
+            """SELECT client_order_id, status, exchange_order_id FROM orders
+               WHERE role='EMERGENCY' ORDER BY created_at_ms ASC, client_order_id ASC"""
+        )
+        assert len(all_emg) == 2
+        assert str(all_emg[0]["client_order_id"]) == coid_emg
+        assert str(all_emg[0]["status"]) == "REJECTED"
+        assert str(all_emg[1]["client_order_id"]) != coid_emg
+        assert str(all_emg[1]["status"]) == "FILLED"
+        assert str(all_emg[1]["exchange_order_id"]) == "emg_ex_2"
+
+
+def test_emergency_close_empty_position_snapshot_and_working_row_block_retry(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import ccxt
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gateway = ProtectionGateway()
+        symbol = "ETH/USDT:USDT"
+        gateway.positions = [
+            {"symbol": symbol, "side": "long", "contracts": 1.0, "markPrice": 3000.0}
+        ]
+        gateway.fail_sl = True
+        oms = OrderManagementSystem(writer=writer, gateway=gateway)
+
+        # Seed an IN_FLIGHT EMERGENCY row
+        writer.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, exchange_order_id,
+                plan_id, symbol, side, order_type, owner, role,
+                reduce_only, position_side, status, price, amount, filled,
+                created_at_ms, updated_at_ms, raw_error
+            ) VALUES ('pt_emg_1', ?, ?, NULL, 'plan_eth_1', ?, 'SELL', 'MARKET',
+                      'BOT', 'EMERGENCY', 1, 'BOTH', 'IN_FLIGHT', NULL, 1.0, 0.0, 1, 1, '')""",
+            (oms.account_id, oms.mode, symbol),
+        )
+        gateway.fetch_order_by_client_id = AsyncMock(side_effect=ccxt.OrderNotFound("missing"))
+        orig_fetch_positions = gateway.fetch_positions
+        pos_calls = 0
+
+        async def flaky_positions(symbols: list[str] | None = None) -> list[dict[str, Any]]:
+            nonlocal pos_calls
+            pos_calls += 1
+            # Call 1 is repair() initial qty, call 2 is current_qty(), call 3 is inside
+            # _reconcile_emergency_in_flight() after OrderNotFound.
+            if pos_calls == 3:
+                return []
+            return await orig_fetch_positions(symbols)
+
+        emg_calls = 0
+
+        async def count_emg(**_kw: Any) -> dict[str, Any]:
+            nonlocal emg_calls
+            emg_calls += 1
+            return {}
+
+        gateway.fetch_positions = flaky_positions
+        gateway.emergency_close_position = count_emg
+        ok = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok is False
+        assert emg_calls == 0
+        assert pos_calls >= 3
+        gateway.fetch_order_by_client_id.assert_awaited_once()
+        row = writer.fetchone("SELECT status FROM orders WHERE client_order_id='pt_emg_1'")
+        assert row is not None and str(row["status"]) == "IN_FLIGHT"
+
+        # Transitioning prior EMERGENCY to WORKING must ALSO block duplicate POST.
+        writer.execute("UPDATE orders SET status='WORKING' WHERE client_order_id='pt_emg_1'")
+        gateway.fetch_positions = orig_fetch_positions
+        ok_w = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+            )
+        )
+        assert ok_w is False
+        assert emg_calls == 0
+
+
+def test_compute_portfolio_risk_preserves_filled_risk_before_position_snapshot(
+    tmp_path: Path,
+) -> None:
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=ProtectionGateway())
+        # amount=10, entry=100, sl=99 -> total risk = 10.0 USDT even before positions arrives.
+        writer.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, plan_id, symbol, side, order_type,
+                owner, role, position_side, status, price, sl_price, amount, filled,
+                created_at_ms, updated_at_ms
+            ) VALUES ('e_pf', ?, ?, 'plan_pf', 'ETH/USDT:USDT', 'BUY', 'LIMIT',
+                      'BOT', 'ENTRY', 'BOTH', 'PARTIALLY_FILLED', 100.0, 99.0, 10.0, 6.0, 1, 1)""",
+            (oms.account_id, oms.mode),
+        )
+        risk_partial, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_partial == pytest.approx(10.0)
+
+        writer.execute(
+            "UPDATE orders SET status='FILLED', filled=10.0 WHERE client_order_id='e_pf'"
+        )
+        risk_filled_no_pos, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_filled_no_pos == pytest.approx(10.0)
+
+        # Once position snapshot catches up, risk remains 10.0 (no double counting).
+        writer.execute(
+            """INSERT INTO positions (
+                account_id, mode, symbol, position_side, side, amount, entry_price, sl_price,
+                origin, event_ts_ms, updated_at_ms
+            ) VALUES (?, ?, 'ETH/USDT:USDT', 'BOTH', 'LONG', 10.0, 100.0, 99.0, 'BOT', 2, 2)""",
+            (oms.account_id, oms.mode),
+        )
+        risk_with_pos, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_with_pos == pytest.approx(10.0)
+
+        # Once position is closed via trades_pnl, risk drops to 0.0.
+        writer.execute("UPDATE positions SET amount=0.0 WHERE symbol='ETH/USDT:USDT'")
+        writer.execute(
+            """INSERT INTO trades_pnl (
+                trade_id, account_id, mode, plan_id, symbol, position_side, side,
+                entry_price, exit_price, amount, gross_pnl, fee_total, net_pnl, fee_currency,
+                opened_at_ms, closed_at_ms
+            ) VALUES ('t_pf', ?, ?, 'plan_pf', 'ETH/USDT:USDT', 'BOTH', 'LONG',
+                      100.0, 101.0, 10.0, 10.0, 0.0, 10.0, 'USDT', 1, 5_000)""",
+            (oms.account_id, oms.mode),
+        )
+        risk_closed, _ = oms.compute_portfolio_risk(now_ms=10_000)
+        assert risk_closed == pytest.approx(0.0)

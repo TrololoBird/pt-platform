@@ -1,5 +1,5 @@
 [Unit]
-Description=Prizrak Trade Platform — BingX VST Autonomous OMS Executor (sole writer to data/execution.db)
+Description=Prizrak Trade Platform — BingX LIVE USDT Autonomous OMS Executor (sole writer to data/execution.db)
 After=network-online.target pt-collector.service
 Wants=network-online.target
 Conflicts=edgehunter-engine.service

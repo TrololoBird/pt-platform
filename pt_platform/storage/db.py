@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import sqlite3
 import threading
@@ -9,6 +10,8 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+LOGGER = logging.getLogger("pt_platform.storage.db")
 
 
 def _fetchall_raw(
@@ -154,7 +157,7 @@ class DBWriter:
         ts_ms: int,
         reason: str = "",
         account_id: str = "default",
-        mode: str = "VST",
+        mode: str = "LIVE",
     ) -> bool:
         """Atomically record a plan_id in execution.db consumed_plans."""
         with self.transaction() as conn:
@@ -240,7 +243,13 @@ class ReadOnlyPool:
         try:
             yield conn
         finally:
-            self._pool.put(conn)
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error as exc:
+                LOGGER.warning("ReadOnlyPool rollback failed on %s: %s", self._path.name, exc)
+            finally:
+                self._pool.put(conn)
 
     def fetchone(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
         with self.connection() as conn:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal, NotRequired, TypedDict, TypeIs
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from numpy.typing import NDArray
@@ -37,8 +39,11 @@ Direction = Literal["LONG", "SHORT"]
 EntryMode = Literal["LIMIT", "MARKET", "POST_ONLY"]
 OrderOwner = Literal["BOT", "EXTERNAL"]
 OrderRole = Literal["ENTRY", "SL", "TP", "TP1", "EMERGENCY"]
-ExecMode = Literal["VST", "LIVE"]
+ExecMode = Literal["LIVE"]
 MarketKind = Literal["futures", "spot"]
+GridWeightingMode = Literal["equal_risk", "notional_asymmetric"]
+CmeSessionMode = Literal["5-day", "7-day"]
+DEFAULT_MCAP_SYMBOL_MAP: dict[str, str] = {"HYPE": "HYPEH", "LIT": "LITL"}
 DecisionVerdict = Literal[
     "PLAN_FORMED",
     "WATCH",
@@ -66,7 +71,7 @@ class OrderStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Instrument:
-    """Binance USD-M perpetual contract specification and BingX Live/VST mapping."""
+    """Binance USD-M perpetual contract specification and BingX LIVE mapping."""
 
     symbol: str
     exchange_id: str
@@ -83,7 +88,6 @@ class Instrument:
     is_active: bool
     updated_at_ms: int
     tradable_on_bingx_live: bool = False
-    tradable_on_bingx_vst: bool = False
     bingx_checked_ms: int = 0
 
 
@@ -172,7 +176,7 @@ class MarketSnapshot:
     oi_value: FloatArr
     oi_ts_ms: IntArr
     oi_valid: BoolArr
-    force_orders: list[ForceOrderEvent] = field(default_factory=list)
+    force_orders: list[ForceOrderEvent] = field(default_factory=list[ForceOrderEvent])
     closed_through_ms: int = 0
     version: int = 0
     oi_prev_value: FloatArr | None = None
@@ -248,7 +252,7 @@ class OrderState:
     position_side: str = "BOTH"
     expires_at_ms: int | None = None
     account_id: str = "default"
-    mode: ExecMode = "VST"
+    mode: ExecMode = "LIVE"
     protection_pending: bool = False
     event_ts_ms: int = 0
 
@@ -271,7 +275,7 @@ class PositionState:
     opened_at_ms: int
     updated_at_ms: int
     account_id: str = "default"
-    mode: ExecMode = "VST"
+    mode: ExecMode = "LIVE"
     event_ts_ms: int = 0
 
 
@@ -324,7 +328,6 @@ class CollectorHealthDict(TypedDict):
 
     symbols_total: int
     symbols_bingx: int
-    symbols_bingx_vst: int
     ws_shards_connected: int
     ws_shards_total: int
     ws_reconnects: int
@@ -353,3 +356,87 @@ class CollectorHealthDict(TypedDict):
     close_metrics: NotRequired[dict[str, int]]
     tf_batch_state: NotRequired[dict[str, dict[str, int]]]
     build_info: NotRequired[dict[str, Any]]
+    worker_errors: NotRequired[int]
+    dead_letter_count: NotRequired[int]
+    pending_evaluations: NotRequired[int]
+
+
+_CME_CT = ZoneInfo("America/Chicago")
+
+
+def cme_market_schedule(
+    now_ms: int,
+    *,
+    session_mode: CmeSessionMode = "7-day",
+    weekend_cancel_before_open_hours: float = 3.0,
+) -> dict[str, Any]:
+    """Evaluate America/Chicago CME trading session state for 5-day vs 7-day schedules."""
+    now_ct = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).astimezone(_CME_CT)
+    wd = now_ct.weekday()
+    hm = now_ct.hour * 60 + now_ct.minute
+
+    if session_mode == "7-day":
+        if wd == 5 and 120 <= hm < 240:
+            reopen = now_ct.replace(hour=4, minute=0, second=0, microsecond=0)
+            return {
+                "session_mode": "7-day",
+                "timezone": "America/Chicago",
+                "is_closed": True,
+                "break_kind": "WEEKEND_MAINT",
+                "reopen_ms": int(reopen.astimezone(UTC).timestamp() * 1000),
+                "cancel_weekend_orders": False,
+            }
+        if wd <= 4 and 960 <= hm < 962:
+            reopen = now_ct.replace(hour=16, minute=2, second=0, microsecond=0)
+            return {
+                "session_mode": "7-day",
+                "timezone": "America/Chicago",
+                "is_closed": True,
+                "break_kind": "DAILY_MAINT",
+                "reopen_ms": int(reopen.astimezone(UTC).timestamp() * 1000),
+                "cancel_weekend_orders": False,
+            }
+        return {
+            "session_mode": "7-day",
+            "timezone": "America/Chicago",
+            "is_closed": False,
+            "break_kind": "OPEN",
+            "reopen_ms": now_ms,
+            "cancel_weekend_orders": False,
+        }
+
+    is_weekend = (wd == 4 and hm >= 960) or wd == 5 or (wd == 6 and hm < 1020)
+    if is_weekend:
+        days_to_sun = (6 - wd) % 7
+        sun_open = (now_ct + timedelta(days=days_to_sun)).replace(
+            hour=17, minute=0, second=0, microsecond=0
+        )
+        reopen_ms = int(sun_open.astimezone(UTC).timestamp() * 1000)
+        hours_to_open = max((reopen_ms - now_ms) / 3_600_000.0, 0.0)
+        return {
+            "session_mode": "5-day",
+            "timezone": "America/Chicago",
+            "is_closed": True,
+            "break_kind": "WEEKEND_CLOSE",
+            "reopen_ms": reopen_ms,
+            "hours_to_open": round(hours_to_open, 3),
+            "cancel_weekend_orders": hours_to_open <= weekend_cancel_before_open_hours,
+        }
+    if wd <= 3 and 960 <= hm < 1020:
+        reopen = now_ct.replace(hour=17, minute=0, second=0, microsecond=0)
+        return {
+            "session_mode": "5-day",
+            "timezone": "America/Chicago",
+            "is_closed": True,
+            "break_kind": "DAILY_BREAK",
+            "reopen_ms": int(reopen.astimezone(UTC).timestamp() * 1000),
+            "cancel_weekend_orders": False,
+        }
+    return {
+        "session_mode": "5-day",
+        "timezone": "America/Chicago",
+        "is_closed": False,
+        "break_kind": "OPEN",
+        "reopen_ms": now_ms,
+        "cancel_weekend_orders": False,
+    }

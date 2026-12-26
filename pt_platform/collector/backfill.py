@@ -1,4 +1,4 @@
-"""Binance USD-M REST discovery, BingX Live/VST mapping, backfill, heal, and OI/funding rotation."""
+"""Binance USD-M discovery, BingX LIVE USDT-M mapping, backfill, heal, and OI/funding rotation."""
 
 from __future__ import annotations
 
@@ -146,15 +146,13 @@ def _parse_raw_klines(
     return candles
 
 
-async def _fetch_bingx_swap_symbols(*, sandbox: bool) -> set[str]:
+async def _fetch_bingx_swap_symbols() -> set[str]:
     bingx = ccxt_async.bingx(
         {
             "enableRateLimit": True,
             "options": {"defaultType": "swap"},
         }
     )
-    if sandbox:
-        bingx.set_sandbox_mode(True)
     try:
         markets = await bingx.load_markets()
     finally:
@@ -174,26 +172,20 @@ async def _fetch_bingx_swap_symbols(*, sandbox: bool) -> set[str]:
             if isinstance(sym, str):
                 tradable.add(sym)
     if not tradable:
-        raise RuntimeError(f"Empty BingX swap catalog (sandbox={sandbox})")
+        raise RuntimeError("Empty BingX swap catalog")
     return tradable
 
 
-async def fetch_bingx_catalogs() -> tuple[set[str] | None, set[str] | None, int]:
-    """Load public BingX Live and VST USDT-M swap catalogs separately."""
+async def fetch_bingx_catalogs() -> tuple[set[str] | None, int]:
+    """Load public BingX LIVE USDT-M swap catalog."""
     checked_ms = int(time.time() * 1000)
     live_syms: set[str] | None = None
-    vst_syms: set[str] | None = None
     try:
-        live_syms = await _fetch_bingx_swap_symbols(sandbox=False)
+        live_syms = await _fetch_bingx_swap_symbols()
         LOGGER.info("Loaded %d active BingX LIVE USDT-M swap symbols", len(live_syms))
     except (ccxt_async.BaseError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         LOGGER.warning("Failed to load BingX LIVE catalog: %s", exc)
-    try:
-        vst_syms = await _fetch_bingx_swap_symbols(sandbox=True)
-        LOGGER.info("Loaded %d active BingX VST USDT-M swap symbols", len(vst_syms))
-    except (ccxt_async.BaseError, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-        LOGGER.warning("Failed to load BingX VST catalog: %s", exc)
-    return live_syms, vst_syms, checked_ms
+    return live_syms, checked_ms
 
 
 def parse_reconnected_kline_series(
@@ -213,36 +205,32 @@ def parse_reconnected_kline_series(
     return out
 
 
-def cached_bingx_catalog(writer: DBWriter) -> dict[str, tuple[bool, bool, int]]:
-    """Use stored eligibility without claiming a new exchange check."""
+def cached_bingx_catalog(writer: DBWriter) -> dict[str, tuple[bool, int]]:
+    """Use stored LIVE BingX eligibility without claiming a new exchange check."""
     rows = writer.fetchall(
-        "SELECT symbol, tradable_on_bingx_live, tradable_on_bingx_vst, bingx_checked_ms, "
-        "tradable_on_bingx FROM instruments"
+        "SELECT symbol, tradable_on_bingx_live, bingx_checked_ms, tradable_on_bingx "
+        "FROM instruments"
     )
     LOGGER.info("Read %d stored BingX instrument records", len(rows))
-    out: dict[str, tuple[bool, bool, int]] = {}
+    out: dict[str, tuple[bool, int]] = {}
     for r in rows:
-        checked = int(r[3])
+        checked = int(r[2])
         live = bool(r[1])
-        vst = bool(r[2])
-        if checked == 0 and not live and not vst and bool(r[4]):
-            live = vst = True
-        out[r[0]] = (live, vst, checked)
+        if checked == 0 and not live and bool(r[3]):
+            live = True
+        out[r[0]] = (live, checked)
     return out
 
 
 def _catalog_flags(
     symbol: str,
-    cached: tuple[bool, bool, int],
+    cached: tuple[bool, int],
     live: set[str] | None,
-    vst: set[str] | None,
     checked_ms: int,
-) -> tuple[bool, bool, int]:
-    # One timestamp covers both venues. Advance only after both checks succeeded.
+) -> tuple[bool, int]:
     return (
         cached[0] if live is None else symbol in live,
-        cached[1] if vst is None else symbol in vst,
-        cached[2] if live is None or vst is None else checked_ms,
+        cached[1] if live is None else checked_ms,
     )
 
 
@@ -274,14 +262,13 @@ class BinanceRestBackfill:
         await self._exchange.close()
 
     async def discover_instruments(
-        self, cached_catalog: Mapping[str, tuple[bool, bool, int]], *, refresh: bool = True,
+        self, cached_catalog: Mapping[str, tuple[bool, int]], *, refresh: bool = True,
     ) -> list[Instrument]:
-        """Discover all active Binance USD-M USDT perpetuals and mark BingX Live/VST flags."""
+        """Discover all active Binance USD-M USDT perpetuals and mark BingX LIVE flags."""
         live_syms: set[str] | None = None
-        vst_syms: set[str] | None = None
         checked_ms = 0
         if refresh:
-            live_syms, vst_syms, checked_ms = await fetch_bingx_catalogs()
+            live_syms, checked_ms = await fetch_bingx_catalogs()
         markets = await self._exchange.load_markets()
 
         tickers: dict[str, Any] = {}
@@ -296,6 +283,12 @@ class BinanceRestBackfill:
             if not isinstance(market, dict):
                 continue
             info = market.get("info") or {}
+            tags = info.get("tags") if isinstance(info, dict) else None
+            tag_set = (
+                {str(t).strip().lower() for t in tags}
+                if isinstance(tags, (list, tuple, set))
+                else set()
+            )
             if not (
                 market.get("active")
                 and market.get("swap")
@@ -304,6 +297,8 @@ class BinanceRestBackfill:
                 and market.get("contract")
                 and info.get("status") == "TRADING"
                 and info.get("contractType") == "PERPETUAL"
+                and str(info.get("contractStatus") or "TRADING").upper() == "TRADING"
+                and not (tag_set & {"monitoring", "delist", "delisting"})
             ):
                 continue
 
@@ -326,9 +321,8 @@ class BinanceRestBackfill:
             if isinstance(ticker, dict) and ticker.get("quoteVolume") is not None:
                 vol_24h = float(ticker["quoteVolume"])
 
-            on_live, on_vst, bingx_checked_ms = _catalog_flags(
-                symbol, cached_catalog.get(symbol, (False, False, 0)),
-                live_syms, vst_syms, checked_ms,
+            on_live, bingx_checked_ms = _catalog_flags(
+                symbol, cached_catalog.get(symbol, (False, 0)), live_syms, checked_ms,
             )
             instruments.append(
                 Instrument(
@@ -343,9 +337,8 @@ class BinanceRestBackfill:
                     price_precision=_precision_digits(precision.get("price"), fallback=4),
                     amount_precision=_precision_digits(precision.get("amount"), fallback=3),
                     volume_24h_usdt=vol_24h,
-                    tradable_on_bingx=(on_live or on_vst),
+                    tradable_on_bingx=on_live,
                     tradable_on_bingx_live=on_live,
-                    tradable_on_bingx_vst=on_vst,
                     bingx_checked_ms=bingx_checked_ms,
                     is_active=True,
                     updated_at_ms=now_ms,
@@ -357,10 +350,9 @@ class BinanceRestBackfill:
             reverse=True,
         )
         LOGGER.info(
-            "Discovered %d active Binance USD-M pairs (BingX live=%d, vst=%d)",
+            "Discovered %d active Binance USD-M pairs (BingX live=%d)",
             len(instruments),
             sum(1 for i in instruments if i.tradable_on_bingx_live),
-            sum(1 for i in instruments if i.tradable_on_bingx_vst),
         )
         return instruments
 

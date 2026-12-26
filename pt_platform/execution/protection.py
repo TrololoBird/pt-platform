@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pt_platform.storage.execution_store import (
     infer_order_meta,
@@ -15,9 +15,12 @@ from pt_platform.storage.execution_store import (
 Kind = Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"]
 
 
+def _as_str_dict(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
 def exchange_ids(order: dict[str, Any]) -> tuple[str, str]:
-    raw_info = order.get("info")
-    info = raw_info if isinstance(raw_info, dict) else {}
+    info = _as_str_dict(order.get("info"))
     oid = str(order.get("id") or info.get("orderId") or "")
     trigger = str(info.get("triggerOrderId") or order.get("triggerOrderId") or "")
     return oid, "" if trigger == "0" else trigger
@@ -42,18 +45,18 @@ def inspect_coverage(
     known_ids: set[str],
     entry_ids: set[str],
     working_type: str | None = "MARK_PRICE",
-    require_working_type: bool = False,
+    require_working_type: bool = True,
 ) -> Coverage:
     owned: list[str] = []
     valid = False
     foreign = False
     for order in orders:
-        raw_info = order.get("info")
+        raw_info: object = order.get("info")
         if raw_info is not None and not isinstance(raw_info, dict):
             if order.get("symbol") == symbol and str(order.get("side")).lower() == close_side:
                 foreign = True
             continue
-        info = raw_info or {}
+        info = cast(dict[str, object], raw_info) if isinstance(raw_info, dict) else {}
         if (
             order.get("symbol") != symbol
             or str(order.get("side") or info.get("side")).lower() != close_side
@@ -83,17 +86,14 @@ def inspect_coverage(
             continue
         owned.append(oid)
         trigger_key = "stopLossPrice" if kind == "STOP_MARKET" else "takeProfitPrice"
+        candidates: tuple[object, ...] = (
+            info.get("stopPrice"),
+            order.get(trigger_key),
+            order.get("stopPrice"),
+            order.get("triggerPrice"),
+        )
         stop = next(
-            (
-                v
-                for raw in (
-                    info.get("stopPrice"),
-                    order.get(trigger_key),
-                    order.get("stopPrice"),
-                    order.get("triggerPrice"),
-                )
-                if (v := parse_positive_float(raw)) is not None
-            ),
+            (v for raw in candidates if (v := parse_positive_float(raw)) is not None),
             None,
         )
         remaining = order.get("remaining")
@@ -103,7 +103,7 @@ def inspect_coverage(
             orig = parse_positive_float(
                 info.get("origQty") or info.get("quantity") or order.get("amount")
             )
-            raw_filled = (
+            raw_filled: object = (
                 order.get("filled")
                 if order.get("filled") is not None
                 else info.get("executedQty")
@@ -114,7 +114,7 @@ def inspect_coverage(
                 amount = rem if math.isfinite(rem) and rem > 0.0 else None
             else:
                 amount = None
-        raw_wt = info.get("workingType")
+        raw_wt: object = info.get("workingType")
         if raw_wt is None:
             raw_wt = order.get("workingType")
         if working_type is not None:

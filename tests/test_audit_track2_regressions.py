@@ -41,7 +41,7 @@ _ = service  # pytest fixture import
 
 
 def test_fetch_quote_separates_http_date_from_mark_timestamp() -> None:
-    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+    gw = BingXGateway(ExecutionConfig())
 
     async def run() -> None:
         try:
@@ -107,7 +107,7 @@ def test_fetch_quote_separates_http_date_from_mark_timestamp() -> None:
 
 
 def test_fetch_my_trades_includes_fills_ahead_of_local_clock_within_skew() -> None:
-    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+    gw = BingXGateway(ExecutionConfig())
 
     async def run() -> None:
         try:
@@ -124,7 +124,7 @@ def test_fetch_my_trades_includes_fills_ahead_of_local_clock_within_skew() -> No
 
 
 def test_listen_key_keepalive_updates_last_authenticated_time() -> None:
-    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+    gw = BingXGateway(ExecutionConfig())
 
     async def run() -> None:
         try:
@@ -186,7 +186,7 @@ def test_in_flight_order_not_hijacked_by_external_stub_row(tmp_path: Path) -> No
                 owner="BOT",
                 role="ENTRY",
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
             ),
         )
         # WS/openOrders arrives with empty clientOrderId -> creates external stub with ex_id="ex1"
@@ -205,7 +205,7 @@ def test_in_flight_order_not_hijacked_by_external_stub_row(tmp_path: Path) -> No
                     "clientOrderId": "",
                 },
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
                 now_ms=1500,
             )
         # resolve_non_terminal_orders fetches by clientOrderId; response omits clientOrderId
@@ -246,7 +246,7 @@ def test_process_tp1_recovers_fill_without_client_order_id_and_falls_back_on_be_
             exchange_order_id="tp1_ex",
             symbol=symbol,
             account_id="test_acc",
-            mode="VST",
+            mode="LIVE",
             side="SELL",
             price=3200.0,
             amount=0.5,
@@ -307,6 +307,7 @@ def test_verify_protection_persists_attached_sl_tp_as_bot_and_handles_cancel_fai
                     "stopPrice": "2900.0",
                     "positionSide": "BOTH",
                     "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
                 },
             },
             {
@@ -326,6 +327,7 @@ def test_verify_protection_persists_attached_sl_tp_as_bot_and_handles_cancel_fai
                     "stopPrice": "3300.0",
                     "positionSide": "BOTH",
                     "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
                 },
             },
         ]
@@ -354,7 +356,7 @@ def test_verify_protection_persists_attached_sl_tp_as_bot_and_handles_cancel_fai
             fee_currency="USDT",
             ts_ms=50,
             account_id="test_acc",
-            mode="VST",
+            mode="LIVE",
             position_side="BOTH",
         )
         assert reconstruct_trades_pnl_from_fills(w, sym, account_id="test_acc") == 1
@@ -419,7 +421,7 @@ def test_malformed_exchange_payloads_do_not_crash_oms_or_store(tmp_path: Path) -
                     "info": "bad_info",
                 },
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
                 now_ms=1000,
             )
         # Non-dict fee/info in sync_recent_fills must not raise AttributeError
@@ -447,7 +449,7 @@ def test_malformed_exchange_payloads_do_not_crash_oms_or_store(tmp_path: Path) -
 
 
 def test_risk_sl_rounds_outward_and_step_size_uses_decimal(service: ExecutorService) -> None:
-    cfg = ExecutionConfig(kill_switch=False)
+    cfg = ExecutionConfig(kill_switch=False, risk_usdt=25.0, risk_pct=0.01)
     long_plan = replace(_plan(), entry_price=1.05, sl_price=0.986, tp_price=1.30)
     now = _now()
     quote = BingXQuote(bid=1.06, ask=1.061, mark=1.0605, ts_ms=now, mark_ts_ms=now)
@@ -564,7 +566,7 @@ def test_zero_filled_closed_entry_keeps_protection_pending_and_status_monotonic(
                 owner="BOT",
                 role="ENTRY",
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
             ),
         )
         with w.transaction() as conn:
@@ -580,10 +582,10 @@ def test_zero_filled_closed_entry_keeps_protection_pending_and_status_monotonic(
                     "filled": 0.0,
                 },
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
                 now_ms=200,
             )
-        pending = list_protection_pending_entries(w, account_id="test_acc", mode="VST")
+        pending = list_protection_pending_entries(w, account_id="test_acc", mode="LIVE")
         assert len(pending) == 1
         assert pending[0]["client_order_id"] == "c0"
 
@@ -591,7 +593,7 @@ def test_zero_filled_closed_entry_keeps_protection_pending_and_status_monotonic(
         update_order_status(
             w,
             account_id="test_acc",
-            mode="VST",
+            mode="LIVE",
             symbol="BTC/USDT:USDT",
             position_side="BOTH",
             client_order_id="c0",
@@ -628,7 +630,7 @@ def test_compute_reserved_risk_subtracts_closed_trades_no_phantom_lockout(tmp_pa
                 owner="BOT",
                 role="ENTRY",
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
             ),
         )
         with w.transaction() as conn:
@@ -645,7 +647,7 @@ def test_compute_reserved_risk_subtracts_closed_trades_no_phantom_lockout(tmp_pa
                 opened_at_ms=now - 9_000,
                 closed_at_ms=now - 1_000,
                 account_id="test_acc",
-                mode="VST",
+                mode="LIVE",
             )
         oms = OrderManagementSystem(writer=w, gateway=_StubGateway())
         known, slots, exposure, conflict = oms.compute_reserved_risk(
@@ -673,6 +675,7 @@ def test_protection_ignores_zero_string_stop_price_fallback() -> None:
                     "stopPrice": "0",
                     "positionSide": "BOTH",
                     "reduceOnly": True,
+                    "workingType": "MARK_PRICE",
                 },
             }
         ],
@@ -705,7 +708,7 @@ def test_transient_exchange_error_and_kill_switch_do_not_permanently_consume_pla
 
 
 def test_fetch_quote_detail_isolates_headers_across_concurrent_rest_calls() -> None:
-    gw = BingXGateway(ExecutionConfig(vst_sandbox=True))
+    gw = BingXGateway(ExecutionConfig())
 
     async def run() -> None:
         try:

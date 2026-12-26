@@ -237,7 +237,7 @@ class LiquidityDetectorPrimitive {
             const vaBottom = this._series.priceToCoordinate(z.val);
             if (vaTop !== null && vaBottom !== null) {
               ctx.fillStyle = fill;
-              ctx.fillRect(Math.max(x1Px, 0), vaTop * vpr, rightPx - Math.max(x1Px, 0), (vaBottom - vaTop) * vpr);
+              ctx.fillRect(bandStartPx, vaTop * vpr, rightPx - bandStartPx, (vaBottom - vaTop) * vpr);
             }
           }
           const yPoc = this._series.priceToCoordinate(z.poc);

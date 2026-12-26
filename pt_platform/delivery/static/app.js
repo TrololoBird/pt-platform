@@ -103,6 +103,7 @@
     BASE: "База",
     MICRO_BASE: "Микро-база",
     RANGE: "Боковик",
+    SETUP2_RANGE: "Сетап 2 (граница)",
     PP: "ПереПриор", PP_TRUE: "ПП", PP_EARLY: "Ранний ПП",
     PURE_BASE: "Чистая база",
     BASE_IN_BASE: "База в базе",
@@ -122,7 +123,7 @@
     BEAR: "Шорт",
     FIRST_TOUCH: "Первое касание зоны",
     BREAKOUT_LIMIT: "Лимит у зоны",
-    FRVP_POC: "POC базы", RANGE_EDGE: "Граница флэта", EARLY_PP: "Ранний ПП",
+    FRVP_POC: "POC базы", RANGE_EDGE: "Граница флэта", RANGE_BOUNDARY: "Граница базы", EARLY_PP: "Ранний ПП",
     SAME_TF_POC: "встречный POC", HTF_POC: "POC старшего ТФ",
     STRUCTURAL: "встречная зона",
     HEATMAP: "пул ликвидности",
@@ -157,7 +158,7 @@
   const savedSym = localStorage.getItem(LS.symbol) || "BTC/USDT:USDT";
   const savedActiveTab = localStorage.getItem(LS.activeTab) || "signals";
   const savedFilters = {
-    activeOnly: false, side: "ALL", grade: "ALL", vstOnly: false,
+    activeOnly: false, side: "ALL", grade: "ALL", bingxOnly: false,
     ...lsGetJson(LS.filters, {}),
   };
   const savedLayersFutures = { ...PRESETS.structure, ...lsGetJson(LS.layersFutures, {}) };
@@ -511,6 +512,7 @@
   const bingxFilter = document.getElementById("bingx-only");
   const collectorPill = document.getElementById("collector-pill");
   const executorPill = document.getElementById("executor-pill");
+  const macroPill = document.getElementById("macro-pill");
   const chartTitleEl = document.getElementById("chart-title");
   const chartBingxEl = document.getElementById("chart-bingx-badge");
   const chartCountdown = document.getElementById("chart-countdown");
@@ -585,9 +587,9 @@
     return String(sym || "").replace("/USDT:USDT", "USDT").replace("/", "");
   }
 
-  function isVstSymbol(sym) {
+  function isBingxSymbol(sym) {
     const inst = state.instBySymbol.get(sym);
-    return Boolean(inst && inst.tradable_on_bingx_vst === true);
+    return Boolean(inst && (inst.tradable_on_bingx === true || inst.tradable_on_bingx_live === true));
   }
 
   function planBadge(plan) {
@@ -941,10 +943,10 @@
     const mktLbl = state.marketMode === "spot" ? "BINANCE SPOT" : "BINANCE FUTURES";
     chartTitleEl.textContent = `${shortTicker(state.symbol)} · ${tfLbl} · ${mktLbl}`;
     chartBingxEl.style.display =
-      state.marketMode === "futures" && inst && inst.tradable_on_bingx_vst === true
+      state.marketMode === "futures" && isBingxSymbol(state.symbol)
         ? "inline-block"
         : "none";
-    chartBingxEl.textContent = "VST";
+    chartBingxEl.textContent = "BingX LIVE";
 
     const closeP = state.lastBars.length ? state.lastBars[state.lastBars.length - 1].close : null;
     const prec = inst ? inst.price_precision : null;
@@ -1164,7 +1166,8 @@
       histBanner.style.display = "flex";
       const pidTxt = trace.plan_id ? ` · Plan ID ${trace.plan_id.slice(0, 10)}` : "";
       const stTxt = trace.plan_status ? " · " + trace.verdict_label : "";
-      histTitle.textContent = `Анализ выбранного сигнала · Свеча ${rangeTxt}${pidTxt}${stTxt}`;
+      const archNote = trace.source === "reconstructed" ? " · архивный trace >14д отсутствует (восстановлен по закрытым свечам)" : "";
+      histTitle.textContent = `Анализ выбранного сигнала · Свеча ${rangeTxt}${pidTxt}${stTxt}${archNote}`;
     } else {
       histBanner.style.display = "none";
     }
@@ -1294,12 +1297,9 @@
     }
 
     const exOnline = Boolean(state.lastHealth && state.lastHealth.executor && state.lastHealth.executor.status === "ONLINE");
-    const liveTxt = mc.tradable_on_bingx_live === true
+    const liveTxt = (mc.tradable_on_bingx_live === true || mc.tradable_on_bingx === true)
       ? '<span class="tag-bull">Доступна</span>'
       : '<span class="ms-sub">Нет</span>';
-    const vstTxt = mc.tradable_on_bingx_vst === true
-      ? '<span class="tag-bull">Доступна</span>'
-      : '<span class="tag-bear">Недоступна</span>';
     const execTxt = exOnline
       ? '<span class="tag-bull">ONLINE</span>'
       : '<span class="tag-warn">OFFLINE</span>';
@@ -1311,8 +1311,7 @@
       <div class="ms-row"><span class="ms-k">Объём 24ч</span><span class="ms-v">${fmtCompactUsd(mc.volume_24h_usdt)}${volAge}</span></div>
       <div class="ms-row"><span class="ms-k">ΔOI</span><span class="ms-v">${oiTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Funding</span><span class="ms-v">${fundTxt}</span></div>
-      <div class="ms-row"><span class="ms-k">BingX Live</span><span class="ms-v">${liveTxt}</span></div>
-      <div class="ms-row"><span class="ms-k">BingX VST</span><span class="ms-v">${vstTxt}</span></div>
+      <div class="ms-row"><span class="ms-k">BingX LIVE</span><span class="ms-v">${liveTxt}</span></div>
       <div class="ms-row"><span class="ms-k">Исполнитель</span><span class="ms-v">${execTxt}</span></div>
     `;
   }
@@ -1681,7 +1680,7 @@
     let rows = (state.tabData.signals || []).filter((s) => {
       if (f.activeOnly && !s.is_active) return false;
       if (f.side !== "ALL" && s.direction !== f.side) return false;
-      if (f.vstOnly && !isVstSymbol(s.symbol)) return false;
+      if (f.bingxOnly && !isBingxSymbol(s.symbol)) return false;
       return true;
     });
     rows = document.getElementById("flt-near").checked
@@ -1791,7 +1790,7 @@
       const isBull = d.kind.includes("BULL");
       if (f.side === "LONG" && !isBull) return false;
       if (f.side === "SHORT" && isBull) return false;
-      if (f.vstOnly && !isVstSymbol(d.symbol)) return false;
+      if (f.bingxOnly && !isBingxSymbol(d.symbol)) return false;
       return true;
     });
     rows = sortItems(rows, "divergences");
@@ -1863,7 +1862,7 @@
       if (f.side === "LONG" && item.side !== "DUMP") return false;
       if (f.side === "SHORT" && item.side !== "PEAK") return false;
       if (f.grade !== "ALL" && item.grade !== f.grade) return false;
-      if (f.vstOnly && !isVstSymbol(item.symbol)) return false;
+      if (f.bingxOnly && !isBingxSymbol(item.symbol)) return false;
       return true;
     });
     rows = sortItems(rows, "peakdump");
@@ -1937,7 +1936,7 @@
     const tbody = document.getElementById("rev-tbody");
     const cards = document.getElementById("rev-cards");
     const f = state.filters;
-    let rows = (state.tabData.reversal || []).filter((item) => !f.vstOnly || isVstSymbol(item.futures_symbol));
+    let rows = (state.tabData.reversal || []).filter((item) => !f.bingxOnly || isBingxSymbol(item.futures_symbol));
     rows = sortItems(rows, "reversal");
     document.getElementById("cnt-reversal").textContent = String(rows.length);
     updateSortHeaders("reversal");
@@ -2136,7 +2135,7 @@
       card.innerHTML = `
         <div class="m-card-top">
           <div class="m-card-title">${tickerHtml(item.symbol)} <span class="${sideCls}">${escapeHtml(item.side)}</span></div>
-          <strong class="${netCls}">${Number.isFinite(item.net_pnl) ? (item.net_pnl >= 0 ? "+" : "") + item.net_pnl.toFixed(2) + " VST" : "—"}</strong>
+          <strong class="${netCls}">${Number.isFinite(item.net_pnl) ? (item.net_pnl >= 0 ? "+" : "") + item.net_pnl.toFixed(2) + " USDT" : "—"}</strong>
         </div>
         <div class="m-card-grid">
           <div class="m-card-kv"><span>Вход</span>${fmtNum(item.entry_price)}</div>
@@ -2178,7 +2177,7 @@
     state.tabSeq.divergences += 1;
     const seq = state.tabSeq.divergences;
     try {
-      const data = await apiJson(`/api/divergences?tf=${tf}&limit=120&vst_only=${state.filters.vstOnly}`, { signal: ac.signal });
+      const data = await apiJson(`/api/divergences?tf=${tf}&limit=120&bingx_only=${state.filters.bingxOnly}`, { signal: ac.signal });
       if (seq !== state.tabSeq.divergences || tf !== state.tf) return;
       state.tabData.divergences = data.items || [];
       state.tabMeta.divergences = {
@@ -2197,7 +2196,7 @@
     state.tabSeq.peakdump += 1;
     const seq = state.tabSeq.peakdump;
     try {
-      const query = new URLSearchParams({ tf, limit: 120, vst_only: state.filters.vstOnly });
+      const query = new URLSearchParams({ tf, limit: 120, bingx_only: state.filters.bingxOnly });
       if (state.filters.grade !== "ALL") query.set("grade", state.filters.grade);
       if (state.filters.side !== "ALL") query.set("side", state.filters.side === "LONG" ? "DUMP" : "PEAK");
       const data = await apiJson(`/api/scanners/peak-dump?${query}`, { signal: ac.signal });
@@ -2238,13 +2237,15 @@
     state.tabSeq.trades += 1;
     const seq = state.tabSeq.trades;
     try {
-      const [h, tr] = await Promise.all([
+      const [h, tr, ext] = await Promise.all([
         apiJson("/api/health", { signal: ac.signal }),
         apiJson("/api/trades", { signal: ac.signal }),
+        apiJson("/api/external-feeds", { signal: ac.signal }).catch(() => ({})),
       ]);
       if (seq !== state.tabSeq.trades) return;
       state.lastHealth = h;
       state.lastHealthTsMs = Date.now();
+      state.lastExternalFeeds = ext || {};
       state.tabData.trades = tr;
       renderStatusPills();
       renderTradesTab();
@@ -2277,6 +2278,23 @@
     const exDot = exOnline ? "dot-live" : "dot-off";
     const modeLbl = ex.mode && ex.mode !== "UNKNOWN" ? ex.mode : (ex.schema_version > 0 && ex.schema_version < 3 ? `v${ex.schema_version}` : "OMS");
     executorPill.innerHTML = `<span class="dot ${exDot}"></span> Схема v${escapeHtml(ex.schema_version)} · ${escapeHtml(ex.status === "OFFLINE" ? "Исполнитель выключен" : modeLbl + " " + ex.status)}`;
+    if (macroPill) {
+      const cap = state.lastExternalFeeds?.CRYPTOCAP?.payload || null;
+      const cme = state.lastExternalFeeds?.CME_BTC?.payload || null;
+      const parts = [];
+      if (cap && Number.isFinite(cap.btc_dominance_pct)) {
+        parts.push(`BTC.D ${escapeHtml(cap.btc_dominance_pct.toFixed(1))}%`);
+      }
+      if (cap && Number.isFinite(cap.stable_dominance_pct)) {
+        const warn = cap.supply_stable === false ? "!" : "";
+        parts.push(`STABLE ${escapeHtml(cap.stable_dominance_pct.toFixed(1))}%${warn}`);
+      }
+      if (cme && cme.session_mode) {
+        const cmeState = cme.is_closed ? "закр." : "откр.";
+        parts.push(`CME ${escapeHtml(cme.session_mode)} (${escapeHtml(cmeState)})`);
+      }
+      macroPill.textContent = parts.length ? parts.join(" · ") : "Макро: ожидание фида";
+    }
   }
 
   function clearLivePriceState() {
@@ -3024,12 +3042,12 @@
   const fltActiveEl = document.getElementById("flt-active");
   const fltSideEl = document.getElementById("flt-side");
   const fltGradeEl = document.getElementById("flt-grade");
-  const fltVstEl = document.getElementById("flt-vst");
+  const fltBingxEl = document.getElementById("flt-bingx");
   document.getElementById("flt-near").addEventListener("change", loadSignalsTab);
   fltActiveEl.checked = Boolean(state.filters.activeOnly);
   fltSideEl.value = state.filters.side || "ALL";
   fltGradeEl.value = state.filters.grade || "ALL";
-  fltVstEl.checked = Boolean(state.filters.vstOnly);
+  fltBingxEl.checked = Boolean(state.filters.bingxOnly);
 
   fltActiveEl.addEventListener("change", (e) => {
     state.filters.activeOnly = e.target.checked;
@@ -3049,8 +3067,8 @@
     persistState();
     rerenderActiveTab();
   });
-  fltVstEl.addEventListener("change", (e) => {
-    state.filters.vstOnly = e.target.checked;
+  fltBingxEl.addEventListener("change", (e) => {
+    state.filters.bingxOnly = e.target.checked;
     loadPeakDumpTab(state.tf);
     loadDivergencesTab(state.tf);
     persistState();

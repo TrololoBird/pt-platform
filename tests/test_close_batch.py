@@ -5,6 +5,8 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from pt_platform.collector.close_batch import CloseTiming
 from pt_platform.core.types import Instrument, TickerSnapshot
 from pt_platform.storage.market_store import load_pending_evaluations
@@ -16,7 +18,7 @@ def test_prioritized_separate_writer_and_evaluation(tmp_path: Path) -> None:
     bar = replace(_bars()[-1], tf="15m", open_ts=59_400_000, close_ts=60_299_999)
     now = int(time.time() * 1000)
     try:
-        for name, volume, vst in (("A", 90, False), ("B", 12, True), ("C", 45, True)):
+        for name, volume, on_bx in (("A", 90, False), ("B", 12, True), ("C", 45, True)):
             svc._inst_map[name] = Instrument(
                 name,
                 name,
@@ -29,10 +31,9 @@ def test_prioritized_separate_writer_and_evaluation(tmp_path: Path) -> None:
                 1,
                 1,
                 volume,
-                True,
+                on_bx,
                 True,
                 now,
-                tradable_on_bingx_vst=vst,
             )
             svc._latest_tickers[name] = TickerSnapshot(
                 name,
@@ -65,6 +66,93 @@ def test_prioritized_separate_writer_and_evaluation(tmp_path: Path) -> None:
         assert [i[1] for i in items] == ["1d", "4h", "1h", "15m", "15m", "15m", "5m", "30m"]
         assert [i[0] for i in items[3:6]] == ["C", "B", "A"]
         assert svc._eval_queue.empty()
+    finally:
+        svc._writer.close()
+
+
+def test_poison_pill_bar_isolated_and_quarantined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    bar_bad = replace(
+        _bars()[-1], symbol="BAD/USDT:USDT", tf="15m", open_ts=59_400_000, close_ts=60_299_999
+    )
+    bar_ok = replace(
+        _bars()[-1], symbol="OK/USDT:USDT", tf="15m", open_ts=59_400_000, close_ts=60_299_999
+    )
+    try:
+        from pt_platform.collector import close_batch
+        from pt_platform.storage.market_store import write_candles
+
+        write_candles(svc._writer, [bar_bad, bar_ok], queue_evaluation=True)
+
+        def fake_prepare(self, writer, pool, bar):
+            self.pending[(bar.symbol, bar.tf, bar.open_ts)] = None
+
+        def fake_publish(self, writer, completed):
+            for c in completed:
+                writer.execute(
+                    "DELETE FROM pending_evaluations WHERE symbol=? AND tf=? AND open_ts=?",
+                    (c.symbol, c.tf, c.open_ts),
+                )
+
+        def fake_eval(c, now_ms):
+            if c.symbol == "BAD/USDT:USDT":
+                raise KeyError("ma_confluence")
+            return (0, 0)
+
+        monkeypatch.setattr(close_batch.CloseBatch, "prepare", fake_prepare)
+        monkeypatch.setattr(close_batch.CloseBatch, "publish", fake_publish)
+        monkeypatch.setattr(svc, "_evaluate_single_bar_sync", fake_eval)
+        for attempt in range(3):
+            _, _, ok_bars, quarantined = svc._eval_chunk_sync([bar_bad, bar_ok], set())
+            if attempt == 0:
+                assert [c.symbol for c in ok_bars] == ["OK/USDT:USDT"]
+                assert quarantined == []
+            elif attempt == 2:
+                assert [c.symbol for c in quarantined] == ["BAD/USDT:USDT"]
+        dl = svc._writer.fetchall(
+            "SELECT symbol, attempts, error_type FROM eval_dead_letters"
+        )
+        assert len(dl) == 1
+        assert dl[0]["symbol"] == "BAD/USDT:USDT"
+        assert dl[0]["attempts"] == 3
+        assert dl[0]["error_type"] == "KeyError"
+        snap = svc.health_snapshot()
+        assert snap["degraded"] is True
+        assert "signal_eval_errors" in snap["degraded_reasons"]
+        assert snap.get("worker_errors", 0) >= 3
+        assert snap.get("dead_letter_count", 0) == 1
+
+        # Systemic failures (e.g. MemoryError) must propagate, never quarantine valid bars.
+        bar_sys = replace(_bars()[-1], symbol="SYS/USDT:USDT", tf="15m")
+        write_candles(svc._writer, [bar_sys], queue_evaluation=True)
+
+        def fail_oom(c, now_ms):
+            raise MemoryError("simulated OOM")
+
+        monkeypatch.setattr(svc, "_evaluate_single_bar_sync", fail_oom)
+        with pytest.raises(MemoryError):
+            svc._eval_chunk_sync([bar_sys], set())
+        assert (
+            svc._writer.fetchone(
+                "SELECT 1 FROM eval_dead_letters WHERE symbol='SYS/USDT:USDT'"
+            )
+            is None
+        )
+    finally:
+        svc._writer.close()
+
+
+def test_live_ws_contiguous_watermark_queues_heal_on_gap(tmp_path: Path) -> None:
+    svc = _service(tmp_path)
+    try:
+        b0 = replace(_bars()[-1], symbol="BTC/USDT:USDT", tf="15m", open_ts=0, close_ts=899_999)
+        b_gap = replace(b0, open_ts=2 * 900_000, close_ts=3 * 900_000 - 1)
+        svc._on_closed_candle(b0)
+        assert ("BTC/USDT:USDT", "15m") not in svc._unhealed_series
+        svc._on_closed_candle(b_gap)
+        assert ("BTC/USDT:USDT", "15m") in svc._unhealed_series
     finally:
         svc._writer.close()
 

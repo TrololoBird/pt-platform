@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Literal
@@ -24,11 +26,13 @@ from pt_platform.core.types import (
     Timeframe,
     TradePlan,
 )
+from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.outcome_context import engine_cohort, liquidity_class, plan_metadata
 
 DEFAULT_OI_MAX_AGE_MS = 1_800_000
 CANONICAL_CALC_WINDOW = 500
+LOGGER = logging.getLogger("pt_platform.storage.market_store")
 
 
 def prune_candles_for_tf(
@@ -108,11 +112,8 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
             i.price_precision,
             i.amount_precision,
             i.volume_24h_usdt,
-            1
-            if (i.tradable_on_bingx or i.tradable_on_bingx_live or i.tradable_on_bingx_vst)
-            else 0,
-            1 if i.tradable_on_bingx_live else 0,
-            1 if i.tradable_on_bingx_vst else 0,
+            1 if (i.tradable_on_bingx or i.tradable_on_bingx_live) else 0,
+            1 if (i.tradable_on_bingx_live or i.tradable_on_bingx) else 0,
             i.bingx_checked_ms,
             1 if i.is_active else 0,
             i.updated_at_ms,
@@ -129,8 +130,8 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
                 symbol, exchange_id, base, quote, tick_size, step_size,
                 min_qty, min_notional, price_precision, amount_precision,
                 volume_24h_usdt, tradable_on_bingx, tradable_on_bingx_live,
-                tradable_on_bingx_vst, bingx_checked_ms, is_active, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                bingx_checked_ms, is_active, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(symbol) DO UPDATE SET
                 exchange_id = excluded.exchange_id,
                 base = excluded.base,
@@ -144,7 +145,6 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
                 volume_24h_usdt = excluded.volume_24h_usdt,
                 tradable_on_bingx = excluded.tradable_on_bingx,
                 tradable_on_bingx_live = excluded.tradable_on_bingx_live,
-                tradable_on_bingx_vst = excluded.tradable_on_bingx_vst,
                 bingx_checked_ms = excluded.bingx_checked_ms,
                 is_active = excluded.is_active,
                 updated_at_ms = excluded.updated_at_ms;
@@ -160,34 +160,66 @@ def write_instruments(writer: DBWriter, instruments: Sequence[Instrument]) -> in
     return len(rows)
 
 
+def _is_valid_candle(c: Candle) -> bool:
+    """Reject impossible or non-finite OHLCV bars before they enter SQLite."""
+    vals = (
+        c.open,
+        c.high,
+        c.low,
+        c.close,
+        c.volume,
+        c.quote_volume,
+        c.taker_buy_quote_volume,
+    )
+    if not all(math.isfinite(x) for x in vals):
+        return False
+    if not all(x > 0.0 for x in (c.open, c.high, c.low, c.close)):
+        return False
+    if c.low > c.high or c.high < max(c.open, c.close) or c.low > min(c.open, c.close):
+        return False
+    if c.volume < 0.0 or c.quote_volume < 0.0 or c.taker_buy_quote_volume < 0.0:
+        return False
+    tol = 1e-9 * max(1.0, c.quote_volume)
+    return c.taker_buy_quote_volume <= c.quote_volume + tol
+
+
 def write_candles(
     writer: DBWriter, candles: Sequence[Candle], *, queue_evaluation: bool = False,
     force_orders: Sequence[ForceOrderEvent] = (),
 ) -> int:
-    rows = [
-        (
-            c.symbol,
-            c.tf,
-            c.open_ts,
-            c.close_ts,
-            c.open,
-            c.high,
-            c.low,
-            c.close,
-            c.volume,
-            c.quote_volume,
-            c.taker_buy_quote_volume,
-            c.trades_count,
+    rows = []
+    for c in candles:
+        if not c.is_closed:
+            continue
+        if not _is_valid_candle(c):
+            LOGGER.warning(
+                "Skipping invalid OHLCV bar for %s %s open_ts=%d (o=%r h=%r l=%r c=%r q=%r Q=%r)",
+                c.symbol, c.tf, c.open_ts, c.open, c.high, c.low, c.close,
+                c.quote_volume, c.taker_buy_quote_volume,
+            )
+            continue
+        rows.append(
+            (
+                c.symbol,
+                c.tf,
+                c.open_ts,
+                c.close_ts,
+                c.open,
+                c.high,
+                c.low,
+                c.close,
+                c.volume,
+                c.quote_volume,
+                c.taker_buy_quote_volume,
+                c.trades_count,
+            )
         )
-        for c in candles
-        if c.is_closed
-    ]
     if not rows and not force_orders:
         return 0
     with writer.transaction() as conn:
         if force_orders:
             conn.executemany(
-                """INSERT INTO force_orders
+                """INSERT OR IGNORE INTO force_orders
                    (symbol, ts_ms, side, price, qty, quote_qty, order_status)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 [(e.symbol, e.ts_ms, e.side, e.price, e.qty, e.quote_qty, e.order_status)
@@ -208,6 +240,51 @@ def write_candles(
                 [row[:3] for row in rows],
             )
     return len(rows)
+
+
+def record_eval_failure(
+    writer: DBWriter,
+    candle: Candle,
+    *,
+    error_type: str,
+    error_message: str,
+    max_attempts: int = 3,
+    failed_at_ms: int = 0,
+) -> bool:
+    """Increment retry counter on a pending bar; move to eval_dead_letters once exhausted.
+
+    Returns True when the bar was quarantined into eval_dead_letters.
+    """
+    msg = error_message[:500]
+    with writer.transaction() as conn:
+        row = conn.execute(
+            "SELECT attempts FROM pending_evaluations WHERE symbol=? AND tf=? AND open_ts=?",
+            (candle.symbol, candle.tf, candle.open_ts),
+        ).fetchone()
+        attempts = (int(row[0]) if row is not None else 0) + 1
+        if attempts >= max_attempts:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO eval_dead_letters (
+                    symbol, tf, open_ts, attempts, error_type, error_message, failed_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (candle.symbol, candle.tf, candle.open_ts, attempts, error_type, msg, failed_at_ms),
+            )
+            conn.execute(
+                "DELETE FROM pending_evaluations WHERE symbol=? AND tf=? AND open_ts=?",
+                (candle.symbol, candle.tf, candle.open_ts),
+            )
+            return True
+        conn.execute(
+            """
+            UPDATE pending_evaluations
+            SET attempts=?, last_error=?
+            WHERE symbol=? AND tf=? AND open_ts=?
+            """,
+            (attempts, f"{error_type}: {msg}", candle.symbol, candle.tf, candle.open_ts),
+        )
+        return False
 
 
 def load_pending_evaluations(writer: DBWriter) -> list[Candle]:
@@ -310,6 +387,7 @@ def write_latest_quotes_tickers(writer: DBWriter, snaps: Sequence[TickerSnapshot
                 last_price = CASE
                     WHEN excluded.ts_ticker_ms >= latest_quotes.ts_ticker_ms
                          AND excluded.last_price IS NOT NULL
+                         AND excluded.last_price > 0
                     THEN excluded.last_price
                     ELSE latest_quotes.last_price
                 END,
@@ -329,12 +407,14 @@ def write_latest_quotes_tickers(writer: DBWriter, snaps: Sequence[TickerSnapshot
                 mark_price = CASE
                     WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
                          AND excluded.mark_price IS NOT NULL
+                         AND excluded.mark_price > 0
                     THEN excluded.mark_price
                     ELSE latest_quotes.mark_price
                 END,
                 index_price = CASE
                     WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
                          AND excluded.index_price IS NOT NULL
+                         AND excluded.index_price > 0
                     THEN excluded.index_price
                     ELSE latest_quotes.index_price
                 END,
@@ -414,12 +494,14 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
                 mark_price = CASE
                     WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
                          AND excluded.mark_price IS NOT NULL
+                         AND excluded.mark_price > 0
                     THEN excluded.mark_price
                     ELSE latest_quotes.mark_price
                 END,
                 index_price = CASE
                     WHEN excluded.ts_mark_ms >= latest_quotes.ts_mark_ms
                          AND excluded.index_price IS NOT NULL
+                         AND excluded.index_price > 0
                     THEN excluded.index_price
                     ELSE latest_quotes.index_price
                 END,
@@ -592,13 +674,13 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
     """Snapshot plan metadata and catalog eligibility on publication or initial catch-up."""
     if plan_id is None:
         plans = conn.execute(
-            """SELECT p.*, COALESCE(i.tradable_on_bingx_vst,0) AS vst FROM trade_plans p
+            """SELECT p.*, COALESCE(i.tradable_on_bingx,0) AS bx FROM trade_plans p
                LEFT JOIN instruments i ON i.symbol=p.symbol
                WHERE NOT EXISTS (SELECT 1 FROM signal_outcomes o WHERE o.plan_id=p.plan_id)"""
         )
     else:
         plans = conn.execute(
-            """SELECT p.*, COALESCE(i.tradable_on_bingx_vst,0) AS vst FROM trade_plans p
+            """SELECT p.*, COALESCE(i.tradable_on_bingx,0) AS bx FROM trade_plans p
                LEFT JOIN instruments i ON i.symbol=p.symbol WHERE p.plan_id=?""",
             (plan_id,),
         )
@@ -610,7 +692,7 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
         rows.append((
             p["plan_id"], p["symbol"], p["tf"], p["direction"], p["strategy"], structure,
             meta.get("entry_source") or meta.get("entry_origin"),
-            meta.get("tp_source") or meta.get("target_source"), p["vst"],
+            meta.get("tp_source") or meta.get("target_source"), p["bx"],
             p["entry_price"], p["sl_price"], meta.get("tp1_price"), p["tp_price"],
             rr, p["created_at_ms"], p["expires_at_ms"], now_ms,
             engine_cohort(p["strategy"], meta.get("policy_version")),
@@ -620,7 +702,7 @@ def seed_signal_outcomes(conn: sqlite3.Connection, now_ms: int, plan_id: str | N
     conn.executemany(
         """INSERT INTO signal_outcomes (
             plan_id,symbol,tf,direction,strategy,structure_type,entry_source,tp_source,
-            tradable_on_bingx_vst,entry_price,sl_price,tp1_price,tp_price,planned_net_rr,
+            tradable_on_bingx,entry_price,sl_price,tp1_price,tp_price,planned_net_rr,
             created_at_ms,expires_at_ms,updated_at_ms,engine_cohort,liquidity_class,entry_mode
         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows,
     )
@@ -658,6 +740,31 @@ def write_trade_plan_and_alert(
             (trace.trace_id,),
         ).fetchone():
             return False, False
+        conn.execute(
+            """
+            UPDATE trade_plans
+            SET expires_at_ms = COALESCE(
+                (
+                    SELECT o.resolved_at_ms
+                    FROM signal_outcomes o
+                    WHERE o.plan_id = trade_plans.plan_id
+                ),
+                NULLIF(created_at_ms, 0),
+                1
+            )
+            WHERE symbol = ? AND tf = ? AND direction = ? AND expires_at_ms = 0
+              AND COALESCE(json_extract(meta_json, '$.zone_id'), '') =
+                  COALESCE(json_extract(?, '$.zone_id'), '')
+              AND COALESCE(json_extract(meta_json, '$.zone_epoch'), '') =
+                  COALESCE(json_extract(?, '$.zone_epoch'), '')
+              AND plan_id IN (
+                  SELECT plan_id FROM signal_outcomes
+                  WHERE status = 'CANCELLED_BEFORE_FILL'
+                    AND cancel_reason IN ('STALE_ORDER', 'CONTEXT_CHANGED')
+              );
+            """,
+            (plan.symbol, plan.tf, plan.direction, plan.meta_json, plan.meta_json),
+        )
         p_cur = conn.execute(
             """
             INSERT OR IGNORE INTO trade_plans (
@@ -796,7 +903,7 @@ def write_collector_health(
         conn.execute(
             """
             INSERT OR REPLACE INTO collector_health (
-                id, updated_at_ms, symbols_total, symbols_bingx, symbols_bingx_vst,
+                id, updated_at_ms, symbols_total, symbols_bingx,
                 ws_shards_connected, ws_shards_total, ws_reconnects,
                 candles_written, force_orders_written, force_orders_dropped,
                 oi_points_written, oi_errors,
@@ -805,17 +912,18 @@ def write_collector_health(
                 wal_busy, wal_log, wal_checkpointed,
                 runtime_errors_json, channel_ages_json, orderbook_status_json,
                 spot_1d_ready, spot_symbols_total, tf_last_close_json, tf_batch_state_json,
-                close_metrics_json, build_info_json
+                close_metrics_json, build_info_json,
+                worker_errors, dead_letter_count, pending_evaluations
             ) VALUES (
-                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?
             );
             """,
             (
                 updated_at_ms,
                 health["symbols_total"],
                 health["symbols_bingx"],
-                health["symbols_bingx_vst"],
                 health["ws_shards_connected"],
                 health["ws_shards_total"],
                 health["ws_reconnects"],
@@ -844,6 +952,9 @@ def write_collector_health(
                 dumps_str(health.get("tf_batch_state", {})),
                 dumps_str(health.get("close_metrics", {})),
                 dumps_str(health.get("build_info", {})),
+                int(health.get("worker_errors", 0)),
+                int(health.get("dead_letter_count", 0)),
+                int(health.get("pending_evaluations", 0)),
             ),
         )
 
@@ -852,14 +963,27 @@ def registered_zones(
     writer: DBWriter, symbol: str, tf: str
 ) -> dict[tuple[str, str], tuple[str, str, float]]:
     rows = writer.fetchall(
-        """SELECT json_extract(p.meta_json,'$.zone_id') AS zone, p.direction,p.plan_id,
-                  COALESCE(o.status,'PENDING') AS status,p.entry_price
+        """SELECT json_extract(p.meta_json,'$.zone_id') AS zone,
+                  COALESCE(json_extract(p.meta_json,'$.zone_epoch'), '') AS epoch,
+                  p.direction, p.plan_id,
+                  COALESCE(o.status,'PENDING') AS status,
+                  COALESCE(o.cancel_reason,'') AS cancel_reason,
+                  p.entry_price
            FROM trade_plans p LEFT JOIN signal_outcomes o USING(plan_id)
-           WHERE p.symbol=? AND p.tf=? ORDER BY p.created_at_ms ASC""",
+           WHERE p.symbol=? AND p.tf=?
+             AND NOT (
+                 COALESCE(o.status,'') = 'CANCELLED_BEFORE_FILL'
+                 AND COALESCE(o.cancel_reason,'') IN ('STALE_ORDER', 'CONTEXT_CHANGED')
+             )
+           ORDER BY p.created_at_ms ASC""",
         (symbol, tf),
     )
     return {
-        (r["zone"], r["direction"]): (r["plan_id"], r["status"], r["entry_price"])
+        (f"{r['zone']}@{r['epoch']}" if r["epoch"] else r["zone"], r["direction"]): (
+            r["plan_id"],
+            r["status"],
+            r["entry_price"],
+        )
         for r in rows if r["zone"]
     }
 
@@ -1012,18 +1136,19 @@ def get_spot_1d_gaps(writer: DBWriter, expected_open: int, limit: int) -> set[st
     win_start = expected_open - max(limit - 1, 0) * step
     win_rows = writer.fetchall_tuples(
         """
-        SELECT symbol,
-               SUM(CASE WHEN open_ts >= ? THEN 1 ELSE 0 END) AS n_win,
-               MIN(CASE WHEN open_ts >= ? THEN open_ts END) AS first_open,
-               MAX(open_ts) AS last_open,
-               MAX(CASE WHEN open_ts < ? THEN 1 ELSE 0 END) AS has_older,
+        SELECT c.symbol,
+               SUM(CASE WHEN c.open_ts >= ? THEN 1 ELSE 0 END) AS n_win,
+               MIN(CASE WHEN c.open_ts >= ? THEN c.open_ts END) AS first_open,
+               MAX(c.open_ts) AS last_open,
+               MAX(CASE WHEN c.open_ts < ? THEN 1 ELSE 0 END) AS has_older,
                COUNT(
-                   CASE WHEN open_ts >= ? AND close_ts = open_ts + ? - 1 AND open_ts % ? = 0
+                   CASE WHEN c.open_ts >= ? AND c.close_ts = c.open_ts + ? - 1 AND c.open_ts % ? = 0
                         THEN 1 END
                ) AS valid_win
-        FROM spot_candles_1d
-        WHERE open_ts <= ?
-        GROUP BY symbol
+        FROM spot_candles_1d c
+        INNER JOIN spot_instruments si ON si.symbol = c.symbol AND si.is_active = 1
+        WHERE c.open_ts <= ?
+        GROUP BY c.symbol
         HAVING n_win > 0;
         """,
         (win_start, win_start, win_start, win_start, step, step, expected_open),
@@ -1165,6 +1290,73 @@ def load_force_order_points(
         """,
         (symbol, first_open_ts, last_close_ts),
     )
+
+
+_FRVP_LOWER_TFS: dict[str, tuple[Timeframe, ...]] = {
+    "15m": ("5m",),
+    "1h": ("5m",),
+    "4h": ("5m", "15m"),
+    "1d": ("15m", "1h"),
+}
+
+
+def load_frvp_source_bars(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    native_tf: Timeframe,
+    *,
+    min_open_ts: int,
+    max_close_ts: int,
+) -> tuple[OHLCVArrays | None, str]:
+    """Load finest closed lower-TF candles from market.db covering `[min_open_ts, max_close_ts]`."""
+    candidates = _FRVP_LOWER_TFS.get(native_tf, ())
+    req_span = max(max_close_ts - min_open_ts, 1)
+    best: tuple[int, OHLCVArrays, str] | None = None
+    for ltf in candidates:
+        rows = db.fetchall(
+            """
+            SELECT open_ts, close_ts, open, high, low, close,
+                   volume, quote_volume, taker_buy_quote_volume
+            FROM candles
+            WHERE symbol = ? AND tf = ? AND open_ts >= ? AND close_ts <= ?
+            ORDER BY open_ts DESC
+            LIMIT 25000;
+            """,
+            (symbol, ltf, min_open_ts, max_close_ts),
+        )
+        if not rows:
+            continue
+        rows.reverse()
+        cols = tuple(zip(*rows, strict=True))
+        open_ts = np.asarray(cols[0], dtype=np.int64)
+        close_ts = np.asarray(cols[1], dtype=np.int64)
+        open_, high, low, close, volume, quote_vol, tb_vol = (
+            np.asarray(col, dtype=np.float64) for col in cols[2:]
+        )
+        arr = OHLCVArrays(
+            open_ts=open_ts,
+            close_ts=close_ts,
+            open=open_,
+            high=high,
+            low=low,
+            close=close,
+            volume=volume,
+            quote_volume=quote_vol,
+            taker_buy_quote_volume=tb_vol,
+        )
+        covered = int(close_ts[-1]) - int(open_ts[0]) + 1
+        step = TF_MS[ltf]
+        full_cov = (
+            int(open_ts[0]) <= min_open_ts + step
+            and int(close_ts[-1]) >= max_close_ts - step
+        )
+        if full_cov or covered >= 0.9 * req_span:
+            return arr, ltf
+        if best is None or covered > best[0]:
+            best = (covered, arr, ltf)
+    if best is not None:
+        return best[1], best[2]
+    return None, native_tf
 
 
 def load_market_snapshot(

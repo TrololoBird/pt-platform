@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import re
@@ -17,15 +18,18 @@ import aiohttp
 from fastapi import HTTPException
 
 from pt_platform.config import PlatformConfig, capture_build_info
-from pt_platform.core.json_codec import dumps_str, loads
+from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
 from pt_platform.delivery.schemas import (
     BuildInfoDto,
     CollectorTelemetryDto,
     ExecutorTelemetryDto,
+    ExternalFeedDto,
     FormingBarDto,
     InstrumentItem,
+    SpotPlansResponse,
+    SpotPoolPlanDto,
     TradeRowDto,
     TradesSummaryResponse,
 )
@@ -43,10 +47,12 @@ from pt_platform.indicators.reversal_zones import ReversalZonesResult, compute_r
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
 from pt_platform.storage.market_store import (
     CANONICAL_CALC_WINDOW,
+    load_frvp_source_bars,
     load_market_snapshot,
     load_spot_market_snapshot,
 )
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
+from pt_platform.strategies.spot_planner import build_spot_pool_plans
 
 LOGGER = logging.getLogger(__name__)
 _EXCHANGE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,40}$")
@@ -167,10 +173,11 @@ class DeliveryRuntime:
                 int,
                 int,
                 tuple[int, int, float, str],
+                bytes,
             ],
             IndicatorBundle,
         ] = {}
-        self._inst_cache: dict[tuple[str, bool, bool, int], tuple[float, list[InstrumentItem]]] = {}
+        self._inst_cache: dict[tuple[str, bool, int], tuple[float, list[InstrumentItem]]] = {}
         self._counts_cache: tuple[float, int, int] = (0.0, 0, 0)
         self._ind_lock = threading.Lock()
         self._exec_lock = threading.Lock()
@@ -290,6 +297,23 @@ class DeliveryRuntime:
             LOGGER.warning("Cannot read plan execution statuses: %s", exc)
             return {pid: ("UNAVAILABLE", 0.0) for pid in plan_ids}
 
+    def load_wal_sizes(self) -> dict[str, int]:
+        """Return current `-wal` byte sizes across market, execution, and delivery SQLite files."""
+        targets = (
+            ("market", self.cfg.dbs.market_db),
+            ("execution", self.cfg.dbs.execution_db),
+            ("delivery", self.cfg.dbs.delivery_db),
+        )
+        sizes: dict[str, int] = {}
+        for name, db_path in targets:
+            wal_path = db_path.with_name(f"{db_path.name}-wal")
+            try:
+                sizes[name] = wal_path.stat().st_size if wal_path.is_file() else 0
+            except OSError as exc:
+                LOGGER.warning("Cannot stat WAL file %s: %s", wal_path, exc)
+                sizes[name] = 0
+        return sizes
+
     def load_last_bar_age_ms(self) -> int:
         # Use indexed MAX(open_ts) on idx_candles_tf_ts (O(log N) < 1ms instead of 200k-row scan)
         row = self.health_pool.fetchone("SELECT MAX(open_ts) AS mx FROM candles WHERE tf = '5m';")
@@ -324,15 +348,27 @@ class DeliveryRuntime:
         ob_status = read("orderbook_status_json")
         build_raw = read("build_info_json")
         build_started = build_raw.get("started_at_ms", 0)
+        raw_dirty = build_raw.get("git_dirty", False)
+        git_dirty_val: bool | str = (
+            raw_dirty if isinstance(raw_dirty, bool) or raw_dirty == "UNKNOWN" else bool(raw_dirty)
+        )
         collector_build = BuildInfoDto(
             git_sha=str(build_raw.get("git_sha", "")),
-            git_dirty=bool(build_raw.get("git_dirty", False)),
+            git_dirty=git_dirty_val,
             started_at_ms=(
                 int(build_started)
                 if isinstance(build_started, int) and not isinstance(build_started, bool)
                 else 0
             ),
         )
+        raw_deg_reasons = (
+            row["degraded_reasons_json"] if "degraded_reasons_json" in keys else "[]"
+        )
+        try:
+            parsed_deg = loads(str(raw_deg_reasons or "[]"))
+            deg_reasons = [str(x) for x in parsed_deg] if isinstance(parsed_deg, list) else []
+        except (JSONDecodeError, ValueError, TypeError):
+            deg_reasons = []
         metrics = _integer_metrics(read("close_metrics_json"), "close_metrics_json")
         ages = read("channel_ages_json")
         skew = ages.get("clock_skew_ms")
@@ -349,6 +385,12 @@ class DeliveryRuntime:
             last_exchange_event_ms=int(row["last_exchange_event_ms"]),
             backfill_complete=bool(row["backfill_complete"]),
             degraded=bool(row["degraded"]),
+            degraded_reasons=deg_reasons,
+            worker_errors=int(row["worker_errors"]) if "worker_errors" in keys else 0,
+            dead_letter_count=int(row["dead_letter_count"]) if "dead_letter_count" in keys else 0,
+            pending_evaluations=(
+                int(row["pending_evaluations"]) if "pending_evaluations" in keys else 0
+            ),
             wal_checkpoint={
                 "busy": int(row["wal_busy"]),
                 "log": int(row["wal_log"]),
@@ -460,10 +502,9 @@ class DeliveryRuntime:
         q: str,
         bingx_only: bool,
         limit: int,
-        vst_only: bool = False,
     ) -> list[InstrumentItem]:
         q_norm = q.strip().upper()
-        cache_key = (q_norm, bingx_only, vst_only, limit)
+        cache_key = (q_norm, bingx_only, limit)
         now_s = time.monotonic()
         hit = self._inst_cache.get(cache_key)
         if hit is not None and (now_s - hit[0]) < 5.0:
@@ -472,7 +513,7 @@ class DeliveryRuntime:
         sql = """
             SELECT i.symbol, i.exchange_id, i.base, i.quote,
                    COALESCE(lq.volume_24h_usdt, i.volume_24h_usdt) AS volume_24h_usdt,
-                   i.tradable_on_bingx, i.tradable_on_bingx_live, i.tradable_on_bingx_vst,
+                   i.tradable_on_bingx, i.tradable_on_bingx_live,
                    i.price_precision, EXISTS(SELECT 1 FROM spot_instruments s
                        WHERE s.futures_symbol=i.symbol AND s.is_active=1) AS has_spot,
                    lq.last_price, lq.price_change_pct_24h
@@ -481,15 +522,13 @@ class DeliveryRuntime:
             WHERE i.is_active = 1
         """
         params: list[object] = []
-        if vst_only:
-            sql += " AND i.tradable_on_bingx_vst = 1"
-        elif bingx_only:
+        if bingx_only:
             sql += " AND i.tradable_on_bingx = 1"
         if q_norm:
             sql += " AND (UPPER(i.symbol) LIKE ? OR UPPER(i.exchange_id) LIKE ?)"
             like = f"%{q_norm}%"
             params.extend([like, like])
-        sql += " ORDER BY i.tradable_on_bingx_vst DESC, i.volume_24h_usdt DESC LIMIT ?;"
+        sql += " ORDER BY i.tradable_on_bingx DESC, i.volume_24h_usdt DESC LIMIT ?;"
         params.append(limit)
         rows = self.market_pool.fetchall(sql, params)
         result = [
@@ -501,7 +540,6 @@ class DeliveryRuntime:
                 volume_24h_usdt=float(r["volume_24h_usdt"]),
                 tradable_on_bingx=bool(r["tradable_on_bingx"]),
                 tradable_on_bingx_live=bool(r["tradable_on_bingx_live"]),
-                tradable_on_bingx_vst=bool(r["tradable_on_bingx_vst"]),
                 has_spot_1d=bool(r["has_spot"]),
                 price_precision=int(r["price_precision"]),
                 last_price=float(r["last_price"]) if r["last_price"] is not None else None,
@@ -584,6 +622,42 @@ class DeliveryRuntime:
             if force_orders
             else (0, 0, 0.0, "")
         )
+        vol_bars: OHLCVArrays | None = None
+        vol_tf = ""
+        tick_size = 0.0
+        if market == "futures":
+            inst_row = self.market_pool.fetchone(
+                "SELECT tick_size FROM instruments WHERE symbol = ?;", (symbol,)
+            )
+            if inst_row is not None and inst_row["tick_size"]:
+                tick_size = float(inst_row["tick_size"])
+            if tf_lit in ("15m", "1h", "4h", "1d") and len(ohlcv) > 0:
+                vol_bars, vol_tf = load_frvp_source_bars(
+                    self.market_pool,
+                    symbol,
+                    tf_lit,
+                    min_open_ts=int(ohlcv.open_ts[0]),
+                    max_close_ts=bar_close_ts,
+                )
+        hasher = hashlib.blake2b(digest_size=16)
+        hasher.update(ohlcv.open_ts.tobytes())
+        hasher.update(ohlcv.open.tobytes())
+        hasher.update(ohlcv.high.tobytes())
+        hasher.update(ohlcv.low.tobytes())
+        hasher.update(ohlcv.close.tobytes())
+        hasher.update(ohlcv.volume.tobytes())
+        if ohlcv.open_interest is not None:
+            hasher.update(ohlcv.open_interest.tobytes())
+        if ohlcv.oi_valid is not None:
+            hasher.update(ohlcv.oi_valid.tobytes())
+        hasher.update(f"tick={tick_size};vtf={vol_tf};".encode())
+        if vol_bars is not None and len(vol_bars) > 0:
+            hasher.update(vol_bars.open_ts.tobytes())
+            hasher.update(vol_bars.volume.tobytes())
+        if force_orders:
+            for ts_f, px_f, side_f in force_orders:
+                hasher.update(f"{ts_f}:{px_f}:{side_f};".encode())
+        content_digest = hasher.digest()
         cache_key = (
             symbol,
             market,
@@ -595,6 +669,7 @@ class DeliveryRuntime:
             oi_count,
             oi_last_ts,
             fo_rev,
+            content_digest,
         )
         cached = self._ind_cache.get(cache_key)
         if cached is not None:
@@ -604,7 +679,15 @@ class DeliveryRuntime:
             cached = self._ind_cache.get(cache_key)
             if cached is not None:
                 return cached
-            liq = compute_liquidity_detector(ohlcv, market=market, symbol=symbol, tf=tf_lit)
+            liq = compute_liquidity_detector(
+                ohlcv,
+                market=market,
+                symbol=symbol,
+                tf=tf_lit,
+                volume_bars=vol_bars,
+                volume_source_tf=vol_tf,
+                tick_size=tick_size,
+            )
             hm = compute_liq_heatmap(ohlcv, force_orders=force_orders)
             neon = compute_neon_channel(ohlcv)
             disb = compute_disbalance_zones(ohlcv)
@@ -825,7 +908,7 @@ class DeliveryRuntime:
         }
 
     def scanner_page(
-        self, scanner: str, tf: str, limit: int, vst_only: bool = False,
+        self, scanner: str, tf: str, limit: int, bingx_only: bool = False,
         side: str | None = None, grade: str | None = None,
     ) -> dict[str, Any]:
         """Read coverage and hits from one SQLite snapshot, including empty scans."""
@@ -840,7 +923,7 @@ class DeliveryRuntime:
             "WITH universe AS MATERIALIZED (",
             "SELECT i.symbol, s.bar_open_ms, s.bar_close_ms, s.items_json",
             source, "ON s.symbol=i.symbol AND s.tf=? WHERE i.is_active=1",
-            "AND i.tradable_on_bingx_vst=1" if vst_only and not spot else "",
+            "AND i.tradable_on_bingx=1" if bingx_only and not spot else "",
         ))
         order = {
             "divergences": "j.value->>'confirmed_time' DESC, j.value->>'strength'",
@@ -890,7 +973,7 @@ class DeliveryRuntime:
                 max_drawdown_usdt=0.0, net_pnl_usdt=0.0, trades=[],
             )
         all_rows: list[sqlite3.Row] = []
-        if ex_tel.schema_version >= 3 and ex_tel.mode in ("VST", "LIVE"):
+        if ex_tel.schema_version >= 3 and ex_tel.mode == "LIVE":
             all_rows = self.execution_pool.fetchall(
                 """SELECT t.* FROM trades_pnl t
                    JOIN executor_heartbeat h ON t.account_id=h.account_id AND t.mode=h.mode
@@ -989,4 +1072,39 @@ class DeliveryRuntime:
             total_trades=total, winrate_pct=round((wins / total) * 100.0, 2) if total > 0 else 0.0,
             profit_factor=pf, max_drawdown_usdt=round(max_dd, 2),
             net_pnl_usdt=round(equity, 2), trades=trades,
+        )
+
+    def load_external_feeds(self) -> dict[str, ExternalFeedDto]:
+        rows = self.market_pool.fetchall(
+            "SELECT feed_key, source, fetched_at_ms, payload_json FROM external_feed_snapshots"
+        )
+        out: dict[str, ExternalFeedDto] = {}
+        for r in rows:
+            payload: dict[str, Any] = {}
+            try:
+                parsed = loads(str(r["payload_json"] or "{}"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (JSONDecodeError, ValueError, TypeError):
+                LOGGER.warning("Ignoring corrupt external feed payload for %s", r["feed_key"])
+            key = str(r["feed_key"])
+            out[key] = ExternalFeedDto(
+                feed_key=key,
+                source=str(r["source"]),
+                fetched_at_ms=int(r["fetched_at_ms"]),
+                payload=payload,
+            )
+        return out
+
+    def load_spot_plans(self, *, capital_usdt: float = 3_000.0) -> SpotPlansResponse:
+        weights = self.cfg.execution.spot_pool_weights
+        raw_items = build_spot_pool_plans(
+            self.market_pool,
+            capital_usdt=capital_usdt,
+            pool_weights=weights,
+        )
+        return SpotPlansResponse(
+            capital_usdt=capital_usdt,
+            pool_weights=weights,
+            items=[SpotPoolPlanDto(**item) for item in raw_items],
         )

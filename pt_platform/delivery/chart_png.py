@@ -122,7 +122,6 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
     layer_set = set(req.layers) if req.layers is not None else None
     is_spot = req.market == "spot"
     show_liq = ("liquidity" in layer_set) if layer_set is not None else req.show_liquidity
-    show_early_pp = ("early_pp" in layer_set) if layer_set is not None else False
     show_hm = (
         ("heatmap" in layer_set) if layer_set is not None else req.show_heatmap
     ) and not is_spot
@@ -206,17 +205,16 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 )
             )
 
-        # 2. PT Liquidity Detector (matches web_api.py + UI-01 PP_EARLY toggle)
+        # 2. PT Liquidity Detector: PP_EARLY is informational only, never a working zone in PNG
         if ld_res is not None:
             for z in ld_res.zones:
                 if (
                     z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
                     or z.first_touch_idx is not None
+                    or z.construct == "PP_EARLY"
                 ):
                     continue
-                is_early_pp = z.construct == "PP_EARLY"
-                if is_early_pp and not show_early_pp:
-                    continue
+                is_early_pp = False
                 z_start = max(z.start_idx - start_off, 0)
                 z_end = n - 1
                 w = max(z_end - z_start + 1, 1)
@@ -360,14 +358,22 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
                 ax.axhline(lvl, color=col, linestyle=":", linewidth=0.9, alpha=0.55, zorder=2)
                 if all(abs(lvl - py) >= min_label_gap for py in used_right_ys):
                     ax.text(
-                        n - 0.5,
+                        n - 0.85,
                         lvl,
-                        f" {label}",
+                        label,
                         color=col,
                         fontsize=7.0,
                         fontweight="bold",
                         va="center",
-                        alpha=0.9,
+                        ha="right",
+                        bbox={
+                            "boxstyle": "round,pad=0.16",
+                            "facecolor": bg,
+                            "edgecolor": "none",
+                            "alpha": 0.78,
+                        },
+                        clip_on=True,
+                        alpha=0.95,
                         zorder=7,
                     )
                     used_right_ys.append(float(lvl))

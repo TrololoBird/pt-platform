@@ -105,7 +105,7 @@ def _publish(
         )
         market.execute(
             """INSERT INTO signal_outcomes
-               (plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx_vst,
+               (plan_id,symbol,tf,direction,strategy,structure_type,tradable_on_bingx,
                 entry_price,sl_price,tp_price,created_at_ms,expires_at_ms,status,updated_at_ms)
                VALUES (?,?,?,?,?,'PURE_BASE',1,?,?,?,?,?,?,?)""",
             (
@@ -171,7 +171,7 @@ def test_transient_plan_retry(service: ExecutorService, restriction: str) -> Non
         _reserve(
             svc._writer, replace(plan, plan_id="busy", symbol="ETH"), gw.account_id, "WORKING", 0
         )
-        svc._writer.execute("UPDATE orders SET price=100")
+        svc._writer.execute("UPDATE orders SET price=100, sl_price=95")
     elif restriction == "MAX_OPEN_POSITIONS_REACHED":
         svc._cfg = replace(svc._cfg, execution=replace(svc._cfg.execution, max_open_positions=0))
     elif restriction == "STALE_BINGX_QUOTE":
@@ -237,7 +237,7 @@ def test_permanent_refusal_is_consumed_once(service: ExecutorService, reason: st
             )
     elif reason == "SINGLE_ORDER_EXCEEDS_MAX_EXPOSURE":
         svc._cfg = replace(
-            svc._cfg, execution=replace(svc._cfg.execution, max_exposure_usdt=100.0)
+            svc._cfg, execution=replace(svc._cfg.execution, max_exposure_usdt=40.0)
         )
     else:
         plan = replace(plan, direction="SHORT", sl_price=102, tp_price=94)
@@ -330,23 +330,20 @@ def test_cancelled_profile_limit_checks_final_fill(
 
 
 @pytest.mark.parametrize(
-    ("sandbox", "payload", "expected"),
+    ("payload", "expected"),
     [
-        (True, {"VST": {"free": 42}, "USDT": {"free": 98}}, 42.0),
-        (False, {"VST": {"free": 42}, "USDT": {"free": 98}}, 98.0),
-        (False, {"VST": {"free": 42}}, None),
-        (True, {"VST": {"free": "NaN"}}, None),
+        ({"VST": {"free": 42}, "USDT": {"free": 98}}, 98.0),
+        ({"VST": {"free": 42}}, None),
+        ({"USDT": {"free": "NaN"}}, None),
     ],
 )
 def test_balance_stream_scope_and_invalid_data(
     service: ExecutorService,
     monkeypatch: pytest.MonkeyPatch,
-    sandbox: bool,
     payload: dict[str, Any],
     expected: float | None,
 ) -> None:
     svc = service
-    svc._gw._cfg = replace(svc._gw._cfg, vst_sandbox=sandbox)
     svc._balance_updated_ms = _now() - 121000
     old = svc._balance_updated_ms
 
@@ -457,7 +454,7 @@ def test_protection_loop_retains_ttl_when_outcome_query_fails(
     partial = AsyncMock()
     monkeypatch.setattr(svc._oms, "process_tp1", partial)
 
-    async def reconcile() -> bool:
+    async def reconcile(**_kw: object) -> bool:
         assert not svc._oms.reconciled
         svc._oms.reconciled = True
         return True
@@ -531,7 +528,7 @@ def test_intraday_slot_default_blocks_and_toggle_allows(service: ExecutorService
         "WORKING",
         0,
     )
-    svc._writer.execute("UPDATE orders SET price=100")
+    svc._writer.execute("UPDATE orders SET price=100, sl_price=95")
     row = _publish(svc, plan)
     asyncio.run(svc._process_single_plan(row))
     assert _consumed(svc) is None
@@ -695,9 +692,9 @@ def test_ws_readiness_gate_requires_both_feeds_allows_silence_and_never_blocks_p
 
     class _FakeWsClient:
         error = None
-        url = "wss://vst-open-api-ws.bingx.com/swap-market?listenKey=lk_test"
 
-        def __init__(self) -> None:
+        def __init__(self, url: str) -> None:
+            self.url = url
             self.subscriptions = {"swap:private": True}
             self.futures = {"swap:order": object(), "swap:positions": object()}
             self.connected: asyncio.Future[bool] = asyncio.Future()
@@ -710,8 +707,10 @@ def test_ws_readiness_gate_requires_both_feeds_allows_silence_and_never_blocks_p
             return None
 
     async def _check_silence() -> None:
+        base_ws = svc._gw._ex.urls["api"]["ws"]["linear"]
+        url = f"{base_ws}?listenKey=lk_test"
         svc._gw._ex.options["listenKey"] = "lk_test"
-        svc._gw._ex.clients[_FakeWsClient.url] = _FakeWsClient()
+        svc._gw._ex.clients[url] = _FakeWsClient(url)
         try:
             assert svc._can_accept_new_entries(_now()) == (True, "OK")
         finally:
@@ -789,3 +788,56 @@ def test_clean_startup_without_cutoff_skips_historical_pending_plans(
     assert _consumed(svc, "old_pending_backlog") is None
     assert _consumed(svc, "fresh_after_start") == ("WORKING", "")
     _mock(svc._gw.create_entry_order).assert_awaited_once()
+
+
+def test_ws_disconnect_during_reconcile_or_balance_refresh_never_exposes_entry_allowed(
+    service: ExecutorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = service
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = True
+
+    # Case 1: WS disconnects during startup_reconciliation.
+    reconciled_seen_during_balance: list[bool] = []
+
+    async def rec_with_disconnect(
+        *, expected_epoch: int | None = None, commit_reconciled: bool = True
+    ) -> bool:
+        assert commit_reconciled is False
+        assert expected_epoch is not None
+        svc._invalidate_admission(orders_ok=False, reason="ws_drop_during_reconcile")
+        return False
+
+    async def bal_probe() -> None:
+        reconciled_seen_during_balance.append(svc._oms.reconciled)
+
+    orig_startup_rec = svc._oms.startup_reconciliation
+    monkeypatch.setattr(svc._oms, "startup_reconciliation", rec_with_disconnect)
+    monkeypatch.setattr(svc, "_refresh_balance", bal_probe)
+    asyncio.run(svc._reconcile_after_disconnect("init_drop"))
+    assert svc._oms.reconciled is False
+    assert svc._can_accept_new_entries(_now())[0] is False
+    assert svc._last_error in ("reconcile_superseded_by_disconnect", "protection_unverified")
+    assert reconciled_seen_during_balance == []
+
+    # Case 2: real startup_reconciliation succeeds, WS drops during _refresh_balance().
+    svc._ws_orders_ok = True
+    svc._ws_positions_ok = True
+    monkeypatch.setattr(svc._oms, "startup_reconciliation", orig_startup_rec)
+    monkeypatch.setattr(svc._oms, "resolve_non_terminal_orders", AsyncMock(return_value=True))
+    monkeypatch.setattr(svc._oms, "sync_recent_fills", AsyncMock())
+    monkeypatch.setattr(svc._oms, "process_protection_pending", AsyncMock(return_value=True))
+    monkeypatch.setattr(svc._gw, "fetch_open_orders", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc._gw, "fetch_positions", AsyncMock(return_value=[]))
+
+    async def bal_with_disconnect() -> None:
+        # Must NEVER observe reconciled=True before commit_reconciled runs!
+        reconciled_seen_during_balance.append(svc._oms.reconciled)
+        svc._invalidate_admission(positions_ok=False, reason="ws_drop_during_balance")
+
+    monkeypatch.setattr(svc, "_refresh_balance", bal_with_disconnect)
+    asyncio.run(svc._reconcile_after_disconnect("second_drop"))
+    assert reconciled_seen_during_balance == [False]
+    assert svc._oms.reconciled is False
+    assert svc._can_accept_new_entries(_now())[0] is False
+    assert svc._last_error in ("reconcile_superseded_by_disconnect", "protection_unverified")

@@ -28,6 +28,65 @@ def _check_integrity(db: DBWriter, version: int) -> None:
     assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
 
+def test_readonly_pool_releases_wal_for_truncate_and_spot_gaps_active_only(
+    tmp_path: Path,
+) -> None:
+    from pt_platform.core.types import Candle, ForceOrderEvent, SpotInstrument
+    from pt_platform.storage.market_store import (
+        get_spot_1d_gaps,
+        write_candles,
+        write_spot_candles_1d,
+        write_spot_instruments,
+    )
+
+    db_path = tmp_path / "market.db"
+    with DBWriter(db_path) as db:
+        db.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        bar = Candle("BTC/USDT:USDT", "1h", 0, 3_599_999, 100, 105, 95, 102, 10, 1000, 500, 5, True)
+        fo = ForceOrderEvent("BTC/USDT:USDT", 1000, "SELL", 100, 1, 100, "FILLED")
+        # Duplicate force_order must be ignored idempotently
+        assert write_candles(db, [bar], force_orders=[fo, fo]) == 1
+        fo_cnt = db.fetchone("SELECT COUNT(*) FROM force_orders")
+        assert fo_cnt is not None and fo_cnt[0] == 1
+        # Invalid OHLCV bars must be rejected
+        bad_high = Candle(
+            "BTC/USDT:USDT", "1h", 3_600_000, 7_199_999, 100, 99, 95, 102, 10, 1000, 500, 5, True
+        )
+        bad_taker = Candle(
+            "BTC/USDT:USDT", "1h", 3_600_000, 7_199_999, 100, 105, 95, 102, 10, 1000, 1500, 5, True
+        )
+        assert write_candles(db, [bad_high, bad_taker]) == 0
+        # Archived delisted spot pair with gap must NOT pollute active get_spot_1d_gaps
+        day = 86_400_000
+        write_spot_instruments(
+            db,
+            [
+                SpotInstrument("BTC/USDT", "BTCUSDT", "BTC", "USDT", "BTC/USDT:USDT", True, 1),
+                SpotInstrument("OLD/USDT", "OLDUSDT", "OLD", "USDT", None, False, 1),
+            ],
+        )
+        write_spot_candles_1d(
+            db,
+            [
+                Candle("BTC/USDT", "1d", 0, day - 1, 10, 12, 9, 11, 1, 10, 5, 1, True),
+                Candle("BTC/USDT", "1d", day, 2 * day - 1, 11, 13, 10, 12, 1, 10, 5, 1, True),
+                Candle("OLD/USDT", "1d", 0, day - 1, 1, 2, 1, 1, 1, 10, 5, 1, True),
+                Candle("OLD/USDT", "1d", 2 * day, 3 * day - 1, 1, 2, 1, 1, 1, 10, 5, 1, True),
+            ],
+        )
+        assert get_spot_1d_gaps(db, 2 * day, 3) == set()
+        # Explicit ReadOnlyPool transaction must rollback on exit so TRUNCATE succeeds
+        pool = ReadOnlyPool(db_path, pool_size=1)
+        try:
+            with pool.connection() as conn:
+                conn.execute("BEGIN;")
+                conn.execute("SELECT COUNT(*) FROM candles;").fetchone()
+            busy, _log, _ckpt = db.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            assert busy == 0
+        finally:
+            pool.close()
+
+
 def _indexed(db: DBWriter, sql: str, *params: str | int) -> None:
     steps = [row["detail"] for row in db.fetchall("EXPLAIN QUERY PLAN " + sql, params)]
     assert any(step.startswith("SEARCH ") for step in steps), steps
@@ -96,12 +155,12 @@ def test_execution_v1_to_v5(tmp_path: Path) -> None:
             assert not db.try_consume_plan(plan_id="plan", status="NEW", ts_ms=7)
             assert tuple(
                 db.execute("SELECT client_order_id, account_id, mode FROM orders").fetchone()
-            ) == ("abc", "default", "VST")
+            ) == ("abc", "default", "LIVE")
         _indexed(
             db,
             "SELECT * FROM orders WHERE account_id=? AND mode=? AND symbol=? AND status=?",
             "default",
-            "VST",
+            "LIVE",
             "ALT",
             "FILLED",
         )
@@ -109,7 +168,7 @@ def test_execution_v1_to_v5(tmp_path: Path) -> None:
             db,
             "SELECT * FROM fills WHERE account_id=? AND mode=? AND symbol=? ORDER BY ts_ms DESC",
             "default",
-            "VST",
+            "LIVE",
             "ALT",
         )
         _indexed(
@@ -117,11 +176,11 @@ def test_execution_v1_to_v5(tmp_path: Path) -> None:
             "SELECT * FROM trades_pnl WHERE account_id=? AND mode=? "
             "ORDER BY closed_at_ms DESC LIMIT 50",
             "default",
-            "VST",
+            "LIVE",
         )
-        assert not intraday_occupied(db, account_id="default", mode="VST")
+        assert not intraday_occupied(db, account_id="default", mode="LIVE")
         db.execute("UPDATE orders SET owner='BOT'")
-        assert intraday_occupied(db, account_id="default", mode="VST")
+        assert intraday_occupied(db, account_id="default", mode="LIVE")
 
 
 def test_delivery_v1_to_v2(tmp_path: Path) -> None:
@@ -161,7 +220,7 @@ def test_empty_and_null_aggregates(tmp_path: Path) -> None:
         try:
             assert runtime.load_telegram_queue_counts() == (0, 0)
             empty = load_signal_stats(
-                runtime.market_pool, since_ms=0, tf="all", vst_only=False, limit=10
+                runtime.market_pool, since_ms=0, tf="all", bingx_only=False, limit=10
             )
             assert empty.summary.total_signals == 0
             assert empty.summary.avg_net_r is None
@@ -172,7 +231,7 @@ def test_empty_and_null_aggregates(tmp_path: Path) -> None:
                 assert seed_signal_outcomes(conn, 1) == 0
             db.execute("UPDATE signal_outcomes SET status='EXPIRED_OPEN'")
             stats = load_signal_stats(
-                runtime.market_pool, since_ms=0, tf="all", vst_only=False, limit=10
+                runtime.market_pool, since_ms=0, tf="all", bingx_only=False, limit=10
             )
             assert stats.summary.closed_count == 1
             assert stats.summary.total_net_r == stats.summary.avg_net_r == 0
@@ -182,6 +241,30 @@ def test_empty_and_null_aggregates(tmp_path: Path) -> None:
             assert stats.items[0].result_r == 0
         finally:
             runtime.close()
+
+
+def test_readonly_pool_rolls_back_lingering_transaction_so_wal_truncates(tmp_path: Path) -> None:
+    db_path = tmp_path / "wal_test.db"
+    with DBWriter(db_path) as writer:
+        writer.init_schema(DELIVERY_SCHEMA_SQL)
+        writer.execute("INSERT INTO tg_outbox(topic, text, created_at_ms) VALUES ('t', 'a', 1)")
+        with ReadOnlyPool(db_path, pool_size=1) as pool:
+            with pool.connection() as conn:
+                conn.execute("BEGIN")
+                assert conn.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()[0] == 1
+                assert conn.in_transaction
+            with pool.connection() as conn2:
+                assert not conn2.in_transaction
+            writer.execute(
+                "INSERT INTO tg_outbox(topic, text, created_at_ms) VALUES ('t', 'b', 2)"
+            )
+            ckpt_row = writer.fetchone("PRAGMA wal_checkpoint(TRUNCATE);")
+            assert ckpt_row is not None
+            busy, log_frames, ckpt_frames = int(ckpt_row[0]), int(ckpt_row[1]), int(ckpt_row[2])
+            assert busy == 0
+            assert log_frames == ckpt_frames
+            wal_path = Path(f"{db_path}-wal")
+            assert not wal_path.exists() or wal_path.stat().st_size == 0
 
 
 def test_publication_context_boundaries() -> None:

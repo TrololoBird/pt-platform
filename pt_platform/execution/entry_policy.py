@@ -1,5 +1,10 @@
 """Fail-closed automatic Profile admission and durable intraday slot accounting."""
 
+from __future__ import annotations
+
+import math
+from typing import cast
+
 from pt_platform.core.json_codec import JSONDecodeError, loads
 from pt_platform.core.types import TradePlan
 from pt_platform.storage.db import DBWriter
@@ -10,11 +15,12 @@ _SETUP_TYPES = (
     "BASE_ON_BASE",
     "BASE_IN_BASE",
     "RANGE",
+    "SETUP2_RANGE",
     "TRAP",
     "DOUBLE_TRAP",
     "PP",
 )
-_TARGET_SOURCES = ("SAME_TF_POC", "HTF_POC", "RANGE_EDGE", "PP")
+_TARGET_SOURCES = ("SAME_TF_POC", "HTF_POC", "RANGE_EDGE", "RANGE_BOUNDARY", "PP")
 
 
 def profile_rejection(plan: TradePlan) -> str:
@@ -27,23 +33,29 @@ def profile_rejection(plan: TradePlan) -> str:
     ):
         return "INVALID_PROFILE_ENTRY"
     try:
-        meta = loads(plan.meta_json)
+        raw_meta: object = loads(plan.meta_json)
     except JSONDecodeError, TypeError:
         return "INVALID_PROFILE_METADATA"
+    if not isinstance(raw_meta, dict):
+        return "INVALID_PROFILE_METADATA"
+    meta = cast(dict[str, object], raw_meta)
     if (
-        not isinstance(meta, dict)
-        or meta.get("policy_version") != "profile-2026"
+        meta.get("policy_version") != "profile-2026"
         or meta.get("setup_class") != "AUTO_LIMIT"
-        or meta.get("entry_origin") not in ("FRVP_POC", "PP", "RANGE_EDGE")
+        or meta.get("entry_origin") not in ("FRVP_POC", "PP", "RANGE_EDGE", "RANGE_BOUNDARY")
         or meta.get("setup_type") not in _SETUP_TYPES
         or meta.get("target_source") not in _TARGET_SOURCES
     ):
         return "INVALID_PROFILE_METADATA"
-    scale = 0.5 if plan.tf in ("15m", "1h") else 1.0
+    max_scale = 0.5 if plan.tf in ("15m", "1h") else 1.0
+    raw_scale = meta.get("risk_scale")
     if (
-        isinstance(meta.get("risk_scale"), bool)
-        or meta.get("risk_scale") != scale
-        or plan.risk_scale != scale
+        isinstance(raw_scale, bool)
+        or not isinstance(raw_scale, (int, float))
+        or not math.isfinite(float(raw_scale))
+        or raw_scale <= 0.0
+        or float(raw_scale) > max_scale + 1e-9
+        or abs(float(raw_scale) - plan.risk_scale) > 1e-9
     ):
         return "INVALID_PROFILE_RISK_SCALE"
     return ""

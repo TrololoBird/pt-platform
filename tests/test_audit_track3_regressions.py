@@ -53,7 +53,7 @@ def _bar(symbol: str, idx: int, tf: Timeframe = "15m") -> Candle:
     )
 
 
-def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path: Path) -> None:
+def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_usdt_fees(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "execution.db") as w:
         ensure_execution_schema(w)
         # 1. Same-ms SHORT ENTRY (SELL) and SL (BUY) where exit synthetic fill_id is shorter
@@ -78,12 +78,12 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
                 owner="BOT",
                 role="ENTRY",
                 account_id="a1",
-                mode="VST",
+                mode="LIVE",
             ),
         )
         record_fill(
             w,
-            fill_id="1001:5000:SELL:BOTH:100.0:1.0:VST:0.05:1",
+            fill_id="1001:5000:SELL:BOTH:100.0:1.0:USDT:0.05:1",
             client_order_id="pt_s1_entry",
             exchange_order_id="1001",
             symbol="BTC/USDT:USDT",
@@ -91,14 +91,14 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
             price=100.0,
             amount=1.0,
             fee=0.05,
-            fee_currency="VST",
+            fee_currency="USDT",
             ts_ms=5000,
             account_id="a1",
-            mode="VST",
+            mode="LIVE",
         )
         record_fill(
             w,
-            fill_id="1002:5000:BUY:BOTH:102.0:1.0:VST:0.05:1",
+            fill_id="1002:5000:BUY:BOTH:102.0:1.0:USDT:0.05:1",
             client_order_id=None,
             exchange_order_id="1002",
             symbol="BTC/USDT:USDT",
@@ -106,10 +106,10 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
             price=102.0,
             amount=1.0,
             fee=0.05,
-            fee_currency="VST",
+            fee_currency="USDT",
             ts_ms=5000,
             account_id="a1",
-            mode="VST",
+            mode="LIVE",
         )
         assert reconstruct_trades_pnl_from_fills(w, "BTC/USDT:USDT", account_id="a1") == 1
         row = w.fetchone("SELECT side, fee_total, fee_incomplete, net_pnl FROM trades_pnl")
@@ -141,7 +141,7 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
                 owner="BOT",
                 role="ENTRY",
                 account_id="a1",
-                mode="VST",
+                mode="LIVE",
             ),
         )
         record_fill(
@@ -157,7 +157,7 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
             fee_currency="USDT",
             ts_ms=2000,
             account_id="a1",
-            mode="VST",
+            mode="LIVE",
         )
         # Zero-fee exit with empty currency must preserve USDT currency
         record_fill(
@@ -173,7 +173,7 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
             fee_currency="",
             ts_ms=3000,
             account_id="a1",
-            mode="VST",
+            mode="LIVE",
         )
         # Non-finite fee and invalid side must be skipped safely
         record_fill(
@@ -189,7 +189,7 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
             fee_currency="USDT",
             ts_ms=4000,
             account_id="a1",
-            mode="VST",
+            mode="LIVE",
         )
         assert reconstruct_trades_pnl_from_fills(w, "SOL/USDT:USDT", account_id="a1") == 1
         sol = w.fetchone(
@@ -209,7 +209,7 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
 
         # 3. record_closed_trade_conn normalizes side="BUY" -> "LONG" for position_marks join
         with w.transaction() as conn:
-            record_position_mark(conn, "a1", "VST", "ETH/USDT:USDT", "BOTH", "LONG", 150, 110.0)
+            record_position_mark(conn, "a1", "LIVE", "ETH/USDT:USDT", "BOTH", "LONG", 150, 110.0)
             record_closed_trade_conn(
                 conn,
                 trade_id="t_buy",
@@ -223,7 +223,7 @@ def test_fifo_same_ms_synthetic_fill_id_short_and_inflight_and_vst_fees(tmp_path
                 opened_at_ms=100,
                 closed_at_ms=200,
                 account_id="a1",
-                mode="VST",
+                mode="LIVE",
             )
         eth = w.fetchone(
             "SELECT side, mfe_pct, excursion_samples FROM trades_pnl WHERE trade_id='t_buy'"
@@ -305,9 +305,6 @@ def test_shard_streams_keeps_all_timeframes_of_symbol_on_same_shard(tmp_path: Pa
 
 def test_bingx_empty_catalog_preserves_cached_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     class _EmptyEx:
-        def set_sandbox_mode(self, _flag: bool) -> None:
-            pass
-
         async def load_markets(self) -> dict[str, object]:
             return {}
 
@@ -316,9 +313,9 @@ def test_bingx_empty_catalog_preserves_cached_flags(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr("pt_platform.collector.backfill.ccxt_async.bingx", lambda _cfg: _EmptyEx())
     with pytest.raises(RuntimeError, match="Empty BingX swap catalog"):
-        asyncio.run(_fetch_bingx_swap_symbols(sandbox=True))
-    live, vst, _ = asyncio.run(fetch_bingx_catalogs())
-    assert live is None and vst is None
+        asyncio.run(_fetch_bingx_swap_symbols())
+    live, _ = asyncio.run(fetch_bingx_catalogs())
+    assert live is None
 
 
 def test_spot_to_futures_1000_prefix_lookup_in_market_context(tmp_path: Path) -> None:
@@ -344,10 +341,9 @@ def test_spot_to_futures_1000_prefix_lookup_in_market_context(tmp_path: Path) ->
         w.execute(
             """INSERT INTO instruments (symbol, exchange_id, base, quote, tick_size, step_size,
                min_qty, min_notional, price_precision, amount_precision, volume_24h_usdt,
-               tradable_on_bingx, tradable_on_bingx_live, tradable_on_bingx_vst, is_active,
-               updated_at_ms)
+               tradable_on_bingx, tradable_on_bingx_live, is_active, updated_at_ms)
                VALUES ('1000PEPE/USDT:USDT', '1000PEPEUSDT', '1000PEPE', 'USDT', 1e-6, 1, 1, 5,
-               6, 0, 5e8, 1, 1, 1, 1, 1000)"""
+               6, 0, 5e8, 1, 1, 1, 1000)"""
         )
         w.execute(
             """INSERT INTO latest_quotes VALUES
@@ -356,7 +352,7 @@ def test_spot_to_futures_1000_prefix_lookup_in_market_context(tmp_path: Path) ->
         )
     with ReadOnlyPool(db_path) as pool:
         ctx = load_market_context(pool, "PEPE/USDT")
-        assert ctx.tradable_on_bingx_vst is True
+        assert ctx.tradable_on_bingx_live is True
         assert ctx.last_price == 0.01
         assert ctx.volume_24h_usdt == 5e8
 

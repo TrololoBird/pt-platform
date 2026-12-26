@@ -1,8 +1,11 @@
 """Causal swing, fixed-range volume and liquidity lifecycle regressions."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
+from pt_platform.core.types import TF_MS
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
 
@@ -132,7 +135,7 @@ def test_uni_four_hour_profile_contains_all_pre_exit_bars() -> None:
     ("bottom", "top", "construct", "state"),
     [
         (101.25, 102.5, "BASE_PLUS_BASE", "ACTIVE"),
-        (101.0, 102.5, "BASE_PLUS_BASE", "MITIGATED"),
+        (101.0, 102.5, "BASE_PLUS_BASE", "ACTIVE"),
         (100.65, 102.0, "BASE_ON_BASE", "MITIGATED"),
         (100.0, 102.0, "BASE_ON_BASE", "MITIGATED"),
         (99.5, 100.5, "BASE_IN_BASE", "CHOPPED"),
@@ -472,8 +475,8 @@ def test_compact_hourly_exit_never_closes_inside_zone_bounds() -> None:
         (44806.7, 44902.2, 44573.6, 44693.7),
         (44693.6, 44752.8, 44350.5, 44397.5),
         (44397.5, 44679.0, 44160.4, 44596.4),
-        (44596.5, 44695.4, 44418.2, 44520.0),
-        (44519.9, 44577.8, 44270.0, 44304.6),
+        (44596.5, 44810.0, 44418.2, 44790.0),
+        (44519.9, 44577.8, 44240.0, 44260.0),
     ]
     data = bars(seq)
     result = compute_liquidity_detector(data, tf="1h")
@@ -624,3 +627,474 @@ def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> 
         pref = compute_liquidity_detector(two_bar.slice_prefix(end))
         assert np.array_equal(pref.trap_signal, res_2.trap_signal[:end])
         assert np.array_equal(pref.double_trap_signal, res_2.double_trap_signal[:end])
+
+
+def test_stage_a_potential_vs_stage_b_confirmed_range_and_double_top() -> None:
+    from pt_platform.indicators.accumulation import find_accumulation
+
+    # Warmup (20 bars ending above 102 so warmup cannot merge with the [99, 101] range)
+    warmup: list[Bar] = [
+        (114.0 - 0.6 * i, 114.5 - 0.6 * i, 113.5 - 0.6 * i, 113.6 - 0.6 * i)
+        for i in range(20)
+    ]
+
+    # 1. Clean 4+ point horizontal base (7 bars) + breakout -> Stage A & B & ACTIVE_POC
+    base4: list[Bar] = [
+        (100.0, 100.2, 99.0, 99.8),
+        (99.8, 101.0, 99.6, 100.4),
+        (100.4, 100.5, 99.0, 99.9),
+        (99.9, 101.0, 99.5, 100.2),
+        (100.2, 100.3, 99.05, 99.9),
+        (99.9, 100.95, 99.6, 100.5),
+        (100.5, 100.6, 99.1, 100.1),
+    ]
+    pos_bars = bars([*warmup, *base4, (100.5, 104.2, 100.3, 103.8)])
+    hi_p, lo_p = pos_bars.high.tolist(), pos_bars.low.tolist()
+    acc_b = find_accumulation(hi_p, lo_p, len(pos_bars) - 1, 1.0, min_touches=4, exit_close=103.8)
+    assert acc_b is not None and acc_b.stage == "CONFIRMED_RANGE" and acc_b.touches >= 4
+    pos_res = compute_liquidity_detector(pos_bars)
+    assert any(z.kind == "BASE" and z.state == "ACTIVE" and z.touches >= 4 for z in pos_res.zones)
+
+    # 2. Negative PT-CANON-01 counterexample: 3 points + >=50% pullback, NO 4th boundary touch
+    # L(99.0) -> H(101.0) -> L(99.1) + >=50% pullback to 100.1, then immediate breakout
+    three_pt: list[Bar] = [
+        (100.0, 100.2, 99.0, 99.5),
+        (99.5, 101.0, 99.4, 100.6),
+        (100.6, 100.7, 99.1, 99.4),
+        (99.4, 100.3, 99.3, 100.2),
+    ]
+    neg3_bars = bars([*warmup, *three_pt, (100.2, 104.5, 100.1, 104.0)])
+    hi_3, lo_3 = neg3_bars.high.tolist(), neg3_bars.low.tolist()
+    acc_a = find_accumulation(
+        hi_3, lo_3, len(neg3_bars) - 1, 1.0, floor=len(warmup), min_touches=3, exit_close=104.0
+    )
+    assert acc_a is not None and acc_a.stage == "POTENTIAL_RANGE" and acc_a.touches == 3
+    assert (
+        find_accumulation(
+            hi_3, lo_3, len(neg3_bars) - 1, 1.0, floor=len(warmup), min_touches=4, exit_close=104.0
+        )
+        is None
+    )
+    neg3_res = compute_liquidity_detector(neg3_bars)
+    assert not [z for z in neg3_res.zones if z.kind != "PP"]
+
+    # 3. Negative: Double top (M-shape with mid higher low) -> NOT 4 horizontal edge touches
+    double_top: list[Bar] = [
+        (99.5, 99.8, 98.5, 99.2),
+        (99.2, 101.0, 99.1, 100.7),
+        (100.7, 100.8, 99.8, 100.1),  # higher low in middle, stays far from 98.5
+        (100.1, 101.0, 100.0, 100.8),
+    ]
+    m_bars = bars([*warmup, *double_top, (100.5, 100.6, 97.0, 97.4)])
+    m_res = compute_liquidity_detector(m_bars)
+    assert not [z for z in m_res.zones if z.kind != "PP"]
+
+
+def test_anti_drift_horizontality_preserves_single_wick_outlier_and_flags_expanded() -> None:
+    from pt_platform.indicators.accumulation import find_accumulation
+
+    warmup: list[Bar] = [(100.0, 100.6, 99.4, 100.0)] * 20
+    # Negative: ascending directional drift zigzag (lows & highs step up monotonically)
+    drift_up: list[Bar] = [
+        (99.0, 99.9, 98.2, 99.5),
+        (99.5, 100.5, 98.7, 99.2),
+        (99.2, 100.2, 99.0, 100.0),
+        (100.0, 101.2, 99.5, 100.2),
+        (100.2, 101.4, 99.9, 101.0),
+        (101.0, 102.0, 100.4, 100.9),
+        (100.9, 102.2, 100.8, 101.6),
+        (101.6, 102.8, 101.3, 102.1),
+    ]
+    up_bars = bars([*warmup, *drift_up, (102.1, 106.0, 102.0, 105.5)])
+    hi_u, lo_u = up_bars.high.tolist(), up_bars.low.tolist()
+    assert (
+        find_accumulation(
+            hi_u, lo_u, len(up_bars) - 1, 2.5, floor=len(warmup), min_touches=3, exit_close=105.5
+        )
+        is None
+    )
+    assert not [z for z in compute_liquidity_detector(up_bars).zones if z.kind != "PP"]
+
+    # Negative: descending directional drift
+    drift_dn: list[Bar] = [(200 - o, 200 - lo, 200 - h, 200 - c) for o, h, lo, c in drift_up]
+    dn_bars = bars([*[(100.0, 100.6, 99.4, 100.0)] * 20, *drift_dn, (97.9, 98.0, 94.0, 94.5)])
+    assert (
+        find_accumulation(
+            dn_bars.high.tolist(), dn_bars.low.tolist(), len(dn_bars) - 1, 2.5,
+            floor=20, min_touches=3, exit_close=94.5,
+        )
+        is None
+    )
+
+    # Positive: clean horizontal 4+ point base with 1 extreme outlier wick preserved (expanded)
+    base_wick: list[Bar] = [
+        (100.0, 100.2, 99.0, 99.8),
+        (99.8, 101.0, 99.6, 100.4),
+        (100.4, 100.5, 99.0, 99.9),
+        (99.9, 100.9, 97.0, 100.2),   # single outlier wick down to 97.0
+        (100.2, 101.0, 99.1, 100.1),
+        (100.1, 100.3, 99.0, 99.9),
+        (99.9, 101.0, 99.5, 100.4),
+    ]
+    wick_bars = bars([*warmup, *base_wick, (100.5, 105.0, 100.4, 104.5)])
+    acc_w = find_accumulation(
+        wick_bars.high.tolist(), wick_bars.low.tolist(), len(wick_bars) - 1, 2.0,
+        floor=len(warmup), min_touches=4, exit_close=104.5,
+    )
+    assert acc_w is not None and acc_w.stage == "CONFIRMED_RANGE" and acc_w.expanded is True
+    w_res = compute_liquidity_detector(wick_bars)
+    assert any(z.kind == "BASE" and z.direction == "BULL" and z.touches >= 4 for z in w_res.zones)
+
+
+def test_liquidity_detector_prefix_causality_and_500_bar_shift_invariance() -> None:
+    n = 650
+    tf_ms = TF_MS["1h"]
+    open_ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * tf_ms
+    close_ts = open_ts + tf_ms - 1
+    o = np.full(n, 100.0, dtype=np.float64)
+    c = np.full(n, 100.0, dtype=np.float64)
+    h = np.full(n, 100.6, dtype=np.float64)
+    lo = np.full(n, 99.4, dtype=np.float64)
+    v = np.full(n, 1000.0, dtype=np.float64)
+
+    # Plant clean 4+ touch horizontal bases at bar clusters 60, 260, 460
+    for start_bar, lvl in ((60, 100.0), (260, 110.0), (460, 120.0)):
+        for j in range(10):
+            idx = start_bar + j
+            o[idx], c[idx] = lvl, lvl + (0.2 if j % 2 else -0.2)
+            h[idx] = lvl + (1.0 if j % 2 == 0 else 0.3)
+            lo[idx] = lvl - (0.3 if j % 2 == 0 else 1.0)
+        # Displacement breakout + hover well clear
+        b = start_bar + 10
+        o[b], h[b], lo[b], c[b], v[b] = lvl, lvl + 5.5, lvl - 0.1, lvl + 5.0, 4000.0
+        for j in range(b + 1, min(b + 40, n)):
+            o[j], h[j], lo[j], c[j] = lvl + 5.0, lvl + 5.4, lvl + 4.6, lvl + 5.1
+
+    full = OHLCVArrays(
+        open_ts=open_ts, close_ts=close_ts, open=o, high=h, low=lo, close=c,
+        volume=v, quote_volume=v * c, taker_buy_quote_volume=v * c * 0.55,
+    )
+    full_res = compute_liquidity_detector(full, symbol="TEST", tf="1h")
+
+    # 1. Exact prefix causality
+    for t in (150, 320, 500, 649):
+        pref_res = compute_liquidity_detector(full.slice_prefix(t + 1), symbol="TEST", tf="1h")
+        assert np.array_equal(pref_res.pp_signal, full_res.pp_signal[: t + 1])
+        assert np.array_equal(pref_res.trap_signal, full_res.trap_signal[: t + 1])
+        assert np.array_equal(pref_res.double_trap_signal, full_res.double_trap_signal[: t + 1])
+        assert np.array_equal(pref_res.mitigated_signal, full_res.mitigated_signal[: t + 1])
+        assert np.array_equal(pref_res.active_bull_count, full_res.active_bull_count[: t + 1])
+        assert np.array_equal(pref_res.active_bear_count, full_res.active_bear_count[: t + 1])
+
+    # 2. 500-bar sliding-window shift invariance when early bars (0..149) drop out
+    k, end = 150, 650
+    shifted = OHLCVArrays(
+        open_ts=open_ts[k:end],
+        close_ts=close_ts[k:end],
+        open=o[k:end],
+        high=h[k:end],
+        low=lo[k:end],
+        close=c[k:end],
+        volume=v[k:end],
+        quote_volume=(v * c)[k:end],
+        taker_buy_quote_volume=(v * c * 0.55)[k:end],
+    )
+    shifted_res = compute_liquidity_detector(shifted, symbol="TEST", tf="1h")
+    cutoff_ts = int(open_ts[300])  # well past ATR warmup after shift
+    full_post = [
+        (z.kind, z.direction, round(z.top, 6), round(z.bottom, 6), round(z.poc, 6))
+        for z in full_res.zones
+        if z.confirmed_ts >= cutoff_ts
+    ]
+    shifted_post = [
+        (z.kind, z.direction, round(z.top, 6), round(z.bottom, 6), round(z.poc, 6))
+        for z in shifted_res.zones
+        if z.confirmed_ts >= cutoff_ts
+    ]
+    assert shifted_post and shifted_post == full_post
+
+
+def test_frvp_pt_canon_03_va_stop_rule_35_40_25() -> None:
+    from pt_platform.indicators.accumulation import Accumulation, fixed_range_profile
+
+    data = bars([(0.5, 0.5, 0.5, 0.5), (1.5, 1.5, 1.5, 1.5), (2.5, 2.5, 2.5, 2.5)])
+    data.volume[:] = [35.0, 40.0, 25.0]
+    profile = fixed_range_profile(data, Accumulation(0, 2, 0.0, 3.0, 4), rows=3, native_tf="1h")
+    assert profile is not None
+    # POC bin (1.0..2.0) has 40 < 70; inclusive TV expansion adds higher neighbor (35 -> 75 >= 70)
+    assert (profile.poc, profile.val, profile.vah) == (1.5, 0.0, 2.0)
+    assert profile.volume_source_tf == "1h"
+
+
+def test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback(tmp_path: Path) -> None:
+    from pt_platform.core.types import Candle
+    from pt_platform.indicators.accumulation import Accumulation, fixed_range_profile
+    from pt_platform.storage.db import DBWriter
+    from pt_platform.storage.market_store import load_frvp_source_bars, write_candles
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
+
+    # 1. Whole-tick grid alignment (Ticks Per Row)
+    tick = 0.05
+    n = 12
+    h_step = TF_MS["1h"]
+    m5_step = TF_MS["5m"]
+    open_ts = np.arange(n, dtype=np.int64) * h_step
+    close_ts = open_ts + h_step - 1
+    ones = np.ones(n, dtype=np.float64)
+    bars_1h = OHLCVArrays(
+        open_ts=open_ts,
+        close_ts=close_ts,
+        open=ones * 100.0,
+        high=ones * 102.0,
+        low=ones * 100.0,
+        close=ones * 100.5,
+        volume=ones * 100.0,
+        quote_volume=ones * 10_000.0,
+        taker_buy_quote_volume=ones * 5_000.0,
+    )
+    box = Accumulation(0, n - 1, 100.0, 102.0, 4)
+    p_tick = fixed_range_profile(bars_1h, box, rows=64, tick_size=tick, native_tf="1h")
+    assert p_tick is not None
+    # Edges [100.0 .. 102.0] with 40 ticks -> 1 tick per row, exact tick alignment
+    assert abs(p_tick.val / tick - round(p_tick.val / tick)) < 1e-9
+    assert abs(p_tick.vah / tick - round(p_tick.vah / tick)) < 1e-9
+    assert 100.0 <= p_tick.val <= p_tick.poc <= p_tick.vah <= 102.0
+
+    # Non-tick-aligned box clamps endpoints safely inside [box.bottom, box.top]
+    box_unaligned = Accumulation(0, n - 1, 100.02, 101.98, 4)
+    p_unaligned = fixed_range_profile(
+        bars_1h, box_unaligned, rows=64, tick_size=tick, native_tf="1h"
+    )
+    assert p_unaligned is not None
+    assert 100.02 <= p_unaligned.val <= p_unaligned.poc <= p_unaligned.vah <= 101.98
+
+    # 2. Lower-TF 5m bars concentrate volume at 100.25 vs uniform 1h midpoint 101.0
+    m5_cnt = n * 12
+    m5_open = np.arange(m5_cnt, dtype=np.int64) * m5_step
+    m5_close = m5_open + m5_step - 1
+    m5_lo = np.where((np.arange(m5_cnt) % 12) == 0, 100.1, 100.15)
+    m5_hi = np.where((np.arange(m5_cnt) % 12) == 0, 100.4, 101.9)
+    m5_vol = np.where((np.arange(m5_cnt) % 12) == 0, 10_000.0, 10.0)
+    bars_5m = OHLCVArrays(
+        open_ts=m5_open,
+        close_ts=m5_close,
+        open=m5_lo,
+        high=m5_hi,
+        low=m5_lo,
+        close=m5_hi,
+        volume=m5_vol,
+        quote_volume=m5_vol * m5_hi,
+        taker_buy_quote_volume=m5_vol * m5_hi * 0.5,
+    )
+    p_ltf = fixed_range_profile(
+        bars_1h,
+        box,
+        rows=64,
+        tick_size=tick,
+        volume_bars=bars_5m,
+        volume_source_tf="5m",
+        native_tf="1h",
+    )
+    assert p_ltf is not None
+    assert p_ltf.volume_source_tf == "5m"
+    assert 100.1 <= p_ltf.poc <= 100.45
+
+    # Incomplete 5m window transparently falls back to native 1h
+    partial_5m = bars_5m.slice_prefix(10)
+    p_fallback = fixed_range_profile(
+        bars_1h,
+        box,
+        rows=64,
+        tick_size=tick,
+        volume_bars=partial_5m,
+        volume_source_tf="5m",
+        native_tf="1h",
+    )
+    assert p_fallback is not None and p_fallback.volume_source_tf == "1h"
+
+    # 3. DB load_frvp_source_bars selects finest closed lower TF from market.db
+    with DBWriter(tmp_path / "mkt.db") as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        candles = [
+            Candle(
+                "BTC/USDT:USDT", "5m", int(m5_open[i]), int(m5_close[i]),
+                float(m5_lo[i]), float(m5_hi[i]), float(m5_lo[i]), float(m5_hi[i]),
+                float(m5_vol[i]), float(m5_vol[i] * 100), float(m5_vol[i] * 50), 1, True,
+            )
+            for i in range(m5_cnt)
+        ]
+        write_candles(writer, candles)
+        loaded, src_tf = load_frvp_source_bars(
+            writer, "BTC/USDT:USDT", "1h", min_open_ts=0, max_close_ts=int(close_ts[-1])
+        )
+        assert loaded is not None and src_tf == "5m" and len(loaded) == m5_cnt
+        none_bars, fallback_tf = load_frvp_source_bars(
+            writer, "BTC/USDT:USDT", "1d", min_open_ts=0, max_close_ts=int(close_ts[-1])
+        )
+        assert none_bars is None and fallback_tf == "1d"
+
+        # Interior LTF gap falls back to native TF cleanly; 4h selects full-span 15m over short 5m.
+        gapped_5m = OHLCVArrays(
+            np.delete(m5_open, 12),
+            np.delete(m5_lo, 12),
+            np.delete(m5_hi, 12),
+            np.delete(m5_lo, 12),
+            np.delete(m5_hi, 12),
+            np.delete(m5_vol, 12),
+            np.delete(m5_vol * 100, 12),
+            np.delete(m5_vol * 50, 12),
+            close_ts=np.delete(m5_close, 12),
+        )
+        p_gap = fixed_range_profile(
+            bars_1h, box, rows=64, tick_size=tick, volume_bars=gapped_5m,
+            volume_source_tf="5m", native_tf="1h",
+        )
+        assert p_gap is not None and p_gap.volume_source_tf == "1h"
+
+        m15_ms = TF_MS["15m"]
+        m15_open = np.arange(0, int(close_ts[-1]), m15_ms, dtype=np.int64)
+        c15 = [
+            Candle(
+                "ETH/USDT:USDT", "15m", int(t), int(t + m15_ms - 1),
+                100.0, 101.0, 99.0, 100.5, 50.0, 5000.0, 2500.0, 1, True,
+            )
+            for t in m15_open
+        ]
+        # Short 5m tail covering only the last 3 bars while 15m covers the full 10h span
+        c5_short = [
+            Candle(
+                "ETH/USDT:USDT", "5m", int(t), int(t + m5_step - 1),
+                100.0, 101.0, 99.0, 100.5, 20.0, 2000.0, 1000.0, 1, True,
+            )
+            for t in m5_open[-3:]
+        ]
+        write_candles(writer, [*c15, *c5_short])
+        loaded_4h, tf_4h = load_frvp_source_bars(
+            writer, "ETH/USDT:USDT", "4h", min_open_ts=0, max_close_ts=int(close_ts[-1])
+        )
+        assert loaded_4h is not None and tf_4h == "15m" and len(loaded_4h) == len(m15_open)
+
+
+def test_confirmed_breaks_supports_canonical_2_to_3_full_body_confirmation() -> None:
+    from pt_platform.indicators.swing_breaks import confirmed_breaks
+
+    seq: list[Bar] = [(100.0, 101.0, 99.0, 100.5)] * 34
+    seq[3] = (96.0, 100.0, 90.0, 94.0)
+    seq[7] = (102.0, 105.0, 100.0, 104.0)
+    seq[11] = (97.0, 100.0, 92.0, 94.0)
+    seq[15] = (102.0, 108.0, 100.0, 104.0)
+    seq[19] = (99.0, 100.0, 96.0, 98.0)
+    seq[23] = (101.0, 110.0, 100.0, 102.0)
+    # Body 1 at 27 breaks strictly < 96, bar 28 pauses as doji (< 96), body 2 at 29 confirms 2-of-3.
+    seq[27:31] = [
+        (95.5, 96.0, 93.5, 94.0),
+        (94.0, 94.8, 93.2, 94.0),  # doji pause (open == close)
+        (94.0, 94.5, 91.5, 92.0),  # 2nd full body within 3 bars
+        (92.0, 92.5, 90.0, 90.5),
+    ]
+    data = bars(seq)
+    hits = list(confirmed_breaks(data))
+    assert any(not brk.bull and t == 29 for t, brk in hits)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_mitigated_requires_va_contact_not_outer_box_rim(mirror: bool) -> None:
+    # Regression for KOMA 15m LONG (mirror=False) & TLM 15m SHORT (mirror=True):
+    # outer box rim touch outside [val, vah] must NOT mark the zone MITIGATED.
+    seq: list[Bar] = []
+    for _ in range(10):
+        seq.append((100.0, 100.6, 99.6, 100.0))
+        seq.append((100.0, 100.4, 99.4, 100.0))
+    # Wide outlier wicks on two bars establish outer box [98.0, 102.0] while VA stays near 100
+    seq[2] = (100.0, 102.0, 99.6, 100.0)
+    seq[5] = (100.0, 100.5, 98.0, 100.0)
+    # Breakout well above 102.0
+    seq.append((100.2, 104.5, 100.0, 104.0))
+    if mirror:
+        seq = [(200.0 - o, 200.0 - lo, 200.0 - h, 200.0 - c) for o, h, lo, c in seq]
+    base_data = bars(seq)
+    base_res = compute_liquidity_detector(base_data)
+    assert len(base_res.zones) == 1
+    z = base_res.zones[0]
+    assert z.val is not None and z.vah is not None
+    if not mirror:
+        assert z.vah < z.top
+        rim_touch = (103.5, 104.5, 0.5 * (z.vah + z.top), 104.0)
+        va_touch = (103.5, 104.5, 0.5 * (z.val + z.vah), 104.0)
+    else:
+        assert z.val > z.bottom
+        rim_touch = (96.5, 0.5 * (z.bottom + z.val), 95.5, 96.0)
+        va_touch = (96.5, 0.5 * (z.val + z.vah), 95.5, 96.0)
+    after_rim = compute_liquidity_detector(bars([*seq, rim_touch]))
+    assert after_rim.zones[0].state == "ACTIVE"
+    assert after_rim.zones[0].first_touch_idx is None
+    after_va = compute_liquidity_detector(bars([*seq, rim_touch, va_touch]))
+    assert after_va.zones[0].state == "MITIGATED"
+
+
+def test_ema200_sma_seed_dampens_500_bar_shift_jump() -> None:
+    from pt_platform.indicators.profile_context import course_factors
+
+    arr = np.full(501, 100.0, dtype=np.float64)
+    arr[0] = 1000.0
+    full = course_factors(arr)
+    shifted = course_factors(arr[1:])
+    # Prefix causality
+    pref = course_factors(arr[:450])
+    assert pref.ema200[-1] == full.ema200[449]
+    # Shift invariance: SMA-seed dampens bar-0 outlier jump from ~6.12 down to < 0.5
+    diff = abs(float(full.ema200[500]) - float(shifted.ema200[499]))
+    assert diff < 0.5
+
+
+def test_pt_canon_01_three_point_range_is_potential_not_active_poc() -> None:
+    from pt_platform.indicators.accumulation import find_accumulation
+
+    # Counterexample from audit: 3 alternating points (110 -> 100 -> 109) + pullback >= 50%.
+    # With atr=6.0 height=10 <= 2.0*atr (4-bar ceiling), Stage A detects POTENTIAL_RANGE (touches=3)
+    # while Stage B (min_touches=4) strictly rejects it.
+    acc3 = find_accumulation(
+        [110.0, 104.0, 109.0, 106.0],
+        [107.0, 100.0, 106.0, 104.0],
+        4,
+        6.0,
+        min_touches=3,
+    )
+    assert acc3 is not None and acc3.touches == 3
+    assert acc3.stage == "POTENTIAL_RANGE"
+    acc4 = find_accumulation(
+        [110.0, 104.0, 109.0, 106.0],
+        [107.0, 100.0, 106.0, 104.0],
+        4,
+        6.0,
+        min_touches=4,
+    )
+    assert acc4 is None
+    # SLX 1h SHORT counterexample: 3-point range + downward breakdown does NOT create ACTIVE_POC
+    slx: list[Bar] = [
+        (109.0, 110.0, 107.0, 108.0),
+        (104.0, 104.5, 100.0, 101.0),
+        (108.0, 109.0, 106.0, 107.0),
+        (106.0, 106.5, 104.0, 104.5),
+        (104.0, 104.5, 95.0, 96.0),
+    ]
+    res = compute_liquidity_detector(bars(slx), tf="1h")
+    assert not any(z.kind in ("BASE", "RANGE") for z in res.zones)
+
+
+def test_1h_compact_body_range_requires_four_touches() -> None:
+    # 7-bar wick-heavy 1h body range with only 3 alternating closing visits + body breakout
+    # must NOT confirm an ACTIVE_POC zone (PT-CANON-01 requires min_touches=4).
+    seq: list[Bar] = [
+        (100.0, 108.0, 92.0, 100.0),
+        (100.0, 108.0, 92.0, 100.0),
+        (100.0, 109.0, 91.0, 102.0),  # visit 1: high
+        (102.0, 108.0, 92.0, 98.0),   # visit 2: low
+        (98.0, 109.0, 91.0, 102.0),   # visit 3: high
+        (102.0, 106.0, 94.0, 100.0),
+        (100.0, 106.0, 94.0, 100.0),
+        (100.0, 106.0, 94.0, 100.0),
+        (100.0, 114.0, 99.0, 113.0),  # exit above all bodies
+    ]
+    res = compute_liquidity_detector(bars(seq), tf="1h")
+    assert not any(z.kind in ("BASE", "RANGE") and z.touches < 4 for z in res.zones)

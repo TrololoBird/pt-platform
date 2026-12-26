@@ -80,14 +80,24 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                 _, limit = failed[bull]
                 if lows[t] < limit if bull else highs[t] > limit:
                     del failed[bull]
-        if t == 0 or lower[t] == upper[t] or lower[t - 1] == upper[t - 1]:
+        if t == 0 or lower[t] == upper[t]:
             continue
-        # A confirmed break consumes all early candidates before any are emitted,
-        # even when they were armed in the opposite direction.
-        edges = {True: min(lower[t], lower[t - 1]), False: max(upper[t], upper[t - 1])}
+        prev_idx = (
+            t - 1
+            if lower[t - 1] != upper[t - 1]
+            else (t - 2 if t >= 2 and lower[t - 2] != upper[t - 2] else -1)
+        )
+        if prev_idx < 0:
+            continue
+        # Canonical 2-3 full-body confirmation: either 2 consecutive full bodies (t-1, t) or
+        # 2 full bodies spanning 3 bars (t-2, t) when bar t-1 pauses without closing inside.
+        edges = {True: min(lower[t], lower[prev_idx]), False: max(upper[t], upper[prev_idx])}
         for bull, armed in tuple(protected.items()):
             edge = edges[bull]
-            if edge > armed.top if bull else edge < armed.bottom:
+            pause_ok = prev_idx == t - 1 or (
+                lower[t - 1] > armed.top if bull else upper[t - 1] < armed.bottom
+            )
+            if pause_ok and (edge > armed.top if bull else edge < armed.bottom):
                 del protected[bull]
                 failed.clear()
                 pivots = pivots[-2:]
@@ -98,6 +108,9 @@ def confirmed_breaks(data: OHLCVArrays) -> Iterator[tuple[int, SwingBreak]]:
                 if bull in failed:
                     candidate, _ = failed[bull]
                     edge = edges[bull]
-                    if edge > candidate.top if bull else edge < candidate.bottom:
+                    pause_ok = prev_idx == t - 1 or (
+                        lower[t - 1] > candidate.top if bull else upper[t - 1] < candidate.bottom
+                    )
+                    if pause_ok and (edge > candidate.top if bull else edge < candidate.bottom):
                         del failed[bull]
                         yield t, candidate
