@@ -392,6 +392,18 @@ def _historical_rows(
     )
 
 
+def _apply_snapshot(vals: dict[str, Any], effective: int, cutoff: int) -> None:
+    vals.update((name, vals["hist_" + name]) for name in _HISTORY_FIELDS)
+    # A change timestamp can predate hundreds of observed, unchanged bars.
+    vals["swept_ts"] = None
+    if vals["updated_at_ms"] > cutoff:
+        vals["updated_at_ms"] = cutoff
+        vals["deepest_contact"] = None
+    for key in ("trap_ts", "double_trap_ts"):
+        if vals[key] is not None and vals[key] > effective:
+            vals[key] = None
+
+
 def load_active_structural_zones(
     db: DBWriter | ReadOnlyPool,
     symbol: str,
@@ -425,14 +437,7 @@ def load_active_structural_zones(
         vals: dict[str, Any] = dict(row)
         effective = _opt_int(vals.get("effective_ts"))
         if effective is not None and max_updated_ts is not None:
-            vals.update((name, vals["hist_" + name]) for name in _HISTORY_FIELDS)
-            # A change timestamp can predate hundreds of observed, unchanged bars.
-            vals.update(updated_at_ms=min(vals["updated_at_ms"], max_updated_ts), swept_ts=None)
-            if row["updated_at_ms"] > max_updated_ts:
-                vals["deepest_contact"] = None
-            for key in ("trap_ts", "double_trap_ts"):
-                if vals[key] is not None and vals[key] > effective:
-                    vals[key] = None
+            _apply_snapshot(vals, effective, max_updated_ts)
         zone, updated = _row_to_zone(vals)
         ft_ts = _opt_int(vals["first_touch_ts"])
         tr_ts = _opt_int(vals["trap_ts"])

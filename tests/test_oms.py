@@ -1906,11 +1906,13 @@ def test_r46_stop_risk_blocks_widening_and_allows_tightening(tmp_path: Path) -> 
         with pytest.raises(ValueError, match="R-46"):
             guard.confirm(94.0)
         guard.confirm(97.0)
+        reduced = load(0.5)
         with pytest.raises(ValueError, match="R-46"):
-            load(0.5).confirm(95.0)
-        load(0.5).confirm(100.2)
+            reduced.confirm(95.0)
+        reduced.confirm(100.2)
+        restored = load(0.5)
         with pytest.raises(ValueError, match="R-46"):
-            load(0.5).confirm(100.1)
+            restored.confirm(100.1)
 
 
 def test_cancel_entry_does_not_clobber_raced_fill_or_missing_ex_id_and_rejects_nan_scale(

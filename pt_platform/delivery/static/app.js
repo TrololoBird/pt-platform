@@ -1669,6 +1669,13 @@
     }
   }
 
+  function mergeCourseSamples(samplesByField) {
+    const course = state.lastIndicators.course ??= {};
+    for (const [field, samples] of Object.entries(samplesByField)) {
+      if (samples) course[field] = samples;
+    }
+  }
+
   async function fetchMissingLayer(layerKey) {
     if (!state.lastIndicators) return;
     const sym = state.symbol;
@@ -1678,12 +1685,7 @@
     const data = await apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${mkt}&tf=${tf}&limit=500&layers=${layerKey}`);
     if (seq !== state.chartSeq || !state.lastIndicators || data.market !== mkt ||
         data.symbol !== sym || data.tf !== tf || data.bar_open_ts !== state.lastIndicators.bar_open_ts) return;
-    if (data.course) {
-      const course = state.lastIndicators.course ??= {};
-      for (const [field, samples] of Object.entries(data.course)) {
-        if (samples) course[field] = samples;
-      }
-    }
+    if (data.course) mergeCourseSamples(data.course);
     if (layerKey === "liquidity") state.lastIndicators.liquidity_zones = data.liquidity_zones;
     if (layerKey === "htf_1d") state.lastIndicators.htf_liquidity_zones = data.htf_liquidity_zones;
     if (layerKey === "heatmap") state.lastIndicators.heatmap_bands = data.heatmap_bands;
@@ -3194,7 +3196,7 @@
   fltBingxEl.addEventListener("change", (e) => {
     state.filters.bingxOnly = e.target.checked;
     state.tabData.spotPlans = null;
-    loadReversalTab();
+    void loadReversalTab();
     loadPeakDumpTab(state.tf);
     loadDivergencesTab(state.tf);
     persistState();

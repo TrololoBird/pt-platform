@@ -466,15 +466,15 @@ def _missing_prefix_detected(
             return has_any_5m_after
         if first_5m is None:
             expected = first_native_expected
-            for bar in writer.fetchall(_BARS, (symbol, plan_tf, expected, now_ms, now_ms)):
-                if bar["open_ts"] != expected:
+            params = (symbol, plan_tf, expected, now_ms, now_ms)
+            for ts, end, low, high, _, _ in writer.fetchall_tuples(_BARS, params):
+                if ts != expected:
                     return True
-                if bar["low"] <= plan["entry_price"] <= bar["high"] or (
-                    bar["high"] >= plan["tp_price"] if plan["direction"] == "LONG"
-                    else bar["low"] <= plan["tp_price"]
-                ):
+                tp = plan["tp_price"]
+                target_hit = high >= tp if plan["direction"] == "LONG" else low <= tp
+                if low <= plan["entry_price"] <= high or target_hit:
                     return False
-                expected = bar["close_ts"] + 1
+                expected = end + 1
             return expected + tf_step - 1 <= now_ms
         # F16: match _closed_bars cutoff (close_ts < first_5m) so a straddling native bar
         # dropped by _closed_bars does not mask a missing [start, first_5m) prefix.
