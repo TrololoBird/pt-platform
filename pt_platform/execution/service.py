@@ -364,12 +364,13 @@ class ExecutorService:
             )
             return frozenset(str(row[0]) for row in rows)
         return frozenset(
-            row[0] for row in rows
+            str(row[0])
+            for row in rows
             if self._market_pool.fetchone(
                 "SELECT 1 FROM signal_outcomes "
                 "WHERE plan_id=? "
                 "AND status IN ('CANCELLED_BEFORE_FILL','HIT_SL','HIT_TP','INCOMPLETE')",
-                (row[0],),
+                (str(row[0]).split(":leg", 1)[0],),
             )
         )
 
@@ -398,12 +399,13 @@ class ExecutorService:
         broken: set[str] = set()
         for row in open_rows:
             pid = str(row["plan_id"])
+            base_pid = pid.split(":leg", 1)[0]
             if row["recovery_be_sent"]:
                 broken.add(pid)
                 continue
             plan = self._market_pool.fetchone(
                 "SELECT tf, meta_json FROM trade_plans WHERE plan_id=? AND symbol=?",
-                (pid, row["symbol"]),
+                (base_pid, row["symbol"]),
             )
             if plan is None:
                 continue

@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import aiohttp
@@ -53,6 +53,7 @@ from pt_platform.storage.market_store import (
     load_spot_market_snapshot,
 )
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
+from pt_platform.storage.structural_zones import load_active_structural_zones
 from pt_platform.strategies.spot_planner import build_spot_pool_plans
 
 LOGGER = logging.getLogger(__name__)
@@ -647,10 +648,33 @@ class DeliveryRuntime:
         hasher.update(ohlcv.low.tobytes())
         hasher.update(ohlcv.close.tobytes())
         hasher.update(ohlcv.volume.tobytes())
+        hasher.update(ohlcv.quote_volume.tobytes())
+        hasher.update(ohlcv.taker_buy_quote_volume.tobytes())
         if ohlcv.open_interest is not None:
             hasher.update(ohlcv.open_interest.tobytes())
         if ohlcv.oi_valid is not None:
             hasher.update(ohlcv.oi_valid.tobytes())
+        aged_zones = ()
+        if market == "futures" and len(ohlcv) > 0:
+            try:
+                aged_entries = load_active_structural_zones(
+                    self.market_pool,
+                    symbol,
+                    tf_lit,
+                    before_open_ts=int(ohlcv.open_ts[0]),
+                    max_confirmed_ts=bar_close_ts,
+                    max_updated_ts=None if as_of_open_ts is None else bar_close_ts,
+                )
+                aged_zones = tuple(replace(z, confirmed_idx=-1) for z, *_ in aged_entries)
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower():
+                    LOGGER.warning("structural_zones lookup failed for %s %s: %s", symbol, tf, exc)
+        if aged_zones:
+            for az in aged_zones:
+                hasher.update(
+                    f"sz={az.zone_id}:{az.state}:{az.direction}:{az.bottom}:{az.top}:"
+                    f"{az.poc}:{az.touches}:{az.swept_ts};".encode()
+                )
         hasher.update(f"tick={tick_size};vtf={vol_tf};".encode())
         if vol_bars is not None and len(vol_bars) > 0:
             hasher.update(vol_bars.open_ts.tobytes())
@@ -686,6 +710,23 @@ class DeliveryRuntime:
                 volume_source_tf=vol_tf,
                 tick_size=tick_size,
             )
+            if aged_zones:
+                existing_ids = {z.zone_id for z in liq.zones}
+                extra_zones = tuple(az for az in aged_zones if az.zone_id not in existing_ids)
+                if extra_zones:
+                    bull = liq.active_bull_count.copy()
+                    bear = liq.active_bear_count.copy()
+                    for az in extra_zones:
+                        if az.direction == "BULL":
+                            bull[-1] += 1
+                        else:
+                            bear[-1] += 1
+                    liq = replace(
+                        liq,
+                        zones=extra_zones + liq.zones,
+                        active_bull_count=bull,
+                        active_bear_count=bear,
+                    )
             hm = compute_liq_heatmap(ohlcv, force_orders=force_orders)
             neon = compute_neon_channel(ohlcv)
             disb = compute_disbalance_zones(ohlcv)

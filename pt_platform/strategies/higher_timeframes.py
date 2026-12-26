@@ -327,6 +327,15 @@ class HigherTimeframes:
             return previous
         prefix = self._matching_prefix(symbol, tf, bars, prefix)
         result = self.cache.compute(symbol, tf, bars, prefix)
+        if isinstance(self.db, DBWriter):
+            merged = self._merge_structural_zones(symbol, tf, bars, result.liquidity)
+            if merged is not result.liquidity:
+                result = replace(
+                    result,
+                    liquidity=merged,
+                    native=frame(symbol, tf, bars, merged),
+                )
+                self.cache.store_if_newer(symbol, tf, result)
         self._persist_frames(symbol, result.native, result.week)
         if prefix is not None and self._prefix.get((symbol, tf)) is prefix:
             self._prefix.pop((symbol, tf))
@@ -404,10 +413,14 @@ class HigherTimeframes:
         restored = sync_structural_zones(self.db, symbol, tf, liq, bars, now_ms=last_close)
         if not restored:
             return liq
+        existing_ids = {z.zone_id for z in liq.zones}
+        fresh_restored = tuple(z for z in restored if z.zone_id not in existing_ids)
+        if not fresh_restored:
+            return liq
         bull = liq.active_bull_count.copy()
         bear = liq.active_bear_count.copy()
         mit = liq.mitigated_signal.copy()
-        for z in restored:
+        for z in fresh_restored:
             if z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
                 if z.direction == "BULL":
                     bull[-1] += 1
@@ -417,7 +430,7 @@ class HigherTimeframes:
                 mit[-1] = True
         return replace(
             liq,
-            zones=restored + liq.zones,
+            zones=fresh_restored + liq.zones,
             active_bull_count=bull,
             active_bear_count=bear,
             mitigated_signal=mit,

@@ -23,7 +23,6 @@ from pt_platform.core.types import GridWeightingMode, OrderState, OrderStatus, T
 from pt_platform.execution.bingx_gateway import GatewayErrorKind, classify_ccxt_error
 from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
 from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
-from pt_platform.execution.grid_planner import compute_grid_allocations
 from pt_platform.execution.protection import (
     Coverage,
     Kind,
@@ -53,7 +52,7 @@ from pt_platform.storage.execution_store import (
     upsert_order_conn,
 )
 from pt_platform.storage.trade_journal import record_entry_plan, record_position_mark
-from pt_platform.strategies.common import StrategyPolicy
+from pt_platform.strategies.common import StrategyPolicy, compute_grid_allocations
 
 LOGGER = logging.getLogger("pt_platform.execution.oms")
 
@@ -846,6 +845,7 @@ class OrderManagementSystem:
             if existing.foreign:
                 raise ValueError(f"Unlinked {role} blocks replacement")
             attempt = _make_unique_coid(plan_id, role.lower())
+            attempt_now = int(time.time() * 1000)
             record_oms_event(
                 self._writer,
                 account_id=self.account_id,
@@ -854,7 +854,7 @@ class OrderManagementSystem:
                 event_type=f"{role}_ATTEMPT",
                 symbol=symbol,
                 message=f"{attempt} {plan_id} {ps} {amount} {price}",
-                now_ms=int(time.time() * 1000),
+                now_ms=attempt_now,
             )
             try:
                 for oid in existing.owned:
@@ -868,6 +868,32 @@ class OrderManagementSystem:
                              AND exchange_order_id=? AND owner='BOT' AND role=?""",
                         (int(time.time() * 1000), *scope, oid, role),
                     )
+                self.persist_queued_order(
+                    OrderState(
+                        client_order_id=attempt,
+                        exchange_order_id=None,
+                        plan_id=plan_id,
+                        symbol=symbol,
+                        side="BUY" if close_side == "buy" else "SELL",
+                        order_type=kind,
+                        status=OrderStatus.IN_FLIGHT,
+                        price=price,
+                        amount=amount,
+                        filled=0.0,
+                        avg_price=None,
+                        sl_price=price if role == "SL" else None,
+                        tp_price=price if role == "TP" else None,
+                        created_at_ms=attempt_now,
+                        updated_at_ms=attempt_now,
+                        owner="BOT",
+                        role=role,
+                        reduce_only=True,
+                        position_side=ps,
+                        expires_at_ms=None,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                    )
+                )
                 response = await self._gw.place_protection_order(
                     symbol=symbol,
                     close_side=close_side,
@@ -880,9 +906,22 @@ class OrderManagementSystem:
                 if not order_id and not trigger:
                     raise ValueError("Missing conditional order ID")
             except _EXCHANGE_ERRORS as exc:
+                err_kind = classify_ccxt_error(exc)
+                if err_kind == GatewayErrorKind.REJECT:
+                    update_order_status(
+                        self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        symbol=symbol,
+                        position_side=ps,
+                        client_order_id=attempt,
+                        status=OrderStatus.REJECTED,
+                        now_ms=int(time.time() * 1000),
+                        raw_error=str(exc),
+                    )
                 if role == "TP":
                     raise
-                if fallback_sl_price is not None:
+                if err_kind == GatewayErrorKind.REJECT and fallback_sl_price is not None:
                     fb = format_stop(fallback_sl_price, guard.entry)
                     if fb != price and fb > 0 and _sl_allowed(fb):
                         LOGGER.warning(
@@ -892,8 +931,35 @@ class OrderManagementSystem:
                             exc,
                             fb,
                         )
+                        fb_attempt = _make_unique_coid(plan_id, "slfb")
+                        fb_now = int(time.time() * 1000)
+                        self.persist_queued_order(
+                            OrderState(
+                                client_order_id=fb_attempt,
+                                exchange_order_id=None,
+                                plan_id=plan_id,
+                                symbol=symbol,
+                                side="BUY" if close_side == "buy" else "SELL",
+                                order_type=kind,
+                                status=OrderStatus.IN_FLIGHT,
+                                price=fb,
+                                amount=amount,
+                                filled=0.0,
+                                avg_price=None,
+                                sl_price=fb,
+                                tp_price=None,
+                                created_at_ms=fb_now,
+                                updated_at_ms=fb_now,
+                                owner="BOT",
+                                role=role,
+                                reduce_only=True,
+                                position_side=ps,
+                                expires_at_ms=None,
+                                account_id=self.account_id,
+                                mode=self.mode,
+                            )
+                        )
                         try:
-                            fb_attempt = _make_unique_coid(plan_id, "slfb")
                             fb_resp = await self._gw.place_protection_order(
                                 symbol=symbol,
                                 close_side=close_side,
@@ -925,6 +991,18 @@ class OrderManagementSystem:
                                     self._used_fallback_sl.add((symbol, plan_id))
                                     return True
                         except _EXCHANGE_ERRORS as fb_exc:
+                            if classify_ccxt_error(fb_exc) == GatewayErrorKind.REJECT:
+                                update_order_status(
+                                    self._writer,
+                                    account_id=self.account_id,
+                                    mode=self.mode,
+                                    symbol=symbol,
+                                    position_side=ps,
+                                    client_order_id=fb_attempt,
+                                    status=OrderStatus.REJECTED,
+                                    now_ms=int(time.time() * 1000),
+                                    raw_error=str(fb_exc),
+                                )
                             LOGGER.warning("Fallback SL failed on %s: %s", symbol, fb_exc)
                 self._safe_emit_p0(
                     f"SL creation failed on {symbol}: {exc}",
@@ -1312,25 +1390,40 @@ class OrderManagementSystem:
                         raw_error=str(exc),
                     )
                 return OrderStatus.REJECTED
-            if pre_send_gate is not None:
-                gate_err = pre_send_gate()
-                if gate_err:
-                    err_ts = int(time.time() * 1000)
-                    for _lp, lc, _lpx, _lamt in legs:
+            primary_status: OrderStatus = OrderStatus.REJECTED
+            for idx, (leg_plan_id, leg_coid, leg_price, leg_amount) in enumerate(legs):
+                if self.auth_locked:
+                    update_order_status(
+                        self._writer,
+                        account_id=self.account_id,
+                        mode=self.mode,
+                        symbol=plan.symbol,
+                        position_side=pos_side,
+                        client_order_id=leg_coid,
+                        status=OrderStatus.REJECTED,
+                        now_ms=int(time.time() * 1000),
+                        raw_error="AUTH_LOCKED",
+                    )
+                    if idx == 0:
+                        primary_status = OrderStatus.REJECTED
+                    break
+                if pre_send_gate is not None:
+                    leg_gate_err = pre_send_gate()
+                    if leg_gate_err:
                         update_order_status(
                             self._writer,
                             account_id=self.account_id,
                             mode=self.mode,
                             symbol=plan.symbol,
                             position_side=pos_side,
-                            client_order_id=lc,
+                            client_order_id=leg_coid,
                             status=OrderStatus.REJECTED,
-                            now_ms=err_ts,
-                            raw_error=gate_err,
+                            now_ms=int(time.time() * 1000),
+                            raw_error=leg_gate_err,
                         )
-                    return OrderStatus.REJECTED
-            primary_status: OrderStatus = OrderStatus.REJECTED
-            for idx, (leg_plan_id, leg_coid, leg_price, leg_amount) in enumerate(legs):
+                        if idx == 0:
+                            primary_status = OrderStatus.REJECTED
+                        break
                 try:
                     resp = await self._gw.create_entry_order(
                         symbol=plan.symbol,
@@ -1430,6 +1523,18 @@ class OrderManagementSystem:
                         hedged=self._gw.hedged,
                     )
 
+                leg_row = self._writer.fetchone(
+                    "SELECT status FROM orders WHERE account_id=? "
+                    "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
+                    (self.account_id, self.mode, plan.symbol, pos_side, leg_coid),
+                )
+                leg_status = (
+                    OrderStatus(str(leg_row[0]))
+                    if leg_row is not None
+                    else OrderStatus.SUBMITTED
+                )
+                if idx == 0:
+                    primary_status = leg_status
                 if new_filled > 0.0 and not await self.verify_or_repair_protection(
                     symbol=plan.symbol,
                     direction=plan.direction,
@@ -1440,17 +1545,7 @@ class OrderManagementSystem:
                     entry_coid=leg_coid,
                 ):
                     self.reconciled = False
-
-                row = self._writer.fetchone(
-                    "SELECT status FROM orders WHERE account_id=? "
-                    "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
-                    (self.account_id, self.mode, plan.symbol, pos_side, leg_coid),
-                )
-                leg_status = (
-                    OrderStatus(str(row["status"])) if row is not None else OrderStatus.SUBMITTED
-                )
-                if idx == 0:
-                    primary_status = leg_status
+                    break
             else:
                 return primary_status
             cancel_ts = int(time.time() * 1000)

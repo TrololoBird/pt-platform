@@ -429,6 +429,7 @@ class HealthResponse(BaseModel):
     telegram_worker: dict[str, Any] = {}
     monitoring_denylist_count: int = 0
     monitoring_denylist_age_days: int | None = None
+    monitoring_denylist_stale: bool = False
 
 
 class DecisionFactDto(BaseModel):

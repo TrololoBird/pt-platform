@@ -40,6 +40,7 @@ from pt_platform.config import (
     PlatformConfig,
     capture_build_info,
     is_symbol_in_monitoring_denylist,
+    monitoring_denylist_age_days,
 )
 from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import (
@@ -76,6 +77,7 @@ from pt_platform.storage.market_store import (
     write_ticker_snapshots,
 )
 from pt_platform.storage.schemas import MARKET_SCHEMA_SQL, migrate_market_schema
+from pt_platform.storage.structural_zones import prune_terminal_structural_zones
 from pt_platform.strategies.btc_context import btc_context
 from pt_platform.strategies.common import (
     RejectionFunnel,
@@ -218,6 +220,7 @@ class CollectorService:
             enable_pp_early=config.execution.enable_pp_early,
             enable_mtf_retest_entry=config.execution.enable_mtf_retest_entry,
             enable_multi_order_grid=config.execution.enable_multi_order_grid,
+            cancel_unfilled_grid_on_be=config.execution.cancel_unfilled_grid_on_be,
             grid_weighting_mode=config.execution.grid_weighting_mode,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
@@ -395,6 +398,16 @@ class CollectorService:
             self._writer.init_schema, MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema
         )
         self._telemetry.install_gc_hook()
+        denylist_age = monitoring_denylist_age_days(
+            self._cfg.execution.monitoring_denylist_updated_at
+        )
+        if denylist_age is None or denylist_age > 14:
+            age_label = "unknown" if denylist_age is None else f"{denylist_age} > 14"
+            LOGGER.warning(
+                "monitoring_denylist is stale (updated_at=%r age_days=%s); review denylist",
+                self._cfg.execution.monitoring_denylist_updated_at,
+                age_label,
+            )
         bg_tasks: list[asyncio.Task[None]] = []
         try:
             catalog = await asyncio.to_thread(cached_bingx_catalog, self._writer)
@@ -1577,12 +1590,31 @@ class CollectorService:
             limit = max(configured, {"15m": 1400, "30m": 700}.get(tf, 0))
             deleted += await asyncio.to_thread(prune_candles_for_tf, self._writer, tf, limit)
             await asyncio.sleep(0)
-        aux_del, ckpt = await asyncio.to_thread(
-            prune_auxiliary_tables, self._writer, int(time.time() * 1000)
+        now_ms = int(time.time() * 1000)
+        aux_del, ckpt = await asyncio.to_thread(prune_auxiliary_tables, self._writer, now_ms)
+        keep_rows = await asyncio.to_thread(
+            self._writer.fetchall,
+            """SELECT DISTINCT json_extract(p.meta_json, '$.zone_id')
+               FROM signal_outcomes s
+               JOIN trade_plans p ON p.plan_id = s.plan_id
+               WHERE s.status IN ('PENDING', 'ACTIVE')""",
+        )
+        keep_ids = frozenset(str(r[0]) for r in keep_rows if r[0])
+        zones_del = await asyncio.to_thread(
+            prune_terminal_structural_zones,
+            self._writer,
+            cutoff_ms=now_ms - 30 * TF_MS["1d"],
+            keep_zone_ids=keep_ids,
         )
         self._telemetry.wal_checkpoint = ckpt
-        if deleted > 0 or aux_del > 0:
-            LOGGER.info("Pruned candles=%d aux_rows=%d wal=%s", deleted, aux_del, ckpt)
+        if deleted > 0 or aux_del > 0 or zones_del > 0:
+            LOGGER.info(
+                "Pruned candles=%d aux_rows=%d structural_zones=%d wal=%s",
+                deleted,
+                aux_del,
+                zones_del,
+                ckpt,
+            )
 
     async def _prune_loop(self) -> None:
         interval = self._cfg.collector.prune_interval_s

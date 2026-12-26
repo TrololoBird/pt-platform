@@ -304,6 +304,7 @@ CREATE TABLE IF NOT EXISTS signal_outcomes (
     mfe_r REAL,
     mae_r REAL,
     excursion_formula TEXT NOT NULL DEFAULT 'price_risk',
+    grid_state_json TEXT,
     last_checked_ts INTEGER,
     updated_at_ms INTEGER NOT NULL
 );
@@ -813,6 +814,7 @@ def migrate_market_schema(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(
         conn, "signal_outcomes", "oms_be_hit", "INTEGER NOT NULL DEFAULT 0"
     )
+    _add_column_if_missing(conn, "signal_outcomes", "grid_state_json", "TEXT")
     _add_column_if_missing(
         conn, "instruments", "tradable_on_bingx_live", "INTEGER NOT NULL DEFAULT 0"
     )
