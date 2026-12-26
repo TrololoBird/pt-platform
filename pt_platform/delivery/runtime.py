@@ -209,7 +209,9 @@ class DeliveryRuntime:
         now_s = time.monotonic()
         if (now_s - self._counts_cache[0]) < 15.0 and self._counts_cache[0] > 0.0:
             return self._counts_cache[1], self._counts_cache[2]
-        sym_row = self.health_pool.fetchone("SELECT COUNT(*) AS cnt FROM instruments;")
+        sym_row = self.health_pool.fetchone(
+            "SELECT COUNT(*) AS cnt FROM instruments WHERE is_active = 1;"
+        )
         can_row = self.health_pool.fetchone("SELECT COUNT(*) AS cnt FROM candles;")
         syms = int(sym_row["cnt"]) if sym_row is not None else 0
         cans = int(can_row["cnt"]) if can_row is not None else 0
@@ -682,6 +684,8 @@ class DeliveryRuntime:
         hasher.update(f"tick={tick_size};vtf={vol_tf};".encode())
         if vol_bars is not None and len(vol_bars) > 0:
             hasher.update(vol_bars.open_ts.tobytes())
+            if vol_bars.close_ts is not None:
+                hasher.update(vol_bars.close_ts.tobytes())
             hasher.update(vol_bars.high.tobytes())
             hasher.update(vol_bars.low.tobytes())
             hasher.update(vol_bars.volume.tobytes())

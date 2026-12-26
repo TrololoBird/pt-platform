@@ -155,6 +155,7 @@ class ExecutionConfig:
     setup2_enforce_first_touch_side: bool = True
     enable_pp_early: bool = False
     enable_mtf_retest_entry: bool = False
+    # Only untested 1D/1W supports qualify. Unallocated weights remain in cash.
     spot_pool_weights: tuple[float, float, float] = (0.333, 0.333, 0.334)
 
     @property

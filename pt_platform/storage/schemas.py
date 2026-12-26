@@ -471,6 +471,7 @@ CREATE TABLE IF NOT EXISTS positions (
     amount REAL NOT NULL,
     entry_price REAL NOT NULL,
     mark_price REAL,
+    mark_updated_at_ms INTEGER NOT NULL DEFAULT 0,
     unrealized_pnl REAL NOT NULL DEFAULT 0.0,
     leverage REAL NOT NULL DEFAULT 1.0,
     sl_price REAL,

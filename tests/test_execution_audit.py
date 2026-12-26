@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -25,7 +26,14 @@ from tests.test_profile_execution import _plan
 @pytest.fixture
 def service(tmp_path: Path) -> Iterator[ExecutorService]:
     paths = DatabasePaths(tmp_path / "m.db", tmp_path / "e.db", tmp_path / "d.db")
-    DBWriter(paths.market_db).close()
+    with DBWriter(paths.market_db) as market:
+        market.execute(
+            "CREATE TABLE collector_health (id INTEGER PRIMARY KEY, updated_at_ms INTEGER NOT NULL)"
+        )
+        market.execute(
+            "INSERT INTO collector_health (id, updated_at_ms) VALUES (1, ?)",
+            (int(time.time() * 1000),),
+        )
     svc = ExecutorService(
         PlatformConfig(tmp_path, paths, execution=ExecutionConfig(kill_switch=False))
     )
@@ -636,7 +644,7 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
                    VALUES (?, ?, 'SOL/USDT:USDT', 'BOTH', 'SHORT', 1.0, 100.0, 105.0, ?)""",
                 (oms.account_id, oms.mode, now_ms),
             )
-            # Production path: positions.sl_price is NULL, risk resolves from ENTRY order sl_price.
+            # Without a position SL, only a verified protective order can reduce risk.
             conn.execute(
                 """INSERT INTO positions (account_id, mode, symbol, position_side, side, amount,
                    entry_price, sl_price, updated_at_ms)
@@ -645,15 +653,27 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
             )
             conn.execute(
                 """INSERT INTO orders (
-                    client_order_id, account_id, mode, symbol, position_side, side, order_type,
-                    owner, role, reduce_only, status, price, amount, filled, sl_price,
+                    client_order_id, account_id, mode, exchange_order_id, plan_id,
+                    symbol, position_side, side, order_type, owner, role, reduce_only,
+                    status, price, amount, filled, sl_price, tp_price,
                     created_at_ms, updated_at_ms
                 ) VALUES (
-                    'pt_xrp_e1', ?, ?, 'XRP/USDT:USDT', 'BOTH', 'BUY', 'LIMIT',
-                    'BOT', 'ENTRY', 0, 'FILLED', 1.0, 10.0, 10.0, 0.9, ?, ?
+                    'pt_xrp_e1', ?, ?, 'ex_xrp_e1', 'plan_xrp_1',
+                    'XRP/USDT:USDT', 'BOTH', 'BUY', 'LIMIT', 'BOT', 'ENTRY', 0,
+                    'FILLED', 1.0, 10.0, 10.0, 0.9, 1.3, ?, ?
                 )""",
                 (oms.account_id, oms.mode, now_ms, now_ms),
-            )  # open risk = 10.0 * (1.0 - 0.9) = 1.0, total non-BE = 5.0 + 1.0 = 6.0
+            )
+            conn.execute(
+                """INSERT INTO fills (
+                    fill_id, account_id, mode, client_order_id, exchange_order_id,
+                    symbol, position_side, side, price, amount, fee, fee_currency, ts_ms
+                ) VALUES (
+                    'f_xrp_1', ?, ?, 'pt_xrp_e1', 'ex_xrp_e1',
+                    'XRP/USDT:USDT', 'BOTH', 'BUY', 1.0, 10.0, 0.0, 'USDT', ?
+                )""",
+                (oms.account_id, oms.mode, now_ms),
+            )
             # Realized weekly net loss of -12.5 USDT
             record_closed_trade_conn(
                 conn,
@@ -670,7 +690,7 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
                 account_id=oms.account_id,
                 mode=oms.mode,
             )
-        # F10: unlinked ENTRY order with NULL positions.sl_price and no WORKING/SUBMITTED SL
+        # F10: filled ENTRY order with NULL positions.sl_price and no WORKING/SUBMITTED SL
         # counts conservatively as full notional (10.0), so 5.0 + 10.0 = 15.0.
         open_risk, weekly_loss = oms.compute_portfolio_risk(now_ms=now_ms)
         assert open_risk == pytest.approx(15.0)
@@ -678,12 +698,12 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
         with writer.transaction() as conn:
             conn.execute(
                 """INSERT INTO orders (
-                    client_order_id, account_id, mode, symbol, position_side, side, order_type,
-                    owner, role, reduce_only, status, price, amount, filled,
+                    client_order_id, account_id, mode, plan_id, symbol, position_side, side,
+                    order_type, owner, role, reduce_only, status, price, amount, filled,
                     created_at_ms, updated_at_ms
                 ) VALUES (
-                    'pt_xrp_sl1', ?, ?, 'XRP/USDT:USDT', 'BOTH', 'SELL', 'STOP_MARKET',
-                    'BOT', 'SL', 1, 'WORKING', 0.9, 10.0, 0.0, ?, ?
+                    'pt_xrp_sl1', ?, ?, 'plan_xrp_1', 'XRP/USDT:USDT', 'BOTH', 'SELL',
+                    'STOP_MARKET', 'BOT', 'SL', 1, 'WORKING', 0.9, 10.0, 0.0, ?, ?
                 )""",
                 (oms.account_id, oms.mode, now_ms, now_ms),
             )
@@ -936,7 +956,11 @@ def test_recovery_be_on_retest_atom_15m_short_counterexample(
             (svc._oms.account_id, svc._oms.mode, sym, t0 + 1500),
         )
         conn.execute(
-            """INSERT INTO positions VALUES (
+            """INSERT INTO positions (
+                account_id, mode, symbol, position_side, side, amount, entry_price,
+                mark_price, unrealized_pnl, leverage, sl_price, tp_price, origin,
+                opened_at_ms, event_ts_ms, updated_at_ms
+            ) VALUES (
                 ?, ?, ?, 'BOTH', 'SHORT', 10.0, 4.50, 4.55, -0.5, 5.0,
                 4.65, 4.10, 'BOT', ?, ?, ?
             )""",

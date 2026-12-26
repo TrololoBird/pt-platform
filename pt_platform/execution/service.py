@@ -332,8 +332,6 @@ class ExecutorService:
                 "SELECT updated_at_ms FROM collector_health ORDER BY updated_at_ms DESC LIMIT 1;"
             )
         except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
-                return False
             LOGGER.warning("Collector health check failed: %s", exc)
             return True
         if row is None or row["updated_at_ms"] is None:

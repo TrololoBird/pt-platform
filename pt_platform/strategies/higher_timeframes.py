@@ -489,10 +489,13 @@ class HigherTimeframes:
             frvp_hash = hashlib.blake2b(digest_size=16)
             for arr in (bars.open_ts, bars.open, bars.high, bars.low, bars.close, bars.volume):
                 frvp_hash.update(arr.tobytes())
+            frvp_hash.update(bars.close_ts.tobytes())
             frvp_hash.update(f"tick={float(tick_size)};vtf={vol_tf};".encode())
             if vol_bars is not None and len(vol_bars) > 0:
                 for arr in (vol_bars.open_ts, vol_bars.high, vol_bars.low, vol_bars.volume):
                     frvp_hash.update(arr.tobytes())
+                if vol_bars.close_ts is not None:
+                    frvp_hash.update(vol_bars.close_ts.tobytes())
             frvp_sig = frvp_hash.digest()
             matched_prefix = self._matching_prefix(symbol, tf, bars, prefix)
             if matched_prefix is not None and self._prefix.get((symbol, tf)) is matched_prefix:
