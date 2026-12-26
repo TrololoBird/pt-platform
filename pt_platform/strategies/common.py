@@ -43,6 +43,7 @@ class StrategyPolicy:
     counter_trend_risk_scale: float = 0.5
     enable_setup2_range: bool = False
     setup2_min_rr: float = 3.0
+    setup2_enforce_first_touch_side: bool = True
     enable_pp_early: bool = False
     enable_mtf_retest_entry: bool = False
     enable_multi_order_grid: bool = True

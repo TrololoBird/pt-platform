@@ -256,7 +256,17 @@ def load_active_structural_zones(
            WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
              AND (? IS NULL OR start_ts < ?)
              AND (? IS NULL OR confirmed_ts <= ?)
-             AND (? IS NULL OR updated_at_ms <= ?)
+             AND (
+                 ? IS NULL
+                 OR updated_at_ms <= ?
+                 OR (
+                     state = 'ACTIVE'
+                     AND swept_ts IS NULL
+                     AND trap_ts IS NULL
+                     AND double_trap_ts IS NULL
+                     AND first_touch_ts IS NULL
+                 )
+             )
            ORDER BY confirmed_ts ASC""",
         (
             symbol,

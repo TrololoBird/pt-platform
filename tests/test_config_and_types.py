@@ -179,6 +179,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert default_cfg.execution.leverage_mmr == 0.005
     assert default_cfg.execution.liquidation_safety_margin == 0.02
     assert default_cfg.execution.enable_setup2_range is False
+    assert default_cfg.execution.setup2_enforce_first_touch_side is True
 
     toml_file = tmp_path / "config.local.toml"
     toml_file.write_text(
@@ -227,6 +228,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "liquidation_safety_margin = 0.03\n"
         "enable_setup2_range = false\n"
         "setup2_min_rr = 4.0\n"
+        "setup2_enforce_first_touch_side = false\n"
         "enable_pp_early = true\n"
         "enable_mtf_retest_entry = true\n"
         "enable_multi_order_grid = false\n"
@@ -280,6 +282,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg.collector.cme_session_mode == "5-day"
     assert cfg.execution.enable_setup2_range is False
     assert cfg.execution.setup2_min_rr == 4.0
+    assert cfg.execution.setup2_enforce_first_touch_side is False
     assert cfg.execution.enable_pp_early is True
     assert cfg.execution.enable_mtf_retest_entry is True
     assert cfg.execution.enable_multi_order_grid is False
@@ -325,6 +328,7 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "PT_SQLITE_BUSY_TIMEOUT_MS=8800\n"
         "PT_ENABLE_SETUP2_RANGE=true\n"
         "PT_SETUP2_MIN_RR=3.2\n"
+        "PT_SETUP2_ENFORCE_FIRST_TOUCH_SIDE=true\n"
         "PT_ENABLE_PP_EARLY=false\n"
         "PT_ENABLE_MTF_RETEST_ENTRY=false\n"
         "PT_ENABLE_MULTI_ORDER_GRID=true\n"

@@ -358,10 +358,11 @@ def _evaluate_setup2_range(
     if 0.15 < pos < 0.85:
         return None
     direction: Direction = "LONG" if pos <= 0.15 else "SHORT"
-    if box.first_touch_side == 1 and direction != "LONG":
-        return None
-    if box.first_touch_side == -1 and direction != "SHORT":
-        return None
+    if pol.setup2_enforce_first_touch_side:
+        if box.first_touch_side == 1 and direction != "LONG":
+            return None
+        if box.first_touch_side == -1 and direction != "SHORT":
+            return None
     sign = 1 if direction == "LONG" else -1
     if direction in occupied:
         return None

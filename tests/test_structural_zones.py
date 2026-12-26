@@ -110,6 +110,22 @@ def test_structural_zones_causal_no_lookahead_and_no_overwrite(tmp_path: Path) -
         assert not load_active_structural_zones(
             db, "BTC", "1h", max_confirmed_ts=t1_close, max_updated_ts=t1_close
         )
+        # An untouched ACTIVE aged zone updated at t2 must STILL be visible at historical t1 < t2.
+        with db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO structural_zones (
+                    symbol, tf, zone_id, kind, construct, direction, state,
+                    bottom, top, poc, start_ts, end_ts, confirmed_ts, touches, updated_at_ms
+                ) VALUES (
+                    'BTC', '1h', 'z_untouched_active', 'BASE', 'PURE_BASE', 'BULL', 'ACTIVE',
+                    95.0, 97.0, 96.0, 0, 1, ?, 4, ?
+                )""",
+                (t1_close - 10_000, t2_updated),
+            )
+        untouched = load_active_structural_zones(
+            db, "BTC", "1h", max_confirmed_ts=t1_close, max_updated_ts=t1_close
+        )
+        assert [z.zone_id for z, *_ in untouched] == ["z_untouched_active"]
 
 
 def test_structural_zones_1d_synced_by_higher_timeframes_load(tmp_path: Path) -> None:

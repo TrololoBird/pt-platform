@@ -142,30 +142,51 @@ def _closed_bars(
         expected_open = close_ts + 1
 
 
-def _load_or_init_grid(state: dict[str, Any], policy: StrategyPolicy) -> list[dict[str, Any]]:
-    """Return active multi-leg grid simulation state or empty list for single-entry plans."""
+def _load_or_init_grid(
+    state: dict[str, Any],
+    policy: StrategyPolicy,
+    *,
+    filling: bool = True,
+) -> tuple[list[dict[str, Any]], float | None]:
+    """Return active grid legs + locked TP1 proceeds, or ([], None) for single-entry plans."""
     if not policy.enable_multi_order_grid:
-        return []
+        return [], None
     saved = state.get("grid_state_json")
     if isinstance(saved, str) and saved:
         try:
             parsed = loads(saved)
+            if isinstance(parsed, dict):
+                raw_saved = parsed.get("legs")
+                raw_tp1 = parsed.get("tp1_r")
+                tp1_r = (
+                    float(raw_tp1)
+                    if isinstance(raw_tp1, (int, float))
+                    and not isinstance(raw_tp1, bool)
+                    and math.isfinite(float(raw_tp1))
+                    else None
+                )
+                if isinstance(raw_saved, list) and len(raw_saved) >= 2:
+                    return [dict(item) for item in raw_saved if isinstance(item, dict)], tp1_r
+                return [], None
             if isinstance(parsed, list) and len(parsed) >= 2:
-                return [dict(item) for item in parsed if isinstance(item, dict)]
+                return [dict(item) for item in parsed if isinstance(item, dict)], None
         except (JSONDecodeError, ValueError, TypeError):
-            return []
+            return [], None
+    # Pre-upgrade ACTIVE outcomes have NULL grid_state_json; keep single-entry accounting.
+    if not filling:
+        return [], None
     raw_meta = state.get("meta_json")
     if not isinstance(raw_meta, str) or not raw_meta:
-        return []
+        return [], None
     try:
         meta = loads(raw_meta)
     except (JSONDecodeError, ValueError, TypeError):
-        return []
+        return [], None
     if not isinstance(meta, dict):
-        return []
+        return [], None
     raw_legs = meta.get("grid_legs")
     if not isinstance(raw_legs, list) or len(raw_legs) < 2:
-        return []
+        return [], None
     direction = "LONG" if state["direction"] == "LONG" else "SHORT"
     try:
         allocs = compute_grid_allocations(
@@ -178,9 +199,9 @@ def _load_or_init_grid(state: dict[str, Any], policy: StrategyPolicy) -> list[di
             weighting_mode=policy.grid_weighting_mode,
         )
     except (KeyError, ValueError, TypeError):
-        return []
+        return [], None
     if len(allocs) < 2:
-        return []
+        return [], None
     return [
         {
             "price": float(a.price),
@@ -188,9 +209,10 @@ def _load_or_init_grid(state: dict[str, Any], policy: StrategyPolicy) -> list[di
             "risk": float(a.risk_usdt),
             "filled": False,
             "cancelled": False,
+            "tp1_halved": False,
         }
         for a in allocs
-    ]
+    ], None
 
 
 def _advance(
@@ -224,7 +246,7 @@ def _advance(
         state.update(status="ACTIVE", filled_at_ms=end, filled_bar_ts=ts)
 
     sign = 1 if state["direction"] == "LONG" else -1
-    grid = _load_or_init_grid(state, policy)
+    grid, tp1_r = _load_or_init_grid(state, policy, filling=filling)
     if grid:
         if not state.get("oms_be_hit"):
             for leg in grid:
@@ -261,18 +283,43 @@ def _advance(
             state["mfe_r"] = max(state["mfe_r"] or 0, excursion[0])
             state["mae_r"] = max(state["mae_r"] or 0, excursion[1])
 
+    def _net_r(exit_price: float) -> float:
+        return (sign * (exit_price - entry) - cost - exit_price * policy.taker_fee_rate) / risk
+
+    def _oms_net_r(exit_price: float, *, remaining: bool = False) -> float:
+        if not filled_legs:
+            return _net_r(exit_price)
+        entry_fee_rate = policy.maker_fee_rate + policy.spread_cost_rate
+        return sum(
+            float(g["qty"])
+            * (0.5 if remaining and g.get("tp1_halved") else 1.0)
+            * (
+                sign * (exit_price - float(g["price"]))
+                - float(g["price"]) * entry_fee_rate
+                - exit_price * policy.taker_fee_rate
+            )
+            for g in filled_legs
+        )
+
+    def _dump_grid() -> str:
+        return dumps_str({"legs": grid, "tp1_r": tp1_r})
+
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
     tp1 = state["tp1_price"]
     had_tp1 = bool(state["tp1_hit"])
     if not stop and tp1 is not None and not had_tp1 and sign * (confirmed - tp1) >= 0:
         state.update(tp1_hit=1, tp1_hit_at_ms=end)
-        if grid and policy.cancel_unfilled_grid_on_be and sign * (tp1 - be_stop) > 0:
-            for leg in grid:
-                if not leg["filled"]:
-                    leg["cancelled"] = True
+        if grid:
+            tp1_r = 0.5 * _oms_net_r(tp1)
+            for leg in filled_legs:
+                leg["tp1_halved"] = True
+            if policy.cancel_unfilled_grid_on_be and sign * (tp1 - be_stop) > 0:
+                for leg in grid:
+                    if not leg["filled"]:
+                        leg["cancelled"] = True
     if grid:
-        state["grid_state_json"] = dumps_str(grid)
+        state["grid_state_json"] = _dump_grid()
     price = close
     if stop:
         price = sl
@@ -284,25 +331,8 @@ def _advance(
         price = tp
         state["status"] = "HIT_TP"
 
-    def _net_r(exit_price: float) -> float:
-        return (sign * (exit_price - entry) - cost - exit_price * policy.taker_fee_rate) / risk
-
-    def _oms_net_r(exit_price: float) -> float:
-        if not filled_legs:
-            return _net_r(exit_price)
-        entry_fee_rate = policy.maker_fee_rate + policy.spread_cost_rate
-        return sum(
-            float(g["qty"])
-            * (
-                sign * (exit_price - float(g["price"]))
-                - float(g["price"]) * entry_fee_rate
-                - exit_price * policy.taker_fee_rate
-            )
-            for g in filled_legs
-        )
-
     static_r = _net_r(price)
-    oms_exit_r = _oms_net_r(price)
+    oms_exit_r = _oms_net_r(price, remaining=(had_tp1 and tp1_r is not None))
     state["result_r"] = static_r
     tp_hit = sign * (confirmed - tp) >= 0
     if state.get("oms_be_hit") and state.get("oms_result_r") is not None:
@@ -341,7 +371,7 @@ def _advance(
                     for leg in grid:
                         if not leg["filled"]:
                             leg["cancelled"] = True
-                    state["grid_state_json"] = dumps_str(grid)
+                    state["grid_state_json"] = _dump_grid()
             else:
                 state["oms_result_r"] = oms_exit_r
     elif tp1 is not None and had_tp1 and sign * (tp1 - be_stop) > 0:
@@ -351,14 +381,23 @@ def _advance(
                 for leg in grid:
                     if not leg["filled"]:
                         leg["cancelled"] = True
-                state["grid_state_json"] = dumps_str(grid)
+                state["grid_state_json"] = _dump_grid()
         second_price = be_stop if state.get("oms_be_hit") else (tp if tp_hit else close)
-        state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * _oms_net_r(second_price)
+        if grid and tp1_r is not None:
+            state["oms_result_r"] = tp1_r + _oms_net_r(second_price, remaining=True)
+        else:
+            state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * _oms_net_r(second_price)
     elif not stop and tp1 is not None and not had_tp1 and state["tp1_hit"]:
         second_price = tp if tp_hit else close
-        state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * _oms_net_r(second_price)
+        if grid and tp1_r is not None:
+            state["oms_result_r"] = tp1_r + _oms_net_r(second_price, remaining=True)
+        else:
+            state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * _oms_net_r(second_price)
     elif had_tp1 and tp1 is not None:
-        state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * oms_exit_r
+        if grid and tp1_r is not None:
+            state["oms_result_r"] = tp1_r + oms_exit_r
+        else:
+            state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * oms_exit_r
     else:
         state["oms_result_r"] = oms_exit_r
     if state["status"] == "ACTIVE":

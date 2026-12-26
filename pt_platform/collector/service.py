@@ -217,6 +217,7 @@ class CollectorService:
             min_stop_pct=config.execution.min_stop_pct,
             enable_setup2_range=config.execution.enable_setup2_range,
             setup2_min_rr=config.execution.setup2_min_rr,
+            setup2_enforce_first_touch_side=config.execution.setup2_enforce_first_touch_side,
             enable_pp_early=config.execution.enable_pp_early,
             enable_mtf_retest_entry=config.execution.enable_mtf_retest_entry,
             enable_multi_order_grid=config.execution.enable_multi_order_grid,

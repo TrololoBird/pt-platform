@@ -842,3 +842,7 @@ def test_p0_3_sl_in_flight_before_post_and_no_fallback_on_network_error(
         assert ok2 is True
         assert rej_attempts == [2900.0, 2950.0]
         assert fb_in_flight is True
+        orphan_sl = writer2.fetchone(
+            "SELECT COUNT(*) FROM orders WHERE status='IN_FLIGHT' AND role='SL'"
+        )
+        assert orphan_sl is not None and int(orphan_sl[0]) == 0

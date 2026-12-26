@@ -990,6 +990,13 @@ class OrderManagementSystem:
                 # A timed-out creation may have succeeded. Check for a live stop.
                 current = verified(await self._gw.fetch_open_orders(symbol))
                 if current.valid:
+                    self._writer.execute(
+                        """DELETE FROM orders
+                           WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                             AND client_order_id=? AND exchange_order_id IS NULL
+                             AND status='IN_FLIGHT'""",
+                        (*scope, attempt),
+                    )
                     return True
                 if current.foreign:
                     return False
@@ -1184,6 +1191,14 @@ class OrderManagementSystem:
                     AND symbol=? AND position_side=? AND client_order_id=?""",
                 (role, trigger or None, plan_id, self.account_id, self.mode, symbol, ps, key),
             )
+            if key != attempt:
+                conn.execute(
+                    """DELETE FROM orders
+                       WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                         AND client_order_id=? AND exchange_order_id IS NULL
+                         AND status='IN_FLIGHT'""",
+                    (self.account_id, self.mode, symbol, ps, attempt),
+                )
 
             if role == "TP1":
                 conn.execute(
