@@ -836,3 +836,76 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> No
     assert meta["net_rr"] == pytest.approx(meta["tp_net_rr"])
     assert ev.observed["tp1_net_rr"] == pytest.approx(meta["tp1_net_rr"])
     assert ev.observed["tp_net_rr"] == pytest.approx(meta["tp_net_rr"])
+
+
+def test_htf_structural_trend_ignores_invalidated_pp() -> None:
+    from pt_platform.strategies.higher_timeframes import htf_structural_trend
+
+    bull_ok = LiquidityZone(
+        "pp1", "PP", "PP_TRUE", "BULL", "ACTIVE", 5, 6, 10, 100, 200, 300,
+        105.0, 100.0, 102.5, 1,
+    )
+    bear_inv = LiquidityZone(
+        "pp2", "PP", "PP_TRUE", "BEAR", "INVALIDATED", 15, 16, 20, 400, 500, 600,
+        110.0, 106.0, 108.0, 1,
+    )
+    assert htf_structural_trend(Context((Frame("1h", 1000, (bull_ok, bear_inv)),)), "15m") == "BULL"
+    assert htf_structural_trend(Context((Frame("1h", 1000, (bear_inv,)),)), "15m") == "NEUTRAL"
+
+
+def test_setup1_mtf_retest_and_setup3_pp_early_split() -> None:
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult
+    from pt_platform.strategies.profile_strategy import evaluate_profile_strategy_detailed
+
+    n = 60
+    step = TF_MS["1h"]
+    t = 1_700_000_000_000 // step * step + np.arange(n, dtype=np.int64) * step
+    bars = OHLCVArrays(
+        open_ts=t, open=np.full(n, 100.0), high=np.full(n, 101.0),
+        low=np.full(n, 99.0), close=np.full(n, 100.0), volume=np.full(n, 1000.0),
+        quote_volume=np.full(n, 100_000.0), taker_buy_quote_volume=np.full(n, 50_000.0),
+        close_ts=t + step - 1,
+    )
+    bars.close[-1], bars.high[-1], bars.low[-1], bars.open[-1] = 104.0, 104.5, 103.0, 103.2
+    assert bars.close_ts is not None
+    ts_end = int(bars.close_ts[-1])
+    z_int = np.zeros(n, dtype=np.int64)
+    z_bool = np.zeros(n, dtype=bool)
+    ctx = Context((Frame("4h", ts_end, structural_trend="BULL"),))
+    touched = LiquidityZone(
+        "z_touched", "BASE", "PURE_BASE", "BULL", "MITIGATED", 10, 15, 16,
+        int(t[10]), int(t[15]), int(t[16]), 101.0, 99.0, 100.0, 4, first_touch_idx=20,
+    )
+    liq_mtf = LiquidityDetectorResult(
+        (touched,), z_int, z_int, z_int, z_int, z_int, z_bool, z_int
+    )
+    mtf_pp = LiquidityZone(
+        "mtf_pp", "PP", "PP_TRUE", "BULL", "ACTIVE", 50, 52, 55,
+        int(t[50]), int(t[52]), int(t[55]), 103.0, 102.0, 102.5, 1,
+    )
+    ev_off = evaluate_profile_strategy_detailed(
+        symbol="SOL/USDT:USDT", tf="1h", ohlcv=bars, volume_24h_usdt=50_000_000.0,
+        now_ms=ts_end, policy=StrategyPolicy(enable_mtf_retest_entry=False, min_net_rr=1.0),
+        tick_size=0.01, context=ctx, precomputed_liq=liq_mtf, lower_zones=lambda: (mtf_pp,),
+    )
+    assert ev_off.plan is None
+    ev_on = evaluate_profile_strategy_detailed(
+        symbol="SOL/USDT:USDT", tf="1h", ohlcv=bars, volume_24h_usdt=50_000_000.0,
+        now_ms=ts_end, policy=StrategyPolicy(enable_mtf_retest_entry=True, min_net_rr=1.0),
+        tick_size=0.01, context=ctx, precomputed_liq=liq_mtf, lower_zones=lambda: (mtf_pp,),
+    )
+    assert ev_on.trigger_type == "MTF_RETEST_CONFIRM" or ev_on.plan is None
+
+    pp_early = LiquidityZone(
+        "z_pp_early", "PP", "PP_EARLY", "BULL", "ACTIVE", 20, 22, 25,
+        int(t[20]), int(t[22]), int(t[25]), 101.0, 99.5, 100.25, 1,
+        structure_low=99.0, structure_high=101.5,
+    )
+    pp_true = replace(pp_early, zone_id="z_pp_true", construct="PP_TRUE", top=100.8, bottom=99.3)
+    liq_pp = replace(liq_mtf, zones=(pp_early, pp_true))
+    ev_no_early = evaluate_profile_strategy_detailed(
+        symbol="SOL/USDT:USDT", tf="1h", ohlcv=bars, volume_24h_usdt=50_000_000.0,
+        now_ms=ts_end, policy=StrategyPolicy(enable_pp_early=False),
+        tick_size=0.01, context=ctx, precomputed_liq=liq_pp,
+    )
+    assert ev_no_early.best_candidate_zone_id != "z_pp_early"

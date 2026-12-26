@@ -17,7 +17,6 @@ from typing import Any
 from pt_platform.core.types import (
     COLLECTOR_TFS,
     CmeSessionMode,
-    GridWeightingMode,
     Timeframe,
     is_timeframe,
 )
@@ -156,11 +155,6 @@ class ExecutionConfig:
     setup2_enforce_first_touch_side: bool = True
     enable_pp_early: bool = False
     enable_mtf_retest_entry: bool = False
-    enable_multi_order_grid: bool = True
-    grid_weighting_mode: GridWeightingMode = "notional_asymmetric"
-    cancel_unfilled_grid_on_be: bool = True
-    weekend_cancel_before_open_hours: float = 3.0
-    enable_hedge_on_be: bool = True
     spot_pool_weights: tuple[float, float, float] = (0.333, 0.333, 0.334)
 
     @property
@@ -283,18 +277,6 @@ def _parse_cme_session_mode(env_map: dict[str, str], toml_val: Any) -> CmeSessio
     if val == "7-day":
         return "7-day"
     raise ValueError(f"cme_session_mode must be '5-day' or '7-day', got {val!r}")
-
-
-def _parse_grid_weighting_mode(env_map: dict[str, str], toml_val: Any) -> GridWeightingMode:
-    raw = _lookup_env_setting("PT_GRID_WEIGHTING_MODE", env_map)
-    val = raw.strip() if raw is not None else str(toml_val or "notional_asymmetric").strip()
-    if val == "equal_risk":
-        return "equal_risk"
-    if val == "notional_asymmetric":
-        return "notional_asymmetric"
-    raise ValueError(
-        f"grid_weighting_mode must be 'equal_risk' or 'notional_asymmetric', got {val!r}"
-    )
 
 
 def _finite_float(raw: str, *, name: str) -> float:
@@ -722,35 +704,6 @@ def load_config(
             env_map,
             ex_cfg.get("enable_mtf_retest_entry"),
             default=False,
-        ),
-        enable_multi_order_grid=_parse_bool_setting(
-            "PT_ENABLE_MULTI_ORDER_GRID",
-            env_map,
-            ex_cfg.get("enable_multi_order_grid"),
-            default=True,
-        ),
-        grid_weighting_mode=_parse_grid_weighting_mode(
-            env_map, ex_cfg.get("grid_weighting_mode")
-        ),
-        cancel_unfilled_grid_on_be=_parse_bool_setting(
-            "PT_CANCEL_UNFILLED_GRID_ON_BE",
-            env_map,
-            ex_cfg.get("cancel_unfilled_grid_on_be"),
-            default=True,
-        ),
-        weekend_cancel_before_open_hours=max(
-            _finite_float(
-                _get_setting(
-                    "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS",
-                    env_map,
-                    str(ex_cfg.get("weekend_cancel_before_open_hours", 3.0)),
-                ),
-                name="weekend_cancel_before_open_hours",
-            ),
-            0.0,
-        ),
-        enable_hedge_on_be=_parse_bool_setting(
-            "PT_ENABLE_HEDGE_ON_BE", env_map, ex_cfg.get("enable_hedge_on_be"), default=True
         ),
         spot_pool_weights=_parse_spot_pool_weights(env_map, ex_cfg.get("spot_pool_weights")),
     )

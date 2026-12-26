@@ -37,7 +37,9 @@ window.PTSignalStats = (() => {
     return '<div class="stats-kpis">' + kpis.map(([title, value]) =>
       `<div><span>${title}</span><strong>${escapeHtml(value)}</strong></div>`).join("") + '</div>' +
       `<div class="stats-detail">Ожидают ${count(s.pending_count)} · Отменены до входа ${count(s.cancelled_before_fill_count)} · ` +
+      `Не забраны ${count(s.expired_no_fill_count)} · Неполные данные ${count(s.incomplete_count)} · ` +
       `Закрыты ${count(s.closed_count)} (TP ${count(s.tp_count)} / SL ${count(s.sl_count)}) · ` +
+      `Охват OMS ${count(s.oms_covered_count)} · ` +
       `Проверка закрытых · 5m ${count(s.five_minute_count)} / родной ТФ ${count(s.native_count)} · ` +
       (Number.isSafeInteger(s.closed_count) && s.closed_count < 30 ? '<span class="tag-warn">Малая выборка · менее 30 закрытых</span> · ' : "") +
       (!Number.isSafeInteger(s.excursion_count)
@@ -130,5 +132,5 @@ window.PTSignalStats = (() => {
     root.addEventListener("keydown", e => { if (e.key === "Enter") open(e); });
     return load;
   }
-  return { badge, mount };
+  return { badge, summary, mount };
 })();

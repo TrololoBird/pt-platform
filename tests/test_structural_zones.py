@@ -106,10 +106,14 @@ def test_structural_zones_causal_no_lookahead_and_no_overwrite(tmp_path: Path) -
         )
         assert persisted is not None and persisted[0] == "MITIGATED"
         assert int(persisted[1]) == t2_updated
-        # Direct causal load with max_updated_ts=t1_close must also exclude future-mutated rows.
-        assert not load_active_structural_zones(
+        # F11: causal load at t1_close (< t2_updated) reconstructs zone as ACTIVE (not MITIGATED)
+        # instead of dropping it or leaking future state!
+        hist_rows = load_active_structural_zones(
             db, "BTC", "1h", max_confirmed_ts=t1_close, max_updated_ts=t1_close
         )
+        assert [z.zone_id for z, *_ in hist_rows] == [zone.zone_id]
+        hist_z = hist_rows[0][0]
+        assert hist_z.state == "ACTIVE" and hist_z.direction == "BULL" and hist_z.swept_ts is None
         # An untouched ACTIVE aged zone updated at t2 must STILL be visible at historical t1 < t2.
         with db.transaction() as conn:
             conn.execute(
@@ -125,7 +129,7 @@ def test_structural_zones_causal_no_lookahead_and_no_overwrite(tmp_path: Path) -
         untouched = load_active_structural_zones(
             db, "BTC", "1h", max_confirmed_ts=t1_close, max_updated_ts=t1_close
         )
-        assert [z.zone_id for z, *_ in untouched] == ["z_untouched_active"]
+        assert {z.zone_id for z, *_ in untouched} == {zone.zone_id, "z_untouched_active"}
 
 
 def test_structural_zones_1d_synced_by_higher_timeframes_load(tmp_path: Path) -> None:
@@ -209,3 +213,85 @@ def test_prune_terminal_structural_zones_keeps_active_and_pinned(tmp_path: Path)
             "z_old_dt",
             "z_new_mit",
         }
+
+
+def test_f12_first_touch_ts_preserved_across_window_shift(tmp_path: Path) -> None:
+    """F12: restoring a previously touched zone must keep its original first_touch_ts."""
+    from pt_platform.storage.structural_zones import (
+        load_active_structural_zones,
+        sync_structural_zones,
+    )
+
+    path = tmp_path / "market.db"
+    orig_touch_ts = 12_345
+    with DBWriter(path) as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        db.execute(
+            """INSERT INTO structural_zones (
+                symbol, tf, zone_id, kind, construct, direction, state,
+                bottom, top, poc, val, vah, start_ts, end_ts, confirmed_ts,
+                first_touch_ts, touches, updated_at_ms
+            ) VALUES (
+                'BTC', '1h', 'z_touched', 'BASE', 'PURE_BASE', 'BULL', 'ACTIVE',
+                99.0, 101.0, 100.0, 99.2, 100.8, 0, 1000, 2000, ?, 4, 5000
+            )""",
+            (orig_touch_ts,),
+        )
+        loaded = load_active_structural_zones(db, "BTC", "1h")
+        assert len(loaded) == 1
+        assert loaded[0][0].first_touch_idx == -10
+        assert loaded[0][4] == orig_touch_ts
+        shifted = _hourly([(103.0, 104.0, 102.0, 103.0)] * 20, start=50)
+        assert shifted.close_ts is not None
+        empty_liq = compute_liquidity_detector(shifted, tf="1h")
+        sync_structural_zones(db, "BTC", "1h", empty_liq, shifted, now_ms=int(shifted.close_ts[-1]))
+        row = db.fetchone(
+            "SELECT first_touch_ts FROM structural_zones WHERE zone_id='z_touched'"
+        )
+        assert row is not None and int(row[0]) == orig_touch_ts
+
+
+def test_structural_zones_persists_beyond_500_bars_and_records_chopped(tmp_path: Path) -> None:
+    from pt_platform.indicators.liquidity_detector import LiquidityDetectorResult, LiquidityZone
+    from pt_platform.storage.structural_zones import sync_structural_zones
+
+    step = TF_MS["15m"]
+    with DBWriter(tmp_path / "market.db") as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL)
+        zone = LiquidityZone(
+            zone_id="futures:BTC/USDT:USDT:15m:BASE:0:10", kind="BASE", construct="PURE_BASE",
+            direction="BULL", state="ACTIVE", start_idx=0, end_idx=5, confirmed_idx=6,
+            start_ts=0, end_ts=5 * step, confirmed_ts=7 * step - 1,
+            top=102.0, bottom=98.0, poc=100.0, touches=4, val=99.0, vah=101.0,
+        )
+
+        def _mk(start_i: int, px: float) -> OHLCVArrays:
+            t_arr = np.arange(start_i, start_i + 10, dtype=np.int64) * step
+            vals = np.full(10, px)
+            return OHLCVArrays(
+                open_ts=t_arr, open=vals, high=vals + 1.0, low=vals - 1.0, close=vals,
+                volume=np.full(10, 100.0), quote_volume=np.full(10, 100.0 * px),
+                taker_buy_quote_volume=np.full(10, 50.0 * px), close_ts=t_arr + step - 1,
+            )
+
+        def _res(zones: tuple[LiquidityZone, ...]) -> LiquidityDetectorResult:
+            z_i, z_b = np.zeros(10, dtype=np.int64), np.zeros(10, dtype=bool)
+            return LiquidityDetectorResult(zones, z_i, z_i, z_i, z_i, z_i, z_b, z_i, ())
+
+        b0, b_far, b_chop = _mk(0, 105.0), _mk(600, 108.0), _mk(610, 100.0)
+        assert b0.close_ts is not None and b_far.close_ts is not None
+        assert b_chop.close_ts is not None
+        assert sync_structural_zones(
+            writer, "BTC/USDT:USDT", "15m", _res((zone,)), b0, now_ms=int(b0.close_ts[-1])
+        ) == ()
+        aged = sync_structural_zones(
+            writer, "BTC/USDT:USDT", "15m", _res(()), b_far, now_ms=int(b_far.close_ts[-1])
+        )
+        assert len(aged) == 1 and aged[0].zone_id == zone.zone_id and aged[0].state == "ACTIVE"
+        assert sync_structural_zones(
+            writer, "BTC/USDT:USDT", "15m", _res(()), b_chop, now_ms=int(b_chop.close_ts[-1])
+        ) == ()
+        row = writer.fetchone(
+            "SELECT state, swept_ts FROM structural_zones WHERE zone_id=?", (zone.zone_id,)
+        )
+        assert row is not None and row[0] == "CHOPPED" and row[1] is not None

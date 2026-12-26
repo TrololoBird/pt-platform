@@ -22,13 +22,9 @@ from typing import cast
 import ccxt
 
 from pt_platform.config import PlatformConfig
-from pt_platform.core.types import OrderStatus, TradePlan, cme_market_schedule
+from pt_platform.core.types import OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
 from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
-from pt_platform.execution.grid_planner import (
-    compute_safe_add_qty,
-    evaluate_hedge_or_pyramid_admission,
-)
 from pt_platform.execution.oms import OrderManagementSystem
 from pt_platform.execution.position_sampling import sample_open_positions
 from pt_platform.execution.risk import BingXQuote
@@ -41,7 +37,7 @@ from pt_platform.storage.execution_store import (
     write_executor_heartbeat,
 )
 from pt_platform.storage.recovery import recovery_trigger
-from pt_platform.strategies.common import StrategyPolicy, round_tick
+from pt_platform.strategies.common import round_tick
 
 LOGGER = logging.getLogger("pt_platform.execution.service")
 
@@ -109,11 +105,6 @@ class ExecutorService:
             enable_tp1_breakeven=config.execution.enable_tp1_breakeven,
             single_intraday_slot=config.execution.single_intraday_slot,
             leverage=config.execution.leverage,
-            cancel_unfilled_grid_on_be=config.execution.cancel_unfilled_grid_on_be,
-            enable_multi_order_grid=config.execution.enable_multi_order_grid,
-            grid_weighting_mode=config.execution.grid_weighting_mode,
-            stop_slippage_bps=config.execution.stop_slippage_bps,
-            max_exposure_usdt=config.execution.max_exposure_usdt,
         )
         self._gw.set_ws_state_callback(self._on_ws_transport_event)
         self._stop_evt = asyncio.Event()
@@ -346,7 +337,7 @@ class ExecutorService:
             LOGGER.warning("Collector health check failed: %s", exc)
             return True
         if row is None or row["updated_at_ms"] is None:
-            return False
+            return True
         return (now_ms - int(row["updated_at_ms"])) > max_stale_ms
 
     def _cancelled_entry_plans(self) -> frozenset[str]:
@@ -370,7 +361,7 @@ class ExecutorService:
                 "SELECT 1 FROM signal_outcomes "
                 "WHERE plan_id=? "
                 "AND status IN ('CANCELLED_BEFORE_FILL','HIT_SL','HIT_TP','INCOMPLETE')",
-                (str(row[0]).split(":leg", 1)[0],),
+                (str(row[0]),),
             )
         )
 
@@ -399,13 +390,12 @@ class ExecutorService:
         broken: set[str] = set()
         for row in open_rows:
             pid = str(row["plan_id"])
-            base_pid = pid.split(":leg", 1)[0]
             if row["recovery_be_sent"]:
                 broken.add(pid)
                 continue
             plan = self._market_pool.fetchone(
                 "SELECT tf, meta_json FROM trade_plans WHERE plan_id=? AND symbol=?",
-                (base_pid, row["symbol"]),
+                (pid, row["symbol"]),
             )
             if plan is None:
                 continue
@@ -441,19 +431,6 @@ class ExecutorService:
                     LOGGER.warning("Recovery BE zone check failed: %s", exc)
                     recovery_ids = frozenset()
                 await self._oms.process_recovery_be(recovery_ids)
-                if (
-                    self._cfg.collector.cme_session_mode == "5-day"
-                    and self._oms.reconciled
-                    and not self._oms.auth_locked
-                ):
-                    sched = cme_market_schedule(
-                        int(time.time() * 1000),
-                        session_mode="5-day",
-                        weekend_cancel_before_open_hours=(
-                            self._cfg.execution.weekend_cancel_before_open_hours
-                        ),
-                    )
-                    await self._oms.cancel_weekend_cme_orders(cme_schedule=sched)
                 if (
                     not self._oms.reconciled
                     and not self._oms.auth_locked
@@ -705,105 +682,6 @@ class ExecutorService:
             account_id=self._gw.account_id, mode=self._gw.mode_label,
         )
 
-    def _evaluate_existing_position_admission(
-        self, plan: TradePlan
-    ) -> tuple[str, float | None, str | None]:
-        """Check BE-protected hedge (R-44) or safe pyramid add (q1) when a BOT position exists."""
-        target_ps = plan.direction if self._cfg.execution.hedged else "BOTH"
-        same_row = self._writer.fetchone(
-            """SELECT p.side, p.amount, p.entry_price, o.sl_price, o.tp1_sent, o.plan_id
-               FROM positions p
-               LEFT JOIN orders o
-                 ON o.account_id=p.account_id AND o.mode=p.mode
-                AND o.symbol=p.symbol AND o.position_side=p.position_side
-                AND o.owner='BOT' AND o.role='ENTRY' AND o.status IN ('FILLED', 'PARTIALLY_FILLED')
-               WHERE p.account_id=? AND p.mode=? AND p.symbol=?
-                 AND p.position_side=? AND p.amount > 0
-               ORDER BY o.updated_at_ms DESC LIMIT 1""",
-            (self._oms.account_id, self._oms.mode, plan.symbol, target_ps),
-        )
-        opp_row = (
-            self._writer.fetchone(
-                """SELECT p.side, p.amount, p.entry_price, o.sl_price, o.tp1_sent, o.plan_id
-                   FROM positions p
-                   LEFT JOIN orders o
-                     ON o.account_id=p.account_id AND o.mode=p.mode
-                    AND o.symbol=p.symbol AND o.position_side=p.position_side
-                    AND o.owner='BOT' AND o.role='ENTRY'
-                    AND o.status IN ('FILLED', 'PARTIALLY_FILLED')
-                   WHERE p.account_id=? AND p.mode=? AND p.symbol=?
-                     AND p.position_side<>? AND p.amount > 0
-                   ORDER BY o.updated_at_ms DESC LIMIT 1""",
-                (self._oms.account_id, self._oms.mode, plan.symbol, target_ps),
-            )
-            if self._cfg.execution.hedged
-            else None
-        )
-        row = same_row if same_row is not None else opp_row
-        if row is None:
-            return "ALLOW", None, None
-        pos_side = str(row["side"]).upper()
-        existing_side: str | None = (
-            "LONG"
-            if pos_side in ("LONG", "BUY")
-            else ("SHORT" if pos_side in ("SHORT", "SELL") else None)
-        )
-        if existing_side is None:
-            return "HEDGE_BLOCKED", 0.0, None
-        parent_plan_id = str(row["plan_id"]) if row["plan_id"] else None
-        pol = StrategyPolicy()
-        entry0 = float(row["entry_price"] or 0.0)
-        q0 = float(row["amount"] or 0.0)
-        sl0 = float(row["sl_price"] or 0.0)
-        sign0 = 1 if existing_side == "LONG" else -1
-        fee_be = entry0 * (1.0 + sign0 * pol.round_trip_cost_rate)
-        in_be = int(row["tp1_sent"] or 0) >= 2 or (
-            sl0 > 0.0 and entry0 > 0.0 and sign0 * (sl0 - fee_be) >= 0.0
-        )
-        max_trade_risk = min(
-            self._cfg.execution.risk_usdt,
-            max(self._free_balance_usdt * self._cfg.execution.risk_pct, 0.0),
-        )
-        existing_risk = (
-            0.0
-            if in_be or sl0 <= 0.0
-            else max(0.0, sign0 * (entry0 - sl0)) * q0
-        )
-        new_risk = max(0.0, abs(plan.entry_price - plan.sl_price)) * (
-            max_trade_risk / max(abs(plan.entry_price - plan.sl_price), 1e-12)
-            if max_trade_risk > 0.0
-            else 0.0
-        )
-        decision = evaluate_hedge_or_pyramid_admission(
-            existing_side="LONG" if existing_side == "LONG" else "SHORT",
-            existing_in_be=in_be,
-            new_direction=plan.direction,
-            hedged=self._cfg.execution.hedged,
-            enable_hedge_on_be=self._cfg.execution.enable_hedge_on_be,
-            combined_risk_usdt=existing_risk + (0.0 if in_be else new_risk),
-            max_trade_risk_usdt=max_trade_risk,
-        )
-        if decision == "PYRAMID_ALLOW":
-            if parent_plan_id is None:
-                return "PYRAMID_BLOCKED", 0.0, None
-            slip = max(0.0, self._cfg.execution.stop_slippage_bps) / 10_000.0
-            guard_raw = (sl0 if sl0 > 0.0 else fee_be) * (1.0 - sign0 * slip)
-            safe_q1 = compute_safe_add_qty(
-                q0=q0,
-                entry0=entry0,
-                entry1=plan.entry_price,
-                guard_price=guard_raw,
-                direction="LONG" if existing_side == "LONG" else "SHORT",
-                fee_in_rate=pol.maker_fee_rate,
-                fee_out_rate=pol.taker_fee_rate,
-            )
-            return (
-                ("PYRAMID_ALLOW", safe_q1, parent_plan_id)
-                if safe_q1 > 0.0
-                else ("PYRAMID_BLOCKED", 0.0, None)
-            )
-        return decision, None, None
-
     def _finish_plan(self, plan_id: str, status: str, reason: str) -> None:
         if status == "REJECTED" and (
             reason in _TRANSIENT_REJECTIONS or reason.startswith("BELOW_MIN_ORDER_SIZE(")
@@ -860,10 +738,9 @@ class ExecutorService:
                     tp_price=round_tick(plan.tp_price, tick_size),
                 )
             rejection = ""
-            pyramid_parent_plan_id: str | None = None
 
             async def _locked_recheck() -> tuple[float, str]:
-                nonlocal rejection, pyramid_parent_plan_id
+                nonlocal rejection
                 pre_err = self._check_pre_send_gate(entry_epoch)
                 if pre_err is not None:
                     rejection = pre_err
@@ -901,13 +778,6 @@ class ExecutorService:
                 if ticker is None or ticker["volume_24h_usdt"] is None:
                     rejection = "STALE_MARKET_DATA"
                     return 0.0, rejection
-                adm_decision, safe_q1, parent_pid = self._evaluate_existing_position_admission(plan)
-                if adm_decision == "PYRAMID_ALLOW":
-                    pyramid_parent_plan_id = parent_pid
-                if adm_decision in ("HEDGE_BLOCKED", "PYRAMID_BLOCKED"):
-                    rejection = adm_decision
-                    return 0.0, rejection
-                allow_existing = adm_decision in ("HEDGE_ALLOW", "PYRAMID_ALLOW")
                 amount, rejection = size_entry(
                     plan,
                     BingXQuote(bid, ask, mark, ts, mark_ts),
@@ -919,18 +789,7 @@ class ExecutorService:
                     live_volume_24h_usdt=ticker["volume_24h_usdt"],
                     live_ticker_ts_ms=ticker["ts_ticker_ms"],
                     binance_mark=parse_positive_float(ticker["mark_price"]),
-                    allow_existing_position=allow_existing,
                 )
-                if not rejection and adm_decision == "PYRAMID_ALLOW" and safe_q1 is not None:
-                    capped = self._gw.format_amount(sym, safe_q1)
-                    if capped <= 0.0:
-                        rejection = "PYRAMID_BLOCKED"
-                        return 0.0, rejection
-                    min_qty_r, _, _, min_notional_r = self._gw.market_rules(sym)
-                    amount = min(amount, capped)
-                    if amount < min_qty_r or amount * plan.entry_price < max(5.0, min_notional_r):
-                        rejection = "PYRAMID_BELOW_MIN_SIZE"
-                        return 0.0, rejection
                 return amount, rejection
 
             def _pre_send() -> str | None:
@@ -945,7 +804,6 @@ class ExecutorService:
                 recheck_before_send=_locked_recheck,
                 single_intraday_slot=self._cfg.execution.single_intraday_slot,
                 pre_send_gate=_pre_send,
-                cycle_plan_id_fn=lambda: pyramid_parent_plan_id,
             )
             if status == OrderStatus.REJECTED and not rejection and self._oms.auth_locked:
                 rejection = "AUTH_LOCKED"

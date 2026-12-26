@@ -1,4 +1,4 @@
-"""Spot 3-pool accumulation planner using 1D/1W support levels (>=20% step, X2 target)."""
+"""Spot accumulation planner using real untested 1D/1W support levels (>=20% step, X2 target)."""
 
 from __future__ import annotations
 
@@ -16,13 +16,12 @@ from pt_platform.storage.db import ReadOnlyPool
 from pt_platform.storage.market_store import load_spot_market_snapshot
 
 _MIN_POOL_DROP_RATIO = 0.20
-_FALLBACK_POOL_DROP_RATIO = 0.25
 
 
 def _spot_support_candidates(
     ohlcv: OHLCVArrays, *, symbol: str, last_close: float, macro_floor: float
 ) -> list[tuple[float, str]]:
-    """Collect untested bullish 1D and 1W structural supports strictly below current price."""
+    """Collect real untested bullish 1D/1W structural supports strictly below current price."""
     candidates: list[tuple[float, str]] = []
     liq_1d = compute_liquidity_detector(ohlcv, market="spot", symbol=symbol, tf="1d")
     for z in liq_1d.zones:
@@ -57,18 +56,19 @@ def _spot_support_candidates(
 
 
 def _select_spaced_pool_targets(
-    last_close: float, candidates: list[tuple[float, str]], count: int
+    candidates: list[tuple[float, str]], count: int
 ) -> list[tuple[float, str]]:
-    """Pick pool targets enforcing >= 20% spacing between consecutive accumulation zones."""
-    selected: list[tuple[float, str]] = [(last_close, "CURRENT_ZONE")]
-    for _idx in range(1, count):
+    """Pick ONLY real structural supports enforcing >= 20% spacing (no fake step fallback)."""
+    if not candidates or count <= 0:
+        return []
+    selected: list[tuple[float, str]] = [candidates[0]]
+    while len(selected) < count:
         prev_px = selected[-1][0]
         max_next_px = prev_px * (1.0 - _MIN_POOL_DROP_RATIO)
         match = next((c for c in candidates if c[0] <= max_next_px), None)
-        if match is not None:
-            selected.append(match)
-        else:
-            selected.append((prev_px * (1.0 - _FALLBACK_POOL_DROP_RATIO), "STEP_25PCT"))
+        if match is None:
+            break
+        selected.append(match)
     return selected
 
 
@@ -80,7 +80,7 @@ def build_spot_pool_plans(
     limit: int = 20,
     monitoring_denylist: Collection[str] = DEFAULT_MONITORING_DENYLIST,
 ) -> list[dict[str, Any]]:
-    """Build 3-pool Spot 1D/1W accumulation allocations without SL or UTA."""
+    """Build Spot 1D/1W accumulation allocations strictly from real supports (no SL or UTA)."""
     own_pool = isinstance(db, Path)
     pool = ReadOnlyPool(db) if own_pool else db
     try:
@@ -97,11 +97,10 @@ def build_spot_pool_plans(
         ):
             return []
 
-        w_sum = sum(pool_weights)
-        reserve_usdt = round(max(0.0, 1.0 - w_sum) * capital_usdt, 2)
         plans: list[dict[str, Any]] = []
         for r in inst_rows:
-            sym = str(r["symbol"])
+            rd: dict[str, Any] = dict(r)
+            sym = str(rd["symbol"])
             if is_symbol_in_monitoring_denylist(sym, monitoring_denylist):
                 continue
             snap = load_spot_market_snapshot(pool, sym)
@@ -125,12 +124,15 @@ def build_spot_pool_plans(
             supports = _spot_support_candidates(
                 ohlcv, symbol=sym, last_close=last_close, macro_floor=macro_floor
             )
-            targets = _select_spaced_pool_targets(last_close, supports, len(pool_weights))
+            targets = _select_spaced_pool_targets(supports, len(pool_weights))
+            if not targets:
+                continue
             tranches: list[dict[str, Any]] = []
             total_qty = 0.0
             total_alloc = 0.0
+            used_weight = 0.0
             for idx, (w, (raw_target, source)) in enumerate(
-                zip(pool_weights, targets, strict=True)
+                zip(pool_weights, targets, strict=False)
             ):
                 alloc = round(capital_usdt * w, 2)
                 t_px = float(f"{raw_target:.10g}")
@@ -143,15 +145,22 @@ def build_spot_pool_plans(
                         "level_source": source,
                     }
                 )
+                used_weight += w
                 if t_px > 0.0:
                     total_qty += alloc / t_px
                     total_alloc += alloc
-            avg_entry = total_alloc / total_qty if total_qty > 0.0 else last_close
+            first_entry = float(tranches[0]["target_price"])
+            avg_all_filled = total_alloc / total_qty if total_qty > 0.0 else first_entry
+            reserve_usdt = round(max(0.0, capital_usdt - total_alloc), 2)
+            reserve_pct = round(max(0.0, 1.0 - used_weight) * 100.0, 2)
+            plan_status = (
+                rev.status if len(targets) == len(pool_weights) else "NO_DEEPER_STRUCTURAL_LEVELS"
+            )
             plans.append(
                 {
                     "symbol": sym,
-                    "futures_symbol": r["futures_symbol"],
-                    "status": rev.status,
+                    "futures_symbol": rd["futures_symbol"],
+                    "status": plan_status,
                     "last_close": last_close,
                     "macro_floor": macro_floor,
                     "drawdown_pct": round(drawdown, 2),
@@ -159,11 +168,14 @@ def build_spot_pool_plans(
                     "sl_price": None,
                     "horizon": "MACRO_HOLD",
                     "margin_mode": "SPOT_ISOLATED_NO_UTA",
-                    "avg_entry_price": float(f"{avg_entry:.10g}"),
-                    "target_x2_price": float(f"{(2.0 * avg_entry):.10g}"),
+                    "avg_entry_price": float(f"{first_entry:.10g}"),
+                    "avg_entry_all_filled": float(f"{avg_all_filled:.10g}"),
+                    "target_x2_price": float(f"{(2.0 * first_entry):.10g}"),
+                    "target_x2_avg_price": float(f"{(2.0 * avg_all_filled):.10g}"),
                     "take_profit_50pct_free_coins": True,
                     "pools": tranches,
                     "cash_reserve_usdt": reserve_usdt,
+                    "cash_reserve_pct": reserve_pct,
                 }
             )
         plans.sort(

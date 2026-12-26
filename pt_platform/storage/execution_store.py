@@ -652,13 +652,8 @@ def list_expired_bot_entries(
     for r in rows:
         vals: dict[str, Any] = dict(r)
         raw_pid = str(vals["plan_id"]) if vals["plan_id"] is not None else None
-        base_pid = raw_pid.split(":leg", 1)[0] if raw_pid is not None else None
         exp = int(vals["expires_at_ms"] or 0)
-        if (
-            (raw_pid is not None and raw_pid in cancelled_plans)
-            or (base_pid is not None and base_pid in cancelled_plans)
-            or 0 < exp <= now_ms
-        ):
+        if (raw_pid is not None and raw_pid in cancelled_plans) or 0 < exp <= now_ms:
             out.append(
                 (
                     str(vals["client_order_id"]),

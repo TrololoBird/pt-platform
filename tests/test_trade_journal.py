@@ -209,6 +209,53 @@ def test_trades_summary_aggregates_fifo_fragments_per_cycle_without_splitting_me
         runtime.close()
 
 
+def test_load_trades_summary_keeps_completed_plan_when_newer_position_open(tmp_path: Path) -> None:
+    """P1 regression: opening plan-2 on the same side must not hide closed plan-1."""
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "delivery.db")
+    with DBWriter(dbs.market_db) as market:
+        market.init_schema(MARKET_SCHEMA_SQL)
+    with DBWriter(dbs.execution_db) as writer:
+        ensure_execution_schema(writer)
+        writer.execute(
+            """INSERT INTO orders(client_order_id,account_id,mode,plan_id,symbol,side,
+               order_type,owner,role,position_side,status,amount,filled,created_at_ms,updated_at_ms)
+               VALUES ('e1','A','LIVE','p_closed',?,'BUY','LIMIT','BOT','ENTRY','BOTH',
+                       'FILLED',2.0,2.0,1,10),
+                      ('e2','A','LIVE','p_open',?,'BUY','LIMIT','BOT','ENTRY','BOTH',
+                       'FILLED',2.0,2.0,50,60)""",
+            (SYMBOL, SYMBOL),
+        )
+        writer.execute(
+            """INSERT INTO positions(account_id,mode,symbol,position_side,side,amount,
+               entry_price,opened_at_ms,updated_at_ms)
+               VALUES ('A','LIVE',?,'BOTH','LONG',1.0,105.0,50,60)""",
+            (SYMBOL,),
+        )
+        writer.execute(
+            """INSERT INTO trades_pnl(trade_id,account_id,mode,plan_id,symbol,position_side,side,
+               entry_price,exit_price,amount,gross_pnl,fee_total,net_pnl,fee_currency,
+               fee_incomplete,opened_at_ms,closed_at_ms)
+               VALUES ('t1','A','LIVE','p_closed',?,'BOTH','LONG',
+                       100.0,110.0,2.0,20.0,0.0,20.0,'USDT',0,10,30),
+                      ('t2','A','LIVE','p_open',?,'BOTH','LONG',
+                       105.0,110.0,1.0,5.0,0.0,5.0,'USDT',0,50,70)""",
+            (SYMBOL, SYMBOL),
+        )
+        write_executor_heartbeat(
+            writer, account_id="A", mode="LIVE", updated_at_ms=80, reconciled=True,
+            last_reconcile_ms=80, ws_orders_ok=True, ws_positions_ok=True,
+            position_mode_synced=True, free_balance_usdt=100.0,
+        )
+    runtime = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        summary = runtime.load_trades_summary()
+        assert summary.total_trades == 1
+        assert summary.net_pnl_usdt == 20.0
+        assert summary.trades[0].trade_id == "t1"
+    finally:
+        runtime.close()
+
+
 def test_fifo_same_timestamp_exit_before_entry(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)

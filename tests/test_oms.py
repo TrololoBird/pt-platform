@@ -290,7 +290,23 @@ def test_p0_4_p0_6_p0_9_tp_only_repair_and_isolated_emergency_close(tmp_path: Pa
             },
         ]
 
-        # P0.6: SL is valid -> must repair ONLY TP, never cancel BOT SL or manual SL!
+        # F07: Valid BOT SL alongside an unlinked EXTERNAL SL must fail closed and cancel nothing!
+        ok_foreign = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol="BTC/USDT:USDT",
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=95.0,
+                tp_price=110.0,
+                plan_id="plan1",
+            )
+        )
+        assert ok_foreign is False
+        assert gw.cancelled == []
+        assert gw.placed_prot == []
+
+        # P0.6: Without foreign SL, valid BOT SL -> repair ONLY TP, never cancel BOT SL!
+        gw.open_orders = [gw.open_orders[0]]
         ok = asyncio.run(
             oms.verify_or_repair_protection(
                 symbol="BTC/USDT:USDT",
@@ -569,7 +585,7 @@ def test_live_balance_ignores_virtual_funds() -> None:
     assert gateway.free_balance({"free": {"OTHER": 100000, "USDT": 0}}) == 0
 
 
-def test_ws_missing_mark_uses_entry_for_other_symbol(tmp_path: Path) -> None:
+def test_ws_missing_mark_fails_closed_for_other_symbol(tmp_path: Path) -> None:
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)
         oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
@@ -577,8 +593,9 @@ def test_ws_missing_mark_uses_entry_for_other_symbol(tmp_path: Path) -> None:
             "symbol": "ETH", "contracts": 2, "side": "long", "entryPrice": 2000, "markPrice": "",
         }])
         assert tuple(writer.fetchall("SELECT mark_price FROM positions")[0]) == (None,)
+        # F10: missing mark on an open position fails closed instead of falling back to entry.
         assert oms.compute_reserved_risk(symbol="SOL", target_pos_side="BOTH", quote_mark=100) == (
-            True, 1, 4000, False,
+            False, 1, 0.0, True,
         )
         assert oms.compute_reserved_risk(
             symbol="ETH", target_pos_side="BOTH", quote_mark=2050
@@ -1124,9 +1141,12 @@ def test_corrupt_nan_position_payload_preserves_position_and_blocks_admission(
 
 
 def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) -> None:
+    import time
+
     from pt_platform.execution.position_sampling import record_snapshot
     from pt_platform.storage.trade_journal import record_position_mark
 
+    base_ms = int(time.time() * 1000) - 5_000
     with DBWriter(tmp_path / "execution.db") as writer:
         ensure_execution_schema(writer)
         oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
@@ -1138,7 +1158,7 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
                     "contracts": 2.0,
                     "entryPrice": 100.0,
                     "markPrice": 100.0,
-                    "timestamp": 1_000,
+                    "timestamp": base_ms,
                 }
             ]
         )
@@ -1148,7 +1168,7 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
 
         with writer.transaction() as conn:
             record_position_mark(
-                conn, "bingx_live", "LIVE", "ETH/USDT:USDT", "BOTH", "LONG", 2_000, 150.0
+                conn, "bingx_live", "LIVE", "ETH/USDT:USDT", "BOTH", "LONG", base_ms + 1_000, 150.0
             )
         assert oms.compute_reserved_risk(
             symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
@@ -1160,7 +1180,7 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
             account_id="bingx_live",
             mode="LIVE",
             hedged=False,
-            observed_at_ms=3_000,
+            observed_at_ms=base_ms + 2_000,
         )
         assert oms.compute_reserved_risk(
             symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
@@ -1692,3 +1712,469 @@ def test_compute_portfolio_risk_preserves_filled_risk_before_position_snapshot(
         )
         risk_closed, _ = oms.compute_portfolio_risk(now_ms=10_000)
         assert risk_closed == pytest.approx(0.0)
+
+
+def test_sl_in_flight_before_post_and_no_fallback_on_network_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Durable IN_FLIGHT written before SL POST; no fallback POST on NetworkError."""
+    import ccxt
+
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    symbol = "ETH/USDT:USDT"
+    with DBWriter(tmp_path / "exec.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        gw = ProtectionGateway()
+        gw.positions = [{"symbol": symbol, "side": "long", "contracts": 1.0}]
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        attempts: list[float] = []
+        in_flight_seen_during_post = False
+        reconcile_calls = 0
+        orig_fetch = gw.fetch_open_orders
+
+        async def tracked_fetch(sym: str) -> list[dict[str, Any]]:
+            nonlocal reconcile_calls
+            reconcile_calls += 1
+            return await orig_fetch(sym)
+
+        async def timeout_on_sl(**kwargs: Any) -> dict[str, Any]:
+            nonlocal in_flight_seen_during_post
+            if kwargs["kind"] == "STOP_MARKET":
+                attempts.append(kwargs["trigger_price"])
+                row = writer.fetchone(
+                    "SELECT status FROM orders WHERE client_order_id=? AND role='SL'",
+                    (kwargs["client_order_id"],),
+                )
+                in_flight_seen_during_post = row is not None and row["status"] == "IN_FLIGHT"
+                raise ccxt.RequestTimeout("simulated timeout")
+            return {
+                "id": "tp_1",
+                "clientOrderId": kwargs["client_order_id"],
+                "symbol": kwargs["symbol"],
+                "side": kwargs["close_side"],
+                "type": kwargs["kind"],
+                "status": "open",
+                "amount": kwargs["amount"],
+                "filled": 0.0,
+                "remaining": kwargs["amount"],
+                "stopPrice": kwargs["trigger_price"],
+                "triggerPrice": kwargs["trigger_price"],
+                "info": {"positionSide": "BOTH", "type": kwargs["kind"]},
+            }
+
+        monkeypatch.setattr(gw, "fetch_open_orders", tracked_fetch)
+        monkeypatch.setattr(gw, "place_protection_order", timeout_on_sl)
+        ok = asyncio.run(
+            oms.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+                fallback_sl_price=2950.0,
+            )
+        )
+        assert ok is False
+        assert in_flight_seen_during_post is True
+        assert attempts == [2900.0]
+        assert reconcile_calls >= 2
+
+    with DBWriter(tmp_path / "exec_rej.db") as writer2:
+        ensure_execution_schema(writer2)
+        _seed_entry(writer2)
+        gw2 = ProtectionGateway()
+        gw2.positions = [{"symbol": symbol, "side": "long", "contracts": 1.0}]
+        oms2 = OrderManagementSystem(writer=writer2, gateway=gw2)
+        rej_attempts: list[float] = []
+        fb_in_flight = False
+
+        async def reject_first_sl(**kwargs: Any) -> dict[str, Any]:
+            nonlocal fb_in_flight
+            if kwargs["kind"] == "STOP_MARKET":
+                rej_attempts.append(kwargs["trigger_price"])
+                row = writer2.fetchone(
+                    "SELECT status FROM orders WHERE client_order_id=? AND role='SL'",
+                    (kwargs["client_order_id"],),
+                )
+                if len(rej_attempts) == 1:
+                    assert row is not None and row["status"] == "IN_FLIGHT"
+                    raise ccxt.InvalidOrder("would trigger immediately")
+                fb_in_flight = row is not None and row["status"] == "IN_FLIGHT"
+            oid = f"prot_{len(rej_attempts)}_{kwargs['kind']}"
+            ord_obj = {
+                "id": oid,
+                "clientOrderId": kwargs["client_order_id"],
+                "symbol": kwargs["symbol"],
+                "side": kwargs["close_side"],
+                "type": kwargs["kind"].lower(),
+                "status": "open",
+                "amount": kwargs["amount"],
+                "filled": 0.0,
+                "remaining": kwargs["amount"],
+                "stopPrice": kwargs["trigger_price"],
+                "triggerPrice": kwargs["trigger_price"],
+                "reduceOnly": True,
+                "info": {
+                    "orderId": oid,
+                    "positionSide": "BOTH",
+                    "type": kwargs["kind"],
+                    "workingType": "MARK_PRICE",
+                    "stopPrice": str(kwargs["trigger_price"]),
+                    "reduceOnly": True,
+                },
+            }
+            gw2.open_orders.append(ord_obj)
+            return ord_obj
+
+        monkeypatch.setattr(gw2, "place_protection_order", reject_first_sl)
+        ok2 = asyncio.run(
+            oms2.verify_or_repair_protection(
+                symbol=symbol,
+                direction="LONG",
+                expected_qty=1.0,
+                sl_price=2900.0,
+                tp_price=3300.0,
+                plan_id="plan_eth_1",
+                entry_coid="entry",
+                fallback_sl_price=2950.0,
+            )
+        )
+        assert ok2 is True
+        assert rej_attempts == [2900.0, 2950.0]
+        assert fb_in_flight is True
+        orphan_sl = writer2.fetchone(
+            "SELECT COUNT(*) FROM orders WHERE status='IN_FLIGHT' AND role='SL'"
+        )
+        assert orphan_sl is not None and int(orphan_sl[0]) == 0
+
+
+def test_r46_stop_risk_blocks_widening_and_allows_tightening(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    from pt_platform.execution.protection import StopRisk
+
+    with DBWriter(tmp_path / "exec.db") as writer:
+        ensure_execution_schema(writer)
+        now_ms = 1_700_000_000_000
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, plan_id, symbol, side, order_type,
+                    owner, role, reduce_only, position_side, status, price, amount, filled,
+                    sl_price, confirmed_money_risk, created_at_ms, updated_at_ms
+                ) VALUES (
+                    'coid_r46', 'acct', 'LIVE', 'p_r46', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
+                    'BOT', 'ENTRY', 0, 'BOTH', 'FILLED', 100.0, 2.0, 2.0,
+                    95.0, '10.0', ?, ?
+                )""",
+                (now_ms, now_ms),
+            )
+        scope = ("acct", "LIVE", "BTC/USDT:USDT", "BOTH", "p_r46")
+        guard = StopRisk(
+            writer=writer,
+            scope=scope,
+            entry=100.0,
+            qty=2.0,
+            sign=1,
+            ceiling=Decimal("10.0"),
+        )
+        assert guard.money(90.0) == Decimal("20.0")
+        with pytest.raises(ValueError, match="R-46"):
+            guard.confirm(90.0)
+        guard.confirm(97.0)
+        assert guard.ceiling == Decimal("6.0")
+        with pytest.raises(ValueError, match="R-46"):
+            guard.confirm(95.0)
+        guard_reduced = StopRisk(
+            writer=writer,
+            scope=scope,
+            entry=100.0,
+            qty=0.5,
+            sign=1,
+            ceiling=Decimal("6.0"),
+        )
+        guard_reduced.confirm(88.0)
+        assert guard_reduced.ceiling == Decimal("6.0")
+
+
+def test_cancel_entry_does_not_clobber_raced_fill_or_missing_ex_id_and_rejects_nan_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    import ccxt
+
+    from pt_platform.core.json_codec import dumps_str
+    from pt_platform.execution.entry_policy import profile_rejection
+    from tests.test_profile_execution import _plan
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    nan_meta = dumps_str(
+        {
+            "policy_version": "profile-2026",
+            "setup_type": "SETUP2_RANGE",
+            "setup_class": "AUTO_LIMIT",
+            "entry_origin": "RANGE_BOUNDARY",
+            "target_source": "RANGE_BOUNDARY",
+            "risk_scale": float("nan"),
+        }
+    )
+    assert profile_rejection(
+        replace(_plan("1h"), risk_scale=float("nan"), meta_json=nan_meta)
+    ) == "INVALID_PROFILE_RISK_SCALE"
+
+    with DBWriter(tmp_path / "exec_race.db") as writer:
+        ensure_execution_schema(writer)
+        gw = ProtectionGateway()
+        monkeypatch.setattr(gw, "cancel_order", AsyncMock(side_effect=ccxt.OrderNotFound("gone")))
+        monkeypatch.setattr(
+            gw,
+            "fetch_order",
+            AsyncMock(
+                return_value={
+                    "id": "ex_e1",
+                    "clientOrderId": "pt_e1",
+                    "symbol": "BTC/USDT:USDT",
+                    "side": "buy",
+                    "status": "closed",
+                    "amount": 1.0,
+                    "filled": 1.0,
+                    "remaining": 0.0,
+                    "average": 98.0,
+                    "info": {"positionSide": "BOTH"},
+                }
+            ),
+        )
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        now_ms = 1_700_000_000_000
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, exchange_order_id, plan_id, symbol,
+                    side, order_type, owner, role, reduce_only, position_side, status,
+                    price, amount, filled, sl_price, tp_price, created_at_ms, updated_at_ms
+                ) VALUES (
+                    'pt_e1', ?, ?, 'ex_e1', 'p_race', 'BTC/USDT:USDT',
+                    'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'WORKING',
+                    98.0, 1.0, 0.0, 95.0, 110.0, ?, ?
+                ), (
+                    'pt_inflight', ?, ?, '', 'p_race2', 'BTC/USDT:USDT',
+                    'BUY', 'LIMIT', 'BOT', 'ENTRY', 0, 'BOTH', 'SUBMITTED',
+                    97.0, 1.0, 0.0, 95.0, 110.0, ?, ?
+                )""",
+                (
+                    oms.account_id, oms.mode, now_ms, now_ms,
+                    oms.account_id, oms.mode, now_ms, now_ms,
+                ),
+            )
+        cancelled_race = asyncio.run(
+            oms._cancel_entry_row_locked(
+                sym="BTC/USDT:USDT",
+                ps="BOTH",
+                coid="pt_e1",
+                event_type="TEST_CANCEL",
+                log_reason="race",
+            )
+        )
+        cancelled_blank = asyncio.run(
+            oms._cancel_entry_row_locked(
+                sym="BTC/USDT:USDT",
+                ps="BOTH",
+                coid="pt_inflight",
+                event_type="TEST_CANCEL",
+                log_reason="blank",
+            )
+        )
+        assert cancelled_race is False and cancelled_blank is False
+        row_e1 = writer.fetchone(
+            "SELECT status, filled FROM orders WHERE client_order_id='pt_e1'"
+        )
+        assert row_e1 is not None and row_e1["status"] == "FILLED" and row_e1["filled"] == 1.0
+        row_inf = writer.fetchone(
+            "SELECT status FROM orders WHERE client_order_id='pt_inflight'"
+        )
+        assert row_inf is not None and row_inf["status"] == "SUBMITTED"
+
+
+def test_f07_foreign_protection_invalidates_coverage_and_blocks_repair() -> None:
+    from pt_platform.execution.protection import inspect_coverage
+
+    orders = [
+        {
+            "id": "bot_sl",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "type": "market",
+            "status": "open",
+            "amount": 1.0,
+            "remaining": 1.0,
+            "stopLossPrice": 95.0,
+            "reduceOnly": True,
+            "info": {
+                "type": "STOP_MARKET",
+                "positionSide": "BOTH",
+                "reduceOnly": True,
+                "workingType": "MARK_PRICE",
+            },
+        },
+        {
+            "id": "manual_sl",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "type": "market",
+            "status": "open",
+            "amount": 1.0,
+            "remaining": 1.0,
+            "stopLossPrice": 94.0,
+            "reduceOnly": True,
+            "info": {
+                "type": "STOP_MARKET",
+                "positionSide": "BOTH",
+                "reduceOnly": True,
+                "workingType": "MARK_PRICE",
+            },
+        },
+    ]
+    cov = inspect_coverage(
+        orders,
+        symbol="BTC/USDT:USDT",
+        position_side="BOTH",
+        close_side="sell",
+        kind="STOP_MARKET",
+        price=95.0,
+        qty=1.0,
+        known_ids={"bot_sl"},
+        entry_ids=set(),
+    )
+    assert cov.foreign is True
+    assert cov.valid is False
+    assert cov.owned == ("bot_sl",)
+
+
+def test_f10_stale_mark_fails_closed_and_portfolio_risk_skips_inflight_sl_fallback(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    stale_ms = int(time.time() * 1000) - 200_000
+    with DBWriter(tmp_path / "execution.db") as writer:
+        ensure_execution_schema(writer)
+        oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
+        oms.handle_ws_positions(
+            [
+                {
+                    "symbol": "ETH/USDT:USDT",
+                    "side": "long",
+                    "contracts": 2.0,
+                    "entryPrice": 100.0,
+                    "markPrice": 105.0,
+                    "timestamp": stale_ms,
+                }
+            ]
+        )
+        known, slots, _, conflict = oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )
+        assert known is False and slots == 1 and conflict is True
+
+        # Unlinked IN_FLIGHT SL must NOT be used as fallback SL -> full notional counted.
+        writer.execute(
+            """INSERT INTO orders (
+                client_order_id, account_id, mode, plan_id, symbol, side, order_type,
+                owner, role, position_side, status, price, amount, filled,
+                created_at_ms, updated_at_ms
+            ) VALUES ('sl_inf', ?, ?, 'p_inf', 'ETH/USDT:USDT', 'SELL', 'STOP_MARKET',
+                      'BOT', 'SL', 'BOTH', 'IN_FLIGHT', 99.0, 2.0, 0.0, ?, ?)""",
+            (oms.account_id, oms.mode, stale_ms, stale_ms),
+        )
+        open_risk, _ = oms.compute_portfolio_risk(now_ms=stale_ms + 200_000)
+        assert open_risk == pytest.approx(200.0)
+
+
+def test_f15_recovery_trigger_gap_fails_closed_and_unverified_tp_keeps_flag_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from pt_platform.core.types import TF_MS
+    from pt_platform.storage.recovery import recovery_trigger
+    from pt_platform.storage.schemas import MARKET_SCHEMA_SQL
+    from tests.test_wave4_oms_hardening import _seed_entry
+    from tests.test_wave4_oms_hardening import _StubGateway as ProtectionGateway
+
+    step = TF_MS["1h"]
+    t0 = 1_700_000_000_000 // step * step
+    meta = '{"zone_val": 100.0, "zone_vah": 105.0}'
+    with DBWriter(tmp_path / "market.db") as market:
+        market.init_schema(MARKET_SCHEMA_SQL)
+        # Missing bar t0 + step between fill (t0 + 1000) and breakdown bars t0 + 2*step, 3*step
+        for idx, (op, cl, lo, hi) in [
+            (0, (101.0, 102.0, 99.0, 103.0)),
+            (2, (99.0, 97.0, 96.0, 99.5)),
+            (3, (97.0, 96.0, 95.5, 98.0)),
+        ]:
+            ts = t0 + idx * step
+            market.execute(
+                "INSERT INTO candles VALUES ('BTC','1h',?,?,?,?,?,?,?,1.0,1.0,1)",
+                (ts, ts + step - 1, op, hi, lo, cl, 10.0),
+            )
+        trig = recovery_trigger(
+            market,
+            symbol="BTC",
+            tf="1h",
+            meta_json=meta,
+            filled_at_ms=t0 + 1000,
+            as_of_ms=t0 + 4 * step,
+            is_long=True,
+            stop=90.0,
+        )
+        assert trig is None
+
+    with DBWriter(tmp_path / "exec_rec.db") as writer:
+        ensure_execution_schema(writer)
+        _seed_entry(writer)
+        writer.execute(
+            """UPDATE orders SET status='FILLED', filled=1.0, avg_price=3000.0,
+               sl_price=2900.0, tp_price=3300.0, tp1_sent=0, recovery_be_sent=0,
+               protection_pending=0 WHERE client_order_id='entry'"""
+        )
+        writer.execute(
+            """INSERT INTO positions (
+                account_id, mode, symbol, position_side, side, amount, entry_price,
+                mark_price, origin, event_ts_ms, updated_at_ms
+            ) VALUES ('test_acc', 'LIVE', 'ETH/USDT:USDT', 'BOTH', 'LONG', 1.0, 3000.0,
+                      2950.0, 'BOT', 1000, 1000)"""
+        )
+        gw = ProtectionGateway()
+        gw.positions = [
+            {
+                "symbol": "ETH/USDT:USDT",
+                "side": "long",
+                "contracts": 1.0,
+                "markPrice": 2950.0,
+                "info": {"positionSide": "BOTH"},
+            }
+        ]
+        monkeypatch.setattr(
+            gw,
+            "format_be_price",
+            lambda symbol, price, *, direction: round(price, 2),
+        )
+        oms = OrderManagementSystem(writer=writer, gateway=gw)
+        verify_mock = AsyncMock(return_value=False)
+        monkeypatch.setattr(oms, "verify_or_repair_protection", verify_mock)
+        monkeypatch.setattr(oms, "sync_recent_fills", AsyncMock())
+        actions = asyncio.run(oms.process_recovery_be({"plan_eth_1"}))
+        assert actions == 0
+        verify_mock.assert_awaited_once()
+        assert verify_mock.call_args.kwargs["require_tp_verified"] is True
+        row = writer.fetchone(
+            "SELECT recovery_be_sent, tp_price FROM orders WHERE client_order_id='entry'"
+        )
+        assert row is not None and row["recovery_be_sent"] == 0 and row["tp_price"] == 3300.0

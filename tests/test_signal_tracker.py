@@ -123,7 +123,8 @@ def test_restart_before_buffered_last_eligible_close(db: DBWriter) -> None:
     assert row["status"] == "ACTIVE"
 
 
-def test_fine_history_wins_on_partially_pruned_native_bar(db: DBWriter) -> None:
+def test_f16_straddling_native_5m_seam_marks_incomplete(db: DBWriter) -> None:
+    """F16: straddling 15m bar dropped by _closed_bars cannot mask missing [3M, 4M) prefix."""
     db.execute("UPDATE trade_plans SET created_at_ms=?,expires_at_ms=?", (3 * M, 6 * M))
     row = check(
         db,
@@ -133,8 +134,8 @@ def test_fine_history_wins_on_partially_pruned_native_bar(db: DBWriter) -> None:
         bar(5, 101, 107, 106),
         catch_up=True,
     )
-    assert row["status"] == "HIT_TP"
-    assert row["filled_bar_ts"] == 4 * M
+    assert row["status"] == "INCOMPLETE"
+    assert row["cancel_reason"] == "MISSING_PREFIX_BARS"
 
 
 def test_profile_progress_survives_prune_and_restart(db: DBWriter) -> None:
@@ -209,6 +210,7 @@ def test_zone_gone_before_fill(db: DBWriter) -> None:
         db,
         4 * M,
         bar(0, 101, 104, 102, "15m"),
+        bar(1, 101, 104, 102),
         bar(2, 101, 104, 102),
         bar(3, 99, 101, 100),
         catch_up=True,
@@ -235,9 +237,17 @@ def test_late_native_close_retires_pending_after_five_minute_progress(db: DBWrit
 
 
 def test_source_left_window(db: DBWriter) -> None:
-    db.execute("""UPDATE trade_plans SET expires_at_ms=0,
-                  meta_json='{"zone_id":"futures:BTC:15m:BASE:0:1"}'""")
-    row = check(db, 6 * M, bar(3, 101, 104, 102, "15m"), bar(5, 101, 104, 102), catch_up=True)
+    db.execute("""UPDATE trade_plans SET created_at_ms=?, expires_at_ms=0,
+                  meta_json='{"zone_id":"futures:BTC:15m:BASE:0:1"}'""", (3 * M - 1,))
+    row = check(
+        db,
+        6 * M,
+        bar(3, 101, 104, 102, "15m"),
+        bar(3, 101, 104, 102),
+        bar(4, 101, 104, 102),
+        bar(5, 101, 104, 102),
+        catch_up=True,
+    )
     assert row["status"] == "CANCELLED_BEFORE_FILL" and row["cancel_reason"] == "WINDOW_EXPIRED"
 
 
@@ -690,7 +700,7 @@ def test_atom_short_recovery_only_after_two_native_bodies(db: DBWriter) -> None:
 
     row = check(
         db, 9*M, atom(1, 4.49, 4.50), atom(2, 4.49, 4.50),
-        atom(3, 4.50, 4.54, "15m"), atom(6, 4.49, 4.54, "15m"),
+        atom(0, 4.49, 4.50, "15m"), atom(3, 4.50, 4.54, "15m"), atom(6, 4.49, 4.54, "15m"),
         *(atom(i, 4.49 if i == 7 else 4.50, 4.54) for i in range(3, 9)), catch_up=True,
     )
     assert row["oms_be_hit"] == 0  # A wick before the second close cannot exit at BE.
@@ -702,104 +712,34 @@ def test_atom_short_recovery_only_after_two_native_bodies(db: DBWriter) -> None:
     assert later["result_r"] != row["result_r"]
 
 
-def test_signal_tracker_grid_fills_both_legs_and_computes_weighted_oms_r(db: DBWriter) -> None:
-    """2-leg grid: leg1+leg2 fill -> weighted Entry_avg and oms_result_r."""
-    from pt_platform.core.json_codec import dumps_str, loads
-    from pt_platform.strategies.common import compute_grid_allocations
-
-    legs = [{"leg": 1, "price": 100.0, "weight": 0.3}, {"leg": 2, "price": 99.0, "weight": 0.7}]
-    pol = StrategyPolicy(enable_multi_order_grid=True, cancel_unfilled_grid_on_be=True)
+def test_f14_stop_mode_recovery_be_triggers_before_sl_on_same_bar(db: DBWriter) -> None:
+    """F14: STOP-mode BE tighter than SL must trigger oms_be_hit before SL on the same bar."""
     db.execute(
-        """UPDATE trade_plans SET tf='4h', entry_price=100.0, sl_price=95.0, tp_price=110.0,
-           created_at_ms=?, meta_json=?""",
-        (
-            M - 1,
-            dumps_str({"tp1_price": 105.0, "grid_legs": legs}),
-        ),
+        """UPDATE trade_plans
+           SET direction='LONG', entry_price=100.0, sl_price=95.0, tp_price=112.0,
+               meta_json='{"zone_val":102.0,"zone_vah":104.0,"tp1_price":110.0}'"""
     )
-    allocs = compute_grid_allocations(
-        legs=legs,
-        sl_price=95.0,
-        direction="LONG",
-        total_risk_usdt=1.0,
-        round_trip_cost_rate=pol.round_trip_cost_rate,
-        stop_slippage_rate=0.0,
-        weighting_mode=pol.grid_weighting_mode,
-    )
-    # Bar 1 touches leg 1 (100.0) only, stays above leg 2 (99.0).
-    write_candles(db, (bar(1, 99.5, 102.0, 101.0),))
-    track_signals(db, pol, now_ms=2 * M, catch_up=True)
-    r1 = db.fetchone("SELECT * FROM signal_outcomes WHERE plan_id='plan'")
-    assert r1 is not None and r1["status"] == "ACTIVE"
-    gs1 = loads(str(r1["grid_state_json"]))["legs"]
-    assert [g["filled"] for g in gs1] == [True, False]
+    def mk(i: int, op: float, lo: float, hi: float, cl: float, tf: Timeframe = "5m") -> Candle:
+        return Candle("BTC", tf, i * M, i * M + TF_MS[tf] - 1, op, hi, lo, cl, 1, 1, 1, 1, True)
 
-    # Bar 2 dips through leg 2 (99.0), then Bar 3 hits TP (110.0).
-    write_candles(db, (bar(2, 98.8, 101.0, 100.0), bar(3, 100.0, 111.0, 110.5)))
-    track_signals(db, pol, now_ms=4 * M)
-    r2 = db.fetchone("SELECT * FROM signal_outcomes WHERE plan_id='plan'")
-    assert r2 is not None and r2["status"] == "HIT_TP"
-    gs2 = loads(str(r2["grid_state_json"]))["legs"]
-    assert [g["filled"] for g in gs2] == [True, True]
-
-    entry_fee = pol.maker_fee_rate + pol.spread_cost_rate
-
-    def _expected_grid_r(exit_px: float) -> float:
-        return sum(
-            a.qty * ((exit_px - a.price) - a.price * entry_fee - exit_px * pol.taker_fee_rate)
-            for a in allocs
-        )
-
-    expected = 0.5 * _expected_grid_r(105.0) + 0.5 * _expected_grid_r(110.0)
-    assert r2["oms_result_r"] == pytest.approx(expected, rel=1e-6)
-    assert r2["oms_result_r"] != pytest.approx(r2["result_r"], rel=1e-3)
-
-
-def test_signal_tracker_grid_cancels_unfilled_leg2_on_tp1_be(db: DBWriter) -> None:
-    """2-leg grid: leg 1 fills, TP1 hits -> leg 2 cancelled; drop to leg 2 exits at BE on leg 1."""
-    from pt_platform.core.json_codec import dumps_str, loads
-    from pt_platform.strategies.common import compute_grid_allocations
-
-    legs = [{"leg": 1, "price": 100.0, "weight": 0.3}, {"leg": 2, "price": 98.0, "weight": 0.7}]
-    pol = StrategyPolicy(enable_multi_order_grid=True, cancel_unfilled_grid_on_be=True)
-    db.execute(
-        """UPDATE trade_plans SET tf='4h', entry_price=100.0, sl_price=95.0, tp_price=112.0,
-           created_at_ms=?, meta_json=?""",
-        (M - 1, dumps_str({"tp1_price": 105.0, "grid_legs": legs})),
-    )
-    allocs = compute_grid_allocations(
-        legs=legs,
-        sl_price=95.0,
-        direction="LONG",
-        total_risk_usdt=1.0,
-        round_trip_cost_rate=pol.round_trip_cost_rate,
-        stop_slippage_rate=0.0,
-        weighting_mode=pol.grid_weighting_mode,
-    )
-    # Bar 1 fills leg 1 only; Bar 2 hits TP1=105 (cancels leg 2); Bar 3 drops through leg 2 (98).
-    write_candles(
+    row = check(
         db,
-        (
-            bar(1, 99.5, 102.0, 101.0),
-            bar(2, 101.0, 106.0, 104.0),
-            bar(3, 97.5, 103.0, 99.0),
-        ),
+        9 * M,
+        mk(1, 100.5, 99.5, 101.0, 100.5),
+        mk(2, 100.5, 100.0, 101.0, 100.6),
+        mk(0, 100.5, 99.5, 101.5, 100.6, "15m"),
+        mk(3, 101.0, 100.2, 101.5, 101.2, "15m"),
+        mk(6, 101.2, 100.5, 101.8, 101.5, "15m"),
+        *(mk(i, 101.0, 100.5, 101.5, 101.2) for i in range(3, 9)),
+        catch_up=True,
     )
-    track_signals(db, pol, now_ms=4 * M, catch_up=True)
-    row = db.fetchone("SELECT * FROM signal_outcomes WHERE plan_id='plan'")
-    assert row is not None and row["tp1_hit"] == 1 and row["oms_be_hit"] == 1
-    gs = loads(str(row["grid_state_json"]))["legs"]
-    assert gs[0]["filled"] is True
-    assert gs[1]["filled"] is False and gs[1]["cancelled"] is True
-
-    be_stop = 100.0 * (1.0 + (pol.fee_floor + 0.0012))
-    entry_fee = pol.maker_fee_rate + pol.spread_cost_rate
-
-    def _leg1_r(exit_px: float) -> float:
-        a = allocs[0]
-        return a.qty * ((exit_px - a.price) - a.price * entry_fee - exit_px * pol.taker_fee_rate)
-
-    assert row["oms_result_r"] == pytest.approx(0.5 * _leg1_r(105.0) + 0.5 * _leg1_r(be_stop))
+    assert row["status"] == "ACTIVE" and row["oms_be_hit"] == 0
+    # Bar 9 sweeps both rec_be (~100.28) and SL (95.0): Static hits SL, OMS exits at BE first!
+    row2 = check(db, 10 * M, mk(9, 101.0, 94.0, 101.2, 94.5))
+    assert row2["status"] == "HIT_SL"
+    assert row2["result_r"] == pytest.approx(-1.0, abs=0.05)
+    assert row2["oms_be_hit"] == 1
+    assert row2["oms_result_r"] == pytest.approx(0.0, abs=0.01)
 
 
 def test_signal_tracker_d2_13_mid_bar_native_5m_seam_marks_incomplete(db: DBWriter) -> None:
@@ -854,104 +794,79 @@ def test_signal_tracker_d2_13_mid_bar_native_5m_seam_marks_incomplete(db: DBWrit
     assert row["filled_at_ms"] is None
 
 
-def test_signal_tracker_grid_be_stops_filling_and_tp1_below_be_keeps_leg2(db: DBWriter) -> None:
-    """Boost P1: tp1 <= be_stop must NOT cancel leg2; after oms_be_hit==1 leg2 must NOT fill."""
-    from pt_platform.core.json_codec import dumps_str, loads
-
-    # Case A: tp1=100.1 <= be_stop (100.3) -> leg2 stays live (cancelled=False).
-    legs = [{"leg": 1, "price": 100.0, "weight": 0.3}, {"leg": 2, "price": 98.0, "weight": 0.7}]
-    pol = StrategyPolicy(enable_multi_order_grid=True, cancel_unfilled_grid_on_be=True)
-    db.execute(
-        """UPDATE trade_plans SET tf='4h', entry_price=100.0, sl_price=95.0, tp_price=112.0,
-           created_at_ms=?, meta_json=?""",
-        (M - 1, dumps_str({"tp1_price": 100.1, "grid_legs": legs})),
-    )
-    write_candles(db, (bar(1, 99.5, 100.5, 100.2),))
-    track_signals(db, pol, now_ms=2 * M, catch_up=True)
-    r1 = db.fetchone("SELECT tp1_hit, grid_state_json FROM signal_outcomes WHERE plan_id='plan'")
-    assert r1 is not None and r1["tp1_hit"] == 1
-    gs1 = loads(str(r1["grid_state_json"]))["legs"]
-    assert gs1[1]["cancelled"] is False and gs1[0]["tp1_halved"] is True
-
-    # Case B: after oms_be_hit==1 while ACTIVE, a later dip through leg2 MUST NOT fill leg2.
-    db.execute(
-        """UPDATE signal_outcomes SET oms_be_hit=1, oms_result_r=0.2,
-           grid_state_json=? WHERE plan_id='plan'""",
-        (
-            dumps_str(
-                [
-                    {"price": 100.0, "qty": 0.1, "risk": 0.5, "filled": True, "cancelled": False},
-                    {"price": 98.0, "qty": 0.1, "risk": 0.5, "filled": False, "cancelled": False},
-                ]
-            ),
-        ),
-    )
-    write_candles(db, (bar(2, 97.5, 101.0, 99.0),))
-    track_signals(db, pol, now_ms=3 * M)
-    r2 = db.fetchone(
-        "SELECT oms_be_hit, grid_state_json FROM signal_outcomes WHERE plan_id='plan'"
-    )
-    assert r2 is not None and r2["oms_be_hit"] == 1
-    gs2 = loads(str(r2["grid_state_json"]))["legs"]
-    assert gs2[1]["filled"] is False
-
-    # Case C: corrupt grid_legs metadata must not crash tracker.
-    from pt_platform.collector.signal_tracker import _load_or_init_grid
-
-    assert _load_or_init_grid(
-        {"direction": "LONG", "sl_price": 95.0, "meta_json": '{"grid_legs":[{"bad":1},{"bad":2}]}'},
-        pol,
-    ) == ([], None)
-
-    # Case D: pre-upgrade ACTIVE outcome with NULL grid_state_json stays single-entry.
-    assert _load_or_init_grid(
-        {
-            "direction": "LONG",
-            "sl_price": 95.0,
-            "grid_state_json": None,
-            "meta_json": dumps_str({"grid_legs": legs}),
-        },
-        pol,
-        filling=False,
-    ) == ([], None)
-
-
-def test_signal_tracker_grid_no_retroactive_tp1_credit_on_later_leg_fill(db: DBWriter) -> None:
-    """Codex P2: leg2 filled AFTER tp1<=be_stop must NOT receive retroactive 0.5*TP1 credit."""
+def test_signal_tracker_recovery_be_and_chopped_parity(tmp_path: Path) -> None:
     from pt_platform.core.json_codec import dumps_str
-    from pt_platform.strategies.common import compute_grid_allocations
+    from pt_platform.storage.recovery import recovery_trigger
 
-    legs = [{"leg": 1, "price": 100.0, "weight": 0.3}, {"leg": 2, "price": 99.8, "weight": 0.7}]
-    pol = StrategyPolicy(enable_multi_order_grid=True, cancel_unfilled_grid_on_be=True)
-    db.execute(
-        """UPDATE trade_plans SET tf='4h', entry_price=100.0, sl_price=95.0, tp_price=112.0,
-           created_at_ms=?, meta_json=?""",
-        (M - 1, dumps_str({"tp1_price": 100.1, "grid_legs": legs})),
+    step = TF_MS["15m"]
+    t0 = 1_700_000_000_000 // step * step
+    meta = dumps_str(
+        {
+            "zone_id": "z_atom", "zone_val": 99.0, "zone_vah": 101.0,
+            "zone_bottom": 98.0, "zone_top": 102.0, "structure_type": "PURE_BASE",
+            "entry_source": "POC", "tp_source": "TARGET", "net_rr": 3.0,
+            "volume_24h_usdt": 50_000_000.0,
+        }
     )
-    allocs = compute_grid_allocations(
-        legs=legs,
-        sl_price=95.0,
-        direction="LONG",
-        total_risk_usdt=1.0,
-        round_trip_cost_rate=pol.round_trip_cost_rate,
-        stop_slippage_rate=0.0,
-        weighting_mode=pol.grid_weighting_mode,
-    )
-    # Bar 1 fills leg1 & hits tp1=100.1 (<= be_stop=100.3, so leg2 stays live).
-    # Bar 2 fills leg2 (99.8) without triggering BE (entry_avg=99.86 -> be_stop=100.16 > 100.1).
-    write_candles(db, (bar(1, 99.9, 100.5, 100.2), bar(2, 99.7, 102.5, 102.0)))
-    track_signals(db, pol, now_ms=3 * M, catch_up=True)
-    row = db.fetchone("SELECT oms_result_r, tp1_hit FROM signal_outcomes WHERE plan_id='plan'")
-    assert row is not None and row["tp1_hit"] == 1
-    entry_fee = pol.maker_fee_rate + pol.spread_cost_rate
-
-    def _leg_r(i: int, exit_px: float) -> float:
-        a = allocs[i]
-        return a.qty * ((exit_px - a.price) - a.price * entry_fee - exit_px * pol.taker_fee_rate)
-
-    expected = 0.5 * _leg_r(0, 100.1) + 0.5 * _leg_r(0, 102.0) + _leg_r(1, 102.0)
-    retroactive = 0.5 * (_leg_r(0, 100.1) + _leg_r(1, 100.1)) + 0.5 * (
-        _leg_r(0, 102.0) + _leg_r(1, 102.0)
-    )
-    assert row["oms_result_r"] == pytest.approx(expected, rel=1e-6)
-    assert row["oms_result_r"] != pytest.approx(retroactive, rel=1e-3)
+    with DBWriter(tmp_path / "market.db") as writer:
+        writer.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO instruments (
+                    symbol, exchange_id, base, quote, tick_size, step_size,
+                    min_qty, min_notional, price_precision, amount_precision,
+                    volume_24h_usdt, tradable_on_bingx, is_active, updated_at_ms
+                ) VALUES ('ATOM/USDT:USDT', 'ATOMUSDT', 'ATOM', 'USDT', 0.01, 0.1,
+                          0.1, 5.0, 2, 1, 50000000.0, 1, 1, ?)""",
+                (t0,),
+            )
+            conn.execute(
+                """INSERT INTO trade_plans (
+                    plan_id, symbol, tf, strategy, strategy_bar_ts, direction,
+                    entry_mode, entry_price, sl_price, tp_price, created_at_ms,
+                    expires_at_ms, risk_scale, reason, meta_json
+                ) VALUES ('p_atom', 'ATOM/USDT:USDT', '15m', 'profile_strategy', ?, 'SHORT',
+                          'POST_ONLY', 100.0, 105.0, 85.0, ?, 0, 0.5, 'test', ?)""",
+                (t0, t0 + step - 1, meta),
+            )
+            candles = [
+                (t0 + step, t0 + 2 * step - 1, 99.8, 100.5, 99.5, 100.2),
+                (t0 + 2 * step, t0 + 3 * step - 1, 101.5, 103.0, 101.2, 102.5),
+                (t0 + 3 * step, t0 + 4 * step - 1, 102.0, 103.5, 101.8, 103.0),
+                (t0 + 4 * step, t0 + 5 * step - 1, 102.5, 102.8, 99.2, 101.0),
+                (t0 + 5 * step, t0 + 6 * step - 1, 101.5, 105.5, 101.2, 105.2),
+            ]
+            conn.executemany(
+                """INSERT INTO candles (
+                    symbol, tf, open_ts, close_ts, open, high, low, close,
+                    volume, quote_volume, taker_buy_quote_volume, trades_count
+                ) VALUES ('ATOM/USDT:USDT', '15m', ?, ?, ?, ?, ?, ?, 100, 10000, 5000, 10)""",
+                candles,
+            )
+            for o_ts, _c_ts, o, h, lo, c in candles:
+                for k in range(3):
+                    bt = o_ts + k * M
+                    conn.execute(
+                        """INSERT INTO candles (
+                            symbol, tf, open_ts, close_ts, open, high, low, close,
+                            volume, quote_volume, taker_buy_quote_volume, trades_count
+                        ) VALUES ('ATOM/USDT:USDT', '5m', ?, ?, ?, ?, ?, ?, 30, 3000, 1500, 3)""",
+                        (bt, bt + M - 1, o, h, lo, c),
+                    )
+        track_signals(writer, POLICY, now_ms=t0 + 2 * step - 1, catch_up=True)
+        track_signals(writer, POLICY, now_ms=t0 + 4 * step - 1)
+        trig = recovery_trigger(
+            writer, symbol="ATOM/USDT:USDT", tf="15m", meta_json=meta,
+            filled_at_ms=t0 + 2 * step - 1, as_of_ms=t0 + 4 * step - 1,
+            is_long=False, stop=105.0,
+        )
+        assert trig is not None and trig.close_ts == t0 + 4 * step - 1
+        track_signals(writer, POLICY, now_ms=t0 + 5 * step - 1)
+        track_signals(writer, POLICY, now_ms=t0 + 6 * step - 1)
+        out = writer.fetchone(
+            "SELECT status, result_r, oms_be_hit, oms_result_r "
+            "FROM signal_outcomes WHERE plan_id='p_atom'"
+        )
+        assert out is not None and out["status"] == "HIT_SL"
+        assert float(out["result_r"]) < -0.9 and int(out["oms_be_hit"]) == 1
+        assert abs(float(out["oms_result_r"])) < 0.05

@@ -21,7 +21,6 @@ def size_entry(
     live_volume_24h_usdt: float | None,
     live_ticker_ts_ms: int | None,
     binance_mark: float | None = None,
-    allow_existing_position: bool = False,
 ) -> tuple[float, str]:
     symbol = plan.symbol
     min_qty, step_size, tick_size, min_notional = gateway.market_rules(symbol)
@@ -39,7 +38,7 @@ def size_entry(
         free_balance_usdt=balance,
         open_positions_count=slots,
         open_exposure_usdt=exposure,
-        has_symbol_position=conflict and not allow_existing_position,
+        has_symbol_position=conflict,
         min_qty=min_qty,
         min_notional=min_notional,
         cfg=cfg,

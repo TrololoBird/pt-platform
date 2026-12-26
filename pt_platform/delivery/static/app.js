@@ -203,7 +203,7 @@
     // Independent requestSeq & AbortController per scanner tab
     tabSeq: { signals: 0, divergences: 0, peakdump: 0, reversal: 0, zones: 0, trades: 0 },
     tabAbort: { signals: null, divergences: null, peakdump: null, reversal: null, trades: null },
-    tabData: { signals: [], divergences: [], peakdump: [], reversal: [], zones: [], trades: null },
+    tabData: { signals: [], divergences: [], peakdump: [], reversal: [], spotPlans: null, zones: [], trades: null },
     tabMeta: { divergences: null, peakdump: null, reversal: null },
     mobileLimit: {
       signals: MOBILE_PAGE_SIZE,
@@ -1932,7 +1932,46 @@
     renderScannerMeta();
   }
 
+  function renderSpotPlansPanel() {
+    const panel = document.getElementById("spot-plans-panel");
+    if (!panel) return;
+    const data = state.tabData.spotPlans;
+    if (!data || !Array.isArray(data.items) || data.items.length === 0) {
+      panel.innerHTML = '<div class="spot-plans-empty">Спот-пулы (1D / 1W / Macro Floor, шаг ≥ 20%): нет реальных подтверждённых уровней</div>';
+      return;
+    }
+    const items = data.items.filter((it) => !state.filters.bingxOnly || isBingxSymbol(it.futures_symbol));
+    if (items.length === 0) {
+      panel.innerHTML = '<div class="spot-plans-empty">Нет спот-планов по текущему фильтру BingX</div>';
+      return;
+    }
+    const statusLabel = (st) => {
+      if (st === "NO_DEEPER_STRUCTURAL_LEVELS") return "Недостаточно глубоких уровней";
+      if (st === "READY") return "Готов";
+      return String(st ?? "—");
+    };
+    const cards = items.slice(0, 12).map((it) => {
+      const sym = it.futures_symbol || it.symbol;
+      const pools = (it.pools || []).map((p) =>
+        `<span>П${escapeHtml(p.pool)}: <strong>${escapeHtml(fmtNum(p.target_price))}</strong> <small>(${escapeHtml(p.level_source || "1D")} · ${escapeHtml((Number(p.weight || 0) * 100).toFixed(0))}%)</small></span>`
+      ).join(" · ");
+      const reservePct = Number.isFinite(it.cash_reserve_pct) ? `${it.cash_reserve_pct.toFixed(0)}%` : "—";
+      const x2 = Number.isFinite(it.target_x2_price) && it.target_x2_price > 0 ? fmtNum(it.target_x2_price) : "—";
+      const stCls = it.status === "NO_DEEPER_STRUCTURAL_LEVELS" ? "tag-warn" : "tag-bull";
+      return `<div class="spot-plan-card" data-spot-sym="${escapeHtml(sym)}">
+        <div class="spot-plan-head">${tickerHtml(sym)} <span class="${stCls}">${escapeHtml(statusLabel(it.status))}</span></div>
+        <div class="spot-plan-pools">${pools || "—"}</div>
+        <div class="spot-plan-meta">X2 (1-й вход): <strong>${escapeHtml(x2)}</strong> · Кэш-резерв: <strong>${escapeHtml(reservePct)}</strong></div>
+      </div>`;
+    }).join("");
+    panel.innerHTML = `<div class="spot-plans-head">Спот-пулы (1D / 1W / Macro Floor · шаг ≥ 20% · без синтетических шагов)</div><div class="spot-plans-grid">${cards}</div>`;
+    panel.querySelectorAll("[data-spot-sym]").forEach((el) => {
+      el.addEventListener("click", () => selectView({ symbol: el.dataset.spotSym, tf: "1d", market: "spot" }));
+    });
+  }
+
   function renderReversalTab() {
+    renderSpotPlansPanel();
     const tbody = document.getElementById("rev-tbody");
     const cards = document.getElementById("rev-cards");
     const f = state.filters;
@@ -2218,9 +2257,13 @@
     state.tabSeq.reversal += 1;
     const seq = state.tabSeq.reversal;
     try {
-      const data = await apiJson("/api/scanners/reversal?limit=120", { signal: ac.signal });
+      const [data, spotPlans] = await Promise.all([
+        apiJson("/api/scanners/reversal?limit=120", { signal: ac.signal }),
+        apiJson("/api/spot-plans", { signal: ac.signal }).catch(() => null),
+      ]);
       if (seq !== state.tabSeq.reversal) return;
       state.tabData.reversal = data.items || [];
+      state.tabData.spotPlans = spotPlans;
       state.tabMeta.reversal = {
         scanned_symbols: data.scanned_symbols || 0,
         total_symbols: data.total_symbols || 0,
@@ -2279,22 +2322,30 @@
     const modeLbl = ex.mode && ex.mode !== "UNKNOWN" ? ex.mode : (ex.schema_version > 0 && ex.schema_version < 3 ? `v${ex.schema_version}` : "OMS");
     executorPill.innerHTML = `<span class="dot ${exDot}"></span> Схема v${escapeHtml(ex.schema_version)} · ${escapeHtml(ex.status === "OFFLINE" ? "Исполнитель выключен" : modeLbl + " " + ex.status)}`;
     if (macroPill) {
-      const cap = state.lastExternalFeeds?.CRYPTOCAP?.payload || null;
+      const capEntry = state.lastExternalFeeds?.CRYPTOCAP || null;
+      const cap = capEntry?.payload || null;
       const cme = state.lastExternalFeeds?.CME_BTC?.payload || null;
+      const fetchedMs = Number(capEntry?.fetched_at_ms || 0);
+      const ageMs = fetchedMs > 0 ? Math.max(0, Date.now() - fetchedMs) : null;
+      const isStale = ageMs !== null && ageMs > 15 * 60 * 1000;
       const parts = [];
       if (cap && Number.isFinite(cap.btc_dominance_pct)) {
-        parts.push(`BTC.D ${escapeHtml(cap.btc_dominance_pct.toFixed(1))}%`);
+        parts.push(`BTC.D ${cap.btc_dominance_pct.toFixed(1)}%`);
       }
       if (cap && Number.isFinite(cap.stable_dominance_pct)) {
-        parts.push(`STABLE.D ${escapeHtml(cap.stable_dominance_pct.toFixed(1))}%`);
+        parts.push(`STABLE.D ${cap.stable_dominance_pct.toFixed(1)}%`);
       }
       if (cap && Number.isFinite(cap.stable_mcap_delta_pct)) {
-        parts.push(`Δ кап. USDT+USDC+DAI ${escapeHtml(cap.stable_mcap_delta_pct.toFixed(2))}%`);
+        parts.push(`Δ кап. USDT+USDC+DAI ${cap.stable_mcap_delta_pct.toFixed(2)}%`);
       }
       if (cme && cme.session_mode) {
         const cmeState = cme.is_closed ? "закр." : "откр.";
-        parts.push(`CME ${escapeHtml(cme.session_mode)} (${escapeHtml(cmeState)})`);
+        parts.push(`CME ${String(cme.session_mode)} (${cmeState})`);
       }
+      if (ageMs !== null) {
+        parts.push(isStale ? `устар. ${fmtAge(ageMs)}` : fmtAge(ageMs));
+      }
+      macroPill.classList.toggle("chip-stale", isStale);
       macroPill.textContent = parts.length ? parts.join(" · ") : "Макро: ожидание фида";
     }
   }

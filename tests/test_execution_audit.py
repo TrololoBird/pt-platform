@@ -670,11 +670,28 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
                 account_id=oms.account_id,
                 mode=oms.mode,
             )
+        # F10: unlinked ENTRY order with NULL positions.sl_price and no WORKING/SUBMITTED SL
+        # counts conservatively as full notional (10.0), so 5.0 + 10.0 = 15.0.
+        open_risk, weekly_loss = oms.compute_portfolio_risk(now_ms=now_ms)
+        assert open_risk == pytest.approx(15.0)
+        assert weekly_loss == pytest.approx(12.5)
+        with writer.transaction() as conn:
+            conn.execute(
+                """INSERT INTO orders (
+                    client_order_id, account_id, mode, symbol, position_side, side, order_type,
+                    owner, role, reduce_only, status, price, amount, filled,
+                    created_at_ms, updated_at_ms
+                ) VALUES (
+                    'pt_xrp_sl1', ?, ?, 'XRP/USDT:USDT', 'BOTH', 'SELL', 'STOP_MARKET',
+                    'BOT', 'SL', 1, 'WORKING', 0.9, 10.0, 0.0, ?, ?
+                )""",
+                (oms.account_id, oms.mode, now_ms, now_ms),
+            )
         open_risk, weekly_loss = oms.compute_portfolio_risk(now_ms=now_ms)
         assert open_risk == pytest.approx(6.0)
         assert weekly_loss == pytest.approx(12.5)
         writer.execute(
-            "UPDATE orders SET sl_price=1.01 WHERE client_order_id='pt_xrp_e1'"
+            "UPDATE orders SET price=1.01 WHERE client_order_id='pt_xrp_sl1'"
         )
         open_risk_be, _ = oms.compute_portfolio_risk(now_ms=now_ms)
         assert open_risk_be == pytest.approx(5.0)
@@ -857,10 +874,14 @@ def test_recovery_be_on_retest_atom_15m_short_counterexample(
                    "zone_id":"atom-zone"}')""",
                 (sym, t0, t0 + tf_ms - 1, t0 + 4 * tf_ms),
             )
-        # Bar after entry closes strictly above zone_top=4.52 without hitting SL=4.65.
+        # Fill bar [t0, t0+tf_ms) without hitting SL (F15 continuity), then bar straddling VAH.
         write_candles(
             mdb,
             [
+                Candle(
+                    sym, "15m", t0, t0 + tf_ms - 1,
+                    4.50, 4.55, 4.49, 4.51, 100.0, 450.0, 220.0, True,
+                ),
                 Candle(
                     sym, "15m", t0 + tf_ms, t0 + 2 * tf_ms - 1,
                     4.50, 4.58, 4.49, 4.56, 100.0, 456.0, 220.0, True,

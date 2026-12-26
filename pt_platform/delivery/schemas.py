@@ -576,6 +576,7 @@ class SignalSummaryDto(BaseModel):
     pending_count: int
     cancelled_before_fill_count: int
     expired_no_fill_count: int
+    incomplete_count: int = 0
     filled_count: int
     fill_rate_pct: float | None
     active_count: int
@@ -598,6 +599,7 @@ class SignalSummaryDto(BaseModel):
     oms_avg_net_r: float | None = None
     oms_profit_factor_r: float | None = None
     oms_be_saved_count: int = 0
+    oms_covered_count: int = 0
 
 
 class SignalStatsResponse(BaseModel):
@@ -644,10 +646,13 @@ class SpotPoolPlanDto(BaseModel):
     horizon: str
     margin_mode: str = "SPOT_ISOLATED_NO_UTA"
     avg_entry_price: float = 0.0
+    avg_entry_all_filled: float = 0.0
     target_x2_price: float = 0.0
+    target_x2_avg_price: float = 0.0
     take_profit_50pct_free_coins: bool = True
     pools: list[SpotPoolTrancheDto]
     cash_reserve_usdt: float
+    cash_reserve_pct: float = 0.0
 
 
 class SpotPlansResponse(BaseModel):

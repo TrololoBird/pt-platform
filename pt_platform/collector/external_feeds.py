@@ -141,13 +141,10 @@ async def refresh_external_feeds(
     *,
     writer: DBWriter,
     session: HttpSessionLike,
-    binance_btc_mark: float | None,
     cme_session_mode: CmeSessionMode,
-    weekend_cancel_before_open_hours: float,
     now_ms: int | None = None,
 ) -> int:
     """Poll CRYPTOCAP and persist local CME session schedule to market.db (no Yahoo scraping)."""
-    del binance_btc_mark
     ts_ms = int(time.time() * 1000) if now_ms is None else now_ms
     prev_row = await asyncio.to_thread(
         writer.fetchone,
@@ -170,11 +167,7 @@ async def refresh_external_feeds(
             LOGGER.warning("Ignoring corrupt previous CRYPTOCAP payload")
 
     cap = await fetch_cryptocap_snapshot(session, prev_stable_mcap_usd=prev_stable)
-    sched = cme_market_schedule(
-        ts_ms,
-        session_mode=cme_session_mode,
-        weekend_cancel_before_open_hours=weekend_cancel_before_open_hours,
-    )
+    sched = cme_market_schedule(ts_ms, session_mode=cme_session_mode)
     rows: list[tuple[str, str, int, str]] = []
     if cap is not None:
         rows.append(("CRYPTOCAP", "coingecko", ts_ms, dumps_str(cap)))

@@ -32,7 +32,6 @@ def test_cme_schedule_5day_vs_7day_modes() -> None:
     sat_noon = _ts_ct(2026, 6, 6, 12, 0)
     s7_open = cme_market_schedule(sat_noon, session_mode="7-day")
     assert s7_open["is_closed"] is False
-    assert s7_open["cancel_weekend_orders"] is False
 
     sat_maint = _ts_ct(2026, 6, 6, 2, 30)
     s7_maint = cme_market_schedule(sat_maint, session_mode="7-day")
@@ -42,20 +41,9 @@ def test_cme_schedule_5day_vs_7day_modes() -> None:
     fri_daily = _ts_ct(2026, 6, 5, 16, 1)
     assert cme_market_schedule(fri_daily, session_mode="7-day")["is_closed"] is True
 
-    # 5-day historical mode: Sat 12:00 CT is closed, far from open -> no urgent cancel yet;
-    # Sun 14:30 CT (2.5h before 17:00 CT open) triggers cancel_weekend_orders with cutoff 3h.
-    s5_sat = cme_market_schedule(
-        sat_noon, session_mode="5-day", weekend_cancel_before_open_hours=3.0
-    )
+    # 5-day historical mode: Sat 12:00 CT is closed.
+    s5_sat = cme_market_schedule(sat_noon, session_mode="5-day")
     assert s5_sat["is_closed"] is True
-    assert s5_sat["cancel_weekend_orders"] is False
-
-    sun_before_open = _ts_ct(2026, 6, 7, 14, 30)
-    s5_urgent = cme_market_schedule(
-        sun_before_open, session_mode="5-day", weekend_cancel_before_open_hours=3.0
-    )
-    assert s5_urgent["is_closed"] is True
-    assert s5_urgent["cancel_weekend_orders"] is True
 
 
 def test_cryptocap_dominance_stable_mcap_delta() -> None:
@@ -122,9 +110,7 @@ def test_refresh_external_feeds_persists_to_market_db(tmp_path: Path) -> None:
             refresh_external_feeds(
                 writer=writer,
                 session=sess,
-                binance_btc_mark=96_000.0,
                 cme_session_mode="7-day",
-                weekend_cancel_before_open_hours=3.0,
                 now_ms=_ts_ct(2026, 6, 6, 12, 0),
             )
         )
@@ -225,9 +211,7 @@ def test_external_feeds_rejects_malformed_json_and_preserves_last_good_snapshot(
             refresh_external_feeds(
                 writer=writer,
                 session=_RawSession({"global": bad_cap_cases[3], "coins/markets": b"[]"}),
-                binance_btc_mark=float("nan"),
                 cme_session_mode="7-day",
-                weekend_cancel_before_open_hours=3.0,
                 now_ms=_ts_ct(2026, 6, 6, 12, 0),
             )
         )
@@ -235,9 +219,7 @@ def test_external_feeds_rejects_malformed_json_and_preserves_last_good_snapshot(
             refresh_external_feeds(
                 writer=writer,
                 session=_RawSession({"global": valid_global, "coins/markets": b"[]"}),
-                binance_btc_mark=95_000.0,
                 cme_session_mode="7-day",
-                weekend_cancel_before_open_hours=3.0,
                 now_ms=_ts_ct(2026, 6, 6, 12, 5),
             )
         )

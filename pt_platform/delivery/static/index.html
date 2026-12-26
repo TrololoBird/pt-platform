@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Prizrak Trade Platform — Terminal</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=041ab61c6ef6" />
+  <link rel="stylesheet" href="/static/styles.css?v=2d1b3365189e" />
 </head>
 <body>
   <div class="app-shell">
@@ -263,6 +263,7 @@
 
             <!-- Tab: Reversal Zones 1D -->
             <div id="tab-reversal" class="tab-pane" style="display:none;">
+              <div id="spot-plans-panel" class="spot-plans-section tnum"></div>
               <div class="table-wrap">
                 <table class="data-table tnum">
                   <thead>
@@ -365,15 +366,19 @@
               <button class="preset-btn" data-preset="bottom1d">Дно 1D</button>
             </div>
             <div class="layer-list">
-              <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" checked /><span class="swatch sw-gold"></span><span>Видимый профиль (VRVP)</span></label>
-              <label class="layer-item"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity Detector</span></label>
+              <div class="layer-group-title">Основа Prizrak_Trade</div>
+              <div class="layer-group-note">Уровни POC/VA · ПереПриор · Ловушки · Склейки · Ранний ПП</div>
+              <label class="layer-item" title="Уровни POC/VA, ПереПриор (ПП), Ловушки и Склейки"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity (POC/VA · ПП · Ловушки · Склейки)</span></label>
               <label class="layer-item" title="Информационные зоны раннего ПереПриора (PP_EARLY). По умолчанию исключены из входов/целей (управляются флагом enable_pp_early)."><input id="layer-early_pp" type="checkbox" /><span class="swatch sw-muted"></span><span>Ранний ПП (инфо)</span></label>
               <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
+              <div class="layer-group-title layer-group-sep">Вспомогательный анализ терминала</div>
+              <div class="layer-group-note">Дополнительный контекст (VRVP, Channel, Disbalance, Heatmap, Peak &amp; Dump, OrderBook Radar, Spot Reversal) — не является фильтром входа основы.</div>
+              <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" checked /><span class="swatch sw-gold"></span><span>Видимый профиль (VRVP)</span></label>
               <label class="layer-item"><input id="layer-heatmap" type="checkbox" /><span class="swatch sw-red"></span><span>PT Heatmap</span></label>
               <label class="layer-item" title="Односторонняя средняя Надаряи–Уотсона по 60 закрытиям, гауссово ядро h=14. σ = 0,5 MAE(60) + 0,5 ATR Уайлдера(14). Границы m × exp(±kσ/m), k = 2 и 3. m — средняя с весами exp(−0,5(i/14)²), i = 0…59. Визуальный контекст, ТВХ не создаёт."><input id="layer-neon" type="checkbox" /><span class="swatch sw-purple"></span><span>PT Neon Channel</span></label>
               <label class="layer-item"><input id="layer-disbalance" type="checkbox" /><span class="swatch sw-amber"></span><span>PT Disbalance Zones</span></label>
               <label class="layer-item"><input id="layer-peak_dump" type="checkbox" /><span class="swatch sw-gold"></span><span>PT Peak &amp; Dump</span></label>
-              <label class="layer-item"><input id="layer-reversal" type="checkbox" /><span class="swatch sw-cyan"></span><span>PT Зоны разворота</span></label>
+              <label class="layer-item"><input id="layer-reversal" type="checkbox" /><span class="swatch sw-cyan"></span><span>PT Зоны разворота (Spot Reversal)</span></label>
               <label class="layer-item"><input id="layer-divergences" type="checkbox" /><span class="swatch sw-sky"></span><span>Дивергенции</span></label>
             </div>
           </div>
@@ -418,7 +423,7 @@
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
   <script src="/static/primitives.js?v=de0c4f106b9b"></script>
-  <script src="/static/signal-stats.js?v=5330d5e72187"></script>
-  <script src="/static/app.js?v=c272a869dbb6"></script>
+  <script src="/static/signal-stats.js?v=b9179ea83391"></script>
+  <script src="/static/app.js?v=943ca9ebde0d"></script>
 </body>
 </html>

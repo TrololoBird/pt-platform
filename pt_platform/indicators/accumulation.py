@@ -97,11 +97,11 @@ def _resolve_frvp_source(
     last_end = (
         int(volume_bars.close_ts[hi_i - 1])
         if volume_bars.close_ts is not None
-        else int(volume_bars.open_ts[hi_i - 1])
+        else int(volume_bars.open_ts[hi_i - 1]) + ltf_step - 1
     )
     if (
-        first_open > win_start + ltf_step
-        or last_end < win_end - ltf_step
+        first_open != win_start
+        or last_end != win_end
         or (
             hi_i - lo_i >= 2
             and ltf_step > 0
@@ -111,6 +111,10 @@ def _resolve_frvp_source(
         return fallback
     ltf_vol = volume_bars.volume[lo_i:hi_i]
     if not np.any(ltf_vol > 0):
+        return fallback
+    native_vol_sum = float(np.sum(data.volume[span]))
+    ltf_vol_sum = float(np.sum(ltf_vol))
+    if native_vol_sum > 0.0 and abs(ltf_vol_sum - native_vol_sum) > 0.02 * native_vol_sum:
         return fallback
     return (
         volume_bars.high[lo_i:hi_i],

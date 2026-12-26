@@ -643,6 +643,8 @@ class DeliveryRuntime:
                 )
         hasher = hashlib.blake2b(digest_size=16)
         hasher.update(ohlcv.open_ts.tobytes())
+        if ohlcv.close_ts is not None:
+            hasher.update(ohlcv.close_ts.tobytes())
         hasher.update(ohlcv.open.tobytes())
         hasher.update(ohlcv.high.tobytes())
         hasher.update(ohlcv.low.tobytes())
@@ -652,6 +654,8 @@ class DeliveryRuntime:
         hasher.update(ohlcv.taker_buy_quote_volume.tobytes())
         if ohlcv.open_interest is not None:
             hasher.update(ohlcv.open_interest.tobytes())
+        if ohlcv.oi_ts_ms is not None:
+            hasher.update(ohlcv.oi_ts_ms.tobytes())
         if ohlcv.oi_valid is not None:
             hasher.update(ohlcv.oi_valid.tobytes())
         aged_zones = ()
@@ -678,6 +682,8 @@ class DeliveryRuntime:
         hasher.update(f"tick={tick_size};vtf={vol_tf};".encode())
         if vol_bars is not None and len(vol_bars) > 0:
             hasher.update(vol_bars.open_ts.tobytes())
+            hasher.update(vol_bars.high.tobytes())
+            hasher.update(vol_bars.low.tobytes())
             hasher.update(vol_bars.volume.tobytes())
         if force_orders:
             for ts_f, px_f, side_f in force_orders:
@@ -1012,6 +1018,8 @@ class DeliveryRuntime:
                 max_drawdown_usdt=0.0, net_pnl_usdt=0.0, trades=[],
             )
         all_rows: list[sqlite3.Row] = []
+        open_plan_ids: set[tuple[str, str, str]] = set()
+        open_since_by_key: dict[tuple[str, str, str], int] = {}
         if ex_tel.schema_version >= 3 and ex_tel.mode == "LIVE":
             all_rows = self.execution_pool.fetchall(
                 """SELECT t.* FROM trades_pnl t
@@ -1019,16 +1027,62 @@ class DeliveryRuntime:
                    WHERE h.id=1 AND t.mode=? ORDER BY t.closed_at_ms, t.trade_id""",
                 (ex_tel.mode,),
             )
+            open_pos_rows = self.execution_pool.fetchall(
+                """SELECT p.symbol, p.position_side, p.side, p.opened_at_ms FROM positions p
+                   JOIN executor_heartbeat h ON p.account_id=h.account_id AND p.mode=h.mode
+                   WHERE h.id=1 AND p.mode=? AND p.amount > 0""",
+                (ex_tel.mode,),
+            )
+            for pr in open_pos_rows:
+                prd = dict(pr)
+                pkey = (str(prd["symbol"]), str(prd["position_side"]), str(prd["side"]))
+                opened_ms = int(prd.get("opened_at_ms") or 0)
+                prev_ms = open_since_by_key.get(pkey)
+                if prev_ms is None or (opened_ms > 0 and (prev_ms == 0 or opened_ms < prev_ms)):
+                    open_since_by_key[pkey] = opened_ms
+            open_order_rows = self.execution_pool.fetchall(
+                """SELECT o.symbol, o.position_side, o.plan_id
+                   FROM orders o
+                   JOIN executor_heartbeat h ON o.account_id=h.account_id AND o.mode=h.mode
+                   JOIN positions p ON p.account_id=o.account_id AND p.mode=o.mode
+                     AND p.symbol=o.symbol AND p.position_side=o.position_side AND p.amount > 0
+                   WHERE h.id=1 AND o.mode=? AND o.role='ENTRY' AND o.owner='BOT'
+                     AND o.filled > 0 AND o.plan_id IS NOT NULL
+                     AND o.filled > COALESCE((
+                       SELECT SUM(t.amount) FROM trades_pnl t
+                       WHERE t.account_id=o.account_id AND t.mode=o.mode
+                         AND t.symbol=o.symbol AND t.position_side=o.position_side
+                         AND t.plan_id=o.plan_id
+                     ), 0.0) + 1e-8""",
+                (ex_tel.mode,),
+            )
+            open_plan_ids = {
+                (
+                    str(dict(opr)["symbol"]),
+                    str(dict(opr)["position_side"]),
+                    str(dict(opr)["plan_id"]),
+                )
+                for opr in open_order_rows
+            }
 
-        grouped: dict[tuple[str, str, str, str], list[sqlite3.Row]] = {}
+        grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         for r in all_rows:
-            plan_id = r["plan_id"]
-            cycle_tag = f"plan:{plan_id}" if plan_id else f"open:{int(r['opened_at_ms'])}"
-            key = (str(r["symbol"]), str(r["position_side"]), str(r["side"]), cycle_tag)
-            grouped.setdefault(key, []).append(r)
+            rd = dict(r)
+            sym_k, ps_k, side_k = str(rd["symbol"]), str(rd["position_side"]), str(rd["side"])
+            plan_id = rd["plan_id"]
+            if plan_id and (sym_k, ps_k, str(plan_id)) in open_plan_ids:
+                continue
+            open_since = open_since_by_key.get((sym_k, ps_k, side_k))
+            if open_since is not None and open_since > 0 and int(rd["opened_at_ms"]) >= open_since:
+                continue
+            cycle_tag = f"plan:{plan_id}" if plan_id else f"open:{int(rd['opened_at_ms'])}"
+            key = (sym_k, ps_k, side_k, cycle_tag)
+            grouped.setdefault(key, []).append(rd)
 
         logical_trades: list[TradeRowDto] = []
         for frags in grouped.values():
+            if any(int(x.get("fee_incomplete") or 0) != 0 for x in frags):
+                continue
             total_amt = sum(float(x["amount"]) for x in frags)
             if total_amt > 0.0:
                 entry_px = (
@@ -1137,10 +1191,16 @@ class DeliveryRuntime:
 
     def load_spot_plans(self, *, capital_usdt: float = 3_000.0) -> SpotPlansResponse:
         weights = self.cfg.execution.spot_pool_weights
+        denylist = (
+            self.cfg.execution.monitoring_denylist
+            if self.cfg.execution.delisting_filter_enabled
+            else ()
+        )
         raw_items = build_spot_pool_plans(
             self.market_pool,
             capital_usdt=capital_usdt,
             pool_weights=weights,
+            monitoring_denylist=denylist,
         )
         return SpotPlansResponse(
             capital_usdt=capital_usdt,

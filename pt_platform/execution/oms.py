@@ -11,7 +11,7 @@ import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Set
+from collections.abc import Awaitable, Callable, Set
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Literal, Protocol, cast, runtime_checkable
@@ -19,7 +19,7 @@ from typing import Any, Literal, Protocol, cast, runtime_checkable
 import ccxt
 
 from pt_platform.core.json_codec import loads
-from pt_platform.core.types import GridWeightingMode, OrderState, OrderStatus, TradePlan
+from pt_platform.core.types import OrderState, OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import GatewayErrorKind, classify_ccxt_error
 from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
 from pt_platform.execution.fifo import reconstruct_trades_pnl_from_fills
@@ -52,7 +52,7 @@ from pt_platform.storage.execution_store import (
     upsert_order_conn,
 )
 from pt_platform.storage.trade_journal import record_entry_plan, record_position_mark
-from pt_platform.strategies.common import StrategyPolicy, compute_grid_allocations
+from pt_platform.strategies.common import StrategyPolicy
 
 LOGGER = logging.getLogger("pt_platform.execution.oms")
 
@@ -159,20 +159,10 @@ class OrderManagementSystem:
         enable_tp1_breakeven: bool = True,
         single_intraday_slot: bool = False,
         leverage: int = 5,
-        cancel_unfilled_grid_on_be: bool = True,
-        enable_multi_order_grid: bool = False,
-        grid_weighting_mode: GridWeightingMode = "notional_asymmetric",
-        stop_slippage_bps: float = 5.0,
-        max_exposure_usdt: float = 0.0,
     ) -> None:
         self.enable_tp1_breakeven = enable_tp1_breakeven
         self.single_intraday_slot = single_intraday_slot
         self._leverage = leverage
-        self.cancel_unfilled_grid_on_be = cancel_unfilled_grid_on_be
-        self.enable_multi_order_grid = enable_multi_order_grid
-        self.grid_weighting_mode: GridWeightingMode = grid_weighting_mode
-        self.stop_slippage_bps = stop_slippage_bps
-        self.max_exposure_usdt = max_exposure_usdt
         self._writer = writer
         self._gw = gateway
         self._on_p0_alert = on_p0_alert
@@ -294,7 +284,6 @@ class OrderManagementSystem:
         )
         net = Decimal(0)
         entry: str | None = None
-        entry_base: str | None = None
         mixed = False
         for row in rows:
             side_raw = str(row["side"] or "").upper()
@@ -308,29 +297,13 @@ class OrderManagementSystem:
                     if row["role"] == "ENTRY" and row["owner"] == "BOT" and row["client_order_id"]
                     else None
                 )
-                src_base = (
-                    str(row["plan_id"]).split(":leg", 1)[0]
-                    if source is not None and row["plan_id"]
-                    else None
-                )
-                same_cycle = (
-                    entry_base is not None
-                    and src_base is not None
-                    and src_base == entry_base
-                )
-                mixed = (
-                    mixed
-                    or not source
-                    or (entry is not None and entry != source and not same_cycle)
-                )
-                if entry is None or not same_cycle:
+                mixed = mixed or not source or (entry is not None and entry != source)
+                if entry is None:
                     entry = source
-                    entry_base = src_base
             net += delta
             if net == 0:
                 mixed = False
                 entry = None
-                entry_base = None
         return net, entry, mixed
 
     def _prove_position_ownership(
@@ -686,6 +659,7 @@ class OrderManagementSystem:
         plan_id: str,
         entry_coid: str | None = None,
         fallback_sl_price: float | None = None,
+        require_tp_verified: bool = False,
     ) -> bool:
         """Require linked fills and exact position agreement before any exchange mutation."""
         ps = self._target_pos_side(direction)
@@ -767,12 +741,11 @@ class OrderManagementSystem:
             )
             return False
 
-        base_pid = plan_id.split(":leg", 1)[0]
         rows = self._writer.fetchall(
             """SELECT role, exchange_order_id, trigger_order_id FROM orders
             WHERE account_id=? AND mode=? AND symbol=?
-                AND position_side=? AND (plan_id=? OR plan_id LIKE ?) AND owner='BOT'""",
-            (*scope, base_pid, f"{base_pid}:leg%"),
+                AND position_side=? AND plan_id=? AND owner='BOT'""",
+            (*scope, plan_id),
         )
         entries = {str(r[1]) for r in rows if r[0] == "ENTRY" and r[1]}
         sign = 1 if direction == "LONG" else -1
@@ -822,6 +795,8 @@ class OrderManagementSystem:
             existing = verified(orders)
             if role == "SL" and not _sl_allowed(price):
                 raise ValueError("R-46: stop would increase confirmed monetary risk")
+            if existing.foreign:
+                raise ValueError(f"Unlinked {role} blocks replacement")
             if existing.valid:
                 matched_oid = existing.owned[0]
                 if matched_oid not in known:
@@ -842,8 +817,6 @@ class OrderManagementSystem:
                         )
                         known.add(matched_oid)
                 return True
-            if existing.foreign:
-                raise ValueError(f"Unlinked {role} blocks replacement")
             attempt = _make_unique_coid(plan_id, role.lower())
             attempt_now = int(time.time() * 1000)
 
@@ -989,6 +962,8 @@ class OrderManagementSystem:
                 )
                 # A timed-out creation may have succeeded. Check for a live stop.
                 current = verified(await self._gw.fetch_open_orders(symbol))
+                if current.foreign:
+                    return False
                 if current.valid:
                     self._writer.execute(
                         """DELETE FROM orders
@@ -998,8 +973,6 @@ class OrderManagementSystem:
                         (*scope, attempt),
                     )
                     return True
-                if current.foreign:
-                    return False
                 for oid in current.owned:
                     try:
                         await self._gw.cancel_order(oid, symbol)
@@ -1147,8 +1120,8 @@ class OrderManagementSystem:
                    AND plan_id=? AND owner='BOT' AND role='ENTRY'""",
                 (*scope, plan_id),
             )
-            # SL is verified. Retry TP locally without blocking unrelated entries.
-            return True
+            # SL is verified. Retry TP locally unless caller requires confirmed TP order.
+            return not require_tp_verified
         clear_pending()
         return True
 
@@ -1223,8 +1196,6 @@ class OrderManagementSystem:
         recheck_before_send: Callable[[], Awaitable[tuple[float, str]]],
         single_intraday_slot: bool | None = None,
         pre_send_gate: Callable[[], str | None] | None = None,
-        cycle_plan_id: str | None = None,
-        cycle_plan_id_fn: Callable[[], str | None] | None = None,
     ) -> OrderStatus:
         """Execute a risk-approved TradePlan under per-symbol lock with strict pre-send recheck."""
         coid = make_client_order_id(plan.plan_id, "entry")
@@ -1309,55 +1280,44 @@ class OrderManagementSystem:
                 elif raw_tp1 is not None:
                     LOGGER.warning("Ignoring invalid tp1_price=%r on %s", raw_tp1, plan.plan_id)
 
-            eff_cycle_id = cycle_plan_id_fn() if cycle_plan_id_fn is not None else cycle_plan_id
-            if eff_cycle_id:
-                parent_base = eff_cycle_id.split(":leg", 1)[0]
-                tag = hashlib.sha256(plan.plan_id.encode()).hexdigest()[:6]
-                legs = [
-                    (f"{parent_base}:legp{tag}", coid, plan.entry_price, amount)
-                ]
-            else:
-                legs = self._resolve_entry_legs(plan, total_amount=amount, order_type=order_type)
-            for leg_plan_id, leg_coid, leg_price, leg_amount in legs:
-                record_entry_plan(
-                    self._writer,
-                    replace(plan, plan_id=leg_plan_id, entry_price=leg_price),
+            record_entry_plan(
+                self._writer,
+                plan,
+                account_id=self.account_id,
+                mode=self.mode,
+            )
+            self.persist_queued_order(
+                OrderState(
+                    client_order_id=coid,
+                    exchange_order_id=None,
+                    plan_id=plan.plan_id,
+                    symbol=plan.symbol,
+                    side=side_up,
+                    order_type=order_type.upper(),
+                    status=OrderStatus.QUEUED,
+                    price=None if order_type == "market" else plan.entry_price,
+                    amount=amount,
+                    filled=0.0,
+                    avg_price=None,
+                    sl_price=plan.sl_price,
+                    tp_price=plan.tp_price,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                    owner="BOT",
+                    role="ENTRY",
+                    reduce_only=False,
+                    position_side=pos_side,
+                    expires_at_ms=plan.expires_at_ms or None,
                     account_id=self.account_id,
                     mode=self.mode,
                 )
-                self.persist_queued_order(
-                    OrderState(
-                        client_order_id=leg_coid,
-                        exchange_order_id=None,
-                        plan_id=leg_plan_id,
-                        symbol=plan.symbol,
-                        side=side_up,
-                        order_type=order_type.upper(),
-                        status=OrderStatus.QUEUED,
-                        price=None if order_type == "market" else leg_price,
-                        amount=leg_amount,
-                        filled=0.0,
-                        avg_price=None,
-                        sl_price=plan.sl_price,
-                        tp_price=plan.tp_price,
-                        created_at_ms=now_ms,
-                        updated_at_ms=now_ms,
-                        owner="BOT",
-                        role="ENTRY",
-                        reduce_only=False,
-                        position_side=pos_side,
-                        expires_at_ms=plan.expires_at_ms or None,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                    )
-                )
+            )
             if tp1_val is not None:
-                for _lp, lc, _lpx, _lamt in legs:
-                    self._writer.execute(
-                        """UPDATE orders SET tp1_price=? WHERE account_id=? AND mode=?
-                        AND symbol=? AND position_side=? AND client_order_id=?""",
-                        (tp1_val, self.account_id, self.mode, plan.symbol, pos_side, lc),
-                    )
+                self._writer.execute(
+                    """UPDATE orders SET tp1_price=? WHERE account_id=? AND mode=?
+                    AND symbol=? AND position_side=? AND client_order_id=?""",
+                    (tp1_val, self.account_id, self.mode, plan.symbol, pos_side, coid),
+                )
             try:
                 await self._gw.ensure_leverage(plan.symbol, self._leverage)
             except _EXCHANGE_ERRORS as exc:
@@ -1370,274 +1330,120 @@ class OrderManagementSystem:
                         event_type="AUTH_P0",
                         symbol=plan.symbol,
                     )
-                for _lp, lc, _lpx, _lamt in legs:
-                    update_order_status(
-                        self._writer,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        symbol=plan.symbol,
-                        position_side=pos_side,
-                        client_order_id=lc,
-                        status=OrderStatus.REJECTED,
-                        now_ms=err_ts,
-                        raw_error=str(exc),
-                    )
-                return OrderStatus.REJECTED
-            primary_status: OrderStatus = OrderStatus.REJECTED
-            for idx, (leg_plan_id, leg_coid, leg_price, leg_amount) in enumerate(legs):
-                if self.auth_locked:
-                    update_order_status(
-                        self._writer,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        symbol=plan.symbol,
-                        position_side=pos_side,
-                        client_order_id=leg_coid,
-                        status=OrderStatus.REJECTED,
-                        now_ms=int(time.time() * 1000),
-                        raw_error="AUTH_LOCKED",
-                    )
-                    if idx == 0:
-                        primary_status = OrderStatus.REJECTED
-                    break
-                if pre_send_gate is not None:
-                    leg_gate_err = pre_send_gate()
-                    if leg_gate_err:
-                        update_order_status(
-                            self._writer,
-                            account_id=self.account_id,
-                            mode=self.mode,
-                            symbol=plan.symbol,
-                            position_side=pos_side,
-                            client_order_id=leg_coid,
-                            status=OrderStatus.REJECTED,
-                            now_ms=int(time.time() * 1000),
-                            raw_error=leg_gate_err,
-                        )
-                        if idx == 0:
-                            primary_status = OrderStatus.REJECTED
-                        break
-                try:
-                    resp = await self._gw.create_entry_order(
-                        symbol=plan.symbol,
-                        side=side_lit,
-                        order_type=order_type,
-                        amount=leg_amount,
-                        price=None if order_type == "market" else leg_price,
-                        sl_price=plan.sl_price,
-                        tp_price=plan.tp_price,
-                        client_order_id=leg_coid,
-                        post_only=post_only,
-                    )
-                except ValueError as val_exc:
-                    update_order_status(
-                        self._writer,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        symbol=plan.symbol,
-                        position_side=pos_side,
-                        client_order_id=leg_coid,
-                        status=OrderStatus.REJECTED,
-                        now_ms=int(time.time() * 1000),
-                        raw_error=str(val_exc),
-                    )
-                    if idx == 0:
-                        primary_status = OrderStatus.REJECTED
-                        break
-                    continue
-                except _EXCHANGE_ERRORS as exc:
-                    kind = classify_ccxt_error(exc)
-                    err_ts = int(time.time() * 1000)
-                    if kind == GatewayErrorKind.AUTH_P0:
-                        self.auth_locked = True
-                        self._safe_emit_p0(
-                            f"BingX auth failed on {plan.symbol}: {exc}",
-                            event_type="AUTH_P0",
-                            symbol=plan.symbol,
-                        )
-                        update_order_status(
-                            self._writer,
-                            account_id=self.account_id,
-                            mode=self.mode,
-                            symbol=plan.symbol,
-                            position_side=pos_side,
-                            client_order_id=leg_coid,
-                            status=OrderStatus.REJECTED,
-                            now_ms=err_ts,
-                            raw_error=str(exc),
-                        )
-                        if idx == 0:
-                            primary_status = OrderStatus.REJECTED
-                        break
-                    if kind == GatewayErrorKind.REJECT:
-                        update_order_status(
-                            self._writer,
-                            account_id=self.account_id,
-                            mode=self.mode,
-                            symbol=plan.symbol,
-                            position_side=pos_side,
-                            client_order_id=leg_coid,
-                            status=OrderStatus.REJECTED,
-                            now_ms=err_ts,
-                            raw_error=str(exc),
-                        )
-                        if idx == 0:
-                            primary_status = OrderStatus.REJECTED
-                            break
-                        continue
-                    update_order_status(
-                        self._writer,
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        symbol=plan.symbol,
-                        position_side=pos_side,
-                        client_order_id=leg_coid,
-                        status=OrderStatus.IN_FLIGHT,
-                        now_ms=err_ts,
-                        raw_error=str(exc),
-                    )
-                    if idx == 0:
-                        primary_status = OrderStatus.IN_FLIGHT
-                    break
-
-                with self._writer.transaction() as conn:
-                    _prev, new_filled, _ = upsert_order_conn(
-                        conn,
-                        {
-                            **resp,
-                            "symbol": plan.symbol,
-                            "clientOrderId": leg_coid,
-                            "positionSide": pos_side,
-                        },
-                        account_id=self.account_id,
-                        mode=self.mode,
-                        plan_id=leg_plan_id,
-                        now_ms=int(time.time() * 1000),
-                        hedged=self._gw.hedged,
-                    )
-
-                leg_row = self._writer.fetchone(
-                    "SELECT status FROM orders WHERE account_id=? "
-                    "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
-                    (self.account_id, self.mode, plan.symbol, pos_side, leg_coid),
-                )
-                leg_status = (
-                    OrderStatus(str(leg_row[0]))
-                    if leg_row is not None
-                    else OrderStatus.SUBMITTED
-                )
-                if idx == 0:
-                    primary_status = leg_status
-                if new_filled > 0.0 and not await self.verify_or_repair_protection(
-                    symbol=plan.symbol,
-                    direction=plan.direction,
-                    expected_qty=new_filled,
-                    sl_price=plan.sl_price,
-                    tp_price=plan.tp_price,
-                    plan_id=leg_plan_id,
-                    entry_coid=leg_coid,
-                ):
-                    self.reconciled = False
-                    break
-            else:
-                return primary_status
-            cancel_ts = int(time.time() * 1000)
-            for _lp, unsent_coid, _lpx, _lamt in legs[idx + 1 :]:
                 update_order_status(
                     self._writer,
                     account_id=self.account_id,
                     mode=self.mode,
                     symbol=plan.symbol,
                     position_side=pos_side,
-                    client_order_id=unsent_coid,
+                    client_order_id=coid,
                     status=OrderStatus.REJECTED,
-                    now_ms=cancel_ts,
-                    raw_error="PREV_LEG_FAILED",
+                    now_ms=err_ts,
+                    raw_error=str(exc),
                 )
-            return primary_status
+                return OrderStatus.REJECTED
+            gate_err = "AUTH_LOCKED" if self.auth_locked else (
+                pre_send_gate() if pre_send_gate is not None else None
+            )
+            if gate_err:
+                update_order_status(
+                    self._writer,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    symbol=plan.symbol,
+                    position_side=pos_side,
+                    client_order_id=coid,
+                    status=OrderStatus.REJECTED,
+                    now_ms=int(time.time() * 1000),
+                    raw_error=gate_err,
+                )
+                return OrderStatus.REJECTED
+            try:
+                resp = await self._gw.create_entry_order(
+                    symbol=plan.symbol,
+                    side=side_lit,
+                    order_type=order_type,
+                    amount=amount,
+                    price=None if order_type == "market" else plan.entry_price,
+                    sl_price=plan.sl_price,
+                    tp_price=plan.tp_price,
+                    client_order_id=coid,
+                    post_only=post_only,
+                )
+            except ValueError as val_exc:
+                update_order_status(
+                    self._writer,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    symbol=plan.symbol,
+                    position_side=pos_side,
+                    client_order_id=coid,
+                    status=OrderStatus.REJECTED,
+                    now_ms=int(time.time() * 1000),
+                    raw_error=str(val_exc),
+                )
+                return OrderStatus.REJECTED
+            except _EXCHANGE_ERRORS as exc:
+                kind = classify_ccxt_error(exc)
+                err_ts = int(time.time() * 1000)
+                if kind == GatewayErrorKind.AUTH_P0:
+                    self.auth_locked = True
+                    self._safe_emit_p0(
+                        f"BingX auth failed on {plan.symbol}: {exc}",
+                        event_type="AUTH_P0",
+                        symbol=plan.symbol,
+                    )
+                    err_status = OrderStatus.REJECTED
+                elif kind == GatewayErrorKind.REJECT:
+                    err_status = OrderStatus.REJECTED
+                else:
+                    err_status = OrderStatus.IN_FLIGHT
+                update_order_status(
+                    self._writer,
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    symbol=plan.symbol,
+                    position_side=pos_side,
+                    client_order_id=coid,
+                    status=err_status,
+                    now_ms=err_ts,
+                    raw_error=str(exc),
+                )
+                return err_status
 
-    def _resolve_entry_legs(
-        self,
-        plan: TradePlan,
-        *,
-        total_amount: float,
-        order_type: Literal["limit", "market"],
-    ) -> list[tuple[str, str, float, float]]:
-        """Split a limit plan into 2-3 grid legs when enabled, else return strictly 1 leg."""
-        single = [
-            (
-                plan.plan_id,
-                make_client_order_id(plan.plan_id, "entry"),
-                plan.entry_price,
-                total_amount,
+            with self._writer.transaction() as conn:
+                _prev, new_filled, _ = upsert_order_conn(
+                    conn,
+                    {
+                        **resp,
+                        "symbol": plan.symbol,
+                        "clientOrderId": coid,
+                        "positionSide": pos_side,
+                    },
+                    account_id=self.account_id,
+                    mode=self.mode,
+                    plan_id=plan.plan_id,
+                    now_ms=int(time.time() * 1000),
+                    hedged=self._gw.hedged,
+                )
+
+            row = self._writer.fetchone(
+                "SELECT status FROM orders WHERE account_id=? "
+                "AND mode=? AND symbol=? AND position_side=? AND client_order_id = ?;",
+                (self.account_id, self.mode, plan.symbol, pos_side, coid),
             )
-        ]
-        if not self.enable_multi_order_grid or order_type == "market":
-            return single
-        try:
-            raw_meta: object = loads(plan.meta_json)
-        except (ValueError, TypeError):
-            return single
-        if not isinstance(raw_meta, dict):
-            return single
-        raw_legs: object = cast(dict[str, object], raw_meta).get("grid_legs")
-        if not isinstance(raw_legs, list) or len(cast(list[object], raw_legs)) < 2:
-            return single
-        parsed_legs: list[dict[str, float | int]] = []
-        for item in cast(list[object], raw_legs):
-            if not isinstance(item, dict):
-                return single
-            d = cast(dict[str, object], item)
-            px = parse_opt_finite_float(d.get("price"))
-            wt = parse_opt_finite_float(d.get("weight", 1.0))
-            if px is None or px <= 0.0 or wt is None or wt <= 0.0:
-                return single
-            parsed_legs.append({"price": px, "weight": wt})
-        policy = StrategyPolicy()
-        slip = max(0.0, self.stop_slippage_bps) / 10_000.0
-        sign = 1 if plan.direction == "LONG" else -1
-        eff_sl = plan.sl_price * (1.0 - sign * slip)
-        risk_per_unit = (
-            abs(plan.entry_price - eff_sl)
-            + plan.entry_price * (policy.maker_fee_rate + policy.spread_cost_rate)
-            + eff_sl * (policy.taker_fee_rate + slip)
-        )
-        total_risk_usdt = total_amount * risk_per_unit
-        allocs = compute_grid_allocations(
-            legs=parsed_legs,
-            sl_price=plan.sl_price,
-            direction=plan.direction,
-            total_risk_usdt=total_risk_usdt,
-            round_trip_cost_rate=policy.round_trip_cost_rate,
-            stop_slippage_rate=slip,
-            weighting_mode=self.grid_weighting_mode,
-        )
-        if len(allocs) < 2:
-            return single
-        min_qty, _step, _tick, min_notional = self._gw.market_rules(plan.symbol)
-        eff_min_notional = max(min_notional, 5.0)
-        resolved: list[tuple[str, str, float, float]] = []
-        total_notional = 0.0
-        for idx, alloc in enumerate(allocs, start=1):
-            leg_px = self._gw.format_price(plan.symbol, alloc.price)
-            leg_qty = self._gw.format_amount(plan.symbol, alloc.qty)
-            if (
-                leg_px <= 0.0
-                or leg_qty <= 0.0
-                or sign * (leg_px - plan.sl_price) <= 0.0
-                or (min_qty > 0.0 and leg_qty < min_qty)
-                or leg_qty * leg_px < eff_min_notional
+            status = OrderStatus(str(row[0])) if row is not None else OrderStatus.SUBMITTED
+            if new_filled > 0.0 and not await self.verify_or_repair_protection(
+                symbol=plan.symbol,
+                direction=plan.direction,
+                expected_qty=new_filled,
+                sl_price=plan.sl_price,
+                tp_price=plan.tp_price,
+                plan_id=plan.plan_id,
+                entry_coid=coid,
             ):
-                return single
-            total_notional += leg_qty * leg_px
-            leg_plan_id = plan.plan_id if idx == 1 else f"{plan.plan_id}:leg{idx}"
-            leg_coid = make_client_order_id(
-                plan.plan_id, "entry" if idx == 1 else f"leg{idx}"
-            )
-            resolved.append((leg_plan_id, leg_coid, leg_px, leg_qty))
-        if self.max_exposure_usdt > 0.0 and total_notional > self.max_exposure_usdt:
-            return single
-        return resolved
+                self.reconciled = False
+            return status
 
     def handle_ws_orders(self, orders: list[dict[str, Any]]) -> list[ProtectionTrigger]:
         """Persist WS order updates monotonically & return protection triggers on filled growth."""
@@ -1909,6 +1715,8 @@ class OrderManagementSystem:
         pos_qty_by_key: dict[tuple[str, str], float] = {}
         total_exposure = 0.0
 
+        now_ms = int(time.time() * 1000)
+        max_mark_age_ms = 120_000
         for r in pos_rows:
             s = str(r["symbol"])
             ps = str(r["position_side"])
@@ -1916,24 +1724,30 @@ class OrderManagementSystem:
             occupied_slots.add(slot_key)
             amt = abs(float(r["amount"]))
             pos_qty_by_key[slot_key] = pos_qty_by_key.get(slot_key, 0.0) + amt
-            pos_mark = parse_positive_float(r["mark_price"])
             pos_ts = int(r["event_ts_ms"] or 0)
+            pos_mark = (
+                parse_positive_float(r["mark_price"])
+                if pos_ts > 0 and now_ms - pos_ts <= max_mark_age_ms
+                else None
+            )
             sampled_row = self._writer.fetchone(
                 """SELECT mark_price, observed_at_ms FROM position_marks
                    WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
                    ORDER BY observed_at_ms DESC LIMIT 1;""",
                 (self.account_id, self.mode, s, ps),
             )
+            sampled_ts = int(sampled_row["observed_at_ms"] or 0) if sampled_row is not None else 0
             sampled_mark = (
                 parse_positive_float(sampled_row["mark_price"])
-                if sampled_row is not None and int(sampled_row["observed_at_ms"] or 0) >= pos_ts
+                if sampled_row is not None
+                and sampled_ts >= pos_ts
+                and now_ms - sampled_ts <= max_mark_age_ms
                 else None
             )
             px = (
                 sampled_mark
                 or pos_mark
                 or (parse_positive_float(quote_mark) if s == symbol else None)
-                or parse_positive_float(r["entry_price"])
             )
             if px is None:
                 return False, len(occupied_slots), total_exposure, True
@@ -1982,19 +1796,11 @@ class OrderManagementSystem:
                       COALESCE(
                           NULLIF(p.sl_price, 0),
                           (
-                              SELECT o.sl_price FROM orders o
-                              WHERE o.account_id = p.account_id AND o.mode = p.mode
-                                AND o.symbol = p.symbol AND o.position_side = p.position_side
-                                AND o.owner = 'BOT' AND o.role = 'ENTRY' AND o.filled > 0
-                                AND o.sl_price > 0
-                              ORDER BY o.updated_at_ms DESC LIMIT 1
-                          ),
-                          (
                               SELECT o.price FROM orders o
                               WHERE o.account_id = p.account_id AND o.mode = p.mode
                                 AND o.symbol = p.symbol AND o.position_side = p.position_side
                                 AND o.role = 'SL'
-                                AND o.status IN ('WORKING', 'SUBMITTED', 'IN_FLIGHT')
+                                AND o.status IN ('WORKING', 'SUBMITTED')
                                 AND o.price > 0
                               ORDER BY o.updated_at_ms DESC LIMIT 1
                           )
@@ -2637,20 +2443,7 @@ class OrderManagementSystem:
                             int(time.time() * 1000), mark,
                         )
                     args = (self.account_id, self.mode, symbol, ps, coid)
-                    base_pid = plan.split(":leg", 1)[0]
-                    sum_row = self._writer.fetchone(
-                        """SELECT COALESCE(SUM(filled), 0) FROM orders
-                           WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
-                             AND owner='BOT' AND role='ENTRY'
-                             AND (plan_id=? OR plan_id LIKE ?)""",
-                        (self.account_id, self.mode, symbol, ps, base_pid, f"{base_pid}:leg%"),
-                    )
-                    sum_filled = (
-                        Decimal(str(sum_row[0]))
-                        if sum_row is not None and sum_row[0] is not None
-                        else Decimal(str(row["filled"]))
-                    )
-                    initial = max(Decimal(str(row["filled"])), sum_filled)
+                    initial = Decimal(str(row["filled"]))
                     remaining = Decimal(str(qty))
                     avg_entry = float(row["avg_price"])
                     entry_status = str(row["status"])
@@ -2827,8 +2620,6 @@ class OrderManagementSystem:
                                     AND symbol=? AND position_side=? AND client_order_id=?""",
                                 (be_stop, *args),
                             )
-                            if self.cancel_unfilled_grid_on_be:
-                                await self.cancel_unfilled_grid_legs(plan, held_symbol=symbol)
                         else:
                             self._writer.execute(
                                 """UPDATE orders SET tp1_sent=1,sl_price=?,protection_pending=?
@@ -2950,6 +2741,7 @@ class OrderManagementSystem:
                     tp_price=be_tp,
                     plan_id=plan,
                     entry_coid=coid,
+                    require_tp_verified=True,
                 )
                 if ok:
                     self._writer.execute(
@@ -3081,65 +2873,3 @@ class OrderManagementSystem:
             now_ms=now_ms,
         )
         return True
-
-    async def cancel_unfilled_grid_legs(
-        self, base_plan_id: str, *, held_symbol: str | None = None
-    ) -> int:
-        """Cancel unfilled grid ENTRY legs belonging to `base_plan_id` when leg 1 moves to BE."""
-        rows = self._writer.fetchall(
-            """SELECT client_order_id, symbol, position_side, plan_id
-               FROM orders
-               WHERE account_id=? AND mode=? AND owner='BOT' AND role='ENTRY'
-                 AND filled = 0 AND status IN ('WORKING', 'SUBMITTED')""",
-            (self.account_id, self.mode),
-        )
-        prefix = f"{base_plan_id}:leg"
-        cancelled = 0
-        for row in rows:
-            pid = str(row["plan_id"] or "")
-            if not pid.startswith(prefix):
-                continue
-            sym = str(row["symbol"])
-            ps = str(row["position_side"])
-            coid = str(row["client_order_id"])
-            reason = f"Cancelled unfilled grid leg {pid} ({coid}) on BE transition"
-            if held_symbol is not None and sym == held_symbol:
-                ok = await self._cancel_entry_row_locked(
-                    sym=sym, ps=ps, coid=coid, event_type="GRID_BE_CANCEL", log_reason=reason
-                )
-            else:
-                async with self.symbol_lock(sym):
-                    ok = await self._cancel_entry_row_locked(
-                        sym=sym, ps=ps, coid=coid, event_type="GRID_BE_CANCEL", log_reason=reason
-                    )
-            if ok:
-                cancelled += 1
-        return cancelled
-
-    async def cancel_weekend_cme_orders(self, *, cme_schedule: Mapping[str, Any]) -> int:
-        """Cancel unfilled BTC/ETH BOT ENTRY orders ahead of 5-day CME Sunday open (R-19)."""
-        if not bool(cme_schedule.get("cancel_weekend_orders")):
-            return 0
-        rows = self._writer.fetchall(
-            """SELECT client_order_id, symbol, position_side, plan_id
-               FROM orders
-               WHERE account_id=? AND mode=? AND owner='BOT' AND role='ENTRY'
-                 AND symbol IN ('BTC/USDT:USDT', 'ETH/USDT:USDT')
-                 AND filled = 0 AND status IN ('WORKING', 'SUBMITTED')""",
-            (self.account_id, self.mode),
-        )
-        cancelled = 0
-        epoch_start = self.reconcile_epoch
-        for row in rows:
-            if self.auth_locked or self.reconcile_epoch != epoch_start:
-                break
-            sym = str(row["symbol"])
-            ps = str(row["position_side"])
-            coid = str(row["client_order_id"])
-            reason = f"Cancelled weekend entry {row['plan_id']} ahead of 5-day CME open"
-            async with self.symbol_lock(sym):
-                if await self._cancel_entry_row_locked(
-                    sym=sym, ps=ps, coid=coid, event_type="CME_WEEKEND_CANCEL", log_reason=reason
-                ):
-                    cancelled += 1
-        return cancelled

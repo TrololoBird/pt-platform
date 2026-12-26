@@ -231,11 +231,6 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "setup2_enforce_first_touch_side = false\n"
         "enable_pp_early = true\n"
         "enable_mtf_retest_entry = true\n"
-        "enable_multi_order_grid = false\n"
-        'grid_weighting_mode = "equal_risk"\n'
-        "cancel_unfilled_grid_on_be = false\n"
-        "weekend_cancel_before_open_hours = 2.0\n"
-        "enable_hedge_on_be = false\n"
         "spot_pool_weights = [0.25, 0.35, 0.40]\n",
         encoding="utf-8",
     )
@@ -285,11 +280,6 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert cfg.execution.setup2_enforce_first_touch_side is False
     assert cfg.execution.enable_pp_early is True
     assert cfg.execution.enable_mtf_retest_entry is True
-    assert cfg.execution.enable_multi_order_grid is False
-    assert cfg.execution.grid_weighting_mode == "equal_risk"
-    assert cfg.execution.cancel_unfilled_grid_on_be is False
-    assert cfg.execution.weekend_cancel_before_open_hours == 2.0
-    assert cfg.execution.enable_hedge_on_be is False
     assert cfg.execution.spot_pool_weights == pytest.approx((0.25, 0.35, 0.40))
     assert cfg.execution.effective_max_stop_pct == 0.10
 
@@ -331,11 +321,6 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
         "PT_SETUP2_ENFORCE_FIRST_TOUCH_SIDE=true\n"
         "PT_ENABLE_PP_EARLY=false\n"
         "PT_ENABLE_MTF_RETEST_ENTRY=false\n"
-        "PT_ENABLE_MULTI_ORDER_GRID=true\n"
-        "PT_GRID_WEIGHTING_MODE=notional_asymmetric\n"
-        "PT_CANCEL_UNFILLED_GRID_ON_BE=true\n"
-        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=3.5\n"
-        "PT_ENABLE_HEDGE_ON_BE=true\n"
         "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n",
         encoding="utf-8",
     )
@@ -473,8 +458,8 @@ def test_min_plan_created_at_ms_rejects_seconds_and_garbage(
         load_config(base_dir=tmp_path, env_path=env_file, toml_path=tmp_path / "missing.toml")
 
 
-def test_load_config_track_b_fields_and_validation(tmp_path: Path) -> None:
-    env_file = tmp_path / "tb.env"
+def test_load_config_external_and_setup_fields_validation(tmp_path: Path) -> None:
+    env_file = tmp_path / "ext.env"
     env_file.write_text(
         "PT_EXTERNAL_FEEDS_ENABLED=false\n"
         "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S=600\n"
@@ -483,11 +468,6 @@ def test_load_config_track_b_fields_and_validation(tmp_path: Path) -> None:
         "PT_SETUP2_MIN_RR=3.5\n"
         "PT_ENABLE_PP_EARLY=true\n"
         "PT_ENABLE_MTF_RETEST_ENTRY=false\n"
-        "PT_ENABLE_MULTI_ORDER_GRID=true\n"
-        "PT_GRID_WEIGHTING_MODE=equal_risk\n"
-        "PT_CANCEL_UNFILLED_GRID_ON_BE=false\n"
-        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=4.0\n"
-        "PT_ENABLE_HEDGE_ON_BE=true\n"
         "PT_SPOT_POOL_WEIGHTS=0.30,0.30,0.30\n",
         encoding="utf-8",
     )
@@ -499,17 +479,7 @@ def test_load_config_track_b_fields_and_validation(tmp_path: Path) -> None:
     assert cfg.execution.setup2_min_rr == 3.5
     assert cfg.execution.enable_pp_early is True
     assert cfg.execution.enable_mtf_retest_entry is False
-    assert cfg.execution.enable_multi_order_grid is True
-    assert cfg.execution.grid_weighting_mode == "equal_risk"
-    assert cfg.execution.cancel_unfilled_grid_on_be is False
-    assert cfg.execution.weekend_cancel_before_open_hours == 4.0
-    assert cfg.execution.enable_hedge_on_be is True
     assert cfg.execution.spot_pool_weights == pytest.approx((0.30, 0.30, 0.30))
-
-    bad_mode = tmp_path / "bad_grid.toml"
-    bad_mode.write_text('[execution]\ngrid_weighting_mode = "invalid"\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="grid_weighting_mode"):
-        load_config(base_dir=tmp_path, env_path=None, toml_path=bad_mode)
 
     bad_weights = tmp_path / "bad_w.toml"
     bad_weights.write_text("[execution]\nspot_pool_weights = [0.5, 0.4, 0.4]\n", encoding="utf-8")
@@ -524,13 +494,11 @@ def test_load_config_track_b_fields_and_validation(tmp_path: Path) -> None:
         "PT_SPOT_POOL_WEIGHTS=inf,0.2,0.2",
         "PT_SETUP2_MIN_RR=nan",
         "PT_SETUP2_MIN_RR=-inf",
-        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=nan",
-        "PT_WEEKEND_CANCEL_BEFORE_OPEN_HOURS=inf",
         "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S=nan",
         "PT_EXTERNAL_FEEDS_POLL_INTERVAL_S=inf",
     ],
 )
-def test_track_b_config_rejects_nan_values(tmp_path: Path, env_line: str) -> None:
+def test_config_rejects_nan_float_values(tmp_path: Path, env_line: str) -> None:
     bad_env = tmp_path / "nan.env"
     bad_env.write_text(f"{env_line}\n", encoding="utf-8")
     with pytest.raises(ValueError):
@@ -589,3 +557,31 @@ def test_binance_ws_rejects_bad_kline_and_zero_mark_without_bumping_ts() -> None
     assert len(tickers) == 1
     assert tickers[0].mark_price == 50000.0
     assert tickers[0].ts_mark_ms == 1000
+
+
+def test_monitoring_denylist_blocks_all_8_coins_and_computes_age(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+    from types import SimpleNamespace
+
+    from pt_platform.config import (
+        DEFAULT_MONITORING_DENYLIST,
+        ExecutionConfig,
+        is_symbol_in_monitoring_denylist,
+        monitoring_denylist_age_days,
+    )
+    from pt_platform.execution.bingx_gateway import BingXGateway
+
+    all_8 = ("BB", "JOE", "MANTRA", "RVN", "SAGA", "STRAX", "TNSR", "WAXP")
+    assert set(all_8).issubset(set(DEFAULT_MONITORING_DENYLIST))
+    gw = BingXGateway.__new__(BingXGateway)
+    monkeypatch.setattr(gw, "_cfg", ExecutionConfig(), raising=False)
+    monkeypatch.setattr(gw, "_ex", SimpleNamespace(markets={}), raising=False)
+    for base in all_8:
+        sym = f"{base}/USDT:USDT"
+        assert is_symbol_in_monitoring_denylist(sym, DEFAULT_MONITORING_DENYLIST) is True
+        assert gw.is_market_delisting_or_monitoring(sym) is True
+    assert is_symbol_in_monitoring_denylist("BTC/USDT:USDT", DEFAULT_MONITORING_DENYLIST) is False
+    assert gw.is_market_delisting_or_monitoring("BTC/USDT:USDT") is False
+    assert monitoring_denylist_age_days("2026-12-24", today=date(2026, 12, 26)) == 2

@@ -7,7 +7,7 @@ from threading import Lock
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
+from pt_platform.core.json_codec import JSONDecodeError, loads
 from pt_platform.core.types import TF_MS, is_timeframe
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.liquidity_detector import (
@@ -28,11 +28,7 @@ from pt_platform.storage.outcome_context import (
     price_excursions,
 )
 from pt_platform.storage.recovery import recovery_trigger
-from pt_platform.strategies.common import (
-    StrategyPolicy,
-    compute_grid_allocations,
-    round_tick,
-)
+from pt_platform.strategies.common import StrategyPolicy, round_tick
 
 # Reconnect catch-up and live flushes may overlap on different collector threads.
 _tracking = Lock()
@@ -50,7 +46,6 @@ _UPDATE = """
         oms_result_r=:oms_result_r, oms_be_hit=:oms_be_hit,
         mfe_r=:mfe_r, mae_r=:mae_r,
         excursion_formula=:excursion_formula,
-        grid_state_json=:grid_state_json,
         resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
 """
@@ -60,7 +55,6 @@ _PROGRESS = """
         result_r=:result_r, oms_result_r=:oms_result_r, oms_be_hit=:oms_be_hit,
         mfe_r=:mfe_r, mae_r=:mae_r,
         excursion_formula=:excursion_formula,
-        grid_state_json=:grid_state_json,
         resolution_tf=:resolution_tf, last_checked_ts=:last_checked_ts, updated_at_ms=:updated_at_ms
     WHERE plan_id=:plan_id
 """
@@ -69,7 +63,7 @@ _OPEN = """
         entry_price, sl_price, tp_price, tp1_price, tp1_hit, tp1_hit_at_ms, filled_at_ms,
         filled_bar_ts, result_r, oms_result_r, oms_be_hit, mfe_r, mae_r,
         last_checked_ts, same_bar_conflict, resolved_at_ms, resolved_price,
-        resolution_tf, excursion_formula, grid_state_json,
+        resolution_tf, excursion_formula,
         (SELECT json_extract(meta_json,'$.zone_id') FROM trade_plans p
           WHERE p.plan_id=signal_outcomes.plan_id) AS zone_id,
         (SELECT meta_json FROM trade_plans p
@@ -142,79 +136,6 @@ def _closed_bars(
         expected_open = close_ts + 1
 
 
-def _load_or_init_grid(
-    state: dict[str, Any],
-    policy: StrategyPolicy,
-    *,
-    filling: bool = True,
-) -> tuple[list[dict[str, Any]], float | None]:
-    """Return active grid legs + locked TP1 proceeds, or ([], None) for single-entry plans."""
-    if not policy.enable_multi_order_grid:
-        return [], None
-    saved = state.get("grid_state_json")
-    if isinstance(saved, str) and saved:
-        try:
-            parsed = loads(saved)
-            if isinstance(parsed, dict):
-                raw_saved = parsed.get("legs")
-                raw_tp1 = parsed.get("tp1_r")
-                tp1_r = (
-                    float(raw_tp1)
-                    if isinstance(raw_tp1, (int, float))
-                    and not isinstance(raw_tp1, bool)
-                    and math.isfinite(float(raw_tp1))
-                    else None
-                )
-                if isinstance(raw_saved, list) and len(raw_saved) >= 2:
-                    return [dict(item) for item in raw_saved if isinstance(item, dict)], tp1_r
-                return [], None
-            if isinstance(parsed, list) and len(parsed) >= 2:
-                return [dict(item) for item in parsed if isinstance(item, dict)], None
-        except (JSONDecodeError, ValueError, TypeError):
-            return [], None
-    # Pre-upgrade ACTIVE outcomes have NULL grid_state_json; keep single-entry accounting.
-    if not filling:
-        return [], None
-    raw_meta = state.get("meta_json")
-    if not isinstance(raw_meta, str) or not raw_meta:
-        return [], None
-    try:
-        meta = loads(raw_meta)
-    except (JSONDecodeError, ValueError, TypeError):
-        return [], None
-    if not isinstance(meta, dict):
-        return [], None
-    raw_legs = meta.get("grid_legs")
-    if not isinstance(raw_legs, list) or len(raw_legs) < 2:
-        return [], None
-    direction = "LONG" if state["direction"] == "LONG" else "SHORT"
-    try:
-        allocs = compute_grid_allocations(
-            legs=raw_legs,
-            sl_price=float(state["sl_price"]),
-            direction=direction,
-            total_risk_usdt=1.0,
-            round_trip_cost_rate=policy.round_trip_cost_rate,
-            stop_slippage_rate=0.0,
-            weighting_mode=policy.grid_weighting_mode,
-        )
-    except (KeyError, ValueError, TypeError):
-        return [], None
-    if len(allocs) < 2:
-        return [], None
-    return [
-        {
-            "price": float(a.price),
-            "qty": float(a.qty),
-            "risk": float(a.risk_usdt),
-            "filled": False,
-            "cancelled": False,
-            "tp1_halved": False,
-        }
-        for a in allocs
-    ], None
-
-
 def _advance(
     state: dict[str, Any],
     bar: sqlite3.Row,
@@ -246,29 +167,6 @@ def _advance(
         state.update(status="ACTIVE", filled_at_ms=end, filled_bar_ts=ts)
 
     sign = 1 if state["direction"] == "LONG" else -1
-    grid, tp1_r = _load_or_init_grid(state, policy, filling=filling)
-    if grid:
-        if not state.get("oms_be_hit"):
-            for leg in grid:
-                if not leg["filled"] and not leg["cancelled"]:
-                    lp = float(leg["price"])
-                    touched = (low <= lp) if sign == 1 else (high >= lp)
-                    if touched:
-                        leg["filled"] = True
-        filled_legs = [g for g in grid if g["filled"]]
-        if not filled_legs:
-            grid[0]["filled"] = True
-            filled_legs = [grid[0]]
-        total_qty = sum(float(g["qty"]) for g in filled_legs)
-        entry_avg = (
-            sum(float(g["qty"]) * float(g["price"]) for g in filled_legs) / total_qty
-            if total_qty > 0.0
-            else float(entry)
-        )
-    else:
-        filled_legs = []
-        entry_avg = float(entry)
-    be_stop = entry_avg * (1.0 + sign * (policy.fee_floor + 0.0012))
     favorable, adverse = (high, low) if sign == 1 else (low, high)
     cost = entry * (policy.maker_fee_rate + policy.spread_cost_rate)
     risk = abs(entry - sl) + cost + sl * policy.taker_fee_rate
@@ -286,40 +184,38 @@ def _advance(
     def _net_r(exit_price: float) -> float:
         return (sign * (exit_price - entry) - cost - exit_price * policy.taker_fee_rate) / risk
 
-    def _oms_net_r(exit_price: float, *, remaining: bool = False) -> float:
-        if not filled_legs:
-            return _net_r(exit_price)
-        entry_fee_rate = policy.maker_fee_rate + policy.spread_cost_rate
-        return sum(
-            float(g["qty"])
-            * (0.5 if remaining and g.get("tp1_halved") else 1.0)
-            * (
-                sign * (exit_price - float(g["price"]))
-                - float(g["price"]) * entry_fee_rate
-                - exit_price * policy.taker_fee_rate
-            )
-            for g in filled_legs
+    rec_be: float | None = None
+    rec_mode: str | None = None
+    rec_be_hit = False
+    if (
+        recovery_ts is not None
+        and end > recovery_ts
+        and not state.get("oms_be_hit")
+        and not state.get("tp1_hit")
+    ):
+        rec_be_raw = entry * (1.0 + sign * policy.round_trip_cost_rate)
+        rec_be = (
+            round_tick(rec_be_raw, tick_size, mode="ceil" if sign == 1 else "floor")
+            if tick_size > 0.0
+            else rec_be_raw
         )
-
-    def _dump_grid() -> str:
-        return dumps_str({"legs": grid, "tp1_r": tp1_r})
+        past_be = sign * (close - rec_be) > 0
+        rec_mode = str(state.get("_recovery_be_mode") or ("STOP" if past_be else "TP"))
+        # F14: when protective STOP-mode BE is tighter than SL, check rec_be before SL.
+        if rec_mode == "STOP" and sign * (adverse - rec_be) <= 0:
+            rec_be_hit = True
 
     stop = sign * (adverse - sl) <= 0
     # On the fill bar a favorable wick may precede the entry. Require a confirming close.
     tp1 = state["tp1_price"]
     had_tp1 = bool(state["tp1_hit"])
-    if not stop and tp1 is not None and not had_tp1 and sign * (confirmed - tp1) >= 0:
+    if (
+        not stop
+        and tp1 is not None
+        and not had_tp1
+        and sign * (confirmed - tp1) >= 0
+    ):
         state.update(tp1_hit=1, tp1_hit_at_ms=end)
-        if grid:
-            tp1_r = 0.5 * _oms_net_r(tp1)
-            for leg in filled_legs:
-                leg["tp1_halved"] = True
-            if policy.cancel_unfilled_grid_on_be and sign * (tp1 - be_stop) > 0:
-                for leg in grid:
-                    if not leg["filled"]:
-                        leg["cancelled"] = True
-    if grid:
-        state["grid_state_json"] = _dump_grid()
     price = close
     if stop:
         price = sl
@@ -332,11 +228,14 @@ def _advance(
         state["status"] = "HIT_TP"
 
     static_r = _net_r(price)
-    oms_exit_r = _oms_net_r(price, remaining=(had_tp1 and tp1_r is not None))
-    state["result_r"] = static_r
+    be_stop = entry * (1.0 + sign * (policy.fee_floor + 0.0012))
     tp_hit = sign * (confirmed - tp) >= 0
+    state["result_r"] = static_r
     if state.get("oms_be_hit") and state.get("oms_result_r") is not None:
         state["oms_result_r"] = float(state["oms_result_r"])
+    elif rec_be_hit and rec_be is not None:
+        state["oms_be_hit"] = 1
+        state["oms_result_r"] = _net_r(rec_be)
     elif (
         recovery_ts is not None
         and end >= recovery_ts
@@ -344,62 +243,40 @@ def _advance(
         and not state["tp1_hit"]
         and not stop
     ):
-        rec_be_raw = entry_avg * (1.0 + sign * policy.round_trip_cost_rate)
-        rec_be = (
+        rec_be_raw = entry * (1.0 + sign * policy.round_trip_cost_rate)
+        eff_be = (
             round_tick(rec_be_raw, tick_size, mode="ceil" if sign == 1 else "floor")
             if tick_size > 0.0
             else rec_be_raw
         )
-        past_be = sign * (close - rec_be) > 0
-        if end == recovery_ts and past_be:
-            state["_recovery_be_mode"] = "STOP"
-            state["oms_result_r"] = oms_exit_r
-        elif end == recovery_ts:
-            state["_recovery_be_mode"] = "TP"
-            state["oms_result_r"] = oms_exit_r
+        past_be = sign * (close - eff_be) > 0
+        if end == recovery_ts:
+            state["_recovery_be_mode"] = "STOP" if past_be else "TP"
+            state["oms_result_r"] = static_r
         else:
-            mode = state.get("_recovery_be_mode") or ("STOP" if past_be else "TP")
+            mode = rec_mode or str(state.get("_recovery_be_mode") or ("STOP" if past_be else "TP"))
             be_hit = (
-                sign * (adverse - rec_be) <= 0
+                sign * (adverse - eff_be) <= 0
                 if mode == "STOP"
-                else sign * (favorable - rec_be) >= 0
+                else sign * (favorable - eff_be) >= 0
             )
             if be_hit:
                 state["oms_be_hit"] = 1
-                state["oms_result_r"] = _oms_net_r(rec_be)
-                if grid:
-                    for leg in grid:
-                        if not leg["filled"]:
-                            leg["cancelled"] = True
-                    state["grid_state_json"] = _dump_grid()
+                state["oms_result_r"] = _net_r(eff_be)
             else:
-                state["oms_result_r"] = oms_exit_r
+                state["oms_result_r"] = static_r
     elif tp1 is not None and had_tp1 and sign * (tp1 - be_stop) > 0:
         if not state.get("oms_be_hit") and sign * (adverse - be_stop) <= 0:
             state["oms_be_hit"] = 1
-            if grid:
-                for leg in grid:
-                    if not leg["filled"]:
-                        leg["cancelled"] = True
-                state["grid_state_json"] = _dump_grid()
         second_price = be_stop if state.get("oms_be_hit") else (tp if tp_hit else close)
-        if grid and tp1_r is not None:
-            state["oms_result_r"] = tp1_r + _oms_net_r(second_price, remaining=True)
-        else:
-            state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * _oms_net_r(second_price)
+        state["oms_result_r"] = 0.5 * _net_r(tp1) + 0.5 * _net_r(second_price)
     elif not stop and tp1 is not None and not had_tp1 and state["tp1_hit"]:
         second_price = tp if tp_hit else close
-        if grid and tp1_r is not None:
-            state["oms_result_r"] = tp1_r + _oms_net_r(second_price, remaining=True)
-        else:
-            state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * _oms_net_r(second_price)
+        state["oms_result_r"] = 0.5 * _net_r(tp1) + 0.5 * _net_r(second_price)
     elif had_tp1 and tp1 is not None:
-        if grid and tp1_r is not None:
-            state["oms_result_r"] = tp1_r + oms_exit_r
-        else:
-            state["oms_result_r"] = 0.5 * _oms_net_r(tp1) + 0.5 * oms_exit_r
+        state["oms_result_r"] = 0.5 * _net_r(tp1) + 0.5 * static_r
     else:
-        state["oms_result_r"] = oms_exit_r
+        state["oms_result_r"] = static_r
     if state["status"] == "ACTIVE":
         return False
     state.update(resolved_at_ms=end, resolved_price=price)
@@ -587,14 +464,15 @@ def _missing_prefix_detected(
             if first_native is not None and first_native <= now_ms:
                 return True
             return has_any_5m_after
-        # Verify closed native bars (including a straddling bar covering first_5m)
-        # continuously cover [start, first_5m) without an unhealed hole.
+        # F16: match _closed_bars cutoff (close_ts < first_5m) so a straddling native bar
+        # dropped by _closed_bars does not mask a missing [start, first_5m) prefix.
         if first_5m is not None:
+            until = min(first_5m - 1, now_ms)
             native_rows = writer.fetchall(
                 """SELECT open_ts, close_ts FROM candles
                    WHERE symbol=? AND tf=? AND close_ts>=? AND open_ts<? AND close_ts<=?
                    ORDER BY open_ts""",
-                (symbol, plan_tf, start, first_5m, now_ms),
+                (symbol, plan_tf, start, first_5m, until),
             )
             if not native_rows:
                 return True
@@ -609,6 +487,48 @@ def _missing_prefix_detected(
             return prev_close + 1 < first_5m
         return False
     return has_any_5m_after
+
+
+def _resolve_recovery_params(
+    writer: DBWriter,
+    state: dict[str, Any],
+    policy: StrategyPolicy,
+    now_ms: int,
+) -> tuple[int | None, float]:
+    if not (
+        state["status"] == "ACTIVE"
+        and not state.get("tp1_hit")
+        and state.get("filled_at_ms")
+        and state.get("meta_json")
+    ):
+        return None, 0.0
+    tick_size = 0.0
+    inst_row = writer.fetchone(
+        "SELECT tick_size FROM instruments WHERE symbol=?", (str(state["symbol"]),)
+    )
+    if inst_row is not None and inst_row[0] is not None and float(inst_row[0]) > 0.0:
+        tick_size = float(inst_row[0])
+    trig = recovery_trigger(
+        writer,
+        symbol=str(state["symbol"]),
+        tf=str(state["tf"]),
+        meta_json=str(state["meta_json"]),
+        filled_at_ms=int(state["filled_at_ms"]),
+        as_of_ms=now_ms,
+        is_long=(state["direction"] == "LONG"),
+        stop=float(state["sl_price"]),
+    )
+    if trig is None:
+        return None, tick_size
+    sign = 1 if state["direction"] == "LONG" else -1
+    rec_be_raw = float(state["entry_price"]) * (1.0 + sign * policy.round_trip_cost_rate)
+    rec_be = (
+        round_tick(rec_be_raw, tick_size, mode="ceil" if sign == 1 else "floor")
+        if tick_size > 0.0
+        else rec_be_raw
+    )
+    state["_recovery_be_mode"] = "STOP" if sign * (trig.close - rec_be) > 0 else "TP"
+    return trig.close_ts, tick_size
 
 
 def _advance_closed(
@@ -631,44 +551,13 @@ def _advance_closed(
         return
     bars = _closed_bars(writer, plan, now_ms, catch_up)
     if state["status"] != "PENDING" or not state["zone_id"]:
-        rec_ts: int | None = None
-        tick_size = 0.0
-        if (
-            state["status"] == "ACTIVE"
-            and not state.get("tp1_hit")
-            and state.get("filled_at_ms")
-            and state.get("meta_json")
-        ):
-            inst_row = writer.fetchone(
-                "SELECT tick_size FROM instruments WHERE symbol=?", (str(state["symbol"]),)
-            )
-            if inst_row is not None and inst_row[0] is not None and float(inst_row[0]) > 0.0:
-                tick_size = float(inst_row[0])
-            trig = recovery_trigger(
-                writer,
-                symbol=str(state["symbol"]),
-                tf=str(state["tf"]),
-                meta_json=str(state["meta_json"]),
-                filled_at_ms=int(state["filled_at_ms"]),
-                as_of_ms=now_ms,
-                is_long=(state["direction"] == "LONG"),
-                stop=float(state["sl_price"]),
-            )
-            if trig is not None:
-                rec_ts = trig.close_ts
-                sign = 1 if state["direction"] == "LONG" else -1
-                rec_be_raw = float(state["entry_price"]) * (
-                    1.0 + sign * policy.round_trip_cost_rate
-                )
-                rec_be = (
-                    round_tick(rec_be_raw, tick_size, mode="ceil" if sign == 1 else "floor")
-                    if tick_size > 0.0
-                    else rec_be_raw
-                )
-                state["_recovery_be_mode"] = "STOP" if sign * (trig.close - rec_be) > 0 else "TP"
+        rec_ts, tick_size = _resolve_recovery_params(writer, state, policy, now_ms)
         for bar in bars:
+            prev_status = state["status"]
             if _advance(state, bar, policy, recovery_ts=rec_ts, tick_size=tick_size):
                 break
+            if prev_status == "PENDING" and str(state.get("status")) == "ACTIVE" and rec_ts is None:
+                rec_ts, tick_size = _resolve_recovery_params(writer, state, policy, now_ms)
         return
     step = TF_MS[state["tf"]]
     since = state["last_checked_ts"] or state["created_at_ms"]
@@ -720,9 +609,13 @@ def _advance_closed(
         checked[state["plan_id"]] = end
         if retired:
             return
+    rec_ts, tick_size = _resolve_recovery_params(writer, state, policy, now_ms)
     while bar is not None:
-        if _advance(state, bar, policy):
+        prev_status = state["status"]
+        if _advance(state, bar, policy, recovery_ts=rec_ts, tick_size=tick_size):
             return
+        if prev_status == "PENDING" and str(state.get("status")) == "ACTIVE" and rec_ts is None:
+            rec_ts, tick_size = _resolve_recovery_params(writer, state, policy, now_ms)
         bar = next(bars, None)
 
 
@@ -752,14 +645,12 @@ def track_signals(
                 continue
             orig_checked = state["last_checked_ts"]
             orig_status = state["status"]
-            orig_grid = state["grid_state_json"]
             _advance_closed(writer, checked, cache, plan, state, policy, now_ms, catch_up)
             if state["status"] != "PENDING":
                 checked.pop(state["plan_id"], None)
             if (
                 state["last_checked_ts"] != orig_checked
                 or state["status"] != orig_status
-                or state["grid_state_json"] != orig_grid
             ):
                 state["updated_at_ms"] = state["resolved_at_ms"] or state["last_checked_ts"]
                 if state["status"] == orig_status:

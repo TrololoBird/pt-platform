@@ -48,15 +48,20 @@ def recovery_trigger(
     )
     if not valid_va and chopped_at is None:
         return None
-    previous = None
+    previous: int | None = None
+    first_expected = filled_at_ms // step * step
+    expected_ts: int = first_expected
     for bar in db.fetchall(
         """SELECT open_ts,close_ts,open,close,low,high FROM candles
            WHERE symbol=? AND tf=? AND open_ts>=? AND close_ts<=? ORDER BY open_ts""",
-        (symbol, tf, filled_at_ms // step * step, as_of_ms),
+        (symbol, tf, first_expected, as_of_ms),
     ):
         ts, end, opening, close, low, high = bar
-        if end != ts + step - 1 or ts % step:
-            previous = None
+        if end != ts + step - 1 or ts % step or ts != expected_ts:
+            # Missing candle after fill could have hit SL before trigger; fail closed.
+            return None
+        expected_ts = ts + step
+        if end <= filled_at_ms:
             continue
         if ts > filled_at_ms and (low <= stop if is_long else high >= stop):
             return None

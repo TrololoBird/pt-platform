@@ -1,5 +1,6 @@
 """Same-symbol structural context as of a closed Futures candle."""
 
+import hashlib
 import logging
 import math
 from collections.abc import Mapping, Sequence
@@ -225,7 +226,7 @@ class _ClosedContext:
     liquidity: LiquidityDetectorResult
     native: Frame
     week: Frame | None
-    frvp_sig: tuple[float, str, int, int] = (0.0, "", 0, 0)
+    frvp_sig: bytes = b""
 
 
 class HTFContextCache:
@@ -485,11 +486,14 @@ class HigherTimeframes:
             start = int(bars.open_ts[-1])
             count = len(bars)
             first_open = int(bars.open_ts[0])
-            frvp_sig = (
-                (float(tick_size), vol_tf, len(vol_bars), int(vol_bars.open_ts[-1]))
-                if (vol_bars is not None and len(vol_bars) > 0)
-                else (float(tick_size), vol_tf, 0, 0)
-            )
+            frvp_hash = hashlib.blake2b(digest_size=16)
+            for arr in (bars.open_ts, bars.open, bars.high, bars.low, bars.close, bars.volume):
+                frvp_hash.update(arr.tobytes())
+            frvp_hash.update(f"tick={float(tick_size)};vtf={vol_tf};".encode())
+            if vol_bars is not None and len(vol_bars) > 0:
+                for arr in (vol_bars.open_ts, vol_bars.high, vol_bars.low, vol_bars.volume):
+                    frvp_hash.update(arr.tobytes())
+            frvp_sig = frvp_hash.digest()
             matched_prefix = self._matching_prefix(symbol, tf, bars, prefix)
             if matched_prefix is not None and self._prefix.get((symbol, tf)) is matched_prefix:
                 self._prefix.pop((symbol, tf), None)

@@ -24,7 +24,6 @@ from pt_platform.strategies.common import (
     RejectionFunnel,
     StrategyEvaluation,
     StrategyPolicy,
-    build_price_grid_legs,
     check_stop_and_net_rr,
     round_tick,
     stop_too_few_ticks,
@@ -1002,15 +1001,6 @@ def evaluate_profile_strategy_detailed(
             include_pp_early=pol.enable_pp_early,
         )
         fibo_info = _ath_fibo_confluence(bars, price, float(atr[t]))
-        grid_legs = build_price_grid_legs(
-            entry_price=entry,
-            anchor_price=z.poc if z.kind != "PP" else (z.bottom if sign > 0 else z.top),
-            sl_price=sl,
-            tf=tf,
-            tick_size=tick_size,
-            weighting_mode=pol.grid_weighting_mode,
-            enable_multi_order_grid=pol.enable_multi_order_grid,
-        )
         setup = (
             z.state
             if z.state in ("TRAP", "DOUBLE_TRAP")
@@ -1042,8 +1032,6 @@ def evaluate_profile_strategy_detailed(
             counter_trend_risk_scale=pol.counter_trend_risk_scale,
             pp_split_with_true=pp_split_with_true,
             fibo_confluence=fibo_info,
-            grid_weighting_mode=pol.grid_weighting_mode,
-            grid_legs=list(grid_legs),
             zone_id=z.zone_id,
             zone_epoch=zone_epoch,
             volume_source_tf=z.volume_source_tf or tf,

@@ -82,10 +82,16 @@ ON CONFLICT(symbol, tf, zone_id) DO UPDATE SET
     double_trap_ts = COALESCE(excluded.double_trap_ts, structural_zones.double_trap_ts),
     first_touch_ts = COALESCE(excluded.first_touch_ts, structural_zones.first_touch_ts),
     touches = excluded.touches,
-    original_direction = excluded.original_direction,
+    original_direction = COALESCE(
+        structural_zones.original_direction, excluded.original_direction
+    ),
     flipped_direction = excluded.flipped_direction,
-    original_structure_low = excluded.original_structure_low,
-    original_structure_high = excluded.original_structure_high,
+    original_structure_low = COALESCE(
+        structural_zones.original_structure_low, excluded.original_structure_low
+    ),
+    original_structure_high = COALESCE(
+        structural_zones.original_structure_high, excluded.original_structure_high
+    ),
     impulsive_break = excluded.impulsive_break,
     deepest_contact = excluded.deepest_contact,
     volume_source_tf = excluded.volume_source_tf,
@@ -155,7 +161,7 @@ def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
         flipped_direction=_opt_dir(vals["flipped_direction"]),
         structure_low=_opt_float(vals["structure_low"]),
         structure_high=_opt_float(vals["structure_high"]),
-        first_touch_idx=0 if _opt_int(vals["first_touch_ts"]) is not None else None,
+        first_touch_idx=-10 if _opt_int(vals["first_touch_ts"]) is not None else None,
         impulsive_break=bool(vals["impulsive_break"]),
         val=_opt_float(vals["val"]),
         vah=_opt_float(vals["vah"]),
@@ -250,48 +256,60 @@ def load_active_structural_zones(
     max_confirmed_ts: int | None = None,
     max_updated_ts: int | None = None,
 ) -> list[tuple[LiquidityZone, int, int | None, int | None, int | None]]:
-    """Load persisted active/trap zones with optional causal time bounds."""
-    raw_rows = db.fetchall(
-        """SELECT * FROM structural_zones
-           WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
-             AND (? IS NULL OR start_ts < ?)
-             AND (? IS NULL OR confirmed_ts <= ?)
-             AND (
-                 ? IS NULL
-                 OR updated_at_ms <= ?
-                 OR (
-                     state = 'ACTIVE'
-                     AND swept_ts IS NULL
-                     AND trap_ts IS NULL
-                     AND double_trap_ts IS NULL
-                     AND first_touch_ts IS NULL
-                 )
-             )
-           ORDER BY confirmed_ts ASC""",
-        (
-            symbol,
-            tf,
-            before_open_ts,
-            before_open_ts,
-            max_confirmed_ts,
-            max_confirmed_ts,
-            max_updated_ts,
-            max_updated_ts,
-        ),
-    )
+    """Load persisted active/trap zones with causal historical reconstruction at `as_of_ms`."""
+    if max_updated_ts is None:
+        raw_rows = db.fetchall(
+            """SELECT * FROM structural_zones
+               WHERE symbol=? AND tf=? AND state IN ('ACTIVE', 'TRAP', 'DOUBLE_TRAP')
+                 AND (? IS NULL OR start_ts < ?)
+                 AND (? IS NULL OR confirmed_ts <= ?)
+               ORDER BY confirmed_ts ASC""",
+            (symbol, tf, before_open_ts, before_open_ts, max_confirmed_ts, max_confirmed_ts),
+        )
+    else:
+        raw_rows = db.fetchall(
+            """SELECT * FROM structural_zones
+               WHERE symbol=? AND tf=?
+                 AND (? IS NULL OR start_ts < ?)
+                 AND (? IS NULL OR confirmed_ts <= ?)
+               ORDER BY confirmed_ts ASC""",
+            (symbol, tf, before_open_ts, before_open_ts, max_confirmed_ts, max_confirmed_ts),
+        )
     out: list[tuple[LiquidityZone, int, int | None, int | None, int | None]] = []
     for row in raw_rows:
         vals: dict[str, Any] = dict(row)
         zone, updated = _row_to_zone(row)
-        out.append(
-            (
-                zone,
-                updated,
-                _opt_int(vals["trap_ts"]),
-                _opt_int(vals["double_trap_ts"]),
-                _opt_int(vals["first_touch_ts"]),
-            )
-        )
+        ft_ts = _opt_int(vals["first_touch_ts"])
+        tr_ts = _opt_int(vals["trap_ts"])
+        dt_ts = _opt_int(vals["double_trap_ts"])
+        sw_ts = _opt_int(vals["swept_ts"])
+        if max_updated_ts is not None:
+            events = [t for t in (ft_ts, tr_ts, dt_ts, sw_ts) if t is not None]
+            first_event = min(events) if events else None
+            if updated <= max_updated_ts:
+                if zone.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
+                    continue
+            elif first_event is None and zone.state == "ACTIVE":
+                pass
+            elif first_event is not None and first_event > max_updated_ts:
+                # Reconstruct proven pre-transition ACTIVE state at historical cutoff.
+                zone = replace(
+                    zone,
+                    state="ACTIVE",
+                    direction=zone.original_direction or zone.direction,
+                    flipped_direction=None,
+                    impulsive_break=False,
+                    first_touch_idx=None,
+                    swept_ts=None,
+                    deepest_contact=None,
+                    structure_low=zone.original_structure_low or zone.structure_low,
+                    structure_high=zone.original_structure_high or zone.structure_high,
+                )
+                ft_ts = tr_ts = dt_ts = None
+                updated = min(updated, max_updated_ts)
+            else:
+                continue
+        out.append((zone, updated, tr_ts, dt_ts, ft_ts))
     return out
 
 

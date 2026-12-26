@@ -27,6 +27,7 @@ class _Totals:
     pending: int = 0
     cancelled: int = 0
     missed: int = 0
+    incomplete: int = 0
     active: int = 0
     tp: int = 0
     sl: int = 0
@@ -38,6 +39,7 @@ class _Totals:
     oms_gains: float = 0
     oms_losses: float = 0
     oms_be_saved: int = 0
+    oms_covered: int = 0
     mfe: float = 0
     mae: float = 0
     excursion_count: int = 0
@@ -65,7 +67,8 @@ class _Totals:
             case "EXPIRED_OPEN":
                 self.timed_out += count
             case "INCOMPLETE":
-                self.missed += count
+                self.incomplete += count
+                return
             case other:
                 raise ValueError(f"Unknown outcome status {other}")
         if row["status"] != "ACTIVE":
@@ -77,6 +80,7 @@ class _Totals:
             self.oms_gains += float(vals["oms_gains"])
             self.oms_losses += float(vals["oms_losses"])
             self.oms_be_saved += int(vals["oms_be_saved"])
+            self.oms_covered += int(vals["oms_covered"])
             self.mfe += float(vals["mfe"])
             self.mae += float(vals["mae"])
             self.excursion_count += int(vals["excursion_count"])
@@ -108,6 +112,7 @@ class _Totals:
             pending_count=self.pending,
             cancelled_before_fill_count=self.cancelled,
             expired_no_fill_count=self.missed,
+            incomplete_count=self.incomplete,
             filled_count=g.filled,
             fill_rate_pct=_ratio(100 * g.filled, self.total),
             active_count=self.active,
@@ -127,9 +132,10 @@ class _Totals:
             excursion_count=self.excursion_count,
             fee_denom_excursion_count=self.fee_denom_excursion_count,
             oms_total_net_r=self.oms_gains - self.oms_losses,
-            oms_avg_net_r=_ratio(self.oms_gains - self.oms_losses, g.closed),
+            oms_avg_net_r=_ratio(self.oms_gains - self.oms_losses, self.oms_covered),
             oms_profit_factor_r=_ratio(self.oms_gains, self.oms_losses),
             oms_be_saved_count=self.oms_be_saved,
+            oms_covered_count=self.oms_covered,
         )
 
 
@@ -194,8 +200,13 @@ def load_signal_stats(
                        COALESCE(SUM(o.same_bar_conflict),0) AS conflicts,
                        COALESCE(SUM(MAX(o.result_r, 0)),0) AS gains,
                        COALESCE(SUM(MAX(-o.result_r, 0)),0) AS losses,
-                       COALESCE(SUM(MAX(COALESCE(o.oms_result_r, o.result_r), 0)),0) AS oms_gains,
-                       COALESCE(SUM(MAX(-COALESCE(o.oms_result_r, o.result_r), 0)),0) AS oms_losses,
+                       COALESCE(
+                           SUM(MAX(o.oms_result_r, 0)) FILTER(WHERE o.oms_result_r IS NOT NULL), 0
+                       ) AS oms_gains,
+                       COALESCE(
+                           SUM(MAX(-o.oms_result_r, 0)) FILTER(WHERE o.oms_result_r IS NOT NULL), 0
+                       ) AS oms_losses,
+                       COUNT(*) FILTER(WHERE o.oms_result_r IS NOT NULL) AS oms_covered,
                        COALESCE(SUM(COALESCE(o.oms_be_hit, 0)),0) AS oms_be_saved,
                        COUNT(*) FILTER(WHERE o.excursion_formula='price_risk'
                            AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL) AS excursion_count,

@@ -15,6 +15,7 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import ccxt.async_support as ccxt_async
@@ -220,9 +221,6 @@ class CollectorService:
             setup2_enforce_first_touch_side=config.execution.setup2_enforce_first_touch_side,
             enable_pp_early=config.execution.enable_pp_early,
             enable_mtf_retest_entry=config.execution.enable_mtf_retest_entry,
-            enable_multi_order_grid=config.execution.enable_multi_order_grid,
-            cancel_unfilled_grid_on_be=config.execution.cancel_unfilled_grid_on_be,
-            grid_weighting_mode=config.execution.grid_weighting_mode,
         )
         self._btc_context: dict[str, dict[str, Any]] = {}
         self._higher = HigherTimeframes(self._writer)
@@ -1111,9 +1109,13 @@ class CollectorService:
         inst = self._inst_map.get(c.symbol)
         ticker = self._latest_tickers.get(c.symbol)
         ticker_age = now_ms - ticker.ts_ticker_ms if ticker and ticker.ts_ticker_ms > 0 else None
-        vol_24h = self._fresh_volume_24h(c.symbol, now_ms, 600_000) or (
-            inst.volume_24h_usdt if inst else 0.0
-        )
+        fresh_vol = self._fresh_volume_24h(c.symbol, now_ms, 600_000)
+        if fresh_vol > 0.0:
+            vol_24h = fresh_vol
+            volume_source = "live_ticker"
+        else:
+            vol_24h = inst.volume_24h_usdt if inst else 0.0
+            volume_source = "instrument_catalog"
         liq = self._higher.native_liquidity(
             c.symbol, c.tf, ohlcv, tick_size=inst.tick_size if inst else 0.0
         )
@@ -1173,6 +1175,8 @@ class CollectorService:
         )
         self._btc_context = btc_context(self._writer, bar_close_ts, self._btc_context)
         metrics["btc"] = self._btc_context
+        metrics["volume_source"] = volume_source
+        metrics["volume_age_ms"] = ticker_age
         ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
         disb_val = float(metrics["disbalance"])
         pd_code = int(metrics["peak_dump_code"])
@@ -1237,6 +1241,10 @@ class CollectorService:
         else:
             if chosen:
                 meta = loads(chosen.meta_json)
+                if isinstance(meta, dict):
+                    meta["volume_source"] = volume_source
+                    meta["volume_age_ms"] = ticker_age
+                    chosen = replace(chosen, meta_json=dumps_str(meta))
                 if "ma_confluence" in meta:
                     metrics["ma_confluence"] = meta["ma_confluence"]
                 else:
@@ -1399,22 +1407,10 @@ class CollectorService:
         async with aiohttp.ClientSession() as session:
             while not self._stop_evt.is_set():
                 try:
-                    btc_row = self._writer.fetchone(
-                        "SELECT mark_price FROM latest_quotes WHERE symbol='BTC/USDT:USDT'"
-                    )
-                    btc_mark = (
-                        float(btc_row[0])
-                        if btc_row is not None and btc_row[0] is not None
-                        else None
-                    )
                     await refresh_external_feeds(
                         writer=self._writer,
                         session=session,
-                        binance_btc_mark=btc_mark,
                         cme_session_mode=self._cfg.collector.cme_session_mode,
-                        weekend_cancel_before_open_hours=(
-                            self._cfg.execution.weekend_cancel_before_open_hours
-                        ),
                     )
                 except asyncio.CancelledError:
                     raise

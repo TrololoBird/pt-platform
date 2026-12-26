@@ -40,6 +40,14 @@ def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Executo
     )
     with DBWriter(paths.market_db) as market:
         market.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        market.execute(
+            """INSERT OR REPLACE INTO collector_health(
+                   id,updated_at_ms,symbols_total,symbols_bingx,ws_shards_connected,
+                   ws_shards_total,candles_written,force_orders_written,oi_points_written,
+                   cpu_pct,loop_lag_p95_ms,backfill_complete
+               ) VALUES (1, ?, 1, 1, 1, 1, 1, 0, 0, 1.0, 1.0, 1)""",
+            (_now(),),
+        )
     svc = ExecutorService(
         PlatformConfig(
             tmp_path,
@@ -555,7 +563,7 @@ def test_collector_staleness_blocks_entries_and_cancels_working_orders(
 
     with DBWriter(svc._cfg.dbs.market_db) as market:
         market.execute(
-            """INSERT INTO collector_health(
+            """INSERT OR REPLACE INTO collector_health(
                    id,updated_at_ms,symbols_total,symbols_bingx,ws_shards_connected,
                    ws_shards_total,candles_written,force_orders_written,oi_points_written,
                    cpu_pct,loop_lag_p95_ms,backfill_complete
@@ -645,6 +653,14 @@ def test_empty_default_config_blocks_all_orders_fail_closed(tmp_path: Path) -> N
     )
     with DBWriter(paths.market_db) as market:
         market.init_schema(MARKET_SCHEMA_SQL, migrate_fn=migrate_market_schema)
+        market.execute(
+            """INSERT OR REPLACE INTO collector_health(
+                   id,updated_at_ms,symbols_total,symbols_bingx,ws_shards_connected,
+                   ws_shards_total,candles_written,force_orders_written,oi_points_written,
+                   cpu_pct,loop_lag_p95_ms,backfill_complete
+               ) VALUES (1, ?, 1, 1, 1, 1, 1, 0, 0, 1.0, 1.0, 1)""",
+            (_now(),),
+        )
     svc = ExecutorService(PlatformConfig(tmp_path, paths))
     try:
         svc._gw.position_mode_synced = True
@@ -841,3 +857,10 @@ def test_ws_disconnect_during_reconcile_or_balance_refresh_never_exposes_entry_a
     assert svc._oms.reconciled is False
     assert svc._can_accept_new_entries(_now())[0] is False
     assert svc._last_error in ("reconcile_superseded_by_disconnect", "protection_unverified")
+
+
+def test_f10_empty_collector_health_fails_closed(service: ExecutorService) -> None:
+    with DBWriter(service._cfg.dbs.market_db) as market:
+        market.execute("DELETE FROM collector_health")
+    assert service._collector_stale(_now()) is True
+    assert service._can_accept_new_entries(_now()) == (False, "COLLECTOR_STALE")
