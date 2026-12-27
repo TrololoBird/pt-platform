@@ -123,8 +123,10 @@ LEFT JOIN structural_zone_history h
      WHERE symbol=z.symbol AND tf=z.tf AND zone_id=z.zone_id
  )
 WHERE z.symbol=? AND z.tf=? AND z.zone_id=? AND z.updated_at_ms=?
-  AND (z.state, z.direction, z.bottom, z.top, z.poc, z.val, z.vah, z.first_touch_ts)
-      IS NOT (h.state, h.direction, h.bottom, h.top, h.poc, h.val, h.vah, h.first_touch_ts)
+  AND (z.state, z.direction, z.bottom, z.top, z.poc, z.val, z.vah, z.structure_low,
+       z.structure_high, z.first_touch_ts, z.flipped_direction, z.impulsive_break)
+      IS NOT (h.state, h.direction, h.bottom, h.top, h.poc, h.val, h.vah, h.structure_low,
+              h.structure_high, h.first_touch_ts, h.flipped_direction, h.impulsive_break)
 """
 
 
