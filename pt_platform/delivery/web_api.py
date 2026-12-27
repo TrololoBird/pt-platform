@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -22,12 +23,13 @@ from pt_platform.delivery.decision_trace import (
     indicator_range,
     plan_row_to_dto,
 )
-from pt_platform.delivery.runtime import DeliveryRuntime, update_forming_bar
+from pt_platform.delivery.runtime import DeliveryRuntime, IndicatorBundle, update_forming_bar
 from pt_platform.delivery.schemas import (
     API_BUILD,
     BuildInfoDto,
     CandleBar,
     CandlesResponse,
+    CourseDto,
     DecisionTraceResponse,
     DisbalanceDto,
     DisbalancePointDto,
@@ -57,6 +59,9 @@ from pt_platform.delivery.schemas import (
     TradesSummaryResponse,
 )
 from pt_platform.delivery.signal_stats import load_signal_stats
+from pt_platform.indicators.common import FloatArr
+from pt_platform.indicators.divergences import rsi_trendline
+from pt_platform.indicators.profile_context import course_factors
 from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -158,6 +163,37 @@ def _validate_market(market: str) -> MarketKind:
     if m == "futures":
         return "futures"
     raise HTTPException(status_code=400, detail=f"Unsupported market: {market}")
+
+
+def _course_layers(bundle: IndicatorBundle, enabled: set[str]) -> CourseDto | None:
+    if not enabled.intersection({"ma200", "ema200", "bb", "rsi", "macd"}):
+        return None
+
+    def samples(values: FloatArr) -> list[float | None]:
+        return [float(v) if isfinite(v) else None for v in values]
+
+    bars = bundle.ohlcv
+    data = CourseDto(time=(bars.open_ts // 1000).tolist())
+    if enabled.intersection({"ma200", "ema200", "bb"}):
+        factors = course_factors(bars.close)
+        if "ma200" in enabled:
+            data.ma200 = samples(factors.ma200)
+        if "ema200" in enabled:
+            data.ema200 = samples(factors.ema200)
+        if "bb" in enabled:
+            data.bb_upper = samples(factors.upper)
+            data.bb_lower = samples(factors.lower)
+    div = bundle.div
+    if "rsi" in enabled:
+        data.rsi = samples(div.rsi)
+        data.rsi_trend = [
+            point.line_value for point in rsi_trendline(div.rsi, bars.close, bundle.tf)
+        ]
+    if "macd" in enabled:
+        data.macd = samples(div.macd)
+        data.signal = samples(div.macd_signal)
+        data.histogram = samples(div.macd - div.macd_signal)
+    return data
 
 
 def _compute_indicators_sync(
@@ -335,6 +371,7 @@ def _compute_indicators_sync(
         heatmap_bands=hm_dtos,
         divergences=div_dtos,
         neon_channel=neon_dto,
+        course=_course_layers(bundle, enabled),
         disbalance=disb_dto,
         peak_dump=pd_dto,
         reversal=rev_dto,
@@ -506,7 +543,10 @@ def create_app(
         tf: str = "1h",
         market: str = "futures",
         limit: Annotated[int, Query(ge=20, le=1000)] = CANONICAL_CALC_WINDOW,
-        layers: str = "liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal",
+        layers: str = (
+            "liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal,"
+            "ma200,ema200,bb,rsi,macd"
+        ),
     ) -> IndicatorsResponse:
         m_lit = _validate_market(market)
         eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
@@ -627,8 +667,11 @@ def create_app(
     @app.get("/api/spot-plans", response_model=SpotPlansResponse)
     async def get_spot_plans(
         capital_usdt: Annotated[float, Query(gt=0.0, le=100_000_000.0)] = 3_000.0,
+        bingx_only: bool = False,
     ) -> SpotPlansResponse:
-        return await _run_offloaded(lambda: _rt().load_spot_plans(capital_usdt=capital_usdt))
+        return await _run_offloaded(
+            lambda: _rt().load_spot_plans(capital_usdt=capital_usdt, bingx_only=bingx_only)
+        )
 
     @app.post("/api/focus", response_model=FocusState)
     async def set_focus(req: FocusRequest) -> FocusState:

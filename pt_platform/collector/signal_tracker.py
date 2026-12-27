@@ -464,28 +464,38 @@ def _missing_prefix_detected(
             if first_native is not None and first_native <= now_ms:
                 return True
             return has_any_5m_after
+        if first_5m is None:
+            expected = first_native_expected
+            params = (symbol, plan_tf, expected, now_ms, now_ms)
+            for ts, end, low, high, _, _ in writer.fetchall_tuples(_BARS, params):
+                if ts != expected:
+                    return True
+                tp = plan["tp_price"]
+                target_hit = high >= tp if plan["direction"] == "LONG" else low <= tp
+                if low <= plan["entry_price"] <= high or target_hit:
+                    return False
+                expected = end + 1
+            return expected + tf_step - 1 <= now_ms
         # F16: match _closed_bars cutoff (close_ts < first_5m) so a straddling native bar
         # dropped by _closed_bars does not mask a missing [start, first_5m) prefix.
-        if first_5m is not None:
-            until = min(first_5m - 1, now_ms)
-            native_rows = writer.fetchall(
-                """SELECT open_ts, close_ts FROM candles
-                   WHERE symbol=? AND tf=? AND close_ts>=? AND open_ts<? AND close_ts<=?
-                   ORDER BY open_ts""",
-                (symbol, plan_tf, start, first_5m, until),
-            )
-            if not native_rows:
+        until = min(first_5m - 1, now_ms)
+        native_rows = writer.fetchall(
+            """SELECT open_ts, close_ts FROM candles
+               WHERE symbol=? AND tf=? AND close_ts>=? AND open_ts<? AND close_ts<=?
+               ORDER BY open_ts""",
+            (symbol, plan_tf, start, first_5m, until),
+        )
+        if not native_rows:
+            return True
+        if int(native_rows[0][0]) > first_native_expected:
+            return True
+        prev_close = int(native_rows[0][1])
+        for nrow in native_rows[1:]:
+            n_open, n_close = int(nrow[0]), int(nrow[1])
+            if n_open != prev_close + 1:
                 return True
-            if int(native_rows[0][0]) > first_native_expected:
-                return True
-            prev_close = int(native_rows[0][1])
-            for nrow in native_rows[1:]:
-                n_open, n_close = int(nrow[0]), int(nrow[1])
-                if n_open != prev_close + 1:
-                    return True
-                prev_close = n_close
-            return prev_close + 1 < first_5m
-        return False
+            prev_close = n_close
+        return prev_close + 1 < first_5m
     return has_any_5m_after
 
 

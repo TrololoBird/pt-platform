@@ -363,8 +363,13 @@ def test_retry_released_claim_and_cancel_persistent_entry(tmp_path: Path) -> Non
     with DBWriter(paths.market_db) as market:
         import time
 
-        market.execute("CREATE TABLE collector_health (id INTEGER PRIMARY KEY, updated_at_ms INT)")
-        market.execute("INSERT INTO collector_health VALUES (1, ?)", (int(time.time() * 1000),))
+        market.execute(
+            """CREATE TABLE collector_health (id INTEGER PRIMARY KEY, updated_at_ms INT,
+               backfill_complete INT, degraded INT, pending_evaluations INT)"""
+        )
+        market.execute(
+            "INSERT INTO collector_health VALUES (1, ?, 1, 0, 0)", (int(time.time() * 1000),)
+        )
         market.execute("CREATE TABLE signal_outcomes(plan_id TEXT PRIMARY KEY, status TEXT)")
         market.execute("INSERT INTO signal_outcomes VALUES ('plan', 'PENDING')")
         service = ExecutorService(PlatformConfig(base_dir=tmp_path, dbs=paths))

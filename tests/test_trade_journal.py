@@ -147,6 +147,7 @@ def test_snapshot_uses_receipt_time_and_skips_zero_or_ambiguous_positions(tmp_pa
             account_id="A",
             mode="LIVE",
             hedged=False,
+            request_started_ms=40,
             observed_at_ms=42,
         )
         assert [tuple(r) for r in writer.fetchall("SELECT * FROM position_marks")] == [
@@ -252,6 +253,9 @@ def test_load_trades_summary_keeps_completed_plan_when_newer_position_open(tmp_p
         assert summary.total_trades == 1
         assert summary.net_pnl_usdt == 20.0
         assert summary.trades[0].trade_id == "t1"
+        with DBWriter(dbs.execution_db) as writer:
+            writer.execute("DELETE FROM positions")
+        assert runtime.load_trades_summary().total_trades == 1
     finally:
         runtime.close()
 

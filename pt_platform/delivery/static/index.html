@@ -371,6 +371,12 @@
               <label class="layer-item" title="Уровни POC/VA, ПереПриор (ПП), Ловушки и Склейки"><input id="layer-liquidity" type="checkbox" checked /><span class="swatch sw-teal"></span><span>PT Liquidity (POC/VA · ПП · Ловушки · Склейки)</span></label>
               <label class="layer-item" title="Информационные зоны раннего ПереПриора (PP_EARLY). По умолчанию исключены из входов/целей (управляются флагом enable_pp_early)."><input id="layer-early_pp" type="checkbox" /><span class="swatch sw-muted"></span><span>Ранний ПП (инфо)</span></label>
               <label class="layer-item" id="layer-htf-1d-wrap"><input id="layer-htf_1d" type="checkbox" /><span class="swatch sw-indigo"></span><span>Старшие зоны (1D)</span></label>
+              <div class="layer-group-title layer-group-sep">Контекст курса (MA/EMA 200 · BB · RSI/MACD)</div>
+              <label class="layer-item"><input id="layer-ma200" type="checkbox" /><span class="swatch sw-amber"></span><span>MA 200</span></label>
+              <label class="layer-item"><input id="layer-ema200" type="checkbox" /><span class="swatch sw-cyan"></span><span>EMA 200</span></label>
+              <label class="layer-item"><input id="layer-bb" type="checkbox" /><span class="swatch sw-purple"></span><span>BB (20, 2)</span></label>
+              <label class="layer-item"><input id="layer-rsi" type="checkbox" /><span class="swatch sw-purple"></span><span>RSI (14) · трендовая линия</span></label>
+              <label class="layer-item"><input id="layer-macd" type="checkbox" /><span class="swatch sw-sky"></span><span>MACD (12, 26, 9)</span></label>
               <div class="layer-group-title layer-group-sep">Вспомогательный анализ терминала</div>
               <div class="layer-group-note">Дополнительный контекст (VRVP, Channel, Disbalance, Heatmap, Peak &amp; Dump, OrderBook Radar, Spot Reversal) — не является фильтром входа основы.</div>
               <label class="layer-item" title="Оценка по видимым свечам с равномерным распределением объёма внутри диапазона"><input id="layer-vrvp" type="checkbox" checked /><span class="swatch sw-gold"></span><span>Видимый профиль (VRVP)</span></label>
@@ -422,8 +428,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=de0c4f106b9b"></script>
+  <script src="/static/primitives.js?v=7a0877dabeb8"></script>
   <script src="/static/signal-stats.js?v=b9179ea83391"></script>
-  <script src="/static/app.js?v=36edbe39cd35"></script>
+  <script src="/static/app.js?v=6da5d4f06e17"></script>
 </body>
 </html>

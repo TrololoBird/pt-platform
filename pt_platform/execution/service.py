@@ -21,7 +21,7 @@ from typing import cast
 
 import ccxt
 
-from pt_platform.config import PlatformConfig
+from pt_platform.config import COLLECTOR_MAX_FUTURE_MS, COLLECTOR_PENDING_LIMIT, PlatformConfig
 from pt_platform.core.types import OrderStatus, TradePlan
 from pt_platform.execution.bingx_gateway import BingXGateway
 from pt_platform.execution.entry_policy import intraday_slot_blocked, profile_rejection
@@ -326,17 +326,23 @@ class ExecutorService:
     def _collector_stale(self, now_ms: int) -> bool:
         max_stale_ms = self._cfg.execution.max_collector_stale_s * 1000.0
         if not math.isfinite(max_stale_ms) or max_stale_ms <= 0.0:
-            return False
+            return True
         try:
             row = self._market_pool.fetchone(
-                "SELECT updated_at_ms FROM collector_health ORDER BY updated_at_ms DESC LIMIT 1;"
+                """SELECT updated_at_ms, backfill_complete, degraded, pending_evaluations
+                   FROM collector_health WHERE id=1"""
             )
         except sqlite3.OperationalError as exc:
             LOGGER.warning("Collector health check failed: %s", exc)
             return True
         if row is None or row["updated_at_ms"] is None:
             return True
-        return (now_ms - int(row["updated_at_ms"])) > max_stale_ms
+        return (
+            not -COLLECTOR_MAX_FUTURE_MS <= now_ms - row["updated_at_ms"] <= max_stale_ms
+            or row["backfill_complete"] != 1
+            or row["degraded"] != 0
+            or row["pending_evaluations"] >= COLLECTOR_PENDING_LIMIT
+        )
 
     def _cancelled_entry_plans(self) -> frozenset[str]:
         rows = self._writer.fetchall(

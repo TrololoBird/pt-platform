@@ -965,6 +965,7 @@ def test_spot_planner_excludes_macro_floor_only_and_uses_real_levels(
         spot_db, capital_usdt=1_000.0, pool_weights=(0.3, 0.3, 0.4), monitoring_denylist=()
     )
     assert [p["symbol"] for p in plans] == ["REAL/USDT"]
+    assert not spot_planner.build_spot_pool_plans(spot_db, bingx_only=True, limit=1)
     real = plans[0]
     assert real["status"] == "NO_DEEPER_STRUCTURAL_LEVELS"
     assert [(p["target_price"], p["level_source"]) for p in real["pools"]] == [

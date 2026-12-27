@@ -149,25 +149,31 @@ class StopRisk:
     qty: float
     sign: int
     ceiling: Decimal
+    stop_bound: float
 
-    def money(self, stop: float) -> Decimal:
+    def money(self, stop: float, *, qty: float | None = None) -> Decimal:
         if parse_positive_float(stop) is None:
             raise ValueError("Invalid stop price")
         adverse = (Decimal(str(self.entry)) - Decimal(str(stop))) * self.sign
-        return max(Decimal(0), adverse) * Decimal(str(self.qty))
+        return max(Decimal(0), adverse) * Decimal(str(self.qty if qty is None else qty))
+
+    def allows(self, stop: float) -> bool:
+        return self.money(stop) <= self.ceiling and self.sign * (stop - self.stop_bound) >= 0
 
     def confirm(self, stop: float) -> None:
-        risk = self.money(stop)
-        if risk > self.ceiling:
+        if not self.allows(stop):
             raise ValueError("R-46: stop would increase confirmed monetary risk")
+        risk = self.money(stop)
         cursor = self.writer.execute(
-            """UPDATE orders SET confirmed_money_risk=?,sl_price=?
+            """UPDATE orders SET planned_sl_price=COALESCE(planned_sl_price,sl_price),
+                      confirmed_qty=?,confirmed_money_risk=?,confirmed_sl=?,sl_price=?
                WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
                  AND plan_id=? AND role='ENTRY' AND owner='BOT'""",
-            (str(risk), stop, *self.scope),
+            (self.qty, str(risk), stop, stop, *self.scope),
         )
         if not cursor.rowcount:
             raise ValueError("Missing BOT entry for confirmed stop")
+        self.stop_bound = stop
         self.ceiling = risk
 
 
@@ -180,7 +186,10 @@ def load_stop_risk(
     format_stop: Callable[[float, float], float],
 ) -> StopRisk:
     rows = writer.fetchall(
-        """SELECT o.confirmed_money_risk, o.sl_price, o.avg_price,
+        """SELECT o.confirmed_money_risk, o.confirmed_qty, o.avg_price,
+                  COALESCE(o.confirmed_sl,o.sl_price) AS confirmed_sl,
+                  o.amount AS planned_qty, COALESCE(o.planned_sl_price,o.sl_price) AS planned_sl,
+                  SUM(f.amount) AS filled_qty,
                   SUM(f.price * f.amount) / SUM(f.amount) AS fill_avg
            FROM orders o JOIN fills f USING(account_id, mode, symbol, position_side)
            WHERE o.account_id=? AND o.mode=? AND o.symbol=? AND o.position_side=?
@@ -191,21 +200,27 @@ def load_stop_risk(
            GROUP BY o.client_order_id""",
         scope,
     )
-    if not rows:
-        raise ValueError("Missing linked entry fills for stop risk")
-    entry = position_entry or parse_positive_float(rows[0]["avg_price"])
+    if len(rows) != 1:
+        raise ValueError("Missing or ambiguous linked entry fills for stop risk")
+    row = rows[0]
+    entry = position_entry or parse_positive_float(row["avg_price"])
     if entry is None:
-        entry = parse_positive_float(rows[0]["fill_avg"])
-    if entry is None or parse_positive_float(qty) is None:
+        entry = parse_positive_float(row["fill_avg"])
+    planned_qty = parse_positive_float(row["planned_qty"])
+    planned_sl = parse_positive_float(row["planned_sl"])
+    if entry is None or parse_positive_float(qty) is None or not planned_qty or not planned_sl:
         raise ValueError("Missing position basis for stop risk")
-    guard = StopRisk(writer, scope, entry, qty, sign, Decimal(0))
-    limits = [
-        Decimal(str(row["confirmed_money_risk"])) for row in rows
-        if row["confirmed_money_risk"] is not None
-    ]
-    if any(not limit.is_finite() or limit < 0 for limit in limits):
-        raise ValueError("Invalid confirmed stop risk")
-    guard.ceiling = (
-        min(limits) if limits else guard.money(format_stop(float(rows[0]["sl_price"]), entry))
-    )
+    planned_stop = format_stop(planned_sl, entry)
+    guard = StopRisk(writer, scope, entry, qty, sign, Decimal(0), planned_stop)
+    guard.ceiling = guard.money(planned_stop, qty=planned_qty)
+    if row["confirmed_money_risk"] is not None:
+        limit = Decimal(str(row["confirmed_money_risk"]))
+        confirmed_sl = parse_positive_float(row["confirmed_sl"])
+        if not limit.is_finite() or limit < 0 or confirmed_sl is None:
+            raise ValueError("Invalid confirmed stop risk")
+        guard.stop_bound = confirmed_sl
+        # Legacy confirmations lack quantity. A smaller remainder proves an exit.
+        prior_qty = row["confirmed_qty"]
+        if (prior_qty is not None and qty <= prior_qty) or qty < row["filled_qty"] - 1e-8:
+            guard.ceiling = min(guard.ceiling, limit)
     return guard

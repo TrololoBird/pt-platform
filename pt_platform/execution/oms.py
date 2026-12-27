@@ -783,18 +783,15 @@ class OrderManagementSystem:
                     entry_ids=entries,
                 )
 
-            def _sl_allowed(cand: float) -> bool:
-                return guard.money(cand) <= guard.ceiling
-
             def verified(snapshot: list[dict[str, Any]]) -> Coverage:
                 result = coverage(snapshot)
                 observed = result.verified_price
-                if role == "SL" and observed is not None and _sl_allowed(observed):
+                if role == "SL" and observed is not None and guard.allows(observed):
                     guard.confirm(observed)
                 return result
 
             existing = verified(orders)
-            if role == "SL" and not _sl_allowed(price):
+            if role == "SL" and not guard.allows(price):
                 raise ValueError("R-46: stop would increase confirmed monetary risk")
             if existing.foreign:
                 raise ValueError(f"Unlinked {role} blocks replacement")
@@ -901,7 +898,7 @@ class OrderManagementSystem:
                     raise
                 if err_kind == GatewayErrorKind.REJECT and fallback_sl_price is not None:
                     fb = format_stop(fallback_sl_price, guard.entry)
-                    if fb != price and fb > 0 and _sl_allowed(fb):
+                    if fb != price and fb > 0 and guard.allows(fb):
                         LOGGER.warning(
                             "SL %s rejected on %s (%s); attempting fallback SL %s",
                             price,
@@ -1689,7 +1686,7 @@ class OrderManagementSystem:
         pos_rows = self._writer.fetchall(
             """
             SELECT symbol, position_side, amount, entry_price, mark_price,
-                   mark_updated_at_ms
+                   mark_updated_at_ms, side, opened_at_ms
             FROM positions
             WHERE account_id = ? AND mode = ? AND amount > 0;
             """,
@@ -1742,8 +1739,9 @@ class OrderManagementSystem:
             sampled_row = self._writer.fetchone(
                 """SELECT mark_price, observed_at_ms FROM position_marks
                    WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
+                     AND side=? AND observed_at_ms >= ?
                    ORDER BY observed_at_ms DESC LIMIT 1;""",
-                (self.account_id, self.mode, s, ps),
+                (self.account_id, self.mode, s, ps, r["side"], r["opened_at_ms"]),
             )
             sampled_ts = int(sampled_row["observed_at_ms"] or 0) if sampled_row is not None else 0
             sampled_mark = (
@@ -1801,7 +1799,7 @@ class OrderManagementSystem:
     def compute_portfolio_risk(self, *, now_ms: int) -> tuple[float, float]:
         """Compute non-BE concurrent risk USDT and 7-day realized loss USDT from execution.db."""
         pos_rows = self._writer.fetchall(
-            """SELECT symbol, position_side, side, amount, entry_price, sl_price
+            """SELECT symbol, position_side, side, amount, entry_price
                FROM positions
                WHERE account_id = ? AND mode = ? AND amount > 0;""",
             (self.account_id, self.mode),
@@ -1835,40 +1833,41 @@ class OrderManagementSystem:
             pos_qty_remaining[key] = pos_qty_remaining.get(key, 0.0) + amt
             entry = parse_positive_float(r["entry_price"])
             if entry is None:
+                # Pre-trade validation rejects non-finite risk even with the cap disabled.
+                open_risk = math.inf
                 continue
             side = str(r["side"] or "").upper()
             if side not in ("LONG", "SHORT"):
                 open_risk += amt * entry
                 continue
-            sl = parse_positive_float(r["sl_price"])
-            covered = amt
-            if sl is None:
-                origin, meta = self._prove_position_ownership(
-                    symbol=sym, position_side=ps,
-                    direction="LONG" if side == "LONG" else "SHORT", contracts=amt,
-                )
-                if origin != "INTERNAL" or meta is None:
-                    open_risk += amt * entry
-                    continue
-                close_side = "SELL" if side == "LONG" else "BUY"
-                stops = self._writer.fetchone(
-                    """SELECT SUM(remaining) AS qty, MIN(trigger_px) AS lowest,
-                              MAX(trigger_px) AS highest
-                       FROM (
-                           SELECT MAX(amount - filled, 0.0) AS remaining,
-                                  COALESCE(NULLIF(sl_price, 0), NULLIF(price, 0)) AS trigger_px
-                           FROM orders
-                           WHERE account_id = ? AND mode = ? AND symbol = ? AND position_side = ?
-                             AND owner = 'BOT' AND role = 'SL' AND reduce_only = 1
-                             AND side = ? AND plan_id = ? AND status IN ('WORKING', 'SUBMITTED')
-                       ) WHERE remaining > 0 AND trigger_px > 0;""",
-                    (self.account_id, self.mode, sym, ps, close_side, meta[0]),
-                )
-                if stops is None or stops["qty"] is None:
-                    open_risk += amt * entry
-                    continue
-                covered = min(amt, float(stops["qty"]))
-                sl = float(stops["lowest" if side == "LONG" else "highest"])
+            origin, meta = self._prove_position_ownership(
+                symbol=sym, position_side=ps,
+                direction="LONG" if side == "LONG" else "SHORT", contracts=amt,
+            )
+            if origin != "INTERNAL" or meta is None:
+                open_risk += amt * entry
+                continue
+            close_side = "SELL" if side == "LONG" else "BUY"
+            stops = self._writer.fetchone(
+                """SELECT SUM(remaining) AS qty, MIN(trigger_px) AS lowest,
+                          MAX(trigger_px) AS highest
+                   FROM (
+                       SELECT MAX(amount - filled, 0.0) AS remaining,
+                              COALESCE(NULLIF(sl_price, 0), NULLIF(price, 0)) AS trigger_px
+                       FROM orders
+                       WHERE account_id = ? AND mode = ? AND symbol = ? AND position_side = ?
+                         AND owner = 'BOT' AND role = 'SL' AND reduce_only = 1
+                         AND side = ? AND plan_id = ? AND status = 'WORKING'
+                         AND order_type = 'STOP_MARKET' AND exchange_order_id IS NOT NULL
+                         AND TRIM(exchange_order_id) <> ''
+                   ) WHERE remaining > 0 AND trigger_px > 0;""",
+                (self.account_id, self.mode, sym, ps, close_side, meta[0]),
+            )
+            if stops is None or stops["qty"] is None:
+                open_risk += amt * entry
+                continue
+            covered = min(amt, float(stops["qty"]))
+            sl = float(stops["lowest" if side == "LONG" else "highest"])
             loss = entry - sl if side == "LONG" else sl - entry
             open_risk += covered * max(loss, 0.0) + (amt - covered) * entry
         non_term_statuses = frozenset(
@@ -2648,10 +2647,10 @@ class OrderManagementSystem:
                             )
                         else:
                             self._writer.execute(
-                                """UPDATE orders SET tp1_sent=1,sl_price=?,protection_pending=?
+                                """UPDATE orders SET tp1_sent=1,protection_pending=?
                                 WHERE account_id=? AND mode=?
                                     AND symbol=? AND position_side=? AND client_order_id=?""",
-                                (orig_sl, 0 if ok else 1, *args),
+                                (0 if ok else 1, *args),
                             )
 
     async def process_recovery_be(self, broken_plan_ids: Set[str]) -> int:

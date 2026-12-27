@@ -1048,16 +1048,14 @@ class DeliveryRuntime:
                 """SELECT o.symbol, o.position_side, o.plan_id
                    FROM orders o
                    JOIN executor_heartbeat h ON o.account_id=h.account_id AND o.mode=h.mode
-                   JOIN positions p ON p.account_id=o.account_id AND p.mode=o.mode
-                     AND p.symbol=o.symbol AND p.position_side=o.position_side AND p.amount > 0
+                   LEFT JOIN (
+                       SELECT account_id, mode, symbol, position_side, plan_id,
+                              SUM(amount) closed_qty
+                       FROM trades_pnl GROUP BY account_id, mode, symbol, position_side, plan_id
+                   ) t ON t.account_id=o.account_id AND t.mode=o.mode AND t.symbol=o.symbol
+                     AND t.position_side=o.position_side AND t.plan_id=o.plan_id
                    WHERE h.id=1 AND o.mode=? AND o.role='ENTRY' AND o.owner='BOT'
-                     AND o.filled > 0 AND o.plan_id IS NOT NULL
-                     AND o.filled > COALESCE((
-                       SELECT SUM(t.amount) FROM trades_pnl t
-                       WHERE t.account_id=o.account_id AND t.mode=o.mode
-                         AND t.symbol=o.symbol AND t.position_side=o.position_side
-                         AND t.plan_id=o.plan_id
-                     ), 0.0) + 1e-8""",
+                     AND o.plan_id IS NOT NULL AND o.filled > COALESCE(t.closed_qty, 0) + 1e-8""",
                 (ex_tel.mode,),
             )
             open_plan_ids = {
@@ -1193,7 +1191,9 @@ class DeliveryRuntime:
             )
         return out
 
-    def load_spot_plans(self, *, capital_usdt: float = 3_000.0) -> SpotPlansResponse:
+    def load_spot_plans(
+        self, *, capital_usdt: float = 3_000.0, bingx_only: bool = False,
+    ) -> SpotPlansResponse:
         weights = self.cfg.execution.spot_pool_weights
         denylist = (
             self.cfg.execution.monitoring_denylist
@@ -1204,6 +1204,7 @@ class DeliveryRuntime:
             self.market_pool,
             capital_usdt=capital_usdt,
             pool_weights=weights,
+            bingx_only=bingx_only,
             monitoring_denylist=denylist,
         )
         return SpotPlansResponse(

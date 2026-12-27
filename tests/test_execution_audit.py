@@ -2,7 +2,6 @@
 
 import asyncio
 import math
-import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -28,11 +27,11 @@ def service(tmp_path: Path) -> Iterator[ExecutorService]:
     paths = DatabasePaths(tmp_path / "m.db", tmp_path / "e.db", tmp_path / "d.db")
     with DBWriter(paths.market_db) as market:
         market.execute(
-            "CREATE TABLE collector_health (id INTEGER PRIMARY KEY, updated_at_ms INTEGER NOT NULL)"
+            """CREATE TABLE collector_health (id INTEGER PRIMARY KEY, updated_at_ms INTEGER,
+               backfill_complete INTEGER, degraded INTEGER, pending_evaluations INTEGER)"""
         )
         market.execute(
-            "INSERT INTO collector_health (id, updated_at_ms) VALUES (1, ?)",
-            (int(time.time() * 1000),),
+            "INSERT INTO collector_health VALUES (1, 1000000, 1, 0, 0)"
         )
     svc = ExecutorService(
         PlatformConfig(tmp_path, paths, execution=ExecutionConfig(kill_switch=False))
@@ -624,20 +623,20 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
     assert gw.is_market_delisting_or_monitoring("OK/USDT:USDT") is False
     asyncio.run(gw.close())
 
-    # OMS compute_portfolio_risk ignores BE position and counts non-BE + weekly loss
+    # Only proven SL coverage reduces portfolio risk.
     now_ms = 1_700_000_000_000
     with DBWriter(tmp_path / "exec_risk.db") as writer:
         ensure_execution_schema(writer)
         oms = OrderManagementSystem(writer=writer, gateway=_StubGateway())
         with writer.transaction() as conn:
-            # BE LONG position (sl >= entry) -> 0.0 concurrent risk
+            # Cached BE LONG without a working stop counts as 200 USDT.
             conn.execute(
                 """INSERT INTO positions (account_id, mode, symbol, position_side, side, amount,
                    entry_price, sl_price, updated_at_ms)
                    VALUES (?, ?, 'BTC/USDT:USDT', 'BOTH', 'LONG', 2.0, 100.0, 100.2, ?)""",
                 (oms.account_id, oms.mode, now_ms),
             )
-            # Non-BE SHORT position (sl > entry): 1.0 * (105 - 100) = 5.0 risk
+            # Cached SHORT stop without proof counts as 100 USDT.
             conn.execute(
                 """INSERT INTO positions (account_id, mode, symbol, position_side, side, amount,
                    entry_price, sl_price, updated_at_ms)
@@ -690,31 +689,30 @@ def test_margin_liquidation_slippage_portfolio_caps_and_delisting_guards(tmp_pat
                 account_id=oms.account_id,
                 mode=oms.mode,
             )
-        # F10: filled ENTRY order with NULL positions.sl_price and no WORKING/SUBMITTED SL
-        # counts conservatively as full notional (10.0), so 5.0 + 10.0 = 15.0.
+        # All three positions initially lack a confirmed stop.
         open_risk, weekly_loss = oms.compute_portfolio_risk(now_ms=now_ms)
-        assert open_risk == pytest.approx(15.0)
+        assert open_risk == pytest.approx(310.0)
         assert weekly_loss == pytest.approx(12.5)
         with writer.transaction() as conn:
             conn.execute(
                 """INSERT INTO orders (
                     client_order_id, account_id, mode, plan_id, symbol, position_side, side,
                     order_type, owner, role, reduce_only, status, price, amount, filled,
-                    created_at_ms, updated_at_ms
+                    exchange_order_id, created_at_ms, updated_at_ms
                 ) VALUES (
                     'pt_xrp_sl1', ?, ?, 'plan_xrp_1', 'XRP/USDT:USDT', 'BOTH', 'SELL',
-                    'STOP_MARKET', 'BOT', 'SL', 1, 'WORKING', 0.9, 10.0, 0.0, ?, ?
+                    'STOP_MARKET', 'BOT', 'SL', 1, 'WORKING', 0.9, 10.0, 0.0, 'xrp_sl', ?, ?
                 )""",
                 (oms.account_id, oms.mode, now_ms, now_ms),
             )
         open_risk, weekly_loss = oms.compute_portfolio_risk(now_ms=now_ms)
-        assert open_risk == pytest.approx(6.0)
+        assert open_risk == pytest.approx(301.0)
         assert weekly_loss == pytest.approx(12.5)
         writer.execute(
             "UPDATE orders SET price=1.01 WHERE client_order_id='pt_xrp_sl1'"
         )
         open_risk_be, _ = oms.compute_portfolio_risk(now_ms=now_ms)
-        assert open_risk_be == pytest.approx(5.0)
+        assert open_risk_be == pytest.approx(300.0)
 
 
 def test_gateway_ensure_leverage_idempotent_and_rejects_errors() -> None:

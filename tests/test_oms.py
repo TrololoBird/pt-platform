@@ -1166,6 +1166,7 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
             symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
         )[2] == 200.0
 
+        writer.execute("UPDATE positions SET opened_at_ms=?", (base_ms,))
         with writer.transaction() as conn:
             record_position_mark(
                 conn, "bingx_live", "LIVE", "ETH/USDT:USDT", "BOTH", "LONG", base_ms + 1_000, 150.0
@@ -1180,7 +1181,18 @@ def test_fresh_position_marks_immediately_reflected_in_exposure(tmp_path: Path) 
             account_id="bingx_live",
             mode="LIVE",
             hedged=False,
+            request_started_ms=base_ms + 1_500,
             observed_at_ms=base_ms + 2_000,
+        )
+        assert oms.compute_reserved_risk(
+            symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
+        )[2] == 320.0
+        writer.execute("UPDATE positions SET event_ts_ms=?", (base_ms + 3_000,))
+        record_snapshot(
+            writer,
+            [{"symbol": "ETH/USDT:USDT", "side": "long", "contracts": 2.0, "markPrice": 1.0}],
+            account_id="bingx_live", mode="LIVE", hedged=False,
+            request_started_ms=base_ms + 2_500, observed_at_ms=base_ms + 4_000,
         )
         assert oms.compute_reserved_risk(
             symbol="SOL/USDT:USDT", target_pos_side="BOTH", quote_mark=50.0
@@ -1688,7 +1700,7 @@ def test_compute_portfolio_risk_preserves_filled_risk_before_position_snapshot(
         risk_filled_no_pos, _ = oms.compute_portfolio_risk(now_ms=10_000)
         assert risk_filled_no_pos == pytest.approx(10.0)
 
-        # Once position snapshot catches up, risk remains 10.0 (no double counting).
+        # A cached SL without linked protection leaves the full position at risk.
         writer.execute(
             """INSERT INTO positions (
                 account_id, mode, symbol, position_side, side, amount, entry_price, sl_price,
@@ -1697,7 +1709,7 @@ def test_compute_portfolio_risk_preserves_filled_risk_before_position_snapshot(
             (oms.account_id, oms.mode),
         )
         risk_with_pos, _ = oms.compute_portfolio_risk(now_ms=10_000)
-        assert risk_with_pos == pytest.approx(10.0)
+        assert risk_with_pos == pytest.approx(1000.0)
 
         # Once position is closed via trades_pnl, risk drops to 0.0.
         writer.execute("UPDATE positions SET amount=0.0 WHERE symbol='ETH/USDT:USDT'")
@@ -1856,7 +1868,7 @@ def test_sl_in_flight_before_post_and_no_fallback_on_network_error(
 def test_r46_stop_risk_blocks_widening_and_allows_tightening(tmp_path: Path) -> None:
     from decimal import Decimal
 
-    from pt_platform.execution.protection import StopRisk
+    from pt_platform.execution.protection import StopRisk, load_stop_risk
 
     with DBWriter(tmp_path / "exec.db") as writer:
         ensure_execution_schema(writer)
@@ -1869,37 +1881,38 @@ def test_r46_stop_risk_blocks_widening_and_allows_tightening(tmp_path: Path) -> 
                     sl_price, confirmed_money_risk, created_at_ms, updated_at_ms
                 ) VALUES (
                     'coid_r46', 'acct', 'LIVE', 'p_r46', 'BTC/USDT:USDT', 'BUY', 'LIMIT',
-                    'BOT', 'ENTRY', 0, 'BOTH', 'FILLED', 100.0, 2.0, 2.0,
-                    95.0, '10.0', ?, ?
+                    'BOT', 'ENTRY', 0, 'BOTH', 'PARTIALLY_FILLED', 100.0, 2.0, 1.0,
+                    95.0, NULL, ?, ?
                 )""",
                 (now_ms, now_ms),
             )
         scope = ("acct", "LIVE", "BTC/USDT:USDT", "BOTH", "p_r46")
-        guard = StopRisk(
-            writer=writer,
-            scope=scope,
-            entry=100.0,
-            qty=2.0,
-            sign=1,
-            ceiling=Decimal("10.0"),
+        writer.execute(
+            """INSERT INTO fills (fill_id, account_id, mode, client_order_id, symbol,
+               position_side, side, price, amount, fee, fee_currency, ts_ms)
+               VALUES ('fill', 'acct', 'LIVE', 'coid_r46', 'BTC/USDT:USDT',
+                       'BOTH', 'BUY', 100, 1, 0, 'USDT', ?)""", (now_ms,)
         )
+
+        def load(qty: float) -> StopRisk:
+            return load_stop_risk(writer, scope, 100.0, qty, 1, lambda price, _: price)
+
+        load(1.0).confirm(95.0)
+        writer.execute("UPDATE fills SET amount=2")
+        writer.execute("UPDATE orders SET filled=2, status='FILLED'")
+        guard = load(2.0)
+        guard.confirm(95.0)
         assert guard.money(90.0) == Decimal("20.0")
         with pytest.raises(ValueError, match="R-46"):
-            guard.confirm(90.0)
+            guard.confirm(94.0)
         guard.confirm(97.0)
-        assert guard.ceiling == Decimal("6.0")
+        reduced = load(0.5)
         with pytest.raises(ValueError, match="R-46"):
-            guard.confirm(95.0)
-        guard_reduced = StopRisk(
-            writer=writer,
-            scope=scope,
-            entry=100.0,
-            qty=0.5,
-            sign=1,
-            ceiling=Decimal("6.0"),
-        )
-        guard_reduced.confirm(88.0)
-        assert guard_reduced.ceiling == Decimal("6.0")
+            reduced.confirm(95.0)
+        reduced.confirm(100.2)
+        restored = load(0.5)
+        with pytest.raises(ValueError, match="R-46"):
+            restored.confirm(100.1)
 
 
 def test_cancel_entry_does_not_clobber_raced_fill_or_missing_ex_id_and_rejects_nan_scale(
@@ -2331,6 +2344,10 @@ def test_compute_portfolio_risk_strict_sl_ownership_side_and_coverage(tmp_path: 
             )""",
             (oms.account_id, oms.mode, now_ms + 200, now_ms + 200),
         )
+        assert oms.compute_portfolio_risk(now_ms=now_ms)[0] == 200.0
+        writer.execute(
+            "UPDATE orders SET exchange_order_id='protected' WHERE client_order_id='sl_valid'"
+        )
         open_risk_partial, _ = oms.compute_portfolio_risk(now_ms=now_ms + 1_000)
         assert open_risk_partial == pytest.approx(150.0)
 
@@ -2341,3 +2358,5 @@ def test_compute_portfolio_risk_strict_sl_ownership_side_and_coverage(tmp_path: 
         )
         open_risk_ok, _ = oms.compute_portfolio_risk(now_ms=now_ms + 1_000)
         assert open_risk_ok == pytest.approx(0.0)
+        writer.execute("UPDATE positions SET entry_price=0")
+        assert oms.compute_portfolio_risk(now_ms=now_ms)[0] == float("inf")

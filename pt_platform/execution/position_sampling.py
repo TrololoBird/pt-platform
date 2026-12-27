@@ -24,6 +24,7 @@ def record_snapshot(
     account_id: str,
     mode: str,
     hedged: bool,
+    request_started_ms: int,
     observed_at_ms: int,
 ) -> None:
     """REST updateTime can refer to the last size change, so timestamp marks on receipt."""
@@ -34,25 +35,22 @@ def record_snapshot(
             mark = parse_positive_float(position.get("markPrice"))
             if not symbol or direction is None or not amount > 0 or mark is None:
                 continue
-            record_position_mark(
-                conn, account_id, mode, symbol, ps, direction, observed_at_ms, mark
-            )
-            conn.execute(
+            scope = (account_id, mode, symbol, ps)
+            updated = conn.execute(
                 """UPDATE positions
                    SET mark_price = ?,
                        mark_updated_at_ms = ?
                    WHERE account_id=? AND mode=? AND symbol=? AND position_side=?
-                     AND amount > 0 AND mark_updated_at_ms <= ?""",
-                (
-                    mark,
-                    observed_at_ms,
-                    account_id,
-                    mode,
-                    symbol,
-                    ps,
-                    observed_at_ms,
-                ),
+                     AND amount > 0 AND side=? AND event_ts_ms <= ? AND mark_updated_at_ms <= ?""",
+                (mark, observed_at_ms, *scope, direction, request_started_ms, observed_at_ms),
             )
+            # Never let a rejected response bypass the update guard through the journal.
+            if updated.rowcount or not conn.execute(
+                """SELECT 1 FROM positions
+                   WHERE account_id=? AND mode=? AND symbol=? AND position_side=?""",
+                scope,
+            ).fetchone():
+                record_position_mark(conn, *scope, direction, observed_at_ms, mark)
 
 
 async def sample_open_positions(
@@ -71,6 +69,7 @@ async def sample_open_positions(
             )
             if active is None:
                 continue
+            request_started_ms = int(time.time() * 1000)
             positions = await gateway.fetch_positions()
             await asyncio.to_thread(
                 record_snapshot,
@@ -79,6 +78,7 @@ async def sample_open_positions(
                 account_id=gateway.account_id,
                 mode=gateway.mode_label,
                 hedged=gateway.hedged,
+                request_started_ms=request_started_ms,
                 observed_at_ms=int(time.time() * 1000),
             )
         except (ccxt.BaseError, OSError, sqlite3.Error, ValueError, TypeError) as exc:

@@ -168,6 +168,21 @@ class ReversalDto(BaseModel):
     points: list[ReversalPointDto]
 
 
+class CourseDto(BaseModel):
+    """Closed bars in seconds. Null samples indicate warmup or no confirmed RSI line."""
+
+    time: list[int]
+    ma200: list[float | None] | None = None
+    ema200: list[float | None] | None = None
+    bb_upper: list[float | None] | None = None
+    bb_lower: list[float | None] | None = None
+    rsi: list[float | None] | None = None
+    rsi_trend: list[float | None] | None = None
+    macd: list[float | None] | None = None
+    signal: list[float | None] | None = None
+    histogram: list[float | None] | None = None
+
+
 class IndicatorsResponse(BaseModel):
     range_top: float | None = None
     range_bottom: float | None = None
@@ -185,6 +200,7 @@ class IndicatorsResponse(BaseModel):
     heatmap_bands: list[HeatmapBandDto]
     divergences: list[DivergenceDto]
     neon_channel: NeonChannelDto | None = None
+    course: CourseDto | None = None
     disbalance: DisbalanceDto | None = None
     peak_dump: PeakDumpDto | None = None
     reversal: ReversalDto | None = None

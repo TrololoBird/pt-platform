@@ -64,7 +64,7 @@ function verifyApiMatchesSqlite(opts, health, symbol, candlesPayload, signalsPay
   const marketDb = openReadOnlyDb(opts.marketDb);
   const deliveryDb = openReadOnlyDb(opts.deliveryDb);
   try {
-    const symRow = marketDb.prepare("SELECT COUNT(*) AS cnt FROM instruments").get();
+    const symRow = marketDb.prepare("SELECT COUNT(*) AS cnt FROM instruments WHERE is_active = 1").get();
     const canRow = marketDb.prepare("SELECT COUNT(*) AS cnt FROM candles").get();
     assertCondition(
       Number(health.market_symbols) === Number(symRow.cnt),

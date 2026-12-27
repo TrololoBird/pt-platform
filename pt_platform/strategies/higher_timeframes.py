@@ -218,6 +218,16 @@ def frame(
     )
 
 
+def _bars_digest(bars: OHLCVArrays) -> bytes:
+    digest = hashlib.blake2b(digest_size=16)
+    for values in (
+        bars.open_ts, bars.close_ts, bars.open, bars.high, bars.low, bars.close, bars.volume
+    ):
+        if values is not None:
+            digest.update(values.tobytes())
+    return digest.digest()
+
+
 @dataclass(frozen=True, slots=True)
 class _ClosedContext:
     open_ts: int
@@ -226,6 +236,7 @@ class _ClosedContext:
     liquidity: LiquidityDetectorResult
     native: Frame
     week: Frame | None
+    bars_digest: bytes
     frvp_sig: bytes = b""
 
 
@@ -262,12 +273,14 @@ class HTFContextCache:
         start = int(bars.open_ts[-1])
         count = len(bars)
         first_open = int(bars.open_ts[0])
+        digest = _bars_digest(bars)
         previous = self._latest.get((symbol, tf))
         if (
             previous
             and previous.open_ts == start
             and previous.count == count
             and previous.first_open_ts == first_open
+            and previous.bars_digest == digest
         ):
             return previous
         liquidity = compute_liquidity_detector(bars, symbol=symbol, tf=tf, prefix=prefix)
@@ -279,7 +292,7 @@ class HTFContextCache:
                 if weeks.close_ts is None:
                     raise ValueError("Closed weeks require close timestamps")
                 week = frame(symbol, "1w", weeks)
-        result = _ClosedContext(start, count, first_open, liquidity, native, week)
+        result = _ClosedContext(start, count, first_open, liquidity, native, week, digest)
         if previous is None or start >= previous.open_ts:
             self._latest[symbol, tf] = result
         return result
@@ -324,6 +337,7 @@ class HigherTimeframes:
             previous
             and previous.count == len(bars)
             and previous.first_open_ts == int(bars.open_ts[0])
+            and previous.bars_digest == _bars_digest(bars)
         ):
             return previous
         prefix = self._matching_prefix(symbol, tf, bars, prefix)
@@ -486,10 +500,8 @@ class HigherTimeframes:
             start = int(bars.open_ts[-1])
             count = len(bars)
             first_open = int(bars.open_ts[0])
-            frvp_hash = hashlib.blake2b(digest_size=16)
-            for arr in (bars.open_ts, bars.open, bars.high, bars.low, bars.close, bars.volume):
-                frvp_hash.update(arr.tobytes())
-            frvp_hash.update(bars.close_ts.tobytes())
+            digest = _bars_digest(bars)
+            frvp_hash = hashlib.blake2b(digest, digest_size=16)
             frvp_hash.update(f"tick={float(tick_size)};vtf={vol_tf};".encode())
             if vol_bars is not None and len(vol_bars) > 0:
                 for arr in (vol_bars.open_ts, vol_bars.high, vol_bars.low, vol_bars.volume):
@@ -524,7 +536,7 @@ class HigherTimeframes:
                 if len(weeks) >= 4 and weeks.close_ts is not None:
                     week = frame(symbol, "1w", weeks)
             ctx_obj = _ClosedContext(
-                start, count, first_open, liq, native, week, frvp_sig=frvp_sig
+                start, count, first_open, liq, native, week, digest, frvp_sig=frvp_sig
             )
             if self.cache.store_if_newer(symbol, tf, ctx_obj):
                 self._persist_frames(symbol, native, week)

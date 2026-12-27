@@ -922,6 +922,12 @@ function selectActiveHeatmapPools(bands, refPrice = 0, limit = 12) {
   return activeBands.slice(0, limit);
 }
 
+function originalPlanZone(plan) {
+  const {zone_bottom:bottom, zone_top:top, zone_poc:poc} = plan?.meta || {};
+  if (![bottom, top, poc].every(Number.isFinite) || bottom <= 0 || top < bottom) return null;
+  return {bottom, top, poc};
+}
+
 // Keep trade levels detached from other indicators' scale. Distant levels wait for expand.
 function planAutoscale(info, plan, expand = false, extras = [], options = {}) {
   if (!info?.priceRange) return info;
@@ -938,6 +944,11 @@ function planAutoscale(info, plan, expand = false, extras = [], options = {}) {
   };
   const planInRange = options?.planInRange !== false;
   if (plan) {
+    const source = originalPlanZone(plan);
+    if (source && (planInRange || expand || options.historical)) {
+      include(source.bottom);
+      include(source.top);
+    }
     if (expand) {
       include(plan.entry_price);
       include(plan.sl_price);
@@ -1041,22 +1052,28 @@ class PlanOverlayPrimitive {
     this.update?.();
   }
   drawZone(target) {
-    if (!this.zone || !this.plan || !this.series || !this.chart) return;
-    const z=this.zone;
+    if (!this.plan || !this.series || !this.chart) return;
+    if (this.zone) this.drawBand(target, this.zone, false);
+    const source = originalPlanZone(this.plan);
+    if (source) this.drawBand(target, source, true);
+  }
+  drawBand(target, z, source) {
     target.useBitmapCoordinateSpace(scope=>{
       const {context:ctx,horizontalPixelRatio:hp,verticalPixelRatio:vp,bitmapSize:bm,mediaSize}=scope;
-      const x=toX(this.chart,this.series,z.start_time,mediaSize.width);
+      const x=source ? 0 : toX(this.chart,this.series,z.start_time,mediaSize.width);
       const y1=this.series.priceToCoordinate(z.top), y2=this.series.priceToCoordinate(z.bottom);
       if (x===null || !Number.isFinite(y1) || !Number.isFinite(y2)) return;
       const left=Math.max(0,x*hp), top=Math.min(y1,y2)*vp, bottom=Math.max(y1,y2)*vp;
       if (left>=bm.width || bottom<0 || top>bm.height) return;
       ctx.save();
-      ctx.fillStyle="rgba(20,184,166,.12)"; ctx.strokeStyle="#14b8a6";
-      ctx.setLineDash([4*hp,3*hp]); ctx.lineWidth=hp;
+      ctx.fillStyle=source ? "rgba(56,189,248,.10)" : "rgba(20,184,166,.12)";
+      ctx.strokeStyle=source ? "#38bdf8" : "#14b8a6";
+      ctx.setLineDash(source ? [] : [4*hp,3*hp]); ctx.lineWidth=hp;
       ctx.fillRect(left,top,bm.width-left,bottom-top);
       ctx.strokeRect(left,top,bm.width-left,bottom-top);
       const yPoc=this.series.priceToCoordinate(z.poc);
       if(Number.isFinite(yPoc)) {
+        if (source) ctx.setLineDash([5*hp, 3*hp]);
         ctx.beginPath();ctx.moveTo(left,yPoc*vp);ctx.lineTo(bm.width,yPoc*vp);ctx.stroke();
       }
       ctx.restore();
@@ -1080,9 +1097,9 @@ class PlanOverlayPrimitive {
       ctx.save();ctx.font="600 "+Math.round(11*vp)+"px sans-serif";
       ctx.textAlign="left";ctx.textBaseline="middle";
       const occupied=[];
-      const label=(text,x,y,color)=>{
+      const label=(text,x,y,color,rightInset=2)=>{
         const w=ctx.measureText(text).width+12*hp, h=19*vp;
-        const lx=Math.max(2*hp,Math.min(bm.width-w-2*hp,x));
+        const lx=Math.max(2*hp,Math.min(bm.width-w-rightInset*hp,x));
         const desired=Math.max(h/2+3*vp,Math.min(bm.height-h/2-3*vp,y));
         const slots=[desired,...[1,-1,2,-2,3,-3].map(i=>desired+i*(h+3*vp))];
         const ly=slots.find(v=>v>=h/2+3*vp&&v<=bm.height-h/2-3*vp&&
@@ -1097,7 +1114,16 @@ class PlanOverlayPrimitive {
         const x=this.chart.timeScale().timeToCoordinate(e.time),y=this.series.priceToCoordinate(e.price);
         if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||x>mediaSize.width||y<0||y*vp>bm.height)continue;
         ctx.fillStyle=e.color;ctx.beginPath();ctx.arc(x*hp,y*vp,3.5*vp,0,2*Math.PI);ctx.fill();
-        label(e.label+" · "+format(e.price),x*hp+6*hp,y*vp-13*vp,e.color);
+        const nearEntry = Number.isFinite(entryY) && Math.abs(y-entryY)<40;
+        label(e.label+" · "+format(e.price),x*hp+6*hp,y*vp-13*vp,e.color,nearEntry ? 180 : 48);
+      }
+      const source = originalPlanZone(this.plan);
+      if (source) {
+        const y=this.series.priceToCoordinate(source.top);
+        if (Number.isFinite(y) && y>=0 && y*vp<=bm.height) {
+          const range = mediaSize.width > 560 ? " · "+format(source.bottom)+"–"+format(source.top) : "";
+          label("Исходная зона плана"+range+" · POC "+format(source.poc),6*hp,(y-13)*vp,"#38bdf8");
+        }
       }
       if(this.zone) {
         const z=this.zone,y1=this.series.priceToCoordinate(z.top),y2=this.series.priceToCoordinate(z.bottom);

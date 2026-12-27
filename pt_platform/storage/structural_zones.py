@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Sequence, Set
 from dataclasses import replace
@@ -19,6 +20,8 @@ from pt_platform.indicators.liquidity_detector import (
     advance_zone_across_bars,
 )
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
+
+LOGGER = logging.getLogger(__name__)
 
 _VALID_KINDS: dict[str, ZoneKind] = {
     "BASE": "BASE",
@@ -100,6 +103,38 @@ WHERE excluded.updated_at_ms >= structural_zones.updated_at_ms;
 """
 
 
+_HISTORY_FIELDS = (
+    "state", "direction", "bottom", "top", "poc", "val", "vah",
+    "structure_low", "structure_high", "first_touch_ts", "flipped_direction", "impulsive_break",
+)
+_HISTORY_SQL = """
+INSERT OR REPLACE INTO structural_zone_history (
+    symbol, tf, zone_id, effective_ts, state, direction, bottom, top, poc, val, vah,
+    structure_low, structure_high, first_touch_ts, flipped_direction, impulsive_break
+)
+SELECT z.symbol, z.tf, z.zone_id, z.updated_at_ms, z.state, z.direction, z.bottom, z.top, z.poc,
+       z.val, z.vah, z.structure_low, z.structure_high, z.first_touch_ts, z.flipped_direction,
+       z.impulsive_break
+FROM structural_zones z
+LEFT JOIN structural_zone_history h
+  ON h.symbol=z.symbol AND h.tf=z.tf AND h.zone_id=z.zone_id
+ AND h.effective_ts = (
+     SELECT MAX(effective_ts) FROM structural_zone_history
+     WHERE symbol=z.symbol AND tf=z.tf AND zone_id=z.zone_id
+ )
+WHERE z.symbol=? AND z.tf=? AND z.zone_id=? AND z.updated_at_ms=?
+  AND (z.state, z.direction, z.bottom, z.top, z.poc, z.val, z.vah, z.structure_low,
+       z.structure_high, z.first_touch_ts, z.flipped_direction, z.impulsive_break)
+      IS NOT (h.state, h.direction, h.bottom, h.top, h.poc, h.val, h.vah, h.structure_low,
+              h.structure_high, h.first_touch_ts, h.flipped_direction, h.impulsive_break)
+"""
+
+
+def _persist_rows(conn: sqlite3.Connection, rows: Sequence[tuple[object, ...]]) -> None:
+    conn.executemany(_UPSERT_SQL, rows)
+    conn.executemany(_HISTORY_SQL, ((r[0], r[1], r[2], r[-1]) for r in rows))
+
+
 def _idx_to_ts(idx: int | None, open_ts_list: list[int]) -> int | None:
     if idx is None or idx < 0 or idx >= len(open_ts_list):
         return None
@@ -132,8 +167,7 @@ def _opt_dir(value: object) -> ZoneDirection | None:
     return None
 
 
-def _row_to_zone(row: sqlite3.Row) -> tuple[LiquidityZone, int]:
-    vals: dict[str, Any] = dict(row)
+def _row_to_zone(vals: dict[str, Any]) -> tuple[LiquidityZone, int]:
     kind = _VALID_KINDS.get(str(vals["kind"]), "BASE")
     construct = _VALID_CONSTRUCTS.get(str(vals["construct"]), "PURE_BASE")
     state = _VALID_STATES.get(str(vals["state"]), "ACTIVE")
@@ -262,7 +296,7 @@ def upsert_structural_zones(
     ts_list = [int(x) for x in open_ts_arr]
     rows = [_zone_row(symbol, tf, z, ts_list, as_of_close_ms) for z in zones]
     with writer.transaction(defer_checkpoint=True) as conn:
-        conn.executemany(_UPSERT_SQL, rows)
+        _persist_rows(conn, rows)
 
 
 def _reconstruct_zone_at(
@@ -321,6 +355,57 @@ def _reconstruct_zone_at(
     return zone, min(updated, as_of_ms), tr_ts, dt_ts, ft_ts
 
 
+def _historical_rows(
+    db: DBWriter | ReadOnlyPool,
+    symbol: str,
+    tf: Timeframe,
+    before: int | None,
+    confirmed: int,
+    cutoff: int,
+) -> list[sqlite3.Row]:
+    params = (symbol, tf, before, before, confirmed)
+    if db.fetchone("SELECT 1 FROM sqlite_master WHERE name='structural_zone_history'") is None:
+        return db.fetchall(
+            """SELECT * FROM structural_zones WHERE symbol=? AND tf=?
+               AND (? IS NULL OR start_ts < ?) AND confirmed_ts <= ? ORDER BY confirmed_ts""",
+            params,
+        )
+    return db.fetchall(
+        """SELECT z.*, h.effective_ts, h.state AS hist_state, h.direction AS hist_direction,
+                  h.bottom AS hist_bottom, h.top AS hist_top, h.poc AS hist_poc, h.val AS hist_val,
+                  h.vah AS hist_vah, h.structure_low AS hist_structure_low,
+                  h.structure_high AS hist_structure_high, h.first_touch_ts AS hist_first_touch_ts,
+                  h.flipped_direction AS hist_flipped_direction,
+                  h.impulsive_break AS hist_impulsive_break
+            FROM structural_zones z
+            LEFT JOIN structural_zone_history h
+              ON h.symbol=z.symbol AND h.tf=z.tf AND h.zone_id=z.zone_id
+             AND h.effective_ts=(
+                 SELECT MAX(effective_ts) FROM structural_zone_history
+                 WHERE symbol=z.symbol AND tf=z.tf AND zone_id=z.zone_id AND effective_ts<=?
+             )
+            WHERE z.symbol=? AND z.tf=? AND (? IS NULL OR z.start_ts < ?) AND z.confirmed_ts <= ?
+              AND (h.state IN ('ACTIVE','TRAP','DOUBLE_TRAP') OR NOT EXISTS (
+                  SELECT 1 FROM structural_zone_history
+                  WHERE symbol=z.symbol AND tf=z.tf AND zone_id=z.zone_id
+              ))
+            ORDER BY z.confirmed_ts""",
+        (cutoff, *params),
+    )
+
+
+def _apply_snapshot(vals: dict[str, Any], effective: int, cutoff: int) -> None:
+    vals.update((name, vals["hist_" + name]) for name in _HISTORY_FIELDS)
+    # A change timestamp can predate hundreds of observed, unchanged bars.
+    vals["swept_ts"] = None
+    if vals["updated_at_ms"] > cutoff:
+        vals["updated_at_ms"] = cutoff
+        vals["deepest_contact"] = None
+    for key in ("trap_ts", "double_trap_ts"):
+        if vals[key] is not None and vals[key] > effective:
+            vals[key] = None
+
+
 def load_active_structural_zones(
     db: DBWriter | ReadOnlyPool,
     symbol: str,
@@ -346,23 +431,21 @@ def load_active_structural_zones(
             if max_confirmed_ts is not None
             else max_updated_ts
         )
-        raw_rows = db.fetchall(
-            """SELECT * FROM structural_zones
-               WHERE symbol=? AND tf=?
-                 AND (? IS NULL OR start_ts < ?)
-                 AND confirmed_ts <= ?
-               ORDER BY confirmed_ts ASC""",
-            (symbol, tf, before_open_ts, before_open_ts, eff_max_confirmed),
+        raw_rows = _historical_rows(
+            db, symbol, tf, before_open_ts, eff_max_confirmed, max_updated_ts
         )
     out: list[tuple[LiquidityZone, int, int | None, int | None, int | None]] = []
     for row in raw_rows:
         vals: dict[str, Any] = dict(row)
-        zone, updated = _row_to_zone(row)
+        effective = _opt_int(vals.get("effective_ts"))
+        if effective is not None and max_updated_ts is not None:
+            _apply_snapshot(vals, effective, max_updated_ts)
+        zone, updated = _row_to_zone(vals)
         ft_ts = _opt_int(vals["first_touch_ts"])
         tr_ts = _opt_int(vals["trap_ts"])
         dt_ts = _opt_int(vals["double_trap_ts"])
         sw_ts = _opt_int(vals["swept_ts"])
-        if max_updated_ts is not None:
+        if max_updated_ts is not None and effective is None:
             rebuilt = _reconstruct_zone_at(
                 zone,
                 updated=updated,
@@ -395,14 +478,14 @@ def prune_terminal_structural_zones(
         if not keep_set:
             cur = conn.execute(
                 """DELETE FROM structural_zones
-                   WHERE state IN ('MITIGATED', 'INVALIDATED', 'CHOPPED')
+                   WHERE state IN ('MITIGATED', 'INVALIDATED', 'CHOPPED', 'UNKNOWN')
                      AND updated_at_ms < ?""",
                 (cutoff_ms,),
             )
             return int(cur.rowcount or 0)
         cand_rows = conn.execute(
             """SELECT symbol, tf, zone_id FROM structural_zones
-               WHERE state IN ('MITIGATED', 'INVALIDATED', 'CHOPPED')
+               WHERE state IN ('MITIGATED', 'INVALIDATED', 'CHOPPED', 'UNKNOWN')
                  AND updated_at_ms < ?""",
             (cutoff_ms,),
         ).fetchall()
@@ -459,17 +542,25 @@ def sync_structural_zones(
         tf,
         before_open_ts=ts_list[0],
         max_confirmed_ts=as_of_ms,
-        max_updated_ts=as_of_ms,
+        max_updated_ts=as_of_ms if is_historical else None,
     )
     if not aged_entries:
         return ()
 
     restored: list[LiquidityZone] = []
+    unknown: list[str] = []
     updated_rows: list[tuple[object, ...]] = []
     for zone, updated_ms, trap_ts, dt_ts, ft_ts in aged_entries:
         if zone.zone_id in current_ids:
             continue
         advance_after = max(zone.confirmed_ts, updated_ms)
+        if ts_list[0] > advance_after + TF_MS[tf]:
+            LOGGER.debug(
+                "Missing %s %s bars after %d for %s", symbol, tf, advance_after, zone.zone_id
+            )
+            if not is_historical:
+                unknown.append(zone.zone_id)
+            continue
         current = zone
         prev_state = zone.state
         if last_close_ts > advance_after:
@@ -495,7 +586,13 @@ def sync_structural_zones(
         ):
             restored.append(replace(current, confirmed_idx=-1))
 
-    if updated_rows:
+    if updated_rows or unknown:
         with writer.transaction(defer_checkpoint=True) as conn:
-            conn.executemany(_UPSERT_SQL, updated_rows)
+            _persist_rows(conn, updated_rows)
+            conn.executemany(
+                """UPDATE structural_zones SET state='UNKNOWN', updated_at_ms=?
+                   WHERE symbol=? AND tf=? AND zone_id=? AND updated_at_ms<=?""",
+                ((as_of_ms, symbol, tf, zid, as_of_ms) for zid in unknown),
+            )
+            conn.executemany(_HISTORY_SQL, ((symbol, tf, zid, as_of_ms) for zid in unknown))
     return tuple(restored)
