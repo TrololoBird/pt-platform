@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, cast
 
 import aiohttp
@@ -22,6 +22,7 @@ from pt_platform.config import PlatformConfig, capture_build_info
 from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
+from pt_platform.delivery.operational import OperationalContext
 from pt_platform.delivery.schemas import (
     BuildInfoDto,
     CollectorTelemetryDto,
@@ -53,7 +54,10 @@ from pt_platform.storage.market_store import (
     load_spot_market_snapshot,
 )
 from pt_platform.storage.schemas import DELIVERY_SCHEMA_SQL, migrate_delivery_schema
-from pt_platform.storage.structural_zones import load_active_structural_zones
+from pt_platform.storage.structural_zones import (
+    load_active_structural_zones,
+    merge_structural_memory,
+)
 from pt_platform.strategies.spot_planner import build_spot_pool_plans
 
 LOGGER = logging.getLogger(__name__)
@@ -147,6 +151,7 @@ class DeliveryRuntime:
         self.cfg = config
         self.build_info = capture_build_info(config.base_dir)
         self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=6)
+        self.operational = OperationalContext(self.market_pool)
         # Dedicated fast RO pool for /api/health so heavy scanners never delay health checks
         self.health_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
         self.execution_pool: ReadOnlyPool | None = (
@@ -667,11 +672,11 @@ class DeliveryRuntime:
                     self.market_pool,
                     symbol,
                     tf_lit,
-                    before_open_ts=int(ohlcv.open_ts[0]),
+                    window=ohlcv,
                     max_confirmed_ts=bar_close_ts,
                     max_updated_ts=None if as_of_open_ts is None else bar_close_ts,
                 )
-                aged_zones = tuple(replace(z, confirmed_idx=-1) for z, *_ in aged_entries)
+                aged_zones = tuple(z for z, *_ in aged_entries)
             except sqlite3.OperationalError as exc:
                 if "no such table" not in str(exc).lower():
                     LOGGER.warning("structural_zones lookup failed for %s %s: %s", symbol, tf, exc)
@@ -679,7 +684,8 @@ class DeliveryRuntime:
             for az in aged_zones:
                 hasher.update(
                     f"sz={az.zone_id}:{az.state}:{az.direction}:{az.bottom}:{az.top}:"
-                    f"{az.poc}:{az.touches}:{az.swept_ts};".encode()
+                    f"{az.poc}:{az.touches}:{az.swept_ts}:{az.first_touch_idx}:"
+                    f"{az.val}:{az.vah}:{az.volume_source_tf};".encode()
                 )
         hasher.update(f"tick={tick_size};vtf={vol_tf};".encode())
         if vol_bars is not None and len(vol_bars) > 0:
@@ -720,23 +726,7 @@ class DeliveryRuntime:
                 volume_source_tf=vol_tf,
                 tick_size=tick_size,
             )
-            if aged_zones:
-                existing_ids = {z.zone_id for z in liq.zones}
-                extra_zones = tuple(az for az in aged_zones if az.zone_id not in existing_ids)
-                if extra_zones:
-                    bull = liq.active_bull_count.copy()
-                    bear = liq.active_bear_count.copy()
-                    for az in extra_zones:
-                        if az.direction == "BULL":
-                            bull[-1] += 1
-                        else:
-                            bear[-1] += 1
-                    liq = replace(
-                        liq,
-                        zones=extra_zones + liq.zones,
-                        active_bull_count=bull,
-                        active_bear_count=bear,
-                    )
+            liq = merge_structural_memory(liq, aged_zones, tf_lit)
             hm = compute_liq_heatmap(ohlcv, force_orders=force_orders)
             neon = compute_neon_channel(ohlcv)
             disb = compute_disbalance_zones(ohlcv)

@@ -1016,10 +1016,10 @@ def test_higher_timeframes_frvp_cache_invalidates_on_close_ts_shift(
     with DBWriter(tmp_path / "m.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL)
         htf = htf_mod.HigherTimeframes(db)
-        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
+        htf.native_liquidity("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
         assert detector.call_count == 1
         # Same bars + vol_bars hits cache.
-        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
+        htf.native_liquidity("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
         assert detector.call_count == 1
         # Shifting interior vol_bars.close_ts by -1 ms invalidates frvp_sig.
         assert vol_bars.close_ts is not None
@@ -1029,12 +1029,32 @@ def test_higher_timeframes_frvp_cache_invalidates_on_close_ts_shift(
         monkeypatch.setattr(
             htf_mod, "load_frvp_source_bars", lambda *_a, **_k: (vol_bars_shifted, "5m")
         )
-        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
+        htf.native_liquidity("BTC/USDT:USDT", "1h", bars, tick_size=0.1)
         assert detector.call_count == 2
         # Shifting interior bars.close_ts by -1 ms also invalidates frvp_sig.
         assert bars.close_ts is not None
         shifted_bar_close = bars.close_ts.copy()
         shifted_bar_close[5] -= 1
         bars_shifted = replace(bars, close_ts=shifted_bar_close)
-        htf._native_liquidity_raw("BTC/USDT:USDT", "1h", bars_shifted, tick_size=0.1)
+        htf.native_liquidity("BTC/USDT:USDT", "1h", bars_shifted, tick_size=0.1)
         assert detector.call_count == 3
+
+
+@pytest.mark.parametrize(("margin", "confirmed"), [(0.24, False), (0.26, True)])
+def test_hourly_extreme_exit_is_causal(margin: float, confirmed: bool) -> None:
+    from pt_platform.indicators.common import atr_wilder
+    from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+
+    bars = _make_base_breakout_and_retest()
+    atr = atr_wilder(bars.high, bars.low, bars.close)
+    bars.close[30] = bars.high[:30].max() + margin * atr[30]
+    full = compute_liquidity_detector(bars, tf="1h")
+    assert any(z.kind == "BASE" and z.confirmed_idx == 30 for z in full.zones) is confirmed
+    for t in range(29, len(bars)):
+        prefix = compute_liquidity_detector(bars.slice_prefix(t + 1), tf="1h")
+        assert prefix.active_bull_count[t] == full.active_bull_count[t]
+        assert prefix.active_bear_count[t] == full.active_bear_count[t]
+        assert prefix.mitigated_signal[t] == full.mitigated_signal[t]
+        assert [(z.zone_id, z.poc) for z in prefix.zones] == [
+            (z.zone_id, z.poc) for z in full.zones if z.confirmed_idx <= t
+        ]

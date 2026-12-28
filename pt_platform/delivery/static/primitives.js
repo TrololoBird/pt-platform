@@ -934,41 +934,26 @@ function planAutoscale(info, plan, expand = false, extras = [], options = {}) {
   let {minValue, maxValue} = info.priceRange;
   const baseMin = minValue, baseMax = maxValue;
   const baseSpan = Math.max(baseMax - baseMin, Math.abs(baseMax) * 1e-8);
+  // Wide daily windows can span many ATR. Cap the extra space on either side.
+  const padding = Math.min(0.8 * baseSpan, plan?.atr_price > 0 ? plan.atr_price : baseMin * 0.05);
   const nearBase = price => Number.isFinite(price) && price > 0 &&
-    Math.max(baseMax, price) - Math.min(baseMin, price) <= 1.8 * baseSpan;
+    price >= baseMin - padding && price <= baseMax + padding;
   const include = (price) => {
     if (Number.isFinite(price) && price > 0) {
       minValue = Math.min(minValue, price);
       maxValue = Math.max(maxValue, price);
     }
   };
-  const planInRange = options?.planInRange !== false;
-  if (plan) {
+  if (plan && (options.planInRange !== false || expand)) {
     const source = originalPlanZone(plan);
-    if (source && (planInRange || expand || options.historical)) {
-      include(source.bottom);
-      include(source.top);
-    }
-    if (expand) {
-      include(plan.entry_price);
-      include(plan.sl_price);
-      include(plan.tp_price);
-    } else if (planInRange) {
-      if (nearBase(plan.entry_price)) include(plan.entry_price);
-      if (nearBase(plan.sl_price)) include(plan.sl_price);
+    for (const price of [source?.bottom, source?.top, plan.entry_price, plan.sl_price,
+                         plan.meta?.tp1_price, plan.tp_price]) {
+      if (expand || nearBase(price)) include(price);
     }
   }
-  const min = minValue, max = maxValue;
-  const span = Math.max(max - min, Math.abs(max) * 1e-8);
-  const near = price => Number.isFinite(price) && price > 0 &&
-    Math.max(max, price) - Math.min(min, price) <= 1.8 * span;
+  // Every overlay is measured against the original candle range, never another overlay.
   for (const price of extras) {
-    if (near(price)) include(price);
-  }
-  if (plan && !expand && planInRange) {
-    for (const price of [plan.tp_price, plan.meta?.tp1_price]) {
-      if (near(price)) include(price);
-    }
+    if (nearBase(price)) include(price);
   }
   return {...info, priceRange:{minValue,maxValue}};
 }
@@ -1005,31 +990,23 @@ function planEvents(plan, bars, stepSec) {
   return markers;
 }
 
-function offscreenTarget(plan, y, height, format = String) {
-  if (!plan || !Number.isFinite(plan.tp_price) || !Number.isFinite(y) || !(height>0)
-      || !(plan.entry_price>0) || (y>=0 && y<=height)) return null;
-  const side = y<0 ? "top" : "bottom";
-  const distance = 100*(plan.tp_price-plan.entry_price)/plan.entry_price;
-  const pct = (distance>=0?"+":"") + distance.toFixed(2) + "%";
-  return {side,label:"TP " + (side==="top"?"↗":"↘") + " " + format(plan.tp_price) + " (" + pct + ")"};
-}
-
-function offscreenPlanBadge(plan, coords, height, format = String, refPrice = 0) {
-  if (!plan || !(height > 0)) return null;
-  const entryOff = Number.isFinite(coords?.entryY) && (coords.entryY < 0 || coords.entryY > height);
-  const slOff = Number.isFinite(coords?.slY) && (coords.slY < 0 || coords.slY > height);
-  if ((entryOff || slOff) && Number.isFinite(plan.entry_price) && plan.entry_price > 0) {
-    const offY = entryOff ? coords.entryY : coords.slY;
-    const targetPrice = entryOff ? plan.entry_price : plan.sl_price;
-    const side = offY < 0 ? "top" : "bottom";
-    const pct = refPrice > 0
-      ? " (" + (((targetPrice - refPrice) / refPrice) >= 0 ? "+" : "") + ((100 * (targetPrice - refPrice)) / refPrice).toFixed(2) + "%)"
-      : "";
-    const tag = entryOff ? "Entry" : "SL";
-    return { side, kind: "plan", label: "План " + tag + " " + (side === "top" ? "↗" : "↘") + " " + format(targetPrice) + pct };
+function offscreenPlanBadges(plan, coords, height, format = String, refPrice = 0) {
+  const badges = {};
+  if (!plan || !(height > 0)) return badges;
+  for (const [tag, price, y] of [
+    ["Entry", plan.entry_price, coords.entryY], ["SL", plan.sl_price, coords.slY],
+    ["TP1", plan.meta?.tp1_price, coords.tp1Y], ["TP", plan.tp_price, coords.tpY],
+  ]) {
+    if (!Number.isFinite(y) || !(price > 0) || (y >= 0 && y <= height)) continue;
+    const side = y < 0 ? "top" : "bottom";
+    const gap = Math.abs(price - refPrice);
+    const distance = !(refPrice > 0) ? "" : plan.atr_price > 0
+      ? " · " + (gap / plan.atr_price).toFixed(1) + " ATR"
+      : " · " + (100 * gap / refPrice).toFixed(2) + "%";
+    const label = tag + " " + format(price) + distance;
+    badges[side] = badges[side] ? badges[side] + "  /  " + label : label;
   }
-  const tpBadge = offscreenTarget(plan, coords?.tpY, height, format);
-  return tpBadge ? { ...tpBadge, kind: "tp" } : null;
+  return badges;
 }
 
 class PlanOverlayPrimitive {
@@ -1088,10 +1065,11 @@ class PlanOverlayPrimitive {
       const targetY = this.series.priceToCoordinate(this.plan.tp_price);
       const entryY = this.series.priceToCoordinate(this.plan.entry_price);
       const slY = this.series.priceToCoordinate(this.plan.sl_price);
+      const tp1Y = this.plan.meta?.tp1_price > 0 ? this.series.priceToCoordinate(this.plan.meta.tp1_price) : null;
       const data = this.series.data ? this.series.data() : [];
       const refPrice = data.length ? Number(data[data.length - 1].close || 0) : 0;
       this.onTargetVisibility(
-        offscreenPlanBadge(this.plan, { tpY: targetY, entryY, slY }, h, format, refPrice),
+        offscreenPlanBadges(this.plan, { tpY: targetY, entryY, slY, tp1Y }, h, format, refPrice),
         h
       );
       ctx.save();ctx.font="600 "+Math.round(11*vp)+"px sans-serif";
@@ -1143,7 +1121,7 @@ class PlanOverlayPrimitive {
 }
 
 window.PTPrimitives = {
-  toX, spreadLabels, mapText, planAutoscale, planEvents, offscreenTarget, offscreenPlanBadge,
+  toX, spreadLabels, mapText, planAutoscale, planEvents, offscreenPlanBadges,
   selectActiveHeatmapPools, PlanOverlayPrimitive,
   zoneDistancePct,
   VisibleVolumeProfile,

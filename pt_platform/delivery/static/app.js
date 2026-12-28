@@ -120,6 +120,7 @@
     MITIGATED: "Снята",
     TRAP: "Ловушка",
     DOUBLE_TRAP: "Ловушка ×2",
+    LONG: "Лонг", SHORT: "Шорт",
     BULL: "Лонг",
     BEAR: "Шорт",
     FIRST_TOUCH: "Первое касание зоны",
@@ -159,9 +160,11 @@
   const savedSym = localStorage.getItem(LS.symbol) || "BTC/USDT:USDT";
   const savedActiveTab = localStorage.getItem(LS.activeTab) || "signals";
   const savedFilters = {
-    activeOnly: false, side: "ALL", grade: "ALL", bingxOnly: false,
+    activeOnly: false, side: "ALL", grade: "ALL", bingxOnly: false, tier: "ALL", maxDistanceAtr: 5,
     ...lsGetJson(LS.filters, {}),
   };
+  if (!(Number.isFinite(savedFilters.maxDistanceAtr) && savedFilters.maxDistanceAtr > 0 && savedFilters.maxDistanceAtr <= 100))
+    savedFilters.maxDistanceAtr = 5;
   const savedLayersFutures = { ...PRESETS.structure, ...lsGetJson(LS.layersFutures, {}) };
   const savedLayersSpot = { ...PRESETS.bottom1d, ...lsGetJson(LS.layersSpot, {}) };
 
@@ -228,6 +231,7 @@
     focusPriceLine: null,
     planLines: { planId: null, entry: null, sl: null, tp: null, tp1: null },
     expandPlanTarget: false,
+    expandedFrom: "top",
     planTimelineId: null,
     lastPrice: null,
     lastPricePct24h: null,
@@ -317,7 +321,7 @@
         planInRange = !(planEnd < vr.from - step || planStart > vr.to + step);
       }
     }
-    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras, { planInRange, historical: Boolean(state.historicalPlanId) });
+    return window.PTPrimitives.planAutoscale(original(), plan, state.expandPlanTarget, extras, { planInRange });
   }
 
   const candleSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
@@ -347,33 +351,38 @@
   candleSeries.attachPrimitive(disbMarkerPrim);
   candleSeries.attachPrimitive(liqPrim);
 
-  const tpEdgeButton = document.createElement("button");
-  tpEdgeButton.type = "button";
-  tpEdgeButton.className = "plan-target-edge";
-  tpEdgeButton.hidden = true;
-  chartEl.parentElement.appendChild(tpEdgeButton);
-  let lastTpEdgeSide = "top";
-  let lastTpEdgeKind = "tp";
-  function setTargetEdgeBadge(badge, paneHeight) {
+  const edgeButtons = {};
+  for (const side of ["top", "bottom"]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "plan-target-edge";
+    button.hidden = true;
+    button.addEventListener("click", () => {
+      state.expandedFrom = side;
+      state.expandPlanTarget = !state.expandPlanTarget;
+      candleSeries.applyOptions({autoscaleInfoProvider: candleAutoscale});
+      chart.priceScale("right").setAutoScale(true);
+      syncPlanOverlay();
+    });
+    edgeButtons[side] = button;
+    chartEl.parentElement.appendChild(button);
+  }
+
+  function setTargetEdgeBadge(badges, paneHeight) {
     const expanded = state.expandPlanTarget && state.planLines.planId;
-    tpEdgeButton.hidden = !badge && !expanded;
-    if (tpEdgeButton.hidden) return;
-    if (badge?.side) lastTpEdgeSide = badge.side;
-    if (badge?.kind) lastTpEdgeKind = badge.kind;
-    const side = badge?.side || lastTpEdgeSide;
-    const actionTxt = badge?.kind === "plan" ? "Показать план" : "Показать TP";
-    const hideTxt = lastTpEdgeKind === "plan" ? "Скрыть дальний план" : "Скрыть дальний TP";
-    tpEdgeButton.textContent = expanded ? hideTxt : badge.label + " · " + actionTxt;
-    tpEdgeButton.style.top = (side === "bottom" ? Math.max(4,paneHeight-34) : 4) + "px";
+    for (const [side, button] of Object.entries(edgeButtons)) {
+      const label = expanded ? (side === (state.expandedFrom || "top") ? "По свечам" : "") : badges?.[side];
+      button.hidden = !label;
+      if (!label) continue;
+      const text = expanded ? label : label + "\nВписать план целиком";
+      if (button.textContent !== text) button.textContent = text;
+      button.style.top = (side === "bottom" ? paneHeight - 4 : 4) + "px";
+      button.style.transform = side === "bottom" ? "translateY(-100%)" : "";
+    }
   }
   const planOverlay = new window.PTPrimitives.PlanOverlayPrimitive(setTargetEdgeBadge);
+
   candleSeries.attachPrimitive(planOverlay);
-  tpEdgeButton.addEventListener("click", () => {
-    state.expandPlanTarget = !state.expandPlanTarget;
-    candleSeries.applyOptions({autoscaleInfoProvider: candleAutoscale});
-    chart.priceScale("right").setAutoScale(true);
-    syncPlanOverlay();
-  });
 
   function syncPlanOverlay() {
     const trace = state.lastDecisionTrace;
@@ -696,7 +705,7 @@
     }
     const suffix = {HIT_SL:" · SL -1.0R", HIT_TP:" · TP" + (Number.isFinite(plan.outcome_r) ? " +" + plan.outcome_r.toFixed(1) + "R" : ""), CANCELLED_BEFORE_FILL:" · отменён", ACTIVE:" · в работе", PENDING:" · ждёт"}[planStatus] || "";
     const specs = [
-      { key: "entry", price: plan.entry_price, color: "#38bdf8", title: `Entry ${plan.direction}${suffix}`, style: LightweightCharts.LineStyle.Solid },
+      { key: "entry", price: plan.entry_price, color: "#38bdf8", title: `Entry ${trEnum(plan.direction)}${suffix}`, style: LightweightCharts.LineStyle.Solid },
       { key: "sl", price: plan.sl_price, color: "#ef4444", title: "SL", style: LightweightCharts.LineStyle.Dashed },
       { key: "tp", price: plan.tp_price, color: "#14b8a6", title: "TP", style: LightweightCharts.LineStyle.Dashed },
     ];
@@ -1190,7 +1199,7 @@
     const rows = [];
     if (o.structure && o.bottom != null && o.top != null) {
       const origin = o.structure === "PP_TRUE" ? "середина тени" : "POC";
-      rows.push(`Кандидат · ${s.direction} · ${trEnum(o.structure)} · ${price(o.bottom)} – ${price(o.top)} · ${origin} ${price(o.poc)}`);
+      rows.push(`Кандидат · ${trEnum(s.direction)} · ${trEnum(o.structure)} · ${price(o.bottom)} – ${price(o.top)} · ${origin} ${price(o.poc)}`);
       const distance = s.status === "PLAN_FORMED" ? "До входа" : "До Entry " + price(o.entry);
       rows.push(`${distance} · ${fmtNum(o.distance_pct,2)}% · ${fmtNum(o.distance_atr,2)} ATR`);
     }
@@ -1219,7 +1228,7 @@
     if (trace.mode === "historical") {
       histBanner.style.display = "flex";
       const pidTxt = trace.plan_id ? ` · Plan ID ${trace.plan_id.slice(0, 10)}` : "";
-      const stTxt = trace.plan_status ? " · " + trace.verdict_label : "";
+      const stTxt = trace.plan_status ? " · " + translateFact(trace.verdict_label) : "";
       const archNote = trace.source === "reconstructed" ? " · архивный trace >14д отсутствует (восстановлен по закрытым свечам)" : "";
       histTitle.textContent = `Анализ выбранного сигнала · Свеча ${rangeTxt}${pidTxt}${stTxt}${archNote}`;
     } else {
@@ -1231,9 +1240,9 @@
         : (trace.verdict === "REJECTED" || trace.verdict === "CONFLICT") ? "verdict-reject"
           : "verdict-watch";
     verdictEl.className = `verdict-badge ${vCls}`;
-    verdictEl.textContent = trace.verdict_label;
+    verdictEl.textContent = translateFact(trace.verdict_label);
     mobVerdictEl.className = `verdict-badge ${vCls}`;
-    mobVerdictEl.textContent = trace.verdict_label;
+    mobVerdictEl.textContent = verdictEl.textContent;
 
     if (!trace.facts || trace.facts.length === 0) {
       factsEl.innerHTML = '<span class="fact-chip">Значимых событий на закрытой свече не обнаружено</span>';
@@ -1250,7 +1259,7 @@
         if (f.module === "RSI(14)") {
           return `<span class="fact-chip ${tCls}"><strong>RSI(14)</strong> ${escapeHtml(translateFact(f.label))} · ${escapeHtml(translateFact(f.detail))}</span>`;
         }
-        return `<span class="fact-chip ${tCls}"><strong>${escapeHtml(f.module)}:</strong> ${escapeHtml(translateFact(f.label))} · ${escapeHtml(f.module === "PT Зоны разворота" ? f.detail : translateFact(f.detail))}</span>`;
+        return `<span class="fact-chip ${tCls}"><strong>${escapeHtml(f.module)}:</strong> ${escapeHtml(translateFact(f.label))} · ${escapeHtml(translateFact(f.detail))}</span>`;
       }).join("");
     }
 
@@ -1266,7 +1275,7 @@
     const brief = document.createElement("span");
     brief.className = "fact-chip liquidity-brief";
     const liquidity = trace.facts?.find(f => f.module === "Liquidity");
-    brief.textContent = "Liquidity · " + (liquidity?.label === "Активные зоны" ? liquidity.detail : translateFact(liquidity?.label || "нет событий"));
+    brief.textContent = "Liquidity · " + (liquidity?.label === "Активные зоны" ? translateFact(liquidity.detail) : translateFact(liquidity?.label || "нет событий"));
     if (trace.active_plan && trace.mode !== "historical") {
       const link = document.createElement("button");
       link.type = "button";
@@ -1293,10 +1302,11 @@
       const prices = planPrices(p);
       const m = p.meta || {};
       rowsHtml.push(
-        `<div class="reason-row tnum"><span class="${dirCls}">${escapeHtml(p.direction)}</span> ${escapeHtml(trEnum(p.entry_mode))} · ${escapeHtml(trEnum(signalSetup(p)))} · цель: ${escapeHtml(trEnum(m.tp_source))} ${escapeHtml(m.target_tf || "")} · ${fmtNum(m.net_rr,2)}R</div>`,
+        `<div class="reason-row tnum"><span class="${dirCls}">${escapeHtml(trEnum(p.direction))}</span> ${escapeHtml(trEnum(p.entry_mode))} · ${escapeHtml(trEnum(signalSetup(p)))} · цель: ${escapeHtml(trEnum(m.tp_source))} ${escapeHtml(m.target_tf || "")} · ${fmtNum(m.net_rr,2)}R</div>`,
         `<div class="reason-row tnum">Entry ${prices.entry} · SL ${prices.sl} (${prices.stopPct}%)</div>`,
         `<div class="reason-row tnum">TP1 ${signalPrice(p.symbol,m.tp1_price)} · TP ${signalPrice(p.symbol,p.tp_price)} · Net R:R ${fmtNum(m.net_rr,2)} · До входа ${distanceText(p)}</div>`
       );
+      rowsHtml.push(tierHtml(p));
       syncPlanPriceLines(p, trace.plan_status);
       fitPlanTimeline();
       if (trace.mode === "historical" && (
@@ -1323,7 +1333,7 @@
         rowsHtml.push(`<div class="reason-row tnum">${escapeHtml(line)}</div>`);
       if (s.status === "PLAN_FORMED") continue;
       const stCls = (s.status === "REJECTED") ? "tag-bear" : "";
-      rowsHtml.unshift(`<div class="reason-row"><span class="reason-strat">${escapeHtml(s.label)}:</span><span class="${stCls}">${escapeHtml(s.reason_text)}</span></div>`);
+      rowsHtml.unshift(`<div class="reason-row"><span class="reason-strat">${escapeHtml(translateFact(s.label))}:</span><span class="${stCls}">${escapeHtml(translateFact(s.reason_text))}</span></div>`);
     }
     reasonsEl.innerHTML = rowsHtml.join("") || '<div class="reason-row">Нет активных условий</div>';
 
@@ -1398,7 +1408,7 @@
       items.push({
         kind: `${z.tf === "1d" ? "1D · " : ""}${baseKind}${structLbl}${stateLbl}`,
         range: `${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}` + (z.kind === "PP" ? "" : " · POC " + candleSeries.priceFormatter().format(z.poc)),
-        structural: true,
+        structural: true, zone: z,
         price: mid,
         distPct,
         time: z.confirmed_time || z.start_time,
@@ -1440,6 +1450,7 @@
         <div class="zone-row-left">
           <span class="zone-title">${escapeHtml(it.kind)}</span>
           <span class="zone-sub">${escapeHtml(it.range)}</span>
+          ${it.zone ? tierHtml(it.zone) : ""}
         </div>
         <span class="zone-dist ${escapeHtml(it.tone)}">${sign}${it.distPct.toFixed(2)}%</span>
       `;
@@ -1519,7 +1530,7 @@
     }
     const reqLayers = Array.from(reqSet);
 
-    const indicatorsUrl = `/api/indicators?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500&layers=${reqLayers.join(",")}`;
+    const indicatorsUrl = `/api/indicators?symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}&limit=500&layers=${reqLayers.join(",")}&max_distance_atr=${state.filters.maxDistanceAtr}`;
     if (preserveRange && !resync) {
       // The socket has already finalized the price and volume points in place.
       const ind = await apiJson(indicatorsUrl, { signal: ac.signal }).catch(err => {
@@ -1654,7 +1665,7 @@
       ? `plan_id=${encodeURIComponent(planId)}`
       : `symbol=${encodeURIComponent(sym)}&market=${market}&tf=${tf}` + (barTs ? `&bar_ts=${barTs}` : "");
     try {
-      const trace = await apiJson(`/api/decision-trace?${qs}`, { signal: ac.signal });
+      const trace = await apiJson(`/api/decision-trace?${qs}&max_distance_atr=${state.filters.maxDistanceAtr}`, { signal: ac.signal });
       if (seq !== state.decisionSeq || ac.signal.aborted || trace.market !== market || trace.symbol !== sym || trace.tf !== tf) return;
       renderDecisionTrace(trace);
       if (trace.verdict === "NO_DATA" && !planId && !barTs && retry < decisionRetryDelays.length) {
@@ -1682,7 +1693,7 @@
     const tf = state.tf;
     const mkt = state.marketMode;
     const seq = state.chartSeq;
-    const data = await apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${mkt}&tf=${tf}&limit=500&layers=${layerKey}`);
+    const data = await apiJson(`/api/indicators?symbol=${encodeURIComponent(sym)}&market=${mkt}&tf=${tf}&limit=500&layers=${layerKey}&max_distance_atr=${state.filters.maxDistanceAtr}`);
     if (seq !== state.chartSeq || !state.lastIndicators || data.market !== mkt ||
         data.symbol !== sym || data.tf !== tf || data.bar_open_ts !== state.lastIndicators.bar_open_ts) return;
     if (data.course) mergeCourseSamples(data.course);
@@ -1728,6 +1739,7 @@
     bottomPanelEl.classList.remove("stats-expanded");
     selectView({
       symbol: s.symbol, tf: s.tf, market: "futures", planId: s.plan_id,
+      enableLayer: "liquidity",
       focusTimeSec: Math.floor((s.strategy_bar_ts || s.created_at_ms) / 1000),
     });
   }
@@ -1736,12 +1748,39 @@
     apiJson, openSignal: openPublishedSignal, trEnum, shortTicker, fmtTs, signalPrice,
   });
 
+  function tierMatches(row, tier) {
+    return !tier || tier === "ALL" || row.outcome_status === "ACTIVE" || row.operational_tier === tier;
+  }
+
+  function tierHtml(row) {
+    const labels = { WORKABLE: "Рабочие", ALERT_YELLOW: "Алерт", MAP_ONLY: "Карта" };
+    const tier = row.operational_tier;
+    if (!Object.hasOwn(labels, tier)) return "";
+    const details = [];
+    if (Number.isFinite(row.distance_atr)) details.push(row.distance_atr.toFixed(2) + " ATR");
+    if (Number.isFinite(row.age_hours)) details.push(+row.age_hours.toFixed(1) + " ч");
+    const reasons = new Set(row.tier_reasons || []);
+    const profile = row.profile_diag;
+    if (profile) {
+      details.push("рядов: " + profile.bins_count);
+      if (profile.is_bimodal) reasons.add("Два пика");
+      if (Math.abs(profile.kde_shift_bins) >= 5) {
+        reasons.delete("Сдвиг KDE");
+        reasons.add("Сдвиг KDE " + profile.kde_shift_bins);
+      }
+    }
+    const chips = [...reasons].map(reason => `<span class="tier-reason">${escapeHtml(reason)}</span>`);
+    return `<div class="tier-info"><strong class="tier-${escapeHtml(tier)}">${escapeHtml(labels[tier])}</strong>
+      ${escapeHtml(details.join(" · "))} ${chips.join("")}</div>`;
+  }
+
   function renderSignalsTab() {
     const tbody = document.getElementById("signals-tbody");
     const cards = document.getElementById("signals-cards");
     const f = state.filters;
     let rows = (state.tabData.signals || []).filter((s) => {
-      if (f.activeOnly && !s.is_active) return false;
+      if (!tierMatches(s, f.tier)) return false;
+      if (f.activeOnly && !s.is_active && s.outcome_status !== "ACTIVE") return false;
       if (f.side !== "ALL" && s.direction !== f.side) return false;
       if (f.bingxOnly && !isBingxSymbol(s.symbol)) return false;
       return true;
@@ -1749,6 +1788,8 @@
     rows = document.getElementById("flt-near").checked
       ? rows.sort((a,b) => (a.distance_pct ?? Infinity) - (b.distance_pct ?? Infinity))
       : sortItems(rows, "signals");
+    // Keep managed plans on the first mobile page, even when sorting by distance.
+    rows.sort((a,b) => Number(b.outcome_status === "ACTIVE") - Number(a.outcome_status === "ACTIVE"));
     document.getElementById("cnt-signals").textContent = String(rows.length);
     updateSortHeaders("signals");
 
@@ -1760,7 +1801,8 @@
       return;
     }
 
-    const mobLim = state.mobileLimit.signals || MOBILE_PAGE_SIZE;
+    const mobLim = Math.max(state.mobileLimit.signals || MOBILE_PAGE_SIZE,
+      rows.filter(s => s.outcome_status === "ACTIVE").length);
     rows.forEach((s, idx) => {
       const cls = s.direction === "LONG" ? "tag-bull" : "tag-bear";
       const outcome = s.outcome_status
@@ -1778,8 +1820,8 @@
       tr.innerHTML = `
         <td>${tickerHtml(s.symbol)}</td>
         <td>${escapeHtml(s.tf)}</td>
-        <td>${distanceText(s)}</td>
-        <td class="${cls}">${escapeHtml(s.direction)}</td>
+        <td>${Number.isFinite(s.distance_pct) ? fmtNum(s.distance_pct,2) + "%" : "—"}${tierHtml(s)}</td>
+        <td class="${cls}">${escapeHtml(trEnum(s.direction))}</td>
         <td>${prices.entry}</td>
         <td>${prices.sl} (${prices.stopPct}%)</td>
         <td>${signalPrice(s.symbol, s.tp_price)}</td>
@@ -1799,7 +1841,7 @@
         card.className = "m-card";
         card.innerHTML = `
           <div class="m-card-top">
-            <div class="m-card-title">${tickerHtml(s.symbol)} <span>${escapeHtml(s.tf)}</span> <span class="${cls}">${escapeHtml(s.direction)}</span></div>
+            <div class="m-card-title">${tickerHtml(s.symbol)} <span>${escapeHtml(s.tf)}</span> <span class="${cls}">${escapeHtml(trEnum(s.direction))}</span></div>
             <div>${outcome}</div>
           </div>
           <div class="m-card-grid">
@@ -1807,6 +1849,7 @@
             <div class="m-card-kv"><span>SL (${prices.stopPct}%)</span>${prices.sl}</div>
             <div class="m-card-kv"><span>TP</span>${signalPrice(s.symbol, s.tp_price)}</div>
           </div>
+          ${tierHtml(s)}
           <div class="m-card-foot"><span class="m-reason"></span><span>${fmtTs(evTimeSec)}</span></div>
         `;
         card.querySelector(".m-reason").textContent = `${stratLbl} · ${distanceText(s)} · R:R ${rr} · ${niceReason}`;
@@ -1814,11 +1857,10 @@
         cards.appendChild(card);
       }
     });
-    appendLoadMoreButton(cards, "signals", rows.length, renderSignalsTab);
+    appendLoadMoreButton(cards, "signals", rows.length, renderSignalsTab, mobLim);
   }
 
-  function appendLoadMoreButton(container, tabKey, totalCount, rerenderFn) {
-    const curLim = state.mobileLimit[tabKey] || MOBILE_PAGE_SIZE;
+  function appendLoadMoreButton(container, tabKey, totalCount, rerenderFn, curLim = state.mobileLimit[tabKey] || MOBILE_PAGE_SIZE) {
     if (totalCount <= curLim) return;
     const rem = totalCount - curLim;
     const btn = document.createElement("button");
@@ -2033,7 +2075,7 @@
     }).join("");
     panel.innerHTML = `<div class="spot-plans-head">Спот-пулы (1D / 1W уровни · шаг ≥ 20%)</div><div class="spot-plans-grid">${cards}</div>`;
     panel.querySelectorAll("[data-spot-sym]").forEach((el) => {
-      el.addEventListener("click", () => selectView({ symbol: el.dataset.spotSym, tf: "1d", market: "spot" }));
+      el.addEventListener("click", () => selectView({ symbol: el.dataset.spotSym, tf: "1d", market: "spot", enableLayer: "reversal" }));
     });
   }
 
@@ -2059,7 +2101,11 @@
     rows.forEach((item, idx) => {
       const cls = item.accumulation ? "tag-bull" : "";
       const targetSym = item.futures_symbol || item.symbol;
-      const openSpot = () => selectView({ symbol: targetSym, tf: "1d", market: "spot" });
+      const barTs = state.tabMeta.reversal.bar_open_ms;
+      const openSpot = () => selectView({
+        symbol: targetSym, tf: "1d", market: "spot", enableLayer: "reversal",
+        barTs, focusTimeSec: barTs / 1000,
+      });
       const tr = document.createElement("tr");
       tr.className = "clickable";
       tr.innerHTML = `
@@ -2095,6 +2141,13 @@
     renderScannerMeta();
   }
 
+  function openZone(zone) {
+    selectView({
+      tf: zone.tf, focusTimeSec: zone.confirmed_time,
+      barTs: zone.confirmed_time * 1000, enableLayer: "liquidity",
+    });
+  }
+
   function renderZonesTab() {
     const tbody = document.getElementById("zones-tbody");
     const cards = document.getElementById("zones-cards");
@@ -2102,6 +2155,7 @@
     const showEarlyPp = Boolean(state.layers.early_pp);
     let rows = (state.tabData.zones || []).filter((z) => {
       if (z.structure === "PP_EARLY" && !showEarlyPp) return false;
+      if (!tierMatches(z, f.tier)) return false;
       if (f.activeOnly && !["ACTIVE", "TRAP", "DOUBLE_TRAP"].includes(z.state)) return false;
       if (f.side === "LONG" && z.direction !== "BULL") return false;
       if (f.side === "SHORT" && z.direction !== "BEAR") return false;
@@ -2133,13 +2187,13 @@
         <td>${escapeHtml(kindText)}</td>
         <td>${escapeHtml(structText)}</td>
         <td class="${cls}">${escapeHtml(dirText)}</td>
-        <td>${escapeHtml(stateText)}</td>
+        <td>${escapeHtml(stateText)}${tierHtml(z)}</td>
         <td>${signalPrice(state.symbol, z.bottom)} – ${signalPrice(state.symbol, z.top)}</td>
         <td>${candleSeries.priceFormatter().format(z.poc)}</td>
         <td>${escapeHtml(z.touches)}</td>
         <td>${fmtTs(z.confirmed_time)}</td>
       `;
-      tr.addEventListener("click", () => centerOnTime(z.confirmed_time, z.poc));
+      tr.addEventListener("click", () => openZone(z));
       tbody.appendChild(tr);
 
       if (idx < mobLim) {
@@ -2155,9 +2209,10 @@
             <div class="m-card-kv"><span>POC</span>${candleSeries.priceFormatter().format(z.poc)}</div>
             <div class="m-card-kv"><span>Касаний</span>${escapeHtml(z.touches)}</div>
           </div>
+          ${tierHtml(z)}
           <div class="m-card-foot"><span>${escapeHtml(structText)}</span><span>${fmtTs(z.confirmed_time)}</span></div>
         `;
-        card.addEventListener("click", () => centerOnTime(z.confirmed_time, z.poc));
+        card.addEventListener("click", () => openZone(z));
         cards.appendChild(card);
       }
     });
@@ -2224,7 +2279,7 @@
       row.innerHTML = `
         <td>${escapeHtml(item.trade_id.slice(0, 10))}</td>
         <td>${tickerHtml(item.symbol)}</td>
-        <td class="${sideCls}">${escapeHtml(item.side)}</td>
+        <td class="${sideCls}">${escapeHtml(trEnum(item.side))}</td>
         <td>${fmtNum(item.entry_price)}</td>
         <td>${fmtNum(item.exit_price)}</td>
         <td>${fmtNum(item.amount, 4)}</td>
@@ -2240,7 +2295,7 @@
       card.className = "m-card";
       card.innerHTML = `
         <div class="m-card-top">
-          <div class="m-card-title">${tickerHtml(item.symbol)} <span class="${sideCls}">${escapeHtml(item.side)}</span></div>
+          <div class="m-card-title">${tickerHtml(item.symbol)} <span class="${sideCls}">${escapeHtml(trEnum(item.side))}</span></div>
           <strong class="${netCls}">${Number.isFinite(item.net_pnl) ? (item.net_pnl >= 0 ? "+" : "") + item.net_pnl.toFixed(2) + " USDT" : "—"}</strong>
         </div>
         <div class="m-card-grid">
@@ -2259,7 +2314,8 @@
   // Independent Tab Loaders (each with its own requestSeq + AbortController)
   function signalsUrl() {
     return "/api/signals?limit=300" + (state.filters.activeOnly ? "&active_only=true" : "") +
-      (document.getElementById("flt-near").checked ? "&nearest=true" : "");
+      (document.getElementById("flt-near").checked ? "&nearest=true" : "") +
+      (state.filters.maxDistanceAtr ? "&max_distance_atr=" + state.filters.maxDistanceAtr : "");
   }
 
   async function loadSignalsTab() {
@@ -2338,6 +2394,7 @@
       const data = scanner.value;
       state.tabData.reversal = data.items || [];
       state.tabMeta.reversal = {
+        bar_open_ms: data.bar_open_ms,
         scanned_symbols: data.scanned_symbols || 0,
         total_symbols: data.total_symbols || 0,
         closed_bar_ts: data.closed_bar_ts || 0,
@@ -2491,9 +2548,7 @@
     if (enableLayer && Object.hasOwn(state.layers, enableLayer) && !state.layers[enableLayer]) {
       state.layers[enableLayer] = true;
       state.layersByMarket[normMarket] = { ...state.layers };
-      savePrefs();
       syncLayerCheckboxes();
-      syncPresetHighlight();
     }
 
     state.symbol = symbol;
@@ -2503,7 +2558,7 @@
       state.prevFuturesTf = effTf;
     }
     document.getElementById("history-missing").hidden = true;
-    if (state.historicalPlanId !== planId) {
+    if (state.historicalPlanId !== planId || state.historicalBarTs !== barTs) {
       state.lastDecisionTrace = null;
       clearPlanLines();
     }
@@ -2951,7 +3006,7 @@
   document.getElementById("refresh-btn").addEventListener("click", () => {
     selectView({
       planId: state.historicalPlanId,
-      focusTimeSec: state.historicalPlanId ? state.lastDecisionTrace?.bar_time : null,
+      focusTimeSec: state.historicalPlanId ? state.lastDecisionTrace?.bar_time : state.historicalBarTs / 1000,
       barTs: state.historicalBarTs,
     });
     loadSignalsTab();
@@ -2959,7 +3014,6 @@
     loadPeakDumpTab(state.tf);
     loadReversalTab();
     loadTradesAndHealth();
-    if (state.lastDecisionTrace?.active_plan) loadDecisionTrace(state.symbol,state.tf,{planId:state.historicalPlanId,retry:1});
     if (state.activeTab === "stats") loadStats(true);
   });
 
@@ -3165,6 +3219,29 @@
   });
 
   // Scanner filter inputs (persisted)
+  const tierFilter = document.getElementById("flt-tier");
+  const maxAtrFilter = document.getElementById("flt-distance");
+  tierFilter.value = state.filters.tier;
+  maxAtrFilter.value = state.filters.maxDistanceAtr;
+  tierFilter.addEventListener("change", () => {
+    state.filters.tier = tierFilter.value;
+    persistState();
+    rerenderActiveTab();
+  });
+  maxAtrFilter.addEventListener("change", () => {
+    const threshold = maxAtrFilter.valueAsNumber;
+    if (!(threshold > 0 && threshold <= 100)) {
+      maxAtrFilter.value = state.filters.maxDistanceAtr;
+      return;
+    }
+    state.filters.maxDistanceAtr = threshold;
+    persistState();
+    loadSignalsTab().catch(console.error);
+    loadChart(state.chartSeq, state.symbol, state.tf, null, {preserveRange: state.committed}).catch(console.error);
+    loadDecisionTrace(state.symbol, state.tf, {
+      planId: state.historicalPlanId, barTs: state.historicalBarTs,
+    }).catch(console.error);
+  });
   const fltActiveEl = document.getElementById("flt-active");
   const fltSideEl = document.getElementById("flt-side");
   const fltGradeEl = document.getElementById("flt-grade");
@@ -3216,12 +3293,17 @@
   }, 1000);
 
   // Periodic background refresh
-  setInterval(() => {
-    loadTradesAndHealth();
-    loadSignalsTab();
-    if (state.lastDecisionTrace?.active_plan) loadDecisionTrace(state.symbol,state.tf,{planId:state.historicalPlanId,retry:1});
-    if (state.activeTab === "stats") loadStats(true);
-  }, 20_000);
+  function refreshBackground() {
+    loadTradesAndHealth().catch(console.error);
+    loadSignalsTab().catch(console.error);
+    if (!state.historicalBarTs && state.lastDecisionTrace?.active_plan) {
+      loadDecisionTrace(state.symbol, state.tf, {
+        planId: state.historicalPlanId, retry: 1,
+      }).catch(console.error);
+    }
+    if (state.activeTab === "stats") loadStats(true).catch(console.error);
+  }
+  setInterval(refreshBackground, 20_000);
 
   // Bootstrap
   async function init() {

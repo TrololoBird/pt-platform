@@ -428,3 +428,86 @@ def test_zone_snapshot_before_repeated_flip_and_gap(tmp_path: Path) -> None:
         assert not load_active_structural_zones(db, "BTC", "1h")
         assert prune_terminal_structural_zones(db, cutoff_ms=1021 * TF_MS["1h"]) == 1
         assert not db.fetchall("SELECT * FROM structural_zone_history")
+
+
+def test_joe_hourly_writer_restores_zone_when_only_prefix_drops(tmp_path: Path) -> None:
+    """The 501st close drops a pre-base candle, while the base still starts at index 1."""
+    import pytest
+
+    from pt_platform.config import DatabasePaths, PlatformConfig
+    from pt_platform.core.types import Candle
+    from pt_platform.delivery.runtime import DeliveryRuntime
+    from pt_platform.storage.market_store import load_market_snapshot, write_candles
+
+    # JOE 1h, OHLC in ticks and volume through confirmation. Keep subsequent bars above VA.
+    origin, step, tick = 1796493600000, TF_MS["1h"], 1e-5
+    symbol = "JOE/USDT:USDT"
+    rows = [
+        (1499, 1502, 1465, 1472, 2495299), (1473, 1473, 1451, 1469, 1930955),
+        (1471, 1487, 1468, 1477, 1578953), (1476, 1507, 1474, 1501, 1807707),
+        (1502, 1511, 1485, 1486, 1268415), (1487, 1500, 1470, 1500, 1936455),
+        (1500, 1511, 1492, 1496, 2411689), (1496, 1512, 1484, 1507, 2523699),
+        (1505, 1514, 1491, 1502, 1786642), (1500, 1519, 1488, 1497, 3099141),
+        (1497, 1499, 1469, 1476, 1510886), (1476, 1486, 1465, 1474, 2081137),
+        (1472, 1496, 1467, 1492, 1532158), (1492, 1501, 1488, 1500, 908330),
+        (1498, 1510, 1498, 1507, 740288), (1506, 1530, 1499, 1520, 2037981),
+        (1519, 1530, 1509, 1521, 1941804), (1524, 1529, 1517, 1526, 1169174),
+        (1524, 1575, 1520, 1560, 2725957),
+    ] + [(1560, 1570, 1550, 1560, 1000000)] * 482
+    candles = [
+        Candle(symbol, "1h", origin + i * step, origin + (i + 1) * step - 1,
+               o / 1e5, h / 1e5, low / 1e5, c / 1e5, float(v), v * c / 1e5, 0., 1)
+        for i, (o, h, low, c, v) in enumerate(rows)
+    ]
+    dbs = DatabasePaths(tmp_path / "market.db", tmp_path / "execution.db", tmp_path / "ui.db")
+    with DBWriter(dbs.market_db) as db:
+        db.init_schema(MARKET_SCHEMA_SQL)
+        write_candles(db, candles)
+        snap = load_market_snapshot(db, symbol, "1h", limit=501)
+        assert snap is not None and snap.n_bars == 501
+        full = OHLCVArrays.from_snapshot(snap)
+        expected = compute_liquidity_detector(full, symbol=symbol, tf="1h", tick_size=tick).zones[0]
+        assert expected.poc == pytest.approx(0.01494) and expected.start_idx == 2
+        prev = load_market_snapshot(db, symbol, "1h", as_of_open_ts=candles[-2].open_ts)
+        curr = load_market_snapshot(db, symbol, "1h")
+        assert prev and curr and prev.n_bars == curr.n_bars == 500
+        first = HigherTimeframes(db).native_liquidity(
+            symbol, "1h", OHLCVArrays.from_snapshot(prev), tick_size=tick
+        )
+        assert first.zones[0].zone_id == expected.zone_id
+        shifted = OHLCVArrays.from_snapshot(curr)
+        assert not compute_liquidity_detector(shifted, symbol=symbol, tf="1h", tick_size=tick).zones
+        htf = HigherTimeframes(db)
+        for _ in range(2):
+            restored = htf.native_liquidity(symbol, "1h", shifted, tick_size=tick)
+            assert [z.zone_id for z in restored.zones] == [expected.zone_id]
+            assert restored.zones[0].confirmed_idx == 17
+            assert restored.zones[0].state == "ACTIVE" and restored.active_bull_count[-1] == 1
+            cached = htf.cache.get(symbol, "1h", candles[-1].open_ts)
+            assert cached and cached.native.zones == restored.zones
+    runtime = DeliveryRuntime(PlatformConfig(base_dir=tmp_path, dbs=dbs))
+    try:
+        visible = runtime.get_or_compute_indicators(symbol, "1h").liq.zones
+        assert [(z.zone_id, z.poc) for z in visible] == [(expected.zone_id, expected.poc)]
+    finally:
+        runtime.close()
+
+
+def test_window_aliases_are_merged_once_per_confirmation_and_box_size() -> None:
+    from pt_platform.storage.structural_zones import merge_structural_memory
+
+    bars_1h = _hourly([*BASE, BREAK], start=10)
+    raw = compute_liquidity_detector(bars_1h, tf="1h")
+    original = raw.zones[0]
+    shifted = replace(original, zone_id="shifted", start_ts=original.start_ts + TF_MS["1h"])
+    macro = replace(original, zone_id="macro", start_ts=TF_MS["1h"])
+    pp = replace(original, zone_id="pp", kind="PP", construct="PP_TRUE")
+    merged = merge_structural_memory(raw, (shifted, macro, pp), "1h")
+    assert merged.zones == (macro, pp, original)
+    assert merged.active_bull_count[-1] == 3
+    spent = replace(raw, zones=(replace(original, state="MITIGATED"),))
+    assert merge_structural_memory(spent, (shifted,), "1h") is spent
+    empty = compute_liquidity_detector(_hourly([*BASE]), tf="1h")
+    restored = merge_structural_memory(empty, (shifted, original), "1h")
+    assert restored.zones == (original,)
+    assert restored.active_bull_count[-1] == 1

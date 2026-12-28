@@ -8,7 +8,7 @@ from collections.abc import Sequence, Set
 from dataclasses import replace
 from typing import Any
 
-from pt_platform.core.types import TF_MS, Timeframe
+from pt_platform.core.types import TF_MS, Timeframe, is_timeframe
 from pt_platform.indicators.common import OHLCVArrays
 from pt_platform.indicators.liquidity_detector import (
     LiquidityDetectorResult,
@@ -20,6 +20,7 @@ from pt_platform.indicators.liquidity_detector import (
     advance_zone_across_bars,
 )
 from pt_platform.storage.db import DBWriter, ReadOnlyPool
+from pt_platform.storage.market_store import CANONICAL_CALC_WINDOW
 
 LOGGER = logging.getLogger(__name__)
 
@@ -406,16 +407,78 @@ def _apply_snapshot(vals: dict[str, Any], effective: int, cutoff: int) -> None:
             vals[key] = None
 
 
+def merge_structural_memory(
+    liq: LiquidityDetectorResult, memory: Sequence[LiquidityZone], tf: str
+) -> LiquidityDetectorResult:
+    """Prefer detected events, then the longest stored base for each confirmation."""
+    if not memory:
+        return liq
+    if not is_timeframe(tf):
+        raise ValueError(f"Invalid structural timeframe: {tf}")
+    step = TF_MS[tf]
+
+    def event(zone: LiquidityZone) -> tuple[int, str]:
+        # A single close can confirm both a macro box (23+ bars) and a compact box.
+        # Left trimming can change BASE to MICRO_BASE or RANGE for the same exit.
+        if zone.kind in ("PP", "WICK_REJECTION"):
+            return zone.confirmed_ts, zone.kind
+        return zone.confirmed_ts, "macro" if zone.end_ts - zone.start_ts >= 22 * step else "box"
+
+    seen = {event(z) for z in liq.zones}
+    extra: list[LiquidityZone] = []
+    for zone in sorted(memory, key=lambda z: (z.confirmed_ts, z.start_ts)):
+        key = event(zone)
+        if key not in seen:
+            extra.append(zone)
+            seen.add(key)
+    if not extra:
+        return liq
+    bull = liq.active_bull_count.copy()
+    bear = liq.active_bear_count.copy()
+    mit = liq.mitigated_signal.copy()
+    for zone in extra:
+        if zone.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
+            counts = bull if zone.direction == "BULL" else bear
+            counts[-1] += 1
+        elif zone.state == "MITIGATED":
+            mit[-1] = True
+    return replace(
+        liq,
+        zones=tuple(extra) + liq.zones,
+        active_bull_count=bull,
+        active_bear_count=bear,
+        mitigated_signal=mit,
+    )
+
+
+def _window_indices(zone: LiquidityZone, bars: OHLCVArrays) -> LiquidityZone:
+    """A missing detector prefix need not mean that the base has left the window."""
+    if zone.start_ts < bars.open_ts[0]:
+        return replace(zone, confirmed_idx=-1)
+    return replace(
+        zone,
+        start_idx=int(bars.open_ts.searchsorted(zone.start_ts)),
+        end_idx=int(bars.open_ts.searchsorted(zone.end_ts)),
+        confirmed_idx=int(bars.open_ts.searchsorted(zone.confirmed_ts, side="right")) - 1,
+    )
+
+
 def load_active_structural_zones(
     db: DBWriter | ReadOnlyPool,
     symbol: str,
     tf: Timeframe,
     *,
-    before_open_ts: int | None = None,
+    window: OHLCVArrays | None = None,
     max_confirmed_ts: int | None = None,
     max_updated_ts: int | None = None,
 ) -> list[tuple[LiquidityZone, int, int | None, int | None, int | None]]:
     """Load persisted active/trap zones with causal historical reconstruction at `as_of_ms`."""
+    # A rolling window may have dropped the detector's pre-base context. For a shorter
+    # backfill, recompute visible structures from the healed candles instead.
+    before_open_ts = (
+        int(window.open_ts[0]) if window is not None and 0 < len(window) < CANONICAL_CALC_WINDOW
+        else None
+    )
     if max_updated_ts is None:
         raw_rows = db.fetchall(
             """SELECT * FROM structural_zones
@@ -441,6 +504,8 @@ def load_active_structural_zones(
         if effective is not None and max_updated_ts is not None:
             _apply_snapshot(vals, effective, max_updated_ts)
         zone, updated = _row_to_zone(vals)
+        if window is not None and len(window):
+            zone = _window_indices(zone, window)
         ft_ts = _opt_int(vals["first_touch_ts"])
         tr_ts = _opt_int(vals["trap_ts"])
         dt_ts = _opt_int(vals["double_trap_ts"])
@@ -540,7 +605,7 @@ def sync_structural_zones(
         writer,
         symbol,
         tf,
-        before_open_ts=ts_list[0],
+        window=ohlcv,
         max_confirmed_ts=as_of_ms,
         max_updated_ts=as_of_ms if is_historical else None,
     )
@@ -584,7 +649,7 @@ def sync_structural_zones(
         if current.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") or (
             prev_state in ("ACTIVE", "TRAP", "DOUBLE_TRAP") and current.state == "MITIGATED"
         ):
-            restored.append(replace(current, confirmed_idx=-1))
+            restored.append(replace(current, confirmed_idx=zone.confirmed_idx))
 
     if updated_rows or unknown:
         with writer.transaction(defer_checkpoint=True) as conn:

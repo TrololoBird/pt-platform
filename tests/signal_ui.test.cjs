@@ -406,11 +406,11 @@ test("plan marker timestamps use containing candle and reject missing history", 
 });
 
 test("offscreen TP badge gives direction and honest price distance", () => {
-  const {offscreenTarget}=window.PTPrimitives;
+  const {offscreenPlanBadges}=window.PTPrimitives;
   const plan={entry_price:100,tp_price:180};
-  assert.deepEqual(offscreenTarget(plan,-120,300),{side:"top",label:"TP ↗ 180 (+80.00%)"});
-  assert.deepEqual(offscreenTarget({...plan,tp_price:40},370,300),{side:"bottom",label:"TP ↘ 40 (-60.00%)"});
-  assert.equal(offscreenTarget(plan,120,300),null);
+  assert.deepEqual(offscreenPlanBadges(plan,{tpY:-120},300,String,100),{top:"TP 180 · 80.00%"});
+  assert.deepEqual(offscreenPlanBadges({...plan,tp_price:40},{tpY:370},300,String,100),{bottom:"TP 40 · 60.00%"});
+  assert.deepEqual(offscreenPlanBadges(plan,{tpY:120},300),{});
 });
 
 test("source zone label and range are drawn from persisted geometry",()=>{
@@ -506,14 +506,16 @@ test("toX interpolates interior gaps, target badge stays bottom for SHORT, count
   assert.equal(toX(chart, series, 150, 400), 30);
 
   const btn = { style: {}, hidden: true };
-  const state = { expandPlanTarget: true, planLines: { planId: "p1" } };
-  const src = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
-  const fnMatch = src.match(/  let lastTpEdgeSide = "top";[\s\S]*?\n  }/)[0];
-  const setBadge = require("node:vm").runInNewContext(fnMatch + "\nsetTargetEdgeBadge", { state, tpEdgeButton: btn });
-  setBadge({ side: "bottom", label: "TP" }, 200);
-  assert.equal(btn.style.top, "166px");
-  setBadge(null, 200);
-  assert.equal(btn.style.top, "166px");
+  const state = { expandPlanTarget: false, planLines: { planId: "p1" } };
+  const {setTargetEdgeBadge} = terminalFunctions(["setTargetEdgeBadge"], { state, edgeButtons:{bottom:btn} });
+  setTargetEdgeBadge({ bottom: "TP" }, 200);
+  assert.equal(btn.style.top, "196px");
+  assert.equal(btn.style.transform, "translateY(-100%)");
+  state.expandPlanTarget = true;
+  state.expandedFrom = "bottom";
+  setTargetEdgeBadge(null, 200);
+  assert.equal(btn.hidden, false);
+  assert.equal(btn.textContent,"По свечам");
 
   const api = terminalFunctions(["countdownText", "fmtTimeRangeUtc", "trEnum"], {
     state: { lastBars: [{ time: 100 }], tf: "1h", serverOffsetMs: NaN, formingBar: { close_ts_ms: NaN } },
@@ -591,7 +593,7 @@ test("renderReversalTab BingX filter checks futures_symbol rather than spot symb
     innerHTML: "",
     textContent: "",
     children: [],
-    addEventListener() {},
+    addEventListener(event, fn) { this[event] = fn; },
     appendChild(c) { this.children.push(c); },
   });
   const els = {
@@ -604,7 +606,9 @@ test("renderReversalTab BingX filter checks futures_symbol rather than spot symb
     { symbol: "ALT/USDT", futures_symbol: "ALT/USDT:USDT", close: 10, macro_floor: 8, drawdown_pct: 20, capitulation: 60, status: "CAPIT" },
     { symbol: "SPOTONLY/USDT", futures_symbol: null, close: 5, macro_floor: 4, drawdown_pct: 30, capitulation: 70, status: "CAPIT" },
   ];
+  let selection;
   const state = {
+    tabMeta: {reversal: {bar_open_ms: 1797984000000}},
     filters: { bingxOnly: true },
     tabData: { reversal: reversalRows },
     mobileLimit: {},
@@ -625,11 +629,16 @@ test("renderReversalTab BingX filter checks futures_symbol rather than spot symb
     fmtNum: String,
     safeFixed: (v, d) => Number(v).toFixed(d),
     escapeHtml: String,
-    selectView() {},
+    selectView(opts) { selection = opts; },
   });
   api.renderReversalTab();
   assert.equal(els["cnt-reversal"].textContent, "1");
   assert.equal(els["rev-tbody"].children.length, 1);
+  for (const id of ["rev-tbody", "rev-cards"]) {
+    els[id].children[0].click();
+    assert.equal(selection.enableLayer, "reversal");
+    assert.equal(selection.barTs, 1797984000000);
+  }
   assert.match(els["rev-tbody"].children[0].innerHTML, /BTC\/USDT:USDT/);
 });
 
@@ -691,7 +700,7 @@ test("renderZonesTab unifies Russian labels on desktop/mobile and filters PP_EAR
     },
     mobileLimit: {},
   };
-  const api = terminalFunctions(["trEnum", "renderZonesTab"], {
+  const api = terminalFunctions(["trEnum", "renderZonesTab", "tierMatches", "tierHtml"], {
     state, ENUM_RU, MOBILE_PAGE_SIZE: 50,
     document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },
     sortItems: (rows) => rows,
@@ -745,7 +754,7 @@ test("renderSignalsTab and planBadge propagate same_bar_conflict to desktop rows
     },
     mobileLimit: {},
   };
-  const api = terminalFunctions(["planBadge", "renderSignalsTab"], {
+  const api = terminalFunctions(["planBadge", "renderSignalsTab", "tierMatches", "tierHtml"], {
     state, window, MOBILE_PAGE_SIZE: 50,
     document: { getElementById: (id) => els[id] || mkEl(), createElement: () => mkEl() },
     sortItems: (rows) => rows,
@@ -767,6 +776,18 @@ test("renderSignalsTab and planBadge propagate same_bar_conflict to desktop rows
   assert.match(els["signals-tbody"].children[0].innerHTML, /спорная свеча/);
   assert.match(els["signals-cards"].children[0].innerHTML, /спорная свеча/);
   assert.match(api.planBadge(state.tabData.signals[0]), /спорная свеча/);
+  const archived = state.tabData.signals[0];
+  archived.operational_tier = "WORKABLE";
+  state.filters.tier = "WORKABLE";
+  state.mobileLimit.signals = 1;
+  state.tabData.signals.push(...["AAA", "BBB"].map(symbol => ({
+    ...archived, symbol, outcome_status: "ACTIVE", operational_tier:"MAP_ONLY",
+  })));
+  els["signals-cards"].children = [];
+  api.renderSignalsTab();
+  assert.equal(els["signals-cards"].children.length, 2);
+  assert.match(els["signals-cards"].children[0].innerHTML, /AAA.*Карта/s);
+  assert.match(els["signals-cards"].children[1].innerHTML, /BBB.*Карта/s);
 });
 
 test("ENUM_RU omits dead FALLBACK and renderTraceFactors renders numeric RSI(14) without duplicating facts", () => {
@@ -809,7 +830,7 @@ test("recordBarClosedRefresh enforces TF allowlist and Map storage against proto
 });
 
 test("D2-17/P1-UI1 autoscale excludes distant indicators & off-range plans and shows plan badge", () => {
-  const { planAutoscale, offscreenPlanBadge } = window.PTPrimitives;
+  const { planAutoscale, offscreenPlanBadges } = window.PTPrimitives;
   const info = { priceRange: { minValue: 98, maxValue: 102 }, margins: { above: 2, below: 2 } };
   // Distant Neon/Peak extras never compress visible candles
   assert.deepEqual(planAutoscale(info, null, false, [200, 40]).priceRange, { minValue: 98, maxValue: 102 });
@@ -820,17 +841,24 @@ test("D2-17/P1-UI1 autoscale excludes distant indicators & off-range plans and s
   const nearPlan = { entry_price: 100, sl_price: 96, tp_price: 180 };
   assert.deepEqual(planAutoscale(info, nearPlan, false, [], { planInRange: false }).priceRange, { minValue: 98, maxValue: 102 });
 
-  const planBadge = offscreenPlanBadge(farPlan, { entryY: 380, slY: 420, tpY: 120 }, 300, String, 100);
-  assert.deepEqual(planBadge, { side: "bottom", kind: "plan", label: "План Entry ↘ 55 (-45.00%)" });
-
-  const btn = { style: {}, hidden: true };
+  const archived = {...farPlan, atr_price: 5, meta: {zone_bottom: 43, zone_top: 58, zone_poc: 55, tp1_price: 130}};
+  assert.deepEqual(planAutoscale(info, archived, false, [], {historical:true}).priceRange, info.priceRange);
+  assert.deepEqual(planAutoscale(info, archived, true).priceRange, {minValue:43,maxValue:180});
+  const badges = offscreenPlanBadges(archived, {entryY:380, slY:420, tpY:-120, tp1Y:-10}, 300, String, 100);
+  assert.match(badges.bottom, /Entry.*55.*9.0 ATR.*SL.*45.*11.0 ATR/);
+  assert.match(badges.top, /TP1.*130.*6.0 ATR.*TP.*180.*16.0 ATR/);
+  assert.deepEqual(offscreenPlanBadges(null, {}, 300), {});
+  assert.deepEqual(offscreenPlanBadges(farPlan, {entryY:100, slY:200, tpY:240},300), {});
   const state = { expandPlanTarget: false, planLines: { planId: "p1" } };
-  const appSrc = require("node:fs").readFileSync(require.resolve("../pt_platform/delivery/static/app.js"), "utf8");
-  const fnMatch = appSrc.match(/  let lastTpEdgeSide = "top";[\s\S]*?\n  }/)[0];
-  const setBadge = require("node:vm").runInNewContext(fnMatch + "\nsetTargetEdgeBadge", { state, tpEdgeButton: btn });
-  setBadge(planBadge, 300);
-  assert.equal(btn.hidden, false);
-  assert.match(btn.textContent, /Показать план/);
+  const buttons = {top:{style:{}},bottom:{style:{}}};
+  const {setTargetEdgeBadge} = terminalFunctions(["setTargetEdgeBadge"], { state, edgeButtons:buttons });
+  setTargetEdgeBadge(badges, 300);
+  assert.equal(buttons.bottom.hidden, false);
+  assert.match(buttons.top.textContent, /Вписать план целиком/);
+  state.expandPlanTarget = true;
+  setTargetEdgeBadge({},300);
+  assert.match(buttons.top.textContent,/По свечам/);
+  assert.equal(buttons.bottom.hidden,true);
 });
 
 test("D2-18/D2-20 active zone band starts at confirmed_time and heatmap pools match sidebar order", () => {
@@ -874,6 +902,7 @@ test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, 
   const ENUM_RU = require("node:vm").runInNewContext(enumDecl + "\nENUM_RU");
   assert.equal(ENUM_RU.BULL, "Лонг");
   assert.equal(ENUM_RU.BEAR, "Шорт");
+  assert.doesNotMatch(fs.readFileSync("pt_platform/delivery/static/index.html","utf8"), /\b(?:BULL|BEAR)\b/);
 
   const calls = [];
   const state = {
@@ -898,7 +927,7 @@ test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, 
     "zones-tbody": mkNode(), "zones-cards": mkNode(), "history-missing": mkNode(),
   };
   const selectViewDecl = appSrc.match(/  function selectView\(\{[\s\S]*?\n  \}\r?\n/)[0];
-  const api = terminalFunctions(["renderDivergencesTab", "renderPeakDumpTab", "renderZonesTab", "trEnum"], {
+  const api = terminalFunctions(["renderDivergencesTab", "renderPeakDumpTab", "renderZonesTab", "trEnum", "tierMatches", "tierHtml"], {
     state, ENUM_RU, document: {
       getElementById: id => nodes[id] || mkNode(),
       createElement: () => mkNode(),
@@ -918,7 +947,7 @@ test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, 
     updateSortHeaders() {},
     isBingxSymbol: () => true,
     MOBILE_PAGE_SIZE: 20,
-    savePrefs() { calls.push(["savePrefs"]); },
+    persistState() { calls.push(["persistState"]); },
     syncLayerCheckboxes() { calls.push(["syncLayers"]); },
     syncPresetHighlight() {},
     clearPlanLines() {},
@@ -934,7 +963,7 @@ test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, 
       window: { innerWidth: 1024 },
       searchInput: mkNode(),
       shortTicker: s => s,
-      savePrefs() { calls.push(["savePrefs"]); },
+      persistState() { calls.push(["persistState"]); },
       syncLayerCheckboxes() { calls.push(["syncLayers"]); },
       syncPresetHighlight() {},
       clearPlanLines() {},
@@ -966,4 +995,74 @@ test("P1-UI2/P2-UI3/D2-19/P2-UI4/P1-D4 scanner trace enableLayer, translations, 
   assert.match(appSrc, /new ResizeObserver\(/);
   assert.match(appSrc, /!bar\.provisional\) volSeries\?\.update/);
   assert.match(appSrc, /bar\.provisional \? "V —"/);
+});
+
+test("operational tiers preserve active plans, escape reasons and expose profile ambiguity", () => {
+  const {tierMatches,tierHtml,signalsUrl} = terminalFunctions(["tierMatches","tierHtml","escapeHtml","signalsUrl"], {
+    state:{filters:{maxDistanceAtr:7}}, document:{getElementById:()=>({checked:false})},
+  });
+  const row = {operational_tier:"MAP_ONLY", age_hours:12, distance_atr:6.75, tier_reasons:["Выходные","<img>"],
+    profile_diag:{bins_count:7, is_bimodal:true, kde_shift_bins:6}};
+  assert.match(signalsUrl(), /max_distance_atr=7/);
+  for (const tier of ["WORKABLE","ALERT_YELLOW","MAP_ONLY","ALL"]) {
+    assert.equal(tierMatches(row,tier), tier==="MAP_ONLY" || tier==="ALL");
+    assert.ok(tierMatches({...row,outcome_status:"ACTIVE"},tier));
+  }
+  const html = tierHtml(row);
+  for (const value of ["Карта", "6.75 ATR","12 ч","Выходные","&lt;img&gt;", "рядов: 7","Два пика", "Сдвиг KDE"]) assert.ok(html.includes(value), value);
+  assert.doesNotMatch(html, /<img>/);
+  assert.match(tierHtml({operational_tier:"WORKABLE"}), /Рабочие/);
+  assert.match(tierHtml({operational_tier:"ALERT_YELLOW"}), /Алерт/);
+});
+
+test("zone navigation uses confirmation time and the archived trace remains pinned", async () => {
+  const src = require("node:fs").readFileSync("pt_platform/delivery/static/app.js", "utf8");
+  let selection;
+  const {openZone} = terminalFunctions(["openZone"], {selectView: opts => {selection = opts;}});
+  openZone({confirmed_time:1800, tf:"15m", poc:1});
+  assert.equal(selection.barTs,1800000);
+  assert.equal(selection.enableLayer,"liquidity");
+  const state = {filters:{maxDistanceAtr:7},marketMode:"futures",decisionSeq:0};
+  let url;
+  const fn = src.match(/  async function loadDecisionTrace\([\s\S]*?\n  }/)[0];
+  const load = require("node:vm").runInNewContext(fn+"\nloadDecisionTrace", {
+    state, clearTimeout, AbortController, setDecisionLoading(){}, apiJson: async path => {url=path;return {};},
+  });
+  await load("BTC","15m",selection);
+  assert.match(url, /&bar_ts=1800000(&|$)/);
+  assert.match(url, /max_distance_atr=7/);
+  assert.doesNotMatch(src,/savePrefs\(/);
+  assert.match(src,/!state.historicalBarTs && state.lastDecisionTrace\?\.active_plan/);
+  const css = require("node:fs").readFileSync("pt_platform/delivery/static/styles.css","utf8");
+  assert.match(css, /@media \(max-width: 420px\)[\s\S]*?\.crosshair-hud\s*\{[^}]*white-space:\s*nowrap/);
+});
+
+test("ZEC 1d wide visible window keeps a distant plan off the price scale", () => {
+  const info = {priceRange: {minValue: 470, maxValue: 1750}};
+  const plan = {atr_price: 85, entry_price: 41.17, sl_price: 37.86, tp_price: 1118.8,
+    meta: {zone_bottom: 39, zone_top: 42, zone_poc: 41.03}};
+  const {planAutoscale} = window.PTPrimitives;
+  assert.deepEqual(planAutoscale(info, plan).priceRange, info.priceRange);
+  assert.equal(planAutoscale(info, plan, true).priceRange.minValue, 37.86);
+});
+
+test("periodic refresh handles each rejection and preserves historical traces", async () => {
+  const state = {activeTab: "stats", lastDecisionTrace: {active_plan: {}}};
+  const errors = [];
+  const {refreshBackground} = terminalFunctions(["refreshBackground"], {
+    state, console: {error: err => errors.push(err.message)},
+    loadTradesAndHealth: async () => { throw new Error("health"); },
+    loadSignalsTab: async () => { throw new Error("signals"); },
+    loadDecisionTrace: async () => { throw new Error("trace"); },
+    loadStats: async () => { throw new Error("stats"); },
+  });
+  refreshBackground();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, ["health", "signals", "trace", "stats"]);
+  errors.length = 0;
+  state.historicalBarTs = 1800000;
+  state.activeTab = "signals";
+  refreshBackground();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, ["health", "signals"]);
 });

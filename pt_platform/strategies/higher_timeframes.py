@@ -27,7 +27,7 @@ from pt_platform.storage.market_store import (
     load_frvp_source_bars,
     load_market_snapshot,
 )
-from pt_platform.storage.structural_zones import sync_structural_zones
+from pt_platform.storage.structural_zones import merge_structural_memory, sync_structural_zones
 
 LOGGER = logging.getLogger(__name__)
 
@@ -426,41 +426,12 @@ class HigherTimeframes:
             else int(bars.open_ts[-1]) + TF_MS[tf] - 1
         )
         restored = sync_structural_zones(self.db, symbol, tf, liq, bars, now_ms=last_close)
-        if not restored:
-            return liq
-        existing_ids = {z.zone_id for z in liq.zones}
-        fresh_restored = tuple(z for z in restored if z.zone_id not in existing_ids)
-        if not fresh_restored:
-            return liq
-        bull = liq.active_bull_count.copy()
-        bear = liq.active_bear_count.copy()
-        mit = liq.mitigated_signal.copy()
-        for z in fresh_restored:
-            if z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP"):
-                if z.direction == "BULL":
-                    bull[-1] += 1
-                else:
-                    bear[-1] += 1
-            elif z.state == "MITIGATED":
-                mit[-1] = True
-        return replace(
-            liq,
-            zones=fresh_restored + liq.zones,
-            active_bull_count=bull,
-            active_bear_count=bear,
-            mitigated_signal=mit,
-        )
+        return merge_structural_memory(liq, restored, tf)
 
     def native_liquidity(
         self, symbol: str, tf: Timeframe, bars: OHLCVArrays, *, tick_size: float = 0.0
     ) -> LiquidityDetectorResult:
         """Share canonical closed native calculations with lower-TF evaluations in either order."""
-        res = self._native_liquidity_raw(symbol, tf, bars, tick_size=tick_size)
-        return self._merge_structural_zones(symbol, tf, bars, res)
-
-    def _native_liquidity_raw(
-        self, symbol: str, tf: Timeframe, bars: OHLCVArrays, *, tick_size: float = 0.0
-    ) -> LiquidityDetectorResult:
         prefix = self._prefix.get((symbol, tf))
         vol_bars: OHLCVArrays | None = None
         vol_tf = ""
@@ -495,7 +466,7 @@ class HigherTimeframes:
             )
             if matching is not None and self._prefix.get((symbol, tf)) is matching:
                 self._prefix.pop((symbol, tf))
-            return result
+            return self._merge_structural_zones(symbol, tf, bars, result)
         if vol_bars is not None or tick_size > 0.0:
             start = int(bars.open_ts[-1])
             count = len(bars)
@@ -529,6 +500,7 @@ class HigherTimeframes:
                 volume_source_tf=vol_tf,
                 tick_size=tick_size,
             )
+            liq = self._merge_structural_zones(symbol, tf, bars, liq)
             native = frame(symbol, tf, bars, liq)
             week = None
             if tf == "1d":

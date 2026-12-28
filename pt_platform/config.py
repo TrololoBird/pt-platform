@@ -23,12 +23,15 @@ from pt_platform.core.types import (
 
 COLLECTOR_MAX_FUTURE_MS = 5_000
 COLLECTOR_PENDING_LIMIT = 50
+HOURLY_BOX_EXIT_ATR = 0.25
 
 _LOGGER = logging.getLogger("pt_platform.config")
 
 DEFAULT_ENV_PATH = Path("/etc/pt-platform.env")
 DEFAULT_LOCAL_TOML = Path("config.local.toml")
 
+# Candle retention is independent of the 500-bar calculation window. Confirmed active
+# levels survive a lost detector prefix in storage/structural_zones.py::sync_structural_zones.
 DEFAULT_BAR_LIMITS: dict[Timeframe, int] = {
     "1m": 300,
     "5m": 600,

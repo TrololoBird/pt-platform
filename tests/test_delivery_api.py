@@ -409,6 +409,23 @@ def test_delivery_api_read_only_and_endpoints(
                     async with session.get(f"{base_url}/api/signals?limit=1&{flag}=true") as r:
                         assert r.status == 200
                         assert (await r.json())["items"][0]["plan_id"] == "PENDING"
+                with DBWriter(dbs.market_db) as writer, writer.transaction() as conn:
+                    conn.execute("""INSERT INTO trade_plans
+                        SELECT 'far',symbol,'15m','profile_strategy',0,'LONG','POST_ONLY',
+                        last_price-10,1,100000,0,0,1,'test','{"atr":1}'
+                        FROM latest_quotes""")
+                    seed_signal_outcomes(conn, 10, "far")
+                    conn.execute("UPDATE signal_outcomes SET status='ACTIVE' WHERE plan_id='far'")
+                for flag in ("active_only=true", "nearest=true", "active_only=false"):
+                    async with session.get(f"{base_url}/api/signals?limit=1&{flag}") as r:
+                        assert r.status == 200
+                        far = (await r.json())["items"][0]
+                        assert far["plan_id"] == "far" and far["distance_atr"] == 10
+                        assert far["operational_tier"] == "MAP_ONLY" and far["is_active"]
+                async with session.get(f"{base_url}/api/signals?max_distance_atr=10") as r:
+                    assert (await r.json())["items"][0]["operational_tier"] == "WORKABLE"
+                async with session.get(f"{base_url}/api/signals?max_distance_atr=0") as r:
+                    assert r.status == 422
                 async with session.get(f"{base_url}/api/signals?limit=10") as r:
                     assert r.status == 200
                     by_id = {it["plan_id"]: it for it in (await r.json())["items"]}

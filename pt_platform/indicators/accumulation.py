@@ -124,6 +124,27 @@ def _resolve_frvp_source(
     )
 
 
+def volume_histogram(
+    hi_arr: np.ndarray, lo_arr: np.ndarray, volume: np.ndarray, edges: np.ndarray
+) -> tuple[np.ndarray, int]:
+    """Allocate FRVP volume and identify its canonical POC row."""
+    high, low = hi_arr[:, None], lo_arr[:, None]
+    actual_rows = len(edges) - 1
+    overlap = np.minimum(high, edges[1:]) - np.maximum(low, edges[:-1])
+    extent = high - low
+    weight = np.maximum(overlap, 0.0) / np.where(extent > 0, extent, 1.0)
+    flat = np.flatnonzero(extent == 0)
+    if flat.size:
+        pos = np.searchsorted(edges[1:-1], low[flat, 0], side="right")
+        bin_idx = np.clip(pos, 0, actual_rows - 1)
+        weight[flat, bin_idx] = 1.0
+    profile = volume @ weight
+    # Floating row-width noise must not choose an arbitrary end of a flat maximum.
+    modes = np.flatnonzero(np.isclose(profile, profile.max(), rtol=1e-10, atol=0))
+    row = modes[np.argmin(np.abs(modes - (actual_rows - 1) / 2))]
+    return profile, int(row)
+
+
 def fixed_range_profile(
     data: OHLCVArrays,
     box: Accumulation,
@@ -150,21 +171,9 @@ def fixed_range_profile(
     )
     if not np.any(volume > 0):
         return None
-    high, low = hi_arr[:, None], lo_arr[:, None]
     edges = _tick_aligned_edges(box.bottom, box.top, rows, tick_size)
     actual_rows = len(edges) - 1
-    overlap = np.minimum(high, edges[1:]) - np.maximum(low, edges[:-1])
-    extent = high - low
-    weight = np.maximum(overlap, 0.0) / np.where(extent > 0, extent, 1.0)
-    flat = np.flatnonzero(extent == 0)
-    if flat.size:
-        pos = np.searchsorted(edges[1:-1], low[flat, 0], side="right")
-        bin_idx = np.clip(pos, 0, actual_rows - 1)
-        weight[flat, bin_idx] = 1.0
-    profile = volume @ weight
-    # Floating row-width noise must not choose an arbitrary end of a flat maximum.
-    modes = np.flatnonzero(np.isclose(profile, profile.max(), rtol=1e-10, atol=0))
-    row = modes[np.argmin(np.abs(modes - (actual_rows - 1) / 2))]
+    profile, row = volume_histogram(hi_arr, lo_arr, volume, edges)
     left = right = int(row)
     covered = profile[row]
     target = 0.7 * profile.sum()
