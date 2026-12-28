@@ -203,6 +203,7 @@ def _compute_indicators_sync(
     limit: int,
     layers: str,
     market: MarketKind = "futures",
+    max_distance_atr: float = 5.0,
 ) -> IndicatorsResponse:
     bundle = rt.get_or_compute_indicators(symbol, tf, market=market, limit=limit)
     ohlcv = bundle.ohlcv
@@ -211,7 +212,7 @@ def _compute_indicators_sync(
     liq_dtos: list[LiquidityZoneDto] = []
     if "liquidity" in enabled:
         for z in bundle.liq.zones:
-            if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+            if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP"):
                 continue
             liq_dtos.append(
                 LiquidityZoneDto(
@@ -225,6 +226,10 @@ def _compute_indicators_sync(
                 )
             )
 
+        if is_timeframe(bundle.tf):
+            rt.operational.zones(symbol, bundle.tf, market == "spot", ohlcv, liq_dtos,
+                                 bundle.liq.zones, max_distance_atr)
+
     htf_liq_dtos: list[LiquidityZoneDto] = []
     if market == "futures" and bundle.tf in ("1h", "4h") and "htf_1d" in enabled:
         try:
@@ -234,7 +239,7 @@ def _compute_indicators_sync(
             )
             tf_1d_ms = TF_MS["1d"]
             for z in htf_bundle.liq.zones:
-                if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+                if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP"):
                     continue
                 # Strictly causal: 1D zone is visible only once its confirmation 1D bar closed
                 confirmed_close_ms = z.confirmed_ts + tf_1d_ms - 1
@@ -257,6 +262,8 @@ def _compute_indicators_sync(
                             tf="1d",
                         )
                     )
+            rt.operational.zones(symbol, "1d", False, htf_bundle.ohlcv, htf_liq_dtos,
+                                 htf_bundle.liq.zones, max_distance_atr)
         except HTTPException:
             htf_liq_dtos = []
 
@@ -547,11 +554,15 @@ def create_app(
             "liquidity,heatmap,divergences,neon,disbalance,peak_dump,reversal,"
             "ma200,ema200,bb,rsi,macd"
         ),
+        max_distance_atr: Annotated[float, Query(gt=0, le=100)] = 5.0,
     ) -> IndicatorsResponse:
         m_lit = _validate_market(market)
         eff_tf = "1d" if m_lit == "spot" else _validate_tf(tf)
         return await _run_offloaded(
-            lambda: _compute_indicators_sync(_rt(), symbol, eff_tf, limit, layers, market=m_lit)
+            lambda: _compute_indicators_sync(
+                _rt(), symbol, eff_tf, limit, layers, market=m_lit,
+                max_distance_atr=max_distance_atr,
+            )
         )
 
     @app.get("/api/decision-trace", response_model=DecisionTraceResponse)
@@ -561,20 +572,22 @@ def create_app(
         market: str = "futures",
         plan_id: str | None = None,
         bar_ts: int | None = None,
+        max_distance_atr: Annotated[float, Query(gt=0, le=100)] = 5.0,
     ) -> DecisionTraceResponse:
         m_lit = _validate_market(market)
         if not plan_id:
             _validate_tf(tf)
-        return await _run_offloaded(
-            lambda: build_decision_trace(
-                _rt(),
-                symbol=symbol,
-                market=m_lit,
-                tf=tf,
-                plan_id=plan_id,
-                bar_ts=bar_ts,
+
+        def _trace() -> DecisionTraceResponse:
+            rt = _rt()
+            trace = build_decision_trace(
+                rt, symbol=symbol, market=m_lit, tf=tf, plan_id=plan_id, bar_ts=bar_ts,
             )
-        )
+            if trace.active_plan:
+                rt.operational.plan(trace.active_plan, max_distance_atr, int(time.time() * 1000))
+            return trace
+
+        return await _run_offloaded(_trace)
 
     @app.get("/api/divergences", response_model=DivergencesScannerResponse)
     async def get_divergences_scanner(
@@ -626,6 +639,7 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=300)] = 100,
         nearest: bool = False,
         active_only: bool = False,
+        max_distance_atr: Annotated[float, Query(gt=0, le=100)] = 5.0,
     ) -> LiveSignalsResponse:
         def _load() -> LiveSignalsResponse:
             rt = _rt()
@@ -639,7 +653,8 @@ def create_app(
                 LEFT JOIN instruments i ON i.symbol=p.symbol
                 LEFT JOIN latest_quotes q ON q.symbol=p.symbol
                 WHERE NOT ? OR COALESCE(o.status, 'PENDING') IN ('PENDING', 'ACTIVE')
-                ORDER BY CASE WHEN ? THEN abs(p.entry_price-q.last_price)
+                ORDER BY CASE WHEN o.status='ACTIVE' THEN 0 ELSE 1 END,
+                    CASE WHEN ? THEN abs(p.entry_price-q.last_price)
                     /nullif(q.last_price,0) END ASC NULLS LAST, p.created_at_ms DESC
                 LIMIT ?;
                 """,
@@ -647,10 +662,12 @@ def create_app(
             )
             plan_ids = [str(r["plan_id"]) for r in rows]
             exec_statuses = rt.get_plans_execution_statuses(plan_ids)
+            now = int(time.time() * 1000)
             items: list[LiveSignalDto] = []
             for r in rows:
                 pid = str(r["plan_id"])
                 dto, _ = plan_row_to_dto(r, exec_statuses.get(pid))
+                rt.operational.plan(dto, max_distance_atr, now)
                 items.append(dto)
             return LiveSignalsResponse(total=len(items), items=items)
 

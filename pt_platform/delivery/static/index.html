@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Prizrak Trade Platform — Terminal</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=2d1b3365189e" />
+  <link rel="stylesheet" href="/static/styles.css?v=abd66e663142" />
 </head>
 <body>
   <div class="app-shell">
@@ -171,14 +171,23 @@
           </div>
 
           <div id="scanner-filters" class="scanner-filters">
+            <select id="flt-tier" class="filter-select" data-for="signals,zones" aria-label="Группа уровней" title="Планы в работе видны во всех группах">
+              <option value="ALL">Все</option>
+              <option value="WORKABLE">Рабочие</option>
+              <option value="ALERT_YELLOW">Алерт</option>
+              <option value="MAP_ONLY">Карта</option>
+            </select>
+            <label class="filter-check" data-for="signals,zones" title="Дальше этого расстояния уровень попадает в Карту. По умолчанию 5 ATR">
+              До <input type="number" id="flt-distance" class="filter-select" min="0.01" max="100" step="any" value="5" aria-label="Радиус рабочих уровней в ATR" /> ATR
+            </label>
             <label class="filter-check" data-for="signals"><input type="checkbox" id="flt-near" /> Близкие первыми</label>
             <label class="filter-check" data-for="signals,zones">
               <input id="flt-active" type="checkbox" /> <span>Только активные</span>
             </label>
             <select id="flt-side" class="filter-select" data-for="signals,divergences,peakdump,zones,trades" aria-label="Сторона">
               <option value="ALL">Сторона: Все</option>
-              <option value="LONG">LONG / BULL</option>
-              <option value="SHORT">SHORT / BEAR</option>
+              <option value="LONG">Лонг</option>
+              <option value="SHORT">Шорт</option>
             </select>
             <select id="flt-grade" class="filter-select" data-for="peakdump" aria-label="Грейд">
               <option value="ALL">Грейд: Все</option>
@@ -428,8 +437,8 @@
   </nav>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/primitives.js?v=7a0877dabeb8"></script>
+  <script src="/static/primitives.js?v=13089411bf5b"></script>
   <script src="/static/signal-stats.js?v=b9179ea83391"></script>
-  <script src="/static/app.js?v=6da5d4f06e17"></script>
+  <script src="/static/app.js?v=7bdb270e9808"></script>
 </body>
 </html>

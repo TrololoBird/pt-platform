@@ -22,6 +22,7 @@ from pt_platform.config import PlatformConfig, capture_build_info
 from pt_platform.core.json_codec import JSONDecodeError, dumps_str, loads
 from pt_platform.core.types import COLLECTOR_TFS, TF_MS, MarketKind, Timeframe, is_timeframe
 from pt_platform.delivery.market_context import load_market_context
+from pt_platform.delivery.operational import OperationalContext
 from pt_platform.delivery.schemas import (
     BuildInfoDto,
     CollectorTelemetryDto,
@@ -150,6 +151,7 @@ class DeliveryRuntime:
         self.cfg = config
         self.build_info = capture_build_info(config.base_dir)
         self.market_pool = ReadOnlyPool(config.dbs.market_db, pool_size=6)
+        self.operational = OperationalContext(self.market_pool)
         # Dedicated fast RO pool for /api/health so heavy scanners never delay health checks
         self.health_pool = ReadOnlyPool(config.dbs.market_db, pool_size=2)
         self.execution_pool: ReadOnlyPool | None = (

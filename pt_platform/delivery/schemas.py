@@ -60,7 +60,26 @@ class CandlesResponse(BaseModel):
     bars: list[CandleBar]
 
 
-class LiquidityZoneDto(BaseModel):
+class ProfileDiagnostic(BaseModel):
+    bins_count: int
+    is_bimodal: bool
+    kde_shift_bins: int
+    prominence: float
+
+
+class OperationalFields(BaseModel):
+    distance_atr: float | None = None
+    atr_price: float | None = None
+    age_bars: int = 0
+    age_hours: float = 0.0
+    is_weekend_structure: bool = False
+    neon_zone_pos: str = "UNKNOWN"
+    profile_diag: ProfileDiagnostic | None = None
+    operational_tier: str = "MAP_ONLY"
+    tier_reasons: list[str] = Field(default_factory=list)
+
+
+class LiquidityZoneDto(OperationalFields):
     zone_id: str
     kind: str
     structure: str
@@ -326,9 +345,8 @@ class TargetZoneDto(BaseModel):
     reconstructed: bool = False
 
 
-class LiveSignalDto(BaseModel):
+class LiveSignalDto(OperationalFields):
     distance_pct: float | None = None
-    distance_atr: float | None = None
     cancel_reason: str | None = None
     outcome_status: str | None = None
     outcome_r: float | None = None

@@ -32,6 +32,7 @@
    - Keep `docs/PROFILE_2026.md` and `config.py` strictly synchronized with the codebase: any change to trading logic must update `docs/PROFILE_2026.md` and `config.py` in the same change. Never add undocumented trading filters, slot limits, or partial-exit rules bypassing `docs/PROFILE_2026.md` and `config.py`. Reference symbols in docs as `module.py::symbol`, never brittle line numbers.
    - Allow exchange clock skew down to `-1_000 <= now_ms - ts_ms` for Binance and BingX.
    - Serve the web terminal through Caddy with HTTPS and basic authentication. Delivery reads local data and must never call Binance REST. Persist Telegram delivery status, message IDs and command offsets in `delivery.db`. Respect Telegram `retry_after`, cap delivery at 16 messages per minute per supergroup and send chart captions with the photo.
+   - Keep operational tiers and FRVP diagnostics display-only. Preserve managed ACTIVE plans across tier filters and use only closed bars through confirmation for Neon context.
    - In delivery/static use `escapeHtml` for every API or error value in innerHTML. No external CDN scripts.
    - Before every commit run:
      `PYTHONDEVMODE=1 .venv/bin/python -W error -m compileall -q -x '/\.venv(/|$)' . && .venv/bin/pyright && .venv/bin/ruff check . && .venv/bin/lint-imports && .venv/bin/vulture pt_platform --min-confidence 80 && PYTHONDEVMODE=1 PYTHONASYNCIODEBUG=1 .venv/bin/pytest -q --timeout=25 && node --test tests/signal_ui.test.cjs && git diff --check`
