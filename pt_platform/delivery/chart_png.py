@@ -17,7 +17,7 @@ import logging
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import matplotlib
 
@@ -35,6 +35,7 @@ from pt_platform.indicators.liquidity_detector import LiquidityZone, compute_liq
 from pt_platform.indicators.neon_channel import compute_neon_channel
 from pt_platform.indicators.peak_dump import compute_peak_dump
 from pt_platform.indicators.reversal_zones import compute_reversal_zones
+from pt_platform.storage.structural_zones import merge_structural_memory
 
 LOGGER = logging.getLogger("pt_platform.delivery.chart_png")
 
@@ -147,10 +148,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
         if show_liq else None
     )
     if ld_res is not None and req.aged_zones:
-        existing_ids = {z.zone_id for z in ld_res.zones}
-        extra = tuple(z for z in req.aged_zones if z.zone_id not in existing_ids)
-        if extra:
-            ld_res = replace(ld_res, zones=extra + ld_res.zones)
+        ld_res = merge_structural_memory(ld_res, req.aged_zones, req.tf)
     hm_res = compute_liq_heatmap(full, force_orders=req.force_orders) if show_hm else None
     nc_res = compute_neon_channel(full) if show_neon else None
     pd_res = compute_peak_dump(full) if show_pd else None

@@ -7,7 +7,6 @@ import logging
 import os
 import sqlite3
 import time
-from dataclasses import replace
 from typing import cast
 
 import aiohttp
@@ -384,11 +383,11 @@ def _load_chart_request(runtime: DeliveryRuntime, raw: str, topic: TopicName) ->
                 runtime.market_pool,
                 symbol,
                 tf,
-                before_open_ts=int(ohlcv.open_ts[0]),
+                window=ohlcv,
                 max_confirmed_ts=bar_close_ts,
                 max_updated_ts=bar_close_ts,
             )
-            aged_zones = tuple(replace(z, confirmed_idx=-1) for z, *_ in aged_entries)
+            aged_zones = tuple(z for z, *_ in aged_entries)
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc).lower():
                 LOGGER.warning("structural_zones lookup failed for %s %s: %s", symbol, tf, exc)

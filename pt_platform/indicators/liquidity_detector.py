@@ -7,6 +7,7 @@ from typing import Literal
 
 import numpy as np
 
+from pt_platform.config import HOURLY_BOX_EXIT_ATR
 from pt_platform.indicators.accumulation import (
     Accumulation,
     compact_body_range,
@@ -624,7 +625,7 @@ def compute_liquidity_detector(
                 floor=floor,
                 exit_close=c,
                 max_width=90 if not tf else 22,
-                exit_margin=0.15 if tf == "1h" else 0.5,
+                exit_margin=HOURLY_BOX_EXIT_ATR if tf == "1h" else 0.5,
                 min_touches=4,
             )
             # Compact hourly ranges can have isolated, long shadows on both sides.
