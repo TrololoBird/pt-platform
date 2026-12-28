@@ -3236,7 +3236,7 @@
     }
     state.filters.maxDistanceAtr = threshold;
     persistState();
-    loadSignalsTab();
+    loadSignalsTab().catch(console.error);
     loadChart(state.chartSeq, state.symbol, state.tf, null, {preserveRange: state.committed}).catch(console.error);
     loadDecisionTrace(state.symbol, state.tf, {
       planId: state.historicalPlanId, barTs: state.historicalBarTs,
@@ -3293,12 +3293,17 @@
   }, 1000);
 
   // Periodic background refresh
-  setInterval(() => {
-    loadTradesAndHealth();
-    loadSignalsTab();
-    if (!state.historicalBarTs && state.lastDecisionTrace?.active_plan) loadDecisionTrace(state.symbol,state.tf,{planId:state.historicalPlanId,retry:1});
-    if (state.activeTab === "stats") loadStats(true);
-  }, 20_000);
+  function refreshBackground() {
+    loadTradesAndHealth().catch(console.error);
+    loadSignalsTab().catch(console.error);
+    if (!state.historicalBarTs && state.lastDecisionTrace?.active_plan) {
+      loadDecisionTrace(state.symbol, state.tf, {
+        planId: state.historicalPlanId, retry: 1,
+      }).catch(console.error);
+    }
+    if (state.activeTab === "stats") loadStats(true).catch(console.error);
+  }
+  setInterval(refreshBackground, 20_000);
 
   // Bootstrap
   async function init() {

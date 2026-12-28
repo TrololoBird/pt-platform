@@ -1045,3 +1045,24 @@ test("ZEC 1d wide visible window keeps a distant plan off the price scale", () =
   assert.deepEqual(planAutoscale(info, plan).priceRange, info.priceRange);
   assert.equal(planAutoscale(info, plan, true).priceRange.minValue, 37.86);
 });
+
+test("periodic refresh handles each rejection and preserves historical traces", async () => {
+  const state = {activeTab: "stats", lastDecisionTrace: {active_plan: {}}};
+  const errors = [];
+  const {refreshBackground} = terminalFunctions(["refreshBackground"], {
+    state, console: {error: err => errors.push(err.message)},
+    loadTradesAndHealth: async () => { throw new Error("health"); },
+    loadSignalsTab: async () => { throw new Error("signals"); },
+    loadDecisionTrace: async () => { throw new Error("trace"); },
+    loadStats: async () => { throw new Error("stats"); },
+  });
+  refreshBackground();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, ["health", "signals", "trace", "stats"]);
+  errors.length = 0;
+  state.historicalBarTs = 1800000;
+  state.activeTab = "signals";
+  refreshBackground();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, ["health", "signals"]);
+});
