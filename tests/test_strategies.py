@@ -865,14 +865,17 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr(target_
         )
         blocked = _evaluate_setup2_range(
             symbol="BTC/USDT:USDT", tf="1h", bars=bars,
-            box=replace(box_ok, first_touch_side=side), zones=(),
+            box=replace(box_ok, first_touch_side=side),
+            zones=(level,) if target_tf == "1h" else (),
             price=101 if side > 0 else 109, atr_val=2, volume_24h_usdt=5e8,
             bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(),
-            ctx=Context((Frame("4h", int(ts[-1]), (level,)),)),
+            ctx=Context() if target_tf == "1h" else Context((Frame("4h", int(ts[-1]), (level,)),)),
             tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
             now_ms=int(ts[-1]) + TF_MS["1h"],
         )
         assert blocked and blocked.reason_code == "NEAR_OBSTACLE"
+        assert blocked.observed["nearest_obstacle_zone_id"] == level.zone_id
+        assert blocked.observed["nearest_obstacle_tf"] == target_tf
 
 
 def test_htf_structural_trend_ignores_invalidated_pp() -> None:

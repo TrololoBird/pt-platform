@@ -106,12 +106,33 @@ def current_accumulation(ohlcv: OHLCVArrays) -> Accumulation | None:
         return None
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close)
     highs, lows = ohlcv.high.tolist(), ohlcv.low.tolist()
-    prior = find_accumulation(highs, lows, len(ohlcv) - 1, float(atr[-2]), allow_wide=True)
-    if prior and not prior.bottom <= ohlcv.close[-1] <= prior.top:
-        return None
-    return find_accumulation(
-        ohlcv.high.tolist(), ohlcv.low.tolist(), len(ohlcv), float(atr[-1]), allow_wide=True
-    )
+    end = len(ohlcv)
+    floor = 0
+    while end - floor >= 4:
+        box = find_accumulation(highs, lows, end, float(atr[-1]), floor=floor, allow_wide=True)
+        if box is None:
+            return None
+        # Replay only possible exits from this candidate. A wick alone cannot retire it.
+        top, bottom = highs[box.start_idx], lows[box.start_idx]
+        for i in range(box.start_idx + 1, end):
+            if i - box.start_idx >= 4 and not bottom <= ohlcv.close[i] <= top:
+                prior = find_accumulation(
+                    highs, lows, i, float(atr[i - 1]), floor=floor, allow_wide=True,
+                )
+                if prior and not prior.bottom <= ohlcv.close[i] <= prior.top:
+                    # Quarantine the old ID. Only independent visits can start another box.
+                    if i + 1 == end:
+                        return None
+                    above = ohlcv.close[i] > prior.top
+                    if (lows[i + 1] > prior.top if above else highs[i + 1] < prior.bottom):
+                        floor = i + 1
+                        break
+                    if not prior.bottom <= ohlcv.close[i + 1] <= prior.top:
+                        return None
+            top, bottom = max(top, highs[i]), min(bottom, lows[i])
+        else:
+            return box
+    return None
 
 
 def _forming_bounds(

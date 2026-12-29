@@ -1,5 +1,6 @@
 """Forward-only estimates for published futures plans using persisted closed candles."""
 
+import logging
 import math
 import sqlite3
 from collections.abc import Iterator, Set
@@ -297,6 +298,10 @@ def zone_remains_fresh(cancel_reason: str | None) -> bool:
     return cancel_reason not in _ZONE_RETIRED_REASONS
 
 
+class _UnknownProfile(ValueError):
+    """The stored profile cannot establish whether a contact occurred."""
+
+
 def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
     raw = state.get("meta_json")
     if not isinstance(raw, str) or not raw:
@@ -312,19 +317,33 @@ def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
     if bottom is None or top is None:
         return None
     raw_kind = meta.get("zone_kind") or meta.get("kind") or "BASE"
-    if meta.get("setup_type") == "SETUP2_RANGE":
+    boundary = meta.get("setup_type") == "SETUP2_RANGE"
+    if boundary:
         raw_kind = "RANGE"
     kind: ZoneKind = (
         raw_kind
         if raw_kind in ("BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION")
         else "BASE"
     )
-    # RANGE retirement only uses box edges. Ignore synthetic POC in legacy plans.
-    poc = None if kind == "RANGE" else _finite_opt(meta.get("zone_poc"))
-    if poc is None:
-        poc = 0.5 * (bottom + top)
+    poc = _finite_opt(meta.get("zone_poc"))
     val = _finite_opt(meta.get("zone_val"))
     vah = _finite_opt(meta.get("zone_vah"))
+    if boundary:
+        # Legacy plans stored the midpoint as POC. Keep it internal to box tracking.
+        poc = 0.5 * (bottom + top)
+        val = vah = None
+    elif kind == "RANGE" and (
+        poc is None or not bottom <= poc <= top
+        or (
+            (meta.get("zone_val") is not None or meta.get("zone_vah") is not None)
+            and (
+                val is None or vah is None or not bottom <= val <= poc <= vah <= top
+            )
+        )
+    ):
+        raise _UnknownProfile("Invalid RANGE profile")
+    elif poc is None:
+        poc = 0.5 * (bottom + top)
     s_low = _finite_opt(meta.get("zone_structure_low"))
     if s_low is None:
         s_low = _finite_opt(meta.get("outer_low"))
@@ -404,7 +423,13 @@ def _zone_retired(
     ):
         return False
     if zone is None:
-        saved = _zone_from_meta(state)
+        try:
+            saved = _zone_from_meta(state)
+        except _UnknownProfile:
+            logging.getLogger(__name__).warning(
+                "Unknown RANGE geometry for %s", state["zone_id"]
+            )
+            return None
         if saved is not None:
             advanced = advance_zone_across_bars(
                 saved, snap_bars, after_ts_ms=int(state["created_at_ms"])

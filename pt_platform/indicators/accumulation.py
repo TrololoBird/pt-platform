@@ -22,10 +22,14 @@ class Accumulation:
     touches: int
     expanded: bool = False
     first_touch_side: int = 0
+    potential_idx: int | None = None
+    formed_idx: int | None = None
 
     @property
     def stage(self) -> Literal["POTENTIAL_RANGE", "CONFIRMED_RANGE"]:
         """Stage A (3 pts + 50% pullback) vs Stage B (4+ boundary points)."""
+        if self.potential_idx is not None:
+            return "CONFIRMED_RANGE" if self.formed_idx is not None else "POTENTIAL_RANGE"
         return "CONFIRMED_RANGE" if self.touches >= 4 else "POTENTIAL_RANGE"
 
     @property
@@ -368,5 +372,7 @@ def find_accumulation(
                 touches,
                 expanded=(full_hi > upper or full_lo < lower),
                 first_touch_side=first_side,
+                potential_idx=evidence.potential_ts,
+                formed_idx=evidence.formed_ts,
             )
     return None

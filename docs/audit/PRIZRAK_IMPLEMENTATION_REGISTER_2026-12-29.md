@@ -183,3 +183,14 @@
 - C04 R05 source-unknown. liquidity_detector.py::_combine не доказывает самостоятельность объёма. C05 R08 partial. swing_breaks.py::confirmed_breaks и test_confirmed_breaks_supports_canonical_2_to_3_full_body_confirmation покрывают тела, origin и исключения требуют разметки. Допуск раннего ПП не менялся.
 - C06 R06–07 partial. liquidity_detector.py::_advance использует LevelEvidence.contact. double_trap проверяет только заранее сертифицированные встречные проходы. Сведения о проторговке привязаны к первой паре по контракту вызывающего кода. Автоматический DOUBLE_TRAP детектора сохраняет собственное правило squeeze. Для сценариев 1 и 3 есть test_touch_without_reaction_then_recovery и test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap, для 6 и 7 — test_consolidation_after_trap_does_not_refresh и test_fresh_level_after_four_new_visits_at_chopped_base. В 2 и 5 требуется доказать независимость новой базы, в 3 и 4 — связать фактический стоп и БУ с историей позиции. Все семь требуют авторской проверки. Проверены синтетические данные.
 - Рабочая цепочка collector/service.py → higher_timeframes.py::compute_liquidity_detector (импорт) → profile_strategy.py::evaluate_profile_strategy_detailed → decision_trace.py::plan_row_to_dto. Проверка по вызовам и тестам компонентов, без запуска сервисов.
+
+### Контрпримеры Dot от 8f19e50
+
+| ID | Проверка рабочего кода | Результат и предел |
+|---|---|---|
+| R1 · C02/C06 | test_restored_range_keeps_measured_profile_on_retest, test_range_profile_retry_when_contact_is_unknown, test_r04_legacy_range_geometry | Восстановленный POC 102 в VA 101–103 даёт событие и MITIGATED. Противоречивое значение 105 оставляет исход неизвестным. Середина виртуальной рамки остаётся внутренней. |
+| R2 · C01 | test_fourth_before_half_pullback_is_not_confirmation | Откат на баре 4, formed_idx отсутствует. Для основной ветки find_accumulation факт важнее числа касаний. Ветка compact_body_range и вручную созданные объекты без evidence по-прежнему имеют отдельную семантику. |
+| R3 · C01 | test_exit_does_not_reopen_old_range | На 20 барах рамка 99–101, на 21 и 22 прежний ID недоступен. Новая серия получает другое начало. UNI и широкий диапазон с возвратом сохранены. Перенос состояния после выпадения всей исходной истории из окна и подтверждённые расширения открыты. |
+| R4 · C07 | test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr | LONG и SHORT на 1h и 4h отклонены с NEAR_OBSTACLE, ID и TF. Фикстуры синтетические. |
+
+Остаток сверки с #24: C04/R05 — независимый объём и последовательность образования баз не установлены. C05/R08 — происхождение ПП, включая исключения и ранний сценарий, требует размеченного импульса. C06/R06–R07 — проторговка между проходами и все семь сценариев с историей позиции не приняты. C07/R09 — сопоставление с видимым профилем и доказательство потенциала за первой целью открыты. Точное совпадение FRVP с TV и фактическими сделками по цене также не установлено.

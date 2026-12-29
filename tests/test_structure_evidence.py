@@ -58,3 +58,45 @@ def test_separate_pullback_formation_exit_and_future_pass() -> None:
     level = LevelEvidence("v", 20, 10, 20, (2, 19, 21), False)
     assert level.double_trap() is True
     assert level.contact(float("nan"), 23, 13, 15, 17) == "UNKNOWN"
+
+
+def test_restored_range_keeps_measured_profile_on_retest() -> None:
+    import pytest
+
+    from pt_platform.collector.signal_tracker import _UnknownProfile, _zone_from_meta
+    from pt_platform.indicators.liquidity_detector import _advance
+
+    meta = ('{"setup_type":"RANGE","entry_origin":"FRVP_POC","zone_kind":"RANGE",'
+            '"zone_bottom":100,"zone_top":110,"zone_poc":102,"zone_val":101,"zone_vah":103}')
+    state = {"meta_json": meta, "direction": "LONG", "created_at_ms": 1}
+    zone = _zone_from_meta(state)
+    assert zone and (zone.val, zone.poc, zone.vah) == (101, 102, 103)
+    updated, event = _advance(zone, 1, 2, 105, 106, 102, 105.5, [105, 105.5], 2)
+    assert event and updated.first_touch_idx == 1 and updated.state == "MITIGATED"
+    with pytest.raises(_UnknownProfile):
+        _zone_from_meta({**state, "meta_json": meta.replace("102", "105")})
+
+
+def test_fourth_before_half_pullback_is_not_confirmation() -> None:
+    from pt_platform.indicators.accumulation import find_accumulation
+
+    high: list[float] = [110, 102, 110, 100, 100, 100]
+    low: list[float] = [104, 50, 104, 82, 75, 95]
+    box = find_accumulation(high, low, 6, 40)
+    assert box and box.touches == 4 and box.stage == "POTENTIAL_RANGE"
+    assert box.potential_idx == 4 and box.formed_idx is None
+    assert find_accumulation(high, low, 6, 40, min_touches=4) is None
+
+
+def test_exit_does_not_reopen_old_range() -> None:
+    from pt_platform.indicators.liquidity_detector import current_accumulation
+    from tests.test_structures import BASE, bars
+
+    seq = [*BASE, (101, 101.26, 100.99, 101.25), (101.25, 101.26, 101.01, 101.20)]
+    prior = current_accumulation(bars(BASE))
+    assert prior and (prior.bottom, prior.top) == (99, 101)
+    for n in (21, 22):
+        assert current_accumulation(bars(seq[:n])) is None
+    new = current_accumulation(bars([*seq, *BASE]))
+    assert new and new.start_idx >= len(seq) - 1
+    assert new.formed_idx is not None and new.formed_idx > 21
