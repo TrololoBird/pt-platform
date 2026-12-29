@@ -222,3 +222,7 @@
 | 7 | Новый профиль с закрытиями по обе стороны и собственным выходом. | Тот же тест, case 7 · partial, новый ID отдельно от истраченного |
 
 liquidity_detector.py::_advance, advance_zone_across_bars и ветка squeeze сохраняют наблюдения отдельно от переходов состояния. test_opposite_passes_need_no_deeper_level_or_time_limit проверяет зеркала, все префиксы и паузу. test_missing_bars_do_not_certify_a_round_trip, test_l2_squeeze_does_not_prove_two_passes_in_one_bar и test_multi_bar_path_is_not_proof_of_absence_of_trade — отрицательные контроли. test_history_prefix_reuse_is_immutable_and_correction_safe подтверждает повторный расчёт после коррекции. signal_tracker.py::track_signals раздельно проверен test_tp_before_fill_cancels_permanently и test_trap_flip_and_stale_cancel_do_not_mark_untested_zone_mitigated. Нет доказательства отсутствия скрытой проторговки по сделкам внутри свечи. История окна не реконструирует выпавшую часть. Позиционные результаты сценариев 3–5, исходные повороты C01, неизвестные STOPV, PP origin вне наблюдаемого окна и C07 остаются открыты.
+
+### C04 · уточнение после d8d6753
+
+liquidity_detector.py::_base_origin различает тест VA и последующую реакцию. test_parent_contact_and_reaction_use_distinct_native_bars: касание 22, реакция 22 либо 29 при окне 21–28. Внешняя защита 99–102 сохраняется в обоих случаях. Сила и независимость объёма UNKNOWN.

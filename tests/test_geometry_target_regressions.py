@@ -258,7 +258,7 @@ def test_tp1_shallow_touch_and_minimum_final_separation() -> None:
 
 @pytest.mark.parametrize(
     ("bottom", "top", "relation"),
-    [(101.25, 102.5, "TWO_FRESH"), (100, 102, "PARENT_REACTED"), (99.5, 100.5, "NESTED_PROFILE")],
+    [(101.25, 102.5, "TWO_FRESH"), (100, 102, "PARENT_TOUCHED"), (99.5, 100.5, "NESTED_PROFILE")],
 )
 def test_base_profile_lineage_through_protection(bottom: float, top: float, relation: str) -> None:
     mid = (bottom + top) / 2
@@ -291,3 +291,17 @@ def test_same_exit_is_not_independent_volume() -> None:
     assert child.base_origin and child.base_origin.relation == "UNKNOWN"
     assert child.base_origin.separate_windows is False
     assert structural_stop(child) < parent.bottom
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_parent_contact_and_reaction_use_distinct_native_bars(inside: bool) -> None:
+    child: list[Bar] = [(101, 102, 101, 101), (101, 101, 100, 101.4 if inside else 101)] * 4
+    seq = [*BASE, BREAK, *child, (101, 105, 101, 104)]
+    parent, level = compute_liquidity_detector(bars(seq), tf="15m").zones[:2]
+    origin = level.base_origin
+    assert origin and origin.parent_touch_ms == 22
+    assert origin.parent_reaction_ms == (22 if inside else 29)
+    assert origin.relation == ("PARENT_REACTED" if inside else "PARENT_TOUCHED")
+    assert (level.start_idx, level.end_idx, level.confirmed_idx) == (21, 28, 29)
+    assert parent.state == "MITIGATED" and structural_stop(level) < parent.bottom
+    assert (level.structure_low, level.structure_high) == (99, 102)

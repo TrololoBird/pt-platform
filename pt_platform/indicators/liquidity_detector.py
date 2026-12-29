@@ -49,6 +49,8 @@ class BaseOrigin:
     relation: str = "STANDALONE"
     parent_id: str | None = None
     parent_state: str | None = None
+    parent_touch_ms: int | None = None
+    parent_reaction_ms: int | None = None
     parent_start_ts: int | None = None
     parent_end_ts: int | None = None
     parent_confirmed_ts: int | None = None
@@ -201,18 +203,21 @@ def _base_origin(
         return None
     separate = old.confirmed_idx < zone.start_idx and old.end_idx < zone.start_idx
     relation = "UNKNOWN"
+    touch = old.history.va_ms if old.history else None
+    reaction = old.history.reaction_ms if old.history else None
     if separate and old.original_direction == zone.direction and old.state != "TRAP":
         if shape == "BASE_PLUS_BASE" and old.state == "ACTIVE" and old.first_touch_idx is None:
             relation = "TWO_FRESH"
-        elif shape == "BASE_ON_BASE" and old.state == "MITIGATED" and (
-            old.first_touch_idx is not None
-            and zone.start_idx <= old.first_touch_idx <= zone.end_idx
-        ):
-            relation = "PARENT_REACTED"
+        elif shape == "BASE_ON_BASE" and touch is not None and touch <= zone.end_ts:
+            if reaction is not None and zone.start_ts <= reaction <= zone.end_ts:
+                relation = "PARENT_REACTED"
+            elif zone.start_ts <= touch and (reaction is None or reaction > zone.end_ts):
+                relation = "PARENT_TOUCHED"
         elif shape == "BASE_IN_BASE":
             relation = "NESTED_PROFILE"
     return replace(
         origin, relation=relation, parent_id=old.zone_id, parent_state=old.state,
+        parent_touch_ms=touch, parent_reaction_ms=reaction,
         parent_start_ts=old.start_ts, parent_end_ts=old.end_ts,
         parent_confirmed_ts=old.confirmed_ts, parent_poc=old.poc,
         parent_source_tf=old.volume_source_tf, separate_windows=separate,
@@ -254,7 +259,11 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
             construct = "BASE_IN_BASE"
         elif old.state == "CHOPPED" or not (far > old.top if bull else far < old.bottom):
             continue
-        elif old.first_touch_idx is not None and old.first_touch_idx < zone.start_idx:
+        elif (
+            old.first_touch_idx is not None and old.first_touch_idx < zone.start_idx
+            and not (old.state == "MITIGATED" and old.swept_idx is not None
+                     and zone.start_idx <= old.swept_idx <= zone.end_idx)
+        ):
             # A test during construction can consume the parent as an entry,
             # but it remains a structural boundary of the new accumulation.
             continue
