@@ -38,3 +38,23 @@ def test_r06_r07_evidence() -> None:
         assert level.double_trap() is (None if traded is None else not traded)
         for low, expected in ((21, "OUTSIDE"), (20, "BOX"), (17, "VALUE_AREA"), (15, "POC")):
             assert level.contact(low, 23, 13, 15, 17) == expected
+
+
+def test_separate_pullback_formation_exit_and_future_pass() -> None:
+    from pt_platform.indicators.structure_evidence import LevelEvidence
+
+    points = (Visit(0, 110, True), Visit(1, 100, False), Visit(2, 108, True))
+    history = (*points, Visit(5, 100, False))
+    for end in range(8):
+        result = range_evidence(history, cutoff=end, pullbacks=((3, 104),), closed_exit=6)
+        if end < 3:
+            assert result is None
+            continue
+        assert result and result.potential_ts == 3
+        assert result.formed_ts == (5 if end >= 5 else None)
+        assert result.exit_ts == (6 if end >= 6 else None)
+        assert result.first.price == 110 and result.second.price == 100
+    assert range_evidence((*points[:2], Visit(2, float("nan"), True), history[3]), cutoff=5) is None
+    level = LevelEvidence("v", 20, 10, 20, (2, 19, 21), False)
+    assert level.double_trap() is True
+    assert level.contact(float("nan"), 23, 13, 15, 17) == "UNKNOWN"

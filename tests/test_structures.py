@@ -910,6 +910,19 @@ def test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback(tmp_path: Path) 
     assert p_ltf is not None
     assert p_ltf.volume_source_tf == "5m"
     assert 100.1 <= p_ltf.poc <= 100.45
+    # Regular omissions with matching endpoints and nearly equal volume.
+    from dataclasses import replace
+
+    native = replace(bars_1h.slice_prefix(5), open_ts=np.arange(5) * 900_000,
+                     close_ts=np.arange(1, 6) * 900_000 - 1, volume=np.full(5, 20.0))
+    sparse = replace(bars_5m.slice_prefix(8), open_ts=np.arange(8) * 600_000,
+                     close_ts=np.arange(8) * 600_000 + 299_999, volume=np.full(8, 99 / 8))
+    result = fixed_range_profile(
+        native, Accumulation(0, 4, 100, 102, 4), volume_bars=sparse,
+        volume_source_tf="5m", native_tf="15m",
+    )
+    assert result and result.volume_source_tf == "15m"
+
 
     # F17 counterexample: 1h volume 1110 vs 5m missing first bar (vol 1000) -> fallback to 1h.
     bars_1h_one = bars_1h_matched.slice_prefix(1)

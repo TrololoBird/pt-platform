@@ -6,7 +6,9 @@ from typing import Literal
 
 import numpy as np
 
+from pt_platform.core.types import TF_MS, is_timeframe
 from pt_platform.indicators.common import OHLCVArrays
+from pt_platform.indicators.structure_evidence import Visit, range_evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,29 +90,22 @@ def _resolve_frvp_source(
             hi_i -= 1
     if lo_i >= hi_i:
         return fallback
-    ltf_step = (
-        int(np.median(np.diff(volume_bars.open_ts)))
-        if len(volume_bars) >= 2
-        else 0
-    )
-    first_open = int(volume_bars.open_ts[lo_i])
-    last_end = (
-        int(volume_bars.close_ts[hi_i - 1])
-        if volume_bars.close_ts is not None
-        else int(volume_bars.open_ts[hi_i - 1]) + ltf_step - 1
-    )
+    if not is_timeframe(volume_source_tf):
+        return fallback
+    step = TF_MS[volume_source_tf]
+    if volume_bars.close_ts is None:
+        return fallback
+    opens = volume_bars.open_ts[lo_i:hi_i]
+    closes = volume_bars.close_ts[lo_i:hi_i]
     if (
-        first_open != win_start
-        or last_end != win_end
-        or (
-            hi_i - lo_i >= 2
-            and ltf_step > 0
-            and bool(np.any(np.diff(volume_bars.open_ts[lo_i:hi_i]) != ltf_step))
-        )
+        int(opens[0]) != win_start
+        or int(closes[-1]) != win_end
+        or bool(np.any(closes != opens + step - 1))
+        or bool(np.any(np.diff(opens) != step))
     ):
         return fallback
     ltf_vol = volume_bars.volume[lo_i:hi_i]
-    if not np.any(ltf_vol > 0):
+    if not np.all(np.isfinite(ltf_vol)) or np.any(ltf_vol < 0) or not np.any(ltf_vol > 0):
         return fallback
     native_vol_sum = float(np.sum(data.volume[span]))
     ltf_vol_sum = float(np.sum(ltf_vol))
@@ -334,7 +329,7 @@ def find_accumulation(
         first_side = 0
         last = touches = 0
         third = -1
-        third_side = 0
+        visits: list[Visit] = []
         for i in range(start, end):
             up, down = upper - highs[i], lows[i] - lower
             if min(up, down) > tol:
@@ -344,23 +339,27 @@ def find_accumulation(
                 first = i
                 first_side = side
             if side != last:
+                if touches < 4:
+                    visits.append(Visit(i, highs[i] if side > 0 else lows[i], side > 0))
                 touches += 1
                 last = side
                 if touches == 3:
-                    third, third_side = i, side
+                    third = i
         if touches < min_touches or third < 0 or third + 1 >= end:
             continue
         if not _is_horizontal_range(highs, lows, first, end, upper - lower):
             continue
         # The exit and the third visit cannot confirm their own pullback.
-        pullback = (
-            highs[third] - min(lows[third + 1 : end])
-            if third_side > 0
-            else max(highs[third + 1 : end]) - lows[third]
+        extrema = lows if visits[2].upper else highs
+        evidence = range_evidence(
+            tuple(visits), cutoff=end - 1,
+            pullbacks=tuple((j, extrema[j]) for j in range(third + 1, end)),
         )
+        if evidence is None or (min_touches >= 4 and evidence.formed_ts is None):
+            continue
         full_lo = min(lows[first:end])
         full_hi = max(highs[first:end])
-        if end - first >= min_width and 2 * pullback >= height:
+        if end - first >= min_width:
             return Accumulation(
                 first,
                 end - 1,

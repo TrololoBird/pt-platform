@@ -19,6 +19,7 @@ from pt_platform.indicators.common import (
     OHLCVArrays,
     atr_wilder,
 )
+from pt_platform.indicators.structure_evidence import LevelEvidence
 from pt_platform.indicators.swing_breaks import confirmed_breaks
 
 ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION"]
@@ -104,6 +105,10 @@ def current_accumulation(ohlcv: OHLCVArrays) -> Accumulation | None:
     if len(ohlcv) < 4:
         return None
     atr = atr_wilder(ohlcv.high, ohlcv.low, ohlcv.close)
+    highs, lows = ohlcv.high.tolist(), ohlcv.low.tolist()
+    prior = find_accumulation(highs, lows, len(ohlcv) - 1, float(atr[-2]), allow_wide=True)
+    if prior and not prior.bottom <= ohlcv.close[-1] <= prior.top:
+        return None
     return find_accumulation(
         ohlcv.high.tolist(), ohlcv.low.tolist(), len(ohlcv), float(atr[-1]), allow_wide=True
     )
@@ -334,7 +339,9 @@ def _advance(
 
     contact_bottom = zone.val if zone.val is not None and zone.vah is not None else bottom
     contact_top = zone.vah if zone.val is not None and zone.vah is not None else top
-    contacted = low <= contact_top and h >= contact_bottom
+    evidence = LevelEvidence(zone.zone_id, ts, bottom, top, (), None)
+    contact = evidence.contact(low, h, contact_bottom, zone.poc, contact_top)
+    contacted = contact in ("POC", "VALUE_AREA")
     # A rejection must close clear of the tested value area (or full box for PP).
     poke = low < bottom <= min(o, c) if bull else h > top >= max(o, c)
     depth = zone.deepest_contact
