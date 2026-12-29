@@ -1,5 +1,7 @@
 # Profile geometry, targets, excursions, chart verification (2026-12-23)
 
+> Исторический срез. Геометрия модели и статистика сигналов проверяются отдельно от авторских сетапов и фактических исполнений. См. [реестр исправлений](../docs/audit/PRIZRAK_IMPLEMENTATION_REGISTER_2026-12-29.md).
+
 Base: main 0a7538747e7575b7f6a31a288160e7e06fdec2ef. Implements user-specified blocks A--E and updates PROFILE_2026.md. No production database migration, service restart, keys, config, orders, or trading-mode changes authorized by this prompt.
 
 ## Changes

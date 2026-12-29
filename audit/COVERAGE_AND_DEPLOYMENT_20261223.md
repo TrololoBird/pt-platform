@@ -1,5 +1,7 @@
 # Critical branch coverage and deployment checklist (2026-12-23)
 
+> Исторический отчёт о покрытии и развёртывании. Условия актуальной приёмки приведены в [реестре исправлений](../docs/audit/PRIZRAK_IMPLEMENTATION_REGISTER_2026-12-29.md).
+
 Base: main 8693ec363e6d1a8f9c4ad53ade23af70c71efde5. No strategy canon, private credentials, live DBs or service settings modified during Step 1.
 
 | Branch-inclusive coverage | Before | Target | Integrated |

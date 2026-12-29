@@ -1,5 +1,7 @@
 # Profile clean reset, 2026-12-23
 
+> Исторический срез после сброса. Границы модельных исходов и актуальные требования к структуре и защите приведены в [реестре исправлений](../docs/audit/PRIZRAK_IMPLEMENTATION_REGISTER_2026-12-29.md).
+
 Authorized operator reset of historical diagnostic signals, not trading executions. Backend build: 694fa43. Executor stopped and unchanged.
 
 All three services stopped before backups: data/backups/{market,execution,delivery}_pre_reset_20261223_040339.db. Every backup passed SQLite quick_check. Market reset removed 1966 trade_plans, 1966 signal_outcomes, 52217 decision_traces, 4247 alerts, 20680 HTF cache rows, 3102 divergence and 3102 peak/dump scanner rows, 359 reversal scanner rows. Pending evaluations already empty. Foreign-key check and quick_check passed. Delivery outbox cleared; last_alert_seq_id explicitly set to 0 (deleting it alone would initialize from MAX and potentially skip the first new alerts). Execution DB retained unchanged; no orders/positions/consumed plans/OMS events before reset.
