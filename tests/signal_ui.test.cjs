@@ -425,6 +425,11 @@ test("source zone label and range are drawn from persisted geometry",()=>{
   assert.ok(calls.some(([fn,label])=>fn==="fillText"&&label.includes("Исходная зона плана")));
   assert.ok(calls.some(([fn,label,x])=>fn==="fillText"&&label.startsWith("SL")&&x+90<240));
   assert.ok(calls.some(([fn,label])=>fn==="fillText"&&label.includes("Цель · 1h POC")));
+  calls.length=0;
+  p.attached({series:{priceToCoordinate:v=>{assert.notEqual(v,null);return 150-v},priceFormatter:()=>({format:String})},chart:{timeScale:()=>({timeToCoordinate:v=>v})}});
+  p.setData({entry_price:90,tp_price:100,created_at_ms:3700000,meta:{setup_type:"SETUP2_RANGE",zone_bottom:89,zone_top:91,zone_poc:null}},[],null);
+  for (const view of p.paneViews()) view.renderer().draw({useBitmapCoordinateSpace:fn=>fn({context,horizontalPixelRatio:1,verticalPixelRatio:1,mediaSize:{width:400,height:200},bitmapSize:{width:400,height:200}})});
+  assert.ok(calls.some(([fn,label])=>fn==="fillText"&&label.includes("Исходная зона плана")&&!label.includes("POC")));
 });
 
 test("historical view fits signal, actual fill and exit beyond old publication window",()=>{

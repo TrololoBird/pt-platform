@@ -1073,7 +1073,7 @@ class PlanOverlayPrimitive {
       ctx.setLineDash(source ? [] : [4*hp,3*hp]); ctx.lineWidth=hp;
       ctx.fillRect(left,top,bm.width-left,bottom-top);
       ctx.strokeRect(left,top,bm.width-left,bottom-top);
-      const yPoc=this.series.priceToCoordinate(z.poc);
+      const yPoc=Number.isFinite(z.poc) ? this.series.priceToCoordinate(z.poc) : null;
       if(Number.isFinite(yPoc)) {
         if (source) ctx.setLineDash([5*hp, 3*hp]);
         ctx.beginPath();ctx.moveTo(left,yPoc*vp);ctx.lineTo(bm.width,yPoc*vp);ctx.stroke();

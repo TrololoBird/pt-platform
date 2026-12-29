@@ -781,7 +781,8 @@ def test_setup2_zone_id_is_invariant_under_window_shift() -> None:
     assert z1 == z2 == f"futures:BTC/USDT:USDT:1h:SETUP2:{int(ts[5])}"
 
 
-def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> None:
+@pytest.mark.parametrize("target_tf", ["1h", "4h"])
+def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr(target_tf: str) -> None:
     """first_touch_side filters Setup 2 direction; tp1_net_rr != tp_net_rr when extended."""
     from pt_platform.indicators.accumulation import Accumulation
     from pt_platform.strategies.profile_strategy import _evaluate_setup2_range
@@ -822,7 +823,7 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> No
         "4h-tgt", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 0, 5, 6,
         int(ts[0]), int(ts[5]), int(ts[6]), 119.0, 117.0, 118.0, 2,
     )
-    ctx = Context((Frame("4h", int(ts[-1]) + TF_MS["1h"] - 1, (target_4h,)),))
+    ctx = Context((Frame(target_tf, int(ts[-1]) + TF_MS["1h"] - 1, (target_4h,)),))
     ev = _evaluate_setup2_range(
         symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_ok, zones=(),
         price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
@@ -832,6 +833,17 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> No
     )
     assert ev is not None and ev.plan is not None
     meta = loads(ev.plan.meta_json)
+    assert meta["target_zone_id"] == "4h-tgt"
+    from pt_platform.delivery.decision_trace import _persisted_target
+    from pt_platform.execution.entry_policy import profile_rejection
+
+    expected = "HTF_POC" if target_tf == "4h" else "SAME_TF_POC"
+    assert (meta["target_source"], meta["target_tf"]) == (expected, target_tf)
+    assert profile_rejection(ev.plan) == ""
+    snapshot = _persisted_target(meta, int(ts[-1]))
+    assert snapshot and snapshot.zone_id == "4h-tgt" and snapshot.tf == target_tf
+    assert (meta["target_bottom"], meta["target_poc"], meta["target_top"]) == (117, 118, 119)
+    assert meta["nearest_obstacle_r"] == meta["tp1_net_rr"]
     assert meta["tp1_price"] == pytest.approx(110.0)
     assert ev.plan.tp_price == pytest.approx(118.0)
     assert meta["tp1_net_rr"] >= 3.0

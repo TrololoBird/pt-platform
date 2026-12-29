@@ -412,9 +412,9 @@ def _evaluate_setup2_range(
             for p, source, obs_tf in all_obs
             if math.isfinite(p) and p > 0
             for rounded in (round_tick(p, tick_size),)
-            if sign * (rounded - price) > 0 and sign * (target_price - rounded) > 0
+            if sign * (rounded - entry) > 0 and sign * (target_price - rounded) > 0
         ),
-        key=lambda item: abs(item[0] - price),
+        key=lambda item: abs(item[0] - entry),
         default=(target_price, "RANGE_BOUNDARY", tf),
     )
     obs_ok, _, obs_rr = check_stop_and_net_rr(
@@ -452,13 +452,7 @@ def _evaluate_setup2_range(
     )
     tp1 = target_price
     tp1_rr = rr
-    beyond_candidates: list[tuple[float, str, str, str | None]] = [
-        (round_tick(p, tick_size), source, obs_tf, None)
-        for p, source, obs_tf in all_obs
-        if math.isfinite(p)
-        and p > 0
-        and sign * (round_tick(p, tick_size) - target_price) >= 0.5 * risk
-    ]
+    beyond_candidates: list[Target] = []
     for source_tf, z_list in ((tf, zones), *((f.tf, f.zones) for f in ctx.frames)):
         for z_cand in z_list:
             if (
@@ -475,12 +469,21 @@ def _evaluate_setup2_range(
             if math.isfinite(cand_raw) and cand_raw > 0:
                 cand_r = round_tick(cand_raw, tick_size)
                 if sign * (cand_r - target_price) >= 0.5 * risk:
-                    beyond_candidates.append((cand_r, z_cand.kind, source_tf, z_cand.zone_id))
-    final_tp, final_source, final_tf, final_id = min(
-        beyond_candidates, key=lambda item: abs(item[0] - target_price),
-        default=(target_price, "RANGE_BOUNDARY", tf, zone_id),
-    )
-    tp_source = "NEXT_STRUCTURE" if final_tp != target_price else "RANGE_BOUNDARY"
+                    step = (
+                        7 * TF_MS["1d"] if source_tf == "1w"
+                        else TF_MS[cast(Timeframe, source_tf)]
+                    )
+                    if z_cand.confirmed_ts + step - 1 > bar_close_ts:
+                        continue
+                    source = "SAME_TF_POC" if source_tf == tf else "HTF_POC"
+                    edge = z_cand.bottom if sign == 1 else z_cand.top
+                    beyond_candidates.append(Target(
+                        cand_r, edge, "PP" if z_cand.kind == "PP" else source, source_tf,
+                        z_cand.zone_id, z_cand.bottom, z_cand.top, z_cand.poc,
+                        z_cand.start_ts, z_cand.confirmed_ts,
+                    ))
+    final = min(beyond_candidates, key=lambda item: abs(item.price - target_price), default=None)
+    final_tp = final.price if final else target_price
     if final_tp != target_price:
         _, _, tp_rr = check_stop_and_net_rr(
             direction=direction, entry_price=entry, sl_price=sl, tp_price=final_tp,
@@ -521,10 +524,17 @@ def _evaluate_setup2_range(
         "structure_type": "SETUP2_RANGE",
         "state": "ACTIVE",
         "trigger_type": "RANGE_BOUNDARY",
-        "tp_source": tp_source,
-        "target_source": final_source,
-        "target_tf": final_tf,
-        "target_zone_id": final_id,
+        "tp_source": final.source if final else "RANGE_BOUNDARY",
+        "target_source": final.source if final else "RANGE_BOUNDARY",
+        "target_tf": final.tf if final else tf,
+        "target_zone_id": final.zone_id if final else zone_id,
+        "target_bottom": final.bottom if final else box.bottom,
+        "target_top": final.top if final else box.top,
+        "target_poc": final.poc if final else None,
+        "target_start_ts": final.start_ts if final else start_ts,
+        "target_confirmed_ts": final.confirmed_ts if final else ts,
+        "nearest_obstacle_r": obs_rr,
+        "nearest_obstacle_gross_r": sign * (obstacle_price - entry) / risk,
         "tp1_price": tp1,
         "risk_scale": scale,
         "htf_trend": htf_trend,
