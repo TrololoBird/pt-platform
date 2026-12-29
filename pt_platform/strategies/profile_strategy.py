@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Container
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
 import numpy as np
@@ -236,6 +236,8 @@ def _protected_zone(
     levels = [zone, *(level for _, level in parents)]
     return replace(
         zone,
+        enclosing_id=nearest.zone_id,
+        enclosing_tf=parent_tf,
         structure_low=min(
             min(
                 level.bottom,
@@ -1071,6 +1073,10 @@ def evaluate_profile_strategy_detailed(
             zone_poc=z.poc,
             zone_val=z.val,
             zone_vah=z.vah,
+            base_origin=asdict(z.base_origin) if z.base_origin else None,
+            enclosing_zone_id=outer.enclosing_id,
+            enclosing_tf=outer.enclosing_tf,
+            protection_scope="ENCLOSING" if parent else "STRUCTURAL",
             zone_structure_low=z.structure_low,
             zone_structure_high=z.structure_high,
             structure=z.construct,

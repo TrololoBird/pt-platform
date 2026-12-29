@@ -254,3 +254,40 @@ def test_tp1_shallow_touch_and_minimum_final_separation() -> None:
     assert intermediate_target(target, 100, 102, 1, 1, (level,)) == (105.5, level.zone_id)
     consumed = replace(level, deepest_contact=106)
     assert intermediate_target(target, 100, 102, 1, 1, (consumed,)) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("bottom", "top", "relation"),
+    [(101.25, 102.5, "TWO_FRESH"), (100, 102, "PARENT_REACTED"), (99.5, 100.5, "NESTED_PROFILE")],
+)
+def test_base_profile_lineage_through_protection(bottom: float, top: float, relation: str) -> None:
+    mid = (bottom + top) / 2
+    second: list[Bar] = [(mid, top, mid, mid), (mid, mid, bottom, mid)] * 4
+    seq = [*BASE, BREAK, *second, (mid, 105, mid, 104)]
+    original = compute_liquidity_detector(bars(seq[:21]), tf="15m").zones[0]
+    parent, child = compute_liquidity_detector(bars(seq), tf="15m").zones[:2]
+    origin = child.base_origin
+    assert origin and origin.relation == relation and origin.separate_windows
+    assert origin.parent_id == original.zone_id != child.zone_id
+    assert origin.parent_poc == parent.poc == original.poc
+    assert origin.parent_state == parent.state
+    assert origin.parent_confirmed_ts is not None and origin.parent_confirmed_ts < child.start_ts
+    assert (origin.native_low, origin.native_high) == (bottom, top)
+    assert origin.volume_independence == "UNKNOWN"
+    assert structural_stop(child) < parent.bottom
+    enclosed, _ = _protected_zone(child, Context((Frame("4h", 0, (original,)),)), 4)
+    assert enclosed.poc == child.poc and enclosed.base_origin == origin
+    if relation == "NESTED_PROFILE":
+        assert enclosed.enclosing_id == original.zone_id and enclosed.enclosing_tf == "4h"
+    overlapping = replace(child, start_idx=parent.start_idx, start_ts=parent.start_ts)
+    assert _combine(overlapping, [parent], 1.0) == overlapping
+
+
+def test_same_exit_is_not_independent_volume() -> None:
+    broad = [(x, x + 0.5, x - 0.5, x) for x in [*range(94, 107), *range(105, 94, -1)] * 2]
+    seq = [*broad, *BASE[:6], (100, 111, 100, 110)]
+    parent, child = compute_liquidity_detector(bars(seq), tf="4h").zones
+    assert parent.confirmed_ts == child.confirmed_ts
+    assert child.base_origin and child.base_origin.relation == "UNKNOWN"
+    assert child.base_origin.separate_windows is False
+    assert structural_stop(child) < parent.bottom

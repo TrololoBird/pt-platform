@@ -39,6 +39,26 @@ ZoneDirection = Literal["BULL", "BEAR"]
 
 
 @dataclass(frozen=True, slots=True)
+class BaseOrigin:
+    """Native geometry before enclosing stops and later changes of polarity."""
+
+    tf: str
+    native_low: float
+    native_high: float
+    relation: str = "STANDALONE"
+    parent_id: str | None = None
+    parent_state: str | None = None
+    parent_start_ts: int | None = None
+    parent_end_ts: int | None = None
+    parent_confirmed_ts: int | None = None
+    parent_poc: float | None = None
+    parent_source_tf: str | None = None
+    separate_windows: bool | None = None
+    volume_independence: str = "UNKNOWN"
+    pp_context_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class LiquidityZone:
     """Single causally detected liquidity zone and its bar-t lifecycle state."""
 
@@ -74,6 +94,9 @@ class LiquidityZone:
     original_structure_low: float | None = None
     original_structure_high: float | None = None
     volume_source_tf: str = ""
+    base_origin: BaseOrigin | None = None
+    enclosing_id: str | None = None
+    enclosing_tf: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,11 +184,49 @@ def _forming_bounds(
     return lower, upper
 
 
+def _base_origin(
+    zone: LiquidityZone, old: LiquidityZone, shape: ZoneConstruct,
+) -> BaseOrigin | None:
+    origin = zone.base_origin
+    if origin is None:
+        return None
+    separate = old.confirmed_idx < zone.start_idx and old.end_idx < zone.start_idx
+    relation = "UNKNOWN"
+    if separate and old.original_direction == zone.direction and old.state != "TRAP":
+        if shape == "BASE_PLUS_BASE" and old.state == "ACTIVE" and old.first_touch_idx is None:
+            relation = "TWO_FRESH"
+        elif shape == "BASE_ON_BASE" and old.state == "MITIGATED" and (
+            old.first_touch_idx is not None
+            and zone.start_idx <= old.first_touch_idx <= zone.end_idx
+        ):
+            relation = "PARENT_REACTED"
+        elif shape == "BASE_IN_BASE":
+            relation = "NESTED_PROFILE"
+    return replace(
+        origin, relation=relation, parent_id=old.zone_id, parent_state=old.state,
+        parent_start_ts=old.start_ts, parent_end_ts=old.end_ts,
+        parent_confirmed_ts=old.confirmed_ts, parent_poc=old.poc,
+        parent_source_tf=old.volume_source_tf, separate_windows=separate,
+    )
+
+
 def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> LiquidityZone:
     """Classify adjacent structures and keep the enclosing stop bounds."""
-    for i in range(len(zones) - 1, -1, -1):
-        old = zones[i]
+    for old in reversed(zones):
+        if old.kind == "PP" and old.construct == "PP_TRUE":
+            if (
+                zone.base_origin and zone.base_origin.pp_context_id is None
+                and old.confirmed_idx < zone.start_idx and old.state == "ACTIVE"
+                and old.direction == zone.direction and zone.bottom <= old.top
+                and zone.top >= old.bottom
+            ):
+                zone = replace(
+                    zone, base_origin=replace(zone.base_origin, pp_context_id=old.zone_id)
+                )
+            continue
         if old.kind in ("PP", "WICK_REJECTION") or old.state == "INVALIDATED":
+            continue
+        if old.confirmed_idx > zone.confirmed_idx or old.start_idx >= zone.start_idx:
             continue
         if old.direction != zone.direction:
             continue
@@ -177,6 +238,8 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
         inner_base = inner and zone.top - zone.bottom < 0.8 * (old.top - old.bottom)
         spent_before_start = old.swept_idx is not None and old.swept_idx < zone.start_idx
         if spent_before_start and not (inner_base and old.state == "CHOPPED"):
+            continue
+        if not inner_base and old.confirmed_idx >= zone.start_idx:
             continue
         if inner_base:
             construct = "BASE_IN_BASE"
@@ -199,6 +262,7 @@ def _combine(zone: LiquidityZone, zones: list[LiquidityZone], atr: float) -> Liq
         return replace(
             zone,
             construct=construct,
+            base_origin=_base_origin(zone, old, construct),
             structure_low=min(
                 old.structure_low if old.structure_low is not None else old.bottom,
                 zone.structure_low if zone.structure_low is not None else zone.bottom,
@@ -734,6 +798,7 @@ def compute_liquidity_detector(
                     vah=profile.vah,
                     original_direction=direction,
                     volume_source_tf=profile.volume_source_tf,
+                    base_origin=BaseOrigin(tf, confirmed.bottom, confirmed.top),
                 )
                 zone = _combine(zone, zones, atr[t])
                 add(zone)
