@@ -924,6 +924,8 @@ function selectActiveHeatmapPools(bands, refPrice = 0, limit = 12) {
 
 function originalPlanZone(plan) {
   const {zone_bottom:bottom, zone_top:top, zone_poc:poc} = plan?.meta || {};
+  if (plan?.meta?.setup_type === "SETUP2_RANGE" && Number.isFinite(bottom) &&
+      Number.isFinite(top) && bottom > 0 && top >= bottom) return {bottom, top, poc:null};
   if (![bottom, top, poc].every(Number.isFinite) || bottom <= 0 || top < bottom) return null;
   return {bottom, top, poc};
 }
@@ -1122,7 +1124,7 @@ class PlanOverlayPrimitive {
         const y=this.series.priceToCoordinate(source.top);
         if (Number.isFinite(y) && y>=0 && y*vp<=bm.height) {
           const range = mediaSize.width > 560 ? " · "+format(source.bottom)+"–"+format(source.top) : "";
-          label("Исходная зона плана"+range+" · POC "+format(source.poc),6*hp,(y-13)*vp,"#38bdf8");
+          label("Исходная зона плана"+range+(source.poc === null ? "" : " · POC "+format(source.poc)),6*hp,(y-13)*vp,"#38bdf8");
         }
       }
       if(this.zone) {

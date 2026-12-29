@@ -452,14 +452,14 @@ def _evaluate_setup2_range(
     )
     tp1 = target_price
     tp1_rr = rr
-    beyond_candidates = [
-        round_tick(p, tick_size)
-        for p, _source, _obs_tf in all_obs
+    beyond_candidates: list[tuple[float, str, str, str | None]] = [
+        (round_tick(p, tick_size), source, obs_tf, None)
+        for p, source, obs_tf in all_obs
         if math.isfinite(p)
         and p > 0
         and sign * (round_tick(p, tick_size) - target_price) >= 0.5 * risk
     ]
-    for z_list in (zones, *(f.zones for f in ctx.frames)):
+    for source_tf, z_list in ((tf, zones), *((f.tf, f.zones) for f in ctx.frames)):
         for z_cand in z_list:
             if (
                 z_cand.kind == "WICK_REJECTION"
@@ -475,11 +475,10 @@ def _evaluate_setup2_range(
             if math.isfinite(cand_raw) and cand_raw > 0:
                 cand_r = round_tick(cand_raw, tick_size)
                 if sign * (cand_r - target_price) >= 0.5 * risk:
-                    beyond_candidates.append(cand_r)
-    final_tp = (
-        min(beyond_candidates, key=lambda p: abs(p - target_price))
-        if beyond_candidates
-        else target_price
+                    beyond_candidates.append((cand_r, z_cand.kind, source_tf, z_cand.zone_id))
+    final_tp, final_source, final_tf, final_id = min(
+        beyond_candidates, key=lambda item: abs(item[0] - target_price),
+        default=(target_price, "RANGE_BOUNDARY", tf, zone_id),
     )
     tp_source = "NEXT_STRUCTURE" if final_tp != target_price else "RANGE_BOUNDARY"
     if final_tp != target_price:
@@ -510,15 +509,22 @@ def _evaluate_setup2_range(
         "zone_kind": "RANGE",
         "zone_bottom": box.bottom,
         "zone_top": box.top,
-        "zone_poc": 0.5 * (box.bottom + box.top),
+        "zone_midpoint": 0.5 * (box.bottom + box.top),
+        "zone_poc": None,
+        "tp1_source": "RANGE_BOUNDARY",
+        "tp1_zone_id": zone_id,
+        "tp1_tf": tf,
+        "nearest_obstacle_price": obstacle_price,
+        "nearest_obstacle_source": obstacle_source,
+        "nearest_obstacle_tf": obstacle_tf,
         "structure": "SETUP2_RANGE",
         "structure_type": "SETUP2_RANGE",
         "state": "ACTIVE",
         "trigger_type": "RANGE_BOUNDARY",
         "tp_source": tp_source,
-        "target_source": "RANGE_BOUNDARY",
-        "target_tf": tf,
-        "target_zone_id": zone_id,
+        "target_source": final_source,
+        "target_tf": final_tf,
+        "target_zone_id": final_id,
         "tp1_price": tp1,
         "risk_scale": scale,
         "htf_trend": htf_trend,

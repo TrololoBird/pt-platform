@@ -513,6 +513,9 @@ def test_setup2_range_boundary_requires_rr_3_and_rejects_middle() -> None:
     assert res_ok.plan is not None
     meta = loads(res_ok.plan.meta_json)
     assert meta["setup_type"] == "SETUP2_RANGE"
+    assert meta["zone_poc"] is None
+    assert meta["zone_midpoint"] == (meta["zone_bottom"] + meta["zone_top"]) / 2
+    assert meta["tp1_zone_id"] == meta["zone_id"]
     assert meta["entry_origin"] == "RANGE_BOUNDARY"
     assert meta["net_rr"] >= 3.0
 

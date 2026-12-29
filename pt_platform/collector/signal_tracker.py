@@ -312,12 +312,15 @@ def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
     if bottom is None or top is None:
         return None
     raw_kind = meta.get("zone_kind") or meta.get("kind") or "BASE"
+    if meta.get("setup_type") == "SETUP2_RANGE":
+        raw_kind = "RANGE"
     kind: ZoneKind = (
         raw_kind
         if raw_kind in ("BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION")
         else "BASE"
     )
-    poc = _finite_opt(meta.get("zone_poc"))
+    # RANGE retirement only uses box edges. Ignore synthetic POC in legacy plans.
+    poc = None if kind == "RANGE" else _finite_opt(meta.get("zone_poc"))
     if poc is None:
         poc = 0.5 * (bottom + top)
     val = _finite_opt(meta.get("zone_val"))
