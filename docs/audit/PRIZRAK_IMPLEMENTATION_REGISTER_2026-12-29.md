@@ -206,3 +206,19 @@
 - **fixed для закрытой последовательности pivot** — swing_breaks.py::confirmed_breaks, liquidity_detector.py::compute_liquidity_detector, profile_strategy.py::evaluate_profile_strategy_detailed и web_api.py. test_pp_requires_two_full_bodies_after_swing_sequence проверяет зеркала, две опоры, цены теней, нативные даты на префиксах, позднюю утрату. test_pp_rejects_unproven_early_break проверяет равенство, пропуск трендового звена, прокол, открытие внутри тени и возврат. test_rapid_v_reversal_arms_second_pp_without_clearing_all_pivots проверяет замену опоры.
 - **partial** — мини-курс с. 49–55, V4 с. 34–39, реестр PP-01…07, R-12/13/49. Страницы 52–53 иллюстрируют две опоры. С. 54 — накопление у ПП до или после слома. Сохранение ID базы не доказывает стоповый объём. Точное соответствие машинного pivot авторской волне и политика гэпа остаются source-unknown. При восстановлении из старого хранилища без истории pp_origin=null.
 - **пример без исполнения** — V07 02:58–04:16 по реестру, V4 с. 38 F0339/F0340. test_pp_early_configurable_split_and_ath_fibo_mtf_sl проверяет запрет ранней одиночной заявки по умолчанию и сохраняет прежнюю проверку явной настройки. Численные цены в тестах синтетические.
+
+### C06 · R06/R07 · Карта свидетельств для Dot
+
+Источник — письменные с. 24–25, 28–31, 42–44, V4 с. 19, 29–31, 59–60. LIF-01…06 и R-03/14–16/45. По реестру V04 00:58–02:08 и 05:27–07:53, V15 07:01–08:43, V06 00:26–01:48, V20 01:11–04:38 и V13 52:31–54:25. Таймкоды являются индексом для независимого просмотра. Оригинальные видео в этой сессии не открылись. Все цены в tests/test_level_history.py синтетические, зеркала используют один нативный поток. Времена фиктивные.
+
+| С. 28 | Наблюдение в compute_liquidity_detector и LevelHistory | Рабочая проверка и статус |
+|---|---|---|
+| 1 | Край без VA. Отдельно VA с реакцией без POC. | test_p28_1_area_reaction_is_not_a_poc_fill · fixed для фактов, сила реакции partial |
+| 2 | Родная сторона, собственная база и отдельный выход в прежнем направлении. | test_p28_independent_profile_and_exit, case 2 · partial, независимость объёма неизвестна |
+| 3 | Глубокий проход, обратный тест и реакция в новой роли. | test_p28_3_4_retest_cannot_establish_old_position_outcome, hold=False · partial, пересечение расчётной защиты не подтверждает исполнение |
+| 4 | Проход, удержание и возврат при сохранённой расчётной защите. | Тот же тест, hold=True · partial, выход в БУ source-unknown без позиции |
+| 5 | Накопление с противоположной стороны после прохода, ID дочерней зоны. | test_p28_independent_profile_and_exit, case 5 · partial, автоматического reverse нет |
+| 6 | Профиль поверх старой зоны и выход против исходной роли. | Тот же тест, case 6 · partial, старая опора теряет свежесть |
+| 7 | Новый профиль с закрытиями по обе стороны и собственным выходом. | Тот же тест, case 7 · partial, новый ID отдельно от истраченного |
+
+liquidity_detector.py::_advance, advance_zone_across_bars и ветка squeeze сохраняют наблюдения отдельно от переходов состояния. test_opposite_passes_need_no_deeper_level_or_time_limit проверяет зеркала, все префиксы и паузу. test_missing_bars_do_not_certify_a_round_trip, test_l2_squeeze_does_not_prove_two_passes_in_one_bar и test_multi_bar_path_is_not_proof_of_absence_of_trade — отрицательные контроли. test_history_prefix_reuse_is_immutable_and_correction_safe подтверждает повторный расчёт после коррекции. signal_tracker.py::track_signals раздельно проверен test_tp_before_fill_cancels_permanently и test_trap_flip_and_stale_cancel_do_not_mark_untested_zone_mitigated. Нет доказательства отсутствия скрытой проторговки по сделкам внутри свечи. История окна не реконструирует выпавшую часть. Позиционные результаты сценариев 3–5, исходные повороты C01, неизвестные STOPV, PP origin вне наблюдаемого окна и C07 остаются открыты.

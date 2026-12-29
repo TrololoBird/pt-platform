@@ -62,6 +62,7 @@ class CandlesResponse(BaseModel):
 
 class LiquidityZoneDto(BaseModel):
     pp_origin: dict[str, int | str | None] | None = None
+    level_history: dict[str, int | str | None] | None = None
     zone_id: str
     kind: str
     structure: str

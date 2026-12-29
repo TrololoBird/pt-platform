@@ -215,6 +215,7 @@ def _compute_indicators_sync(
                 continue
             liq_dtos.append(
                 LiquidityZoneDto(
+                    level_history=z.life_facts,
                     pp_origin=asdict(z.break_origin) if z.break_origin else None,
                     zone_id=z.zone_id, kind=z.kind, structure=z.construct,
                     direction=z.direction, state=z.state,
@@ -242,6 +243,7 @@ def _compute_indicators_sync(
                 if confirmed_close_ms <= bundle.bar_close_ts:
                     htf_liq_dtos.append(
                         LiquidityZoneDto(
+                            level_history=z.life_facts,
                             pp_origin=asdict(z.break_origin) if z.break_origin else None,
                             zone_id=z.zone_id,
                             kind=z.kind,

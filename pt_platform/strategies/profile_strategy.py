@@ -678,6 +678,7 @@ def evaluate_profile_strategy_detailed(
         if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
         and z.kind != "WICK_REJECTION"
         and z.first_touch_idx is None
+        and (z.history is None or z.history.rotation_ms is None)
         and (z.construct != "PP_EARLY" or pol.enable_pp_early)
     ]
     if pol.enable_mtf_retest_entry and mtf_pps:
@@ -1073,6 +1074,7 @@ def evaluate_profile_strategy_detailed(
             zone_poc=z.poc,
             zone_val=z.val,
             zone_vah=z.vah,
+            level_history=z.life_facts,
             base_origin=asdict(z.base_origin) if z.base_origin else None,
             pp_origin=asdict(z.break_origin) if z.break_origin else None,
             enclosing_zone_id=outer.enclosing_id,

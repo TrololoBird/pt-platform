@@ -7,6 +7,7 @@ from typing import Literal
 
 import numpy as np
 
+from pt_platform.core.types import TF_MS, is_timeframe
 from pt_platform.indicators.accumulation import (
     MAX_RANGE_WIDTH,
     Accumulation,
@@ -20,7 +21,7 @@ from pt_platform.indicators.common import (
     OHLCVArrays,
     atr_wilder,
 )
-from pt_platform.indicators.structure_evidence import LevelEvidence
+from pt_platform.indicators.structure_evidence import LevelEvidence, LevelHistory
 from pt_platform.indicators.swing_breaks import BreakOrigin, confirmed_breaks
 
 ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION"]
@@ -98,6 +99,13 @@ class LiquidityZone:
     enclosing_id: str | None = None
     enclosing_tf: str | None = None
     break_origin: BreakOrigin | None = None
+    history: LevelHistory | None = None
+
+    @property
+    def life_facts(self) -> dict[str, str | int | None] | None:
+        if self.history is None:
+            return None
+        return self.history.snapshot()
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +365,44 @@ def _squeeze_target(
     return (deep_idx, False) if deep_idx is not None else None
 
 
+def _record_bar(
+    old: LiquidityZone, updated: LiquidityZone, ts: int,
+    o: float, h: float, low: float, c: float, previous: float,
+) -> LiquidityZone:
+    history = old.history
+    if history is None or old.kind in ("PP", "WICK_REJECTION"):
+        return updated
+    level = LevelEvidence(old.zone_id, ts, old.bottom, old.top, (), None)
+    contact = level.contact(
+        low, h, old.val if old.val is not None else old.bottom,
+        old.poc, old.vah if old.vah is not None else old.top,
+    )
+    facts = history.observe(
+        level, contact, o, h, low, c, previous,
+        reaction=updated.state == "MITIGATED" and old.state != "MITIGATED",
+        outer_low=old.structure_low if old.structure_low is not None else old.bottom,
+        outer_high=old.structure_high if old.structure_high is not None else old.top,
+    )
+    return replace(updated, history=facts) if facts != history else updated
+
+
 def _advance(
+    zone: LiquidityZone,
+    t: int,
+    ts: int,
+    o: float,
+    h: float,
+    low: float,
+    c: float,
+    closes: list[float],
+    atr: float,
+) -> tuple[LiquidityZone, FirstTouchEvent | None]:
+    updated, event = _transition(zone, t, ts, o, h, low, c, closes, atr)
+    previous = closes[t - 1] if t > 0 else o
+    return _record_bar(zone, updated, ts, o, h, low, c, previous), event
+
+
+def _transition(
     zone: LiquidityZone,
     t: int,
     ts: int,
@@ -506,6 +551,13 @@ def advance_zone_across_bars(
         if cur.first_touch_idx is None and (
             lows_l[t] > cur.top if cur.direction == "BULL" else highs_l[t] < cur.bottom
         ):
+            if (
+                cur.history and cur.history.pass_ms is not None and cur.history.return_ms is None
+            ):
+                cur = _record_bar(
+                    cur, cur, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t],
+                    closes_l[t - 1],
+                )
             continue
         cur, _ = _advance(
             cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t], closes_l, atr[t]
@@ -614,7 +666,23 @@ def compute_liquidity_detector(
     def add(zone: LiquidityZone) -> None:
         key = f"{market}:{symbol}:{tf}:{zone.kind}:{zone.start_ts}:{zone.confirmed_ts}"
         active.append(len(zones))
-        zones.append(replace(zone, zone_id=key))
+        history = None
+        if zone.kind in ("BASE", "MICRO_BASE", "RANGE"):
+            history = LevelHistory(zone.direction, TF_MS[tf] if is_timeframe(tf) else None)
+            if zone.val is not None and zone.vah is not None:
+                native_closes = closes[zone.start_idx : zone.end_idx + 1]
+                min_close, max_close = min(native_closes), max(native_closes)
+                for i, parent in enumerate(zones):
+                    if parent.history is None or parent.confirmed_ts >= zone.start_ts:
+                        continue
+                    linked = parent.history.formation(
+                        parent.bottom, parent.top, key, zone.start_ts, zone.confirmed_ts,
+                        zone.bottom, zone.top, zone.val, zone.vah, zone.direction,
+                        min_close, max_close,
+                    )
+                    if linked is not parent.history:
+                        zones[i] = replace(parent, history=linked)
+        zones.append(replace(zone, zone_id=key, history=history))
 
     for t in range(start_at, n):
         o, h, low, c = opens[t], highs[t], lows[t], closes[t]
@@ -659,10 +727,13 @@ def compute_liquidity_detector(
                     original_structure_low=None,
                     original_structure_high=None,
                 )
+                updated = _record_bar(z, updated, ts[t], o, h, low, c, closes[t - 1])
                 event = None
             elif z.first_touch_idx is None and (
                 low > z.top if z.direction == "BULL" else h < z.bottom
             ):
+                if z.history and z.history.pass_ms is not None and z.history.return_ms is None:
+                    zones[idx] = _record_bar(z, z, ts[t], o, h, low, c, closes[t - 1])
                 remaining.append(idx)
                 continue
             else:
@@ -692,8 +763,11 @@ def compute_liquidity_detector(
                     and target_zone.direction != squeeze_dir
                     else target_zone.direction
                 )
+                observed = _record_bar(
+                    target_zone, target_zone, ts[t], o, h, low, c, closes[t - 1],
+                )
                 zones[idx] = replace(
-                    target_zone,
+                    observed,
                     state="MITIGATED",
                     direction=restored,
                     swept_idx=t,
