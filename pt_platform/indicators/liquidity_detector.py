@@ -8,6 +8,7 @@ from typing import Literal
 import numpy as np
 
 from pt_platform.indicators.accumulation import (
+    MAX_RANGE_WIDTH,
     Accumulation,
     compact_body_range,
     find_accumulation,
@@ -112,23 +113,30 @@ def current_accumulation(ohlcv: OHLCVArrays) -> Accumulation | None:
         box = find_accumulation(highs, lows, end, float(atr[-1]), floor=floor, allow_wide=True)
         if box is None:
             return None
-        # Replay only possible exits from this candidate. A wick alone cannot retire it.
-        top, bottom = highs[box.start_idx], lows[box.start_idx]
-        for i in range(box.start_idx + 1, end):
-            if i - box.start_idx >= 4 and not bottom <= ohlcv.close[i] <= top:
+        # An expanded candidate can absorb the external candle as its first visit.
+        # Check the preceding window too, using only closed prefixes for the old box.
+        start = max(floor, box.start_idx - MAX_RANGE_WIDTH)
+        top, bottom = highs[start], lows[start]
+        for i in range(start + 1, end):
+            if i == box.start_idx + 1:
+                start = box.start_idx
+                top, bottom = highs[start], lows[start]
+            if i - start >= 4 and not bottom <= ohlcv.close[i] <= top:
                 prior = find_accumulation(
                     highs, lows, i, float(atr[i - 1]), floor=floor, allow_wide=True,
                 )
                 if prior and not prior.bottom <= ohlcv.close[i] <= prior.top:
-                    # Quarantine the old ID. Only independent visits can start another box.
-                    if i + 1 == end:
-                        return None
                     above = ohlcv.close[i] > prior.top
-                    if (lows[i + 1] > prior.top if above else highs[i + 1] < prior.bottom):
-                        floor = i + 1
-                        break
-                    if not prior.bottom <= ohlcv.close[i + 1] <= prior.top:
+                    for j in range(i + 1, end):
+                        if (lows[j] > prior.top if above else highs[j] < prior.bottom):
+                            floor = j + 1
+                            break
+                        if prior.bottom <= ohlcv.close[j] <= prior.top:
+                            break
+                    else:
                         return None
+                    if floor > i:
+                        break
             top, bottom = max(top, highs[i]), min(bottom, lows[i])
         else:
             return box
@@ -651,7 +659,7 @@ def compute_liquidity_detector(
                 atr[t],
                 floor=floor,
                 exit_close=c,
-                max_width=90 if not tf else 22,
+                max_width=MAX_RANGE_WIDTH if not tf else 22,
                 exit_margin=0.15 if tf == "1h" else 0.5,
                 min_touches=4,
             )

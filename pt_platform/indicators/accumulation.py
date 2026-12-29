@@ -263,6 +263,9 @@ def compact_body_range(
     return None
 
 
+MAX_RANGE_WIDTH = 90
+
+
 def find_accumulation(
     highs: list[float],
     lows: list[float],
@@ -270,7 +273,7 @@ def find_accumulation(
     atr: float,
     *,
     floor: int = 0,
-    max_width: int = 90,
+    max_width: int = MAX_RANGE_WIDTH,
     min_width: int = 4,
     exit_margin: float = 0.5,
     exit_close: float | None = None,

@@ -314,12 +314,14 @@ def _zone_from_meta(state: dict[str, Any]) -> LiquidityZone | None:
         return None
     bottom = _finite_opt(meta.get("zone_bottom"))
     top = _finite_opt(meta.get("zone_top"))
-    if bottom is None or top is None:
-        return None
     raw_kind = meta.get("zone_kind") or meta.get("kind") or "BASE"
     boundary = meta.get("setup_type") == "SETUP2_RANGE"
-    if boundary:
+    if boundary or meta.get("setup_type") == "RANGE":
         raw_kind = "RANGE"
+    if raw_kind == "RANGE" and (bottom is None or top is None or bottom >= top):
+        raise _UnknownProfile("Invalid RANGE bounds")
+    if bottom is None or top is None:
+        return None
     kind: ZoneKind = (
         raw_kind
         if raw_kind in ("BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION")
@@ -429,7 +431,10 @@ def _zone_retired(
             logging.getLogger(__name__).warning(
                 "Unknown RANGE geometry for %s", state["zone_id"]
             )
-            return None
+            state.update(
+                status="INCOMPLETE", cancel_reason="INVALID_RANGE_PROFILE", resolved_at_ms=end
+            )
+            return True
         if saved is not None:
             advanced = advance_zone_across_bars(
                 saved, snap_bars, after_ts_ms=int(state["created_at_ms"])

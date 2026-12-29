@@ -100,3 +100,24 @@ def test_exit_does_not_reopen_old_range() -> None:
     new = current_accumulation(bars([*seq, *BASE]))
     assert new and new.start_idx >= len(seq) - 1
     assert new.formed_idx is not None and new.formed_idx > 21
+
+
+def test_delayed_external_bar_allows_independent_visits() -> None:
+    from pt_platform.indicators.liquidity_detector import current_accumulation
+    from tests.test_structures import BASE, bars
+
+    seq = [
+        *BASE, (101, 101.26, 100.99, 101.25), (101.25, 101.26, 100.99, 101.20),
+        (101.20, 101.30, 101.10, 101.20), *BASE,
+    ]
+    data = bars(seq)
+    original = current_accumulation(data.slice_prefix(20))
+    assert original and original.start_idx == 0
+    for n in range(21, 44):
+        box = current_accumulation(data.slice_prefix(n))
+        if n < 27:
+            assert box is None
+        else:
+            assert box and box.start_idx == 23 and box.formed_idx == 26
+            assert box.touches == n - 23 and (box.bottom, box.top) == (99, 101)
+    assert current_accumulation(data.slice_prefix(20)) == original
