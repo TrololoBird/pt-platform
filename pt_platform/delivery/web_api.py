@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
@@ -215,6 +215,7 @@ def _compute_indicators_sync(
                 continue
             liq_dtos.append(
                 LiquidityZoneDto(
+                    pp_origin=asdict(z.break_origin) if z.break_origin else None,
                     zone_id=z.zone_id, kind=z.kind, structure=z.construct,
                     direction=z.direction, state=z.state,
                     start_time=z.start_ts // 1000, end_time=z.end_ts // 1000,
@@ -241,6 +242,7 @@ def _compute_indicators_sync(
                 if confirmed_close_ms <= bundle.bar_close_ts:
                     htf_liq_dtos.append(
                         LiquidityZoneDto(
+                            pp_origin=asdict(z.break_origin) if z.break_origin else None,
                             zone_id=z.zone_id,
                             kind=z.kind,
                             structure=z.construct,

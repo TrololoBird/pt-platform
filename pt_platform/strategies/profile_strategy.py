@@ -1074,6 +1074,7 @@ def evaluate_profile_strategy_detailed(
             zone_val=z.val,
             zone_vah=z.vah,
             base_origin=asdict(z.base_origin) if z.base_origin else None,
+            pp_origin=asdict(z.break_origin) if z.break_origin else None,
             enclosing_zone_id=outer.enclosing_id,
             enclosing_tf=outer.enclosing_tf,
             protection_scope="ENCLOSING" if parent else "STRUCTURAL",

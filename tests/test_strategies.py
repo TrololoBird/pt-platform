@@ -609,6 +609,15 @@ def test_pp_early_configurable_split_and_ath_fibo_mtf_sl() -> None:
     )
     assert res.plan is not None
     meta = loads(res.plan.meta_json)
+    # V07 is an intent before native confirmation. No implicit early admission.
+    disabled = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT", tf="1h", ohlcv=full, volume_24h_usdt=5e8,
+        now_ms=int(full.close_ts[-1]) + 1, policy=StrategyPolicy(),
+        context=Context((Frame("4h", int(full.close_ts[-1]), (bear_target,)),)),
+        precomputed_liq=replace(dummy_liq, zones=(early_bull,)),
+        lower_zones=lambda: (ltf_base,),
+    )
+    assert disabled.plan is None
     assert meta["pp_split_with_true"] is True
     assert res.plan.risk_scale == pytest.approx(0.25)  # 0.5 (1h) * 0.5 (split near PP_TRUE)
     assert "fibo_confluence" in meta

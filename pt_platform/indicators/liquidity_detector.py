@@ -21,7 +21,7 @@ from pt_platform.indicators.common import (
     atr_wilder,
 )
 from pt_platform.indicators.structure_evidence import LevelEvidence
-from pt_platform.indicators.swing_breaks import confirmed_breaks
+from pt_platform.indicators.swing_breaks import BreakOrigin, confirmed_breaks
 
 ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION"]
 ZoneConstruct = Literal[
@@ -97,6 +97,7 @@ class LiquidityZone:
     base_origin: BaseOrigin | None = None
     enclosing_id: str | None = None
     enclosing_tf: str | None = None
+    break_origin: BreakOrigin | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -808,8 +809,11 @@ def compute_liquidity_detector(
         while pending is not None and pending[0] == t:
             turn = pending[1]
             p = turn.pivot
+            body = turn.first_body_idx
             # A local break inside an unbroken range is not a reversal.
             pending = next(breaks, None)
+            if body is None or not p < turn.leg_idx <= turn.armed_idx <= t:
+                continue
             forming = find_accumulation(highs, lows, t + 1, atr[t], floor=floor, allow_wide=True)
             if forming is not None and forming.bottom <= turn.bottom <= turn.top <= forming.top:
                 lower, upper = _forming_bounds(forming, highs, lows, t, atr[t])
@@ -869,6 +873,10 @@ def compute_liquidity_detector(
                     structure_low=stop_low,
                     structure_high=stop_high,
                     original_direction=direction,
+                    break_origin=BreakOrigin(
+                        tf, ts[turn.previous_idx], ts[p], ts[turn.leg_idx],
+                        ts[turn.armed_idx], ts[body], ts[t], base.zone_id if base else None,
+                    ),
                 )
             )
             pp_sig[t] = 1 if turn.bull else -1

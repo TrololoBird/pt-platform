@@ -44,10 +44,22 @@ def test_pp_requires_two_full_bodies_after_swing_sequence(early: bool, mirror: b
     if mirror:
         seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
     data = bars(seq)
-    result = compute_liquidity_detector(data)
+    result = compute_liquidity_detector(data, tf="4h")
     assert not result.pp_signal[:29].any()
     assert result.pp_signal[29] == (1 if mirror else -1)
     zone = next(z for z in result.zones if z.kind == "PP")
+    proof = zone.break_origin
+    assert proof and proof.tf == "4h"
+    assert proof.previous_extreme_ms == 15
+    assert (proof.protected_pivot_ms, proof.leg_extreme_ms) == (19, 23)
+    assert (proof.armed_ms, proof.first_body_ms, proof.final_body_ms) == (26, 28, 29)
+    assert proof.protected_pivot_ms == zone.start_ts and proof.final_body_ms == zone.confirmed_ts
+    closed = compute_liquidity_detector(data.slice_prefix(30), tf="4h")
+    assert closed.zones[-1].break_origin == proof
+    lost = compute_liquidity_detector(data.slice_prefix(33), tf="4h")
+    old = next(z for z in lost.zones if z.zone_id == zone.zone_id)
+    assert old.state == "INVALIDATED" and old.break_origin == proof
+    assert old.swept_ts == 32
     assert zone.start_idx == 19
     assert (zone.bottom, zone.top) == ((102, 104) if mirror else (96, 98))
     assert zone.construct == ("PP_EARLY" if early else "PP_TRUE")
@@ -1189,3 +1201,34 @@ def test_1h_compact_body_range_requires_four_touches() -> None:
     ]
     res = compute_liquidity_detector(bars(seq), tf="1h")
     assert not any(z.kind in ("BASE", "RANGE") and z.touches < 4 for z in res.zones)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("fault", ["equal", "wick", "inside", "no_leg", "reclaim"])
+def test_pp_rejects_unproven_early_break(fault: str, mirror: bool) -> None:
+    from pt_platform.indicators.swing_breaks import confirmed_breaks
+
+    # Synthetic uptrend with protected low 92, internal support 96 and failed high 106.
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 34
+    seq[3] = (96, 100, 90, 94)
+    seq[7] = (102, 105, 100, 104)
+    seq[11] = (97, 100, 92, 94)
+    seq[15] = (102, 108, 100, 104)
+    seq[19] = (99, 100, 96, 98)
+    seq[23] = (101, 106, 100, 102)
+    seq[27:29] = [(95, 96, 94, 94), (94, 95, 93, 93)]
+    if fault == "equal":
+        seq[23] = (101, 108, 100, 102)
+    elif fault == "wick":
+        seq[27] = (99, 100, 94, 99.5)
+    elif fault == "inside":
+        seq[27] = (97, 98, 94, 95)
+    elif fault == "no_leg":
+        seq[3] = seq[0]
+    else:
+        seq[28] = (94, 100, 93, 99)
+    if mirror:
+        seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
+    data = bars(seq)
+    assert not list(confirmed_breaks(data))
+    assert not compute_liquidity_detector(data, tf="4h").pp_signal.any()
