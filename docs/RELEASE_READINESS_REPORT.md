@@ -1,5 +1,7 @@
 # Release Readiness Report
 
+> Исторический срез. Повторяемость 72/72 характеризует тот же расчёт, а описанная канарейка относится к тогдашним условиям. Сравнение шести окон FRVP характеризует историческую выборку. Текущие рамки приёмки и границы сравнения FRVP описаны в [реестре исправлений](audit/PRIZRAK_IMPLEMENTATION_REGISTER_2026-12-29.md).
+
 > This report records a deployment audit at the baseline below. Its test counts, environment observations and verdict apply to that audit only.
 
 **Date:** 2026-12-26 (UTC)

@@ -1,5 +1,7 @@
 # Independent master-prompt verification, 2026-12-23
 
+> Историческая проверка реализации. Разделение тестов платформы и методической приёмки зафиксировано в [реестре исправлений](../docs/audit/PRIZRAK_IMPLEMENTATION_REGISTER_2026-12-29.md).
+
 Scope: VPS main, baseline 9c52fdb37da891cc6f726c4a7b9ae7b2927bfa5c. The existing master-audit commit already included dev dependencies, Pyright and Ruff policy, import-linter contracts, NumPy errstate, Hypothesis and SQLite migration tests. Verified directly and added missing enforcement in AGENTS.md. The strategy canon in docs/PROFILE_2026.md was not changed.
 
 ## Observed checks

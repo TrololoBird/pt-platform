@@ -1,23 +1,11 @@
 ---
 name: pt-indicator-audit
-description: Verify an indicator module for zero-repainting causality, performance on 450 symbols, and visual fidelity against docs/references screenshots.
+description: Verify causal indicator behavior, performance, source traceability, and visual rendering.
 ---
 
 # PT Indicator Audit Checklist
 
-Before marking any indicator in `pt_platform/indicators/` complete:
-
-1. **Zero-Repainting Causality Test (Mandatory):**
-   - Run the indicator on full OHLCV array `data[:T]` and on truncated prefixes `data[:t+1]` for multiple bars `t`.
-   - Assert exact equality of outputs/signals at bar `t` (`prefix_out[t] == full_out[t]`).
-   - Confirm no `center=True`, no look-ahead slicing (`[i+1:]`), and pivots with right-shoulder `R` are emitted strictly at confirmation bar `t`, never back-dated to `t - R`.
-
-2. **Methodology Compliance (`docs/PRIZRAK_YOUTUBE_SPEC.md`):**
-   - `Liquidity Detector`: 4+ boundary points + full exit on same TF; 1st touch removes zone; Double Trap keeps zone fresh; `ПП` = full wick zone confirmed by 2–3 full bodies of same TF.
-   - `Heatmap`: bar terminates strictly on the first candle intersecting `[L_t, H_t]` (`SWEPT`).
-   - `Neon Channel`: strictly one-sided causal Nadaraya-Watson kernel (`k in [0, W-1]`).
-   - `Peak & Dump`: signal locked on `k.x == True`; 3 grades (Diamond, Golden, Sniper).
-
-3. **Performance & Visual Check:**
-   - Benchmark 1 vectorized pass on 500 bars × 450 symbols (must stay well within 2-core budget).
-   - Compare rendered browser chart and Matplotlib Agg PNG against the matching screenshot in `/opt/pt-platform/docs/references/`.
+1. **Causality.** Compare values and events from full data and closed prefixes at time `t`. Confirm right-shoulder pivots appear at confirmation, and closed higher-timeframe bars alone inform lower-timeframe decisions. Check rolling-window behavior with the same available history and persisted facts. Record warm-up or history loss explicitly.
+2. **Author evidence.** Use the [methodology](../../../docs/PRIZRAK_YOUTUBE_SPEC.md) and [implementation register](../../../docs/audit/PRIZRAK_IMPLEMENTATION_REGISTER_2026-12-29.md). For RANGE, check initial points, third-point retracement from the preceding impulse, four structural visits, and exit before publishing a fixed POC. Assess edge test, volume-area reaction, POC touch, trading through the zone, and recovery of direction as separate events. The 2–3 full bodies from the written lesson apply to PP on its own timeframe. Keep examples and unresolved definitions labeled.
+3. **Platform behavior.** Use the [profile](../../../docs/PROFILE_2026.md) to evaluate the implementation. One-sided Nadaraya–Watson, Heatmap sweep handling, Peak & Dump grades, volume bins/VA, ATR limits, and doji handling are platform choices. Exact formulas for closed author indicators remain unknown. Record divergences even when regression tests pass.
+4. **Performance and visuals.** Measure one pass on 500 bars × 450 symbols against the platform resource budget when the indicator or its rendering changes. Compare web and Agg PNG output against approved [reference images](../../../docs/references/) for layout and geometry. For methodology acceptance, match the source market, timeframe and timestamp and compare positive and negative closed prefixes. A screenshot supports only what is visible.
