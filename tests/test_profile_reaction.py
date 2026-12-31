@@ -251,7 +251,7 @@ def test_open_direction_blocks_only_same_side() -> None:
         assert result.best_candidate_zone_id == "far"
 
 
-def test_double_trap_epoch_allows_reentry_and_db_uniqueness(tmp_path: Path) -> None:
+def test_double_trap_cannot_rearm_and_old_epochs_remain_readable(tmp_path: Path) -> None:
     from pt_platform.core.json_codec import dumps_str, loads
     from pt_platform.core.types import DecisionTraceRecord
     from pt_platform.storage.db import DBWriter
@@ -305,24 +305,21 @@ def test_double_trap_epoch_allows_reentry_and_db_uniqueness(tmp_path: Path) -> N
         reg = registered_zones(writer, "X", "15m")
         assert (z.zone_id, "LONG") in reg
 
-        # Next closed bar transitions same zone_id to DOUBLE_TRAP -> must NOT be blocked!
-        next_bar = bars.slice_prefix(t)  # force distinct bar_ts by shifting plan bar
-        _ = next_bar
+        # A historical label alone never proves a new episode.
         dt_eval = evaluate_profile_strategy_detailed(
             symbol="X", tf="15m", ohlcv=bars, volume_24h_usdt=1e8, now_ms=2,
             context=_context(), registered=reg,
             precomputed_liq=replace(liq, zones=(dt_zone, target)),
         )
-        assert dt_eval.plan is not None
-        assert dt_eval.direction == "LONG"
-        assert dt_eval.best_candidate_zone_id == z.zone_id
+        assert dt_eval.plan is None and not dt_zone.entry_fresh
+        # Retain the historical migration and uniqueness checks for already persisted IDs.
+        meta = loads(old_plan.meta_json)
+        meta["zone_epoch"] = f"DOUBLE_TRAP:{dt_ts}"
         dt_plan = replace(
-            dt_eval.plan,
-            plan_id="plan_dt_epoch",
-            strategy_bar_ts=old_plan.strategy_bar_ts + 900_000,
+            old_plan, meta_json=dumps_str(meta),
+            plan_id="plan_dt_epoch", strategy_bar_ts=old_plan.strategy_bar_ts + 900_000,
         )
-        meta = loads(dt_plan.meta_json)
-        assert meta.get("zone_epoch") == f"DOUBLE_TRAP:{dt_ts}"
+        assert loads(dt_plan.meta_json)["zone_epoch"] == f"DOUBLE_TRAP:{dt_ts}"
         dt_trace = DecisionTraceRecord(
             trace_id=DecisionTraceRecord.make_trace_id(
                 symbol="X", market="futures", tf="15m", bar_open_ts=dt_plan.strategy_bar_ts

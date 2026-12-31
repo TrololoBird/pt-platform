@@ -61,6 +61,9 @@ class CandlesResponse(BaseModel):
 
 
 class LiquidityZoneDto(BaseModel):
+    entry_fresh: bool = False
+    pp_origin: dict[str, int | str | None] | None = None
+    level_history: dict[str, int | str | None] | None = None
     zone_id: str
     kind: str
     structure: str
@@ -583,6 +586,9 @@ class SignalGroupDto(BaseModel):
     avg_mfe_r: float | None
     oms_total_net_r: float = 0.0
     oms_profit_factor_r: float | None = None
+    oms_covered: int = 0
+    oms_paired_static_net_r: float = 0.0
+    oms_paired_static_profit_factor_r: float | None = None
 
 
 class SignalSummaryDto(BaseModel):
@@ -616,6 +622,8 @@ class SignalSummaryDto(BaseModel):
     oms_profit_factor_r: float | None = None
     oms_be_saved_count: int = 0
     oms_covered_count: int = 0
+    oms_paired_static_net_r: float = 0.0
+    oms_paired_static_profit_factor_r: float | None = None
 
 
 class SignalStatsResponse(BaseModel):

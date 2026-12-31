@@ -445,19 +445,19 @@ def write_oi_funding(writer: DBWriter, points: Sequence[OiFundingPoint]) -> int:
     rows = []
     lq_rows = []
     for p in points:
-        is_mark = p.open_interest == 0 and p.mark_price > 0
+        is_mark = p.is_mark_snapshot and p.mark_price > 0
         mark = p.mark_price if is_mark else None
         index = p.index_price if is_mark and p.index_price > 0 else None
         funding = p.funding_rate if is_mark else None
         next_ts = p.next_funding_ts if is_mark and p.next_funding_ts > 0 else None
         mark_ts = p.ts_ms if is_mark else 0
-        oi = p.open_interest if p.open_interest > 0 else None
-        usdt = p.open_interest_usdt if oi and p.open_interest_usdt > 0 else None
-        if not is_mark and not oi:
+        oi = p.open_interest if (not p.is_mark_snapshot and p.open_interest >= 0) else None
+        usdt = p.open_interest_usdt if oi is not None and p.open_interest_usdt > 0 else None
+        if not is_mark and oi is None:
             continue
         rows.append((p.symbol, p.ts_ms, mark, index, funding, next_ts, oi, usdt, mark_ts))
         lq_rows.append((p.symbol, mark, index, funding, next_ts, mark_ts, oi, usdt,
-                        p.ts_ms if oi else 0))
+                        p.ts_ms if oi is not None else 0))
     if not rows:
         return 0
     with writer.transaction() as conn:
@@ -1097,7 +1097,7 @@ def write_spot_candles_1d(writer: DBWriter, candles: Sequence[Candle]) -> int:
             c.trades_count,
         )
         for c in candles
-        if c.is_closed
+        if c.is_closed and _is_valid_candle(c)
     ]
     if not rows:
         return 0

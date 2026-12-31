@@ -165,3 +165,77 @@
 | 5 | Закрепление и новое накопление над прежним сопротивлением | Потерю шортового сценария и возможный вход от нижней границы нового RANGE фиксировать отдельно. Профиль нового накопления имеет собственное окно. |
 | 6 | Проторговка прежней области и выход вверх | Исходная область теряет свежесть для прежней слепой лимитки. Для нового входа требуется новый источник уровня. |
 | 7 | Двусторонняя проторговка на прежнем уровне | Отметить распил и потерю исходной опоры. Автор рассматривает выход из прежней позиции при возможности, а новый план — после выхода из новой структуры и её теста. |
+
+### Проверка этапа 2 от 04ab7c5
+
+- C01 partial, R01–R03. structure_evidence.py::range_evidence проверяет размеченные повороты и отдельно известный выход. test_r01_unequal_impulses проверяет оба направления и префиксы. Четвёртая точка здесь одновременно подтверждает откат. Автоматическая разметка и расширение остаются открытыми.
+- C02 fixed для JSON нового плана, R04. test_setup2_range_boundary_requires_rr_3_and_rejects_middle и test_r04_legacy_range_geometry. C03 partial. Сохранён старый OHLCV-профиль с включением пересекающей строки VA (35/40/25 даёт 75 вместо 40 при остановке до превышения). test_uni_four_hour_profile_contains_all_pre_exit_bars. Паритет TV не установлен.
+- C04 source-unknown R05, C05 partial R08. Независимость объёма и origin требуют дополнительной разметки. test_confirmed_breaks_supports_canonical_2_to_3_full_body_confirmation проверяет только тела.
+- C06 partial R06–R07. structure_evidence.py::LevelEvidence и test_r06_r07_evidence различают контакты и два подтверждённых прохода. Семь сценариев выше остаются для проверки переходов. Оба вычисления evidence используются только в тестах.
+- C07 partial R09. profile_strategy.py::_evaluate_setup2_range разделяет источники целей. Сила VRVP не определена. R10–R13 вне изменения. Численные примеры синтетические.
+
+### Повторная проверка PR #25 от b59590b
+
+- PR25-01/02/07, C07 R09. profile_strategy.py::_evaluate_setup2_range → entry_policy.py::profile_rejection и decision_trace.py::_persisted_target. test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr проверяет родной и старший ТФ, ID, геометрию и препятствие между заявкой и последней ценой в обе стороны. Цена без идентифицированной зоны из перечня препятствий не становится дальней целью. Сила VRVP неизвестна.
+- PR25-06, C02. primitives.js::drawBand пропускает преобразование null. Тест исходной зоны вызывает canvas со строгой проверкой аргумента. Внутренняя координата RANGE в signal_tracker.py::_zone_from_meta служит только для старого типа зоны.
+- PR25-03/04, C01 R01–R03 partial. accumulation.py::find_accumulation вызывает structure_evidence.py::range_evidence. test_separate_pullback_formation_exit_and_future_pass на префиксах различает 3/5/6. Индексы относятся к закрытым барам текущего окна. Исходная пара сохраняется в evidence. Повторная автоматическая разметка окна может выбрать другую пару. Стабильный ID структурного поворота и отдельное доказательство расширения открыты.
+- PR25-05, C03 R04. accumulation.py::_resolve_frvp_source отклоняет 8 из 15 открытий даже при 99% объёма. test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback. storage может загрузить неполный источник, окончательная проверка в расчёте. Совпадение с TV не установлено.
+- C04 R05 source-unknown. liquidity_detector.py::_combine не доказывает самостоятельность объёма. C05 R08 partial. swing_breaks.py::confirmed_breaks и test_confirmed_breaks_supports_canonical_2_to_3_full_body_confirmation покрывают тела, origin и исключения требуют разметки. Допуск раннего ПП не менялся.
+- C06 R06–07 partial. liquidity_detector.py::_advance использует LevelEvidence.contact. double_trap проверяет только заранее сертифицированные встречные проходы. Сведения о проторговке привязаны к первой паре по контракту вызывающего кода. Автоматический DOUBLE_TRAP детектора сохраняет собственное правило squeeze. Для сценариев 1 и 3 есть test_touch_without_reaction_then_recovery и test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap, для 6 и 7 — test_consolidation_after_trap_does_not_refresh и test_fresh_level_after_four_new_visits_at_chopped_base. В 2 и 5 требуется доказать независимость новой базы, в 3 и 4 — связать фактический стоп и БУ с историей позиции. Все семь требуют авторской проверки. Проверены синтетические данные.
+- Рабочая цепочка collector/service.py → higher_timeframes.py::compute_liquidity_detector (импорт) → profile_strategy.py::evaluate_profile_strategy_detailed → decision_trace.py::plan_row_to_dto. Проверка по вызовам и тестам компонентов, без запуска сервисов.
+
+### Контрпримеры Dot от 8f19e50
+
+| ID | Проверка рабочего кода | Результат и предел |
+|---|---|---|
+| R1 · C02/C06 | test_restored_range_keeps_measured_profile_on_retest, test_range_profile_retry_when_contact_is_unknown, test_r04_legacy_range_geometry | Восстановленный POC 102 в VA 101–103 даёт событие и MITIGATED. Противоречивое значение 105 оставляет исход неизвестным. Середина виртуальной рамки остаётся внутренней. |
+| R2 · C01 | test_fourth_before_half_pullback_is_not_confirmation | Откат на баре 4, formed_idx отсутствует. Для основной ветки find_accumulation факт важнее числа касаний. Ветка compact_body_range и вручную созданные объекты без evidence по-прежнему имеют отдельную семантику. |
+| R3 · C01 | test_exit_does_not_reopen_old_range | На 20 барах рамка 99–101, на 21 и 22 прежний ID недоступен. Новая серия получает другое начало. UNI и широкий диапазон с возвратом сохранены. Перенос состояния после выпадения всей исходной истории из окна и подтверждённые расширения открыты. |
+| R4 · C07 | test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr | LONG и SHORT на 1h и 4h отклонены с NEAR_OBSTACLE, ID и TF. Фикстуры синтетические. |
+
+Остаток сверки с #24: C04/R05 — независимый объём и последовательность образования баз не установлены. C05/R08 — происхождение ПП, включая исключения и ранний сценарий, требует размеченного импульса. C06/R06–R07 — проторговка между проходами и все семь сценариев с историей позиции не приняты. C07/R09 — сопоставление с видимым профилем и доказательство потенциала за первой целью открыты. Точное совпадение FRVP с TV и фактическими сделками по цене также не установлено.
+
+### C04 · R05 · Повторная проверка конструкций
+
+- **fixed (наблюдения)** — liquidity_detector.py::_combine и profile_strategy.py::_protected_zone. test_base_profile_lineage_through_protection различает отдельную базу, пару, реакцию старой части и вложение. test_same_exit_is_not_independent_volume сохраняет внешнюю защиту при неизвестной самостоятельности. Цены синтетические.
+- **partial** — мини-курс с. 18–19, 22–26, 30–33. V4 с. 21–24, F0031/35/36/37 и P4M2_32, BASE-01…04. V09 24:11–30:31 и 30:51–38:59, V02 01:10–04:58 и 05:57–06:45 по реестру. Смежность ATR и отношение высот остаются разметкой кандидата. Контекст родителя хранится в памяти и метаданных нового плана. После восстановления из старого снимка без этих полей доказательства отсутствуют.
+- **source-unknown** — STOPV-01…05, с. 34–41, V4 с. 25–28. Сопоставление внутри, снаружи и до большого накопления требует независимой разметки удержания. Свеча повышенного объёма не доказывает его. Оригинальные ролики не открылись, использованы реестр, PDF и карта иллюстраций.
+
+### C05 · R08 · Проверка опоры
+
+- **fixed для закрытой последовательности pivot** — swing_breaks.py::confirmed_breaks, liquidity_detector.py::compute_liquidity_detector, profile_strategy.py::evaluate_profile_strategy_detailed и web_api.py. test_pp_requires_two_full_bodies_after_swing_sequence проверяет зеркала, две опоры, цены теней, нативные даты на префиксах, позднюю утрату. test_pp_rejects_unproven_early_break проверяет равенство, пропуск трендового звена, прокол, открытие внутри тени и возврат. test_rapid_v_reversal_arms_second_pp_without_clearing_all_pivots проверяет замену опоры.
+- **partial** — мини-курс с. 49–55, V4 с. 34–39, реестр PP-01…07, R-12/13/49. Страницы 52–53 иллюстрируют две опоры. С. 54 — накопление у ПП до или после слома. Сохранение ID базы не доказывает стоповый объём. Точное соответствие машинного pivot авторской волне и политика гэпа остаются source-unknown. При восстановлении из старого хранилища без истории pp_origin=null.
+- **пример без исполнения** — V07 02:58–04:16 по реестру, V4 с. 38 F0339/F0340. test_pp_early_configurable_split_and_ath_fibo_mtf_sl проверяет запрет ранней одиночной заявки по умолчанию и сохраняет прежнюю проверку явной настройки. Численные цены в тестах синтетические.
+
+### C06 · R06/R07 · Карта свидетельств для Dot
+
+Источник — письменные с. 24–25, 28–31, 42–44, V4 с. 19, 29–31, 59–60. LIF-01…06 и R-03/14–16/45. По реестру V04 00:58–02:08 и 05:27–07:53, V15 07:01–08:43, V06 00:26–01:48, V20 01:11–04:38 и V13 52:31–54:25. Таймкоды являются индексом для независимого просмотра. Оригинальные видео в этой сессии не открылись. Все цены в tests/test_level_history.py синтетические, зеркала используют один нативный поток. Времена фиктивные.
+
+| С. 28 | Наблюдение в compute_liquidity_detector и LevelHistory | Рабочая проверка и статус |
+|---|---|---|
+| 1 | Край без VA. Отдельно VA с реакцией без POC. | test_p28_1_area_reaction_is_not_a_poc_fill · fixed для фактов, сила реакции partial |
+| 2 | Родная сторона, собственная база и отдельный выход в прежнем направлении. | test_p28_independent_profile_and_exit, case 2 · partial, независимость объёма неизвестна |
+| 3 | Глубокий проход, обратный тест и реакция в новой роли. | test_p28_3_4_retest_cannot_establish_old_position_outcome, hold=False · partial, пересечение расчётной защиты не подтверждает исполнение |
+| 4 | Проход, удержание и возврат при сохранённой расчётной защите. | Тот же тест, hold=True · partial, выход в БУ source-unknown без позиции |
+| 5 | Накопление с противоположной стороны после прохода, ID дочерней зоны. | test_p28_independent_profile_and_exit, case 5 · partial, автоматического reverse нет |
+| 6 | Профиль поверх старой зоны и выход против исходной роли. | Тот же тест, case 6 · partial, старая опора теряет свежесть |
+| 7 | Новый профиль с закрытиями по обе стороны и собственным выходом. | Тот же тест, case 7 · partial, новый ID отдельно от истраченного |
+
+liquidity_detector.py::_advance, advance_zone_across_bars и ветка squeeze сохраняют наблюдения отдельно от переходов состояния. test_opposite_passes_need_no_deeper_level_or_time_limit проверяет зеркала, все префиксы и паузу. test_missing_bars_do_not_certify_a_round_trip, test_l2_squeeze_does_not_prove_two_passes_in_one_bar и test_multi_bar_path_is_not_proof_of_absence_of_trade — отрицательные контроли. test_history_prefix_reuse_is_immutable_and_correction_safe подтверждает повторный расчёт после коррекции. signal_tracker.py::track_signals раздельно проверен test_tp_before_fill_cancels_permanently и test_trap_flip_and_stale_cancel_do_not_mark_untested_zone_mitigated. Нет доказательства отсутствия скрытой проторговки по сделкам внутри свечи. История окна не реконструирует выпавшую часть. Позиционные результаты сценариев 3–5, исходные повороты C01, неизвестные STOPV, PP origin вне наблюдаемого окна и C07 остаются открыты.
+
+### C04 · уточнение после d8d6753
+
+liquidity_detector.py::_base_origin различает тест VA и последующую реакцию. test_parent_contact_and_reaction_use_distinct_native_bars: касание 22, реакция 22 либо 29 при окне 21–28. Внешняя защита 99–102 сохраняется в обоих случаях. Сила и независимость объёма UNKNOWN.
+
+### Сверка и закрытие находок независимого аудита (2026-12-31)
+
+- `strategies/profile_strategy.py::evaluate_profile_strategy_detailed`: фильтр встречных препятствий переведён с последней цены закрытия `price` на цену входа `entry` (зеркально `LONG`/`SHORT`); добавлено поле `parent_stop_policy` (`UNKNOWN_UNVERIFIED` / `ENCLOSING_PARENT` / `STRUCTURAL`).
+- `indicators/accumulation.py::fixed_range_profile`: неконечные объёмы (`NaN`/`Inf`) обнуляются до расчёта, а плоские свечи строго вне `[bottom, top]` не сбрасываются в нулевой бин.
+- `indicators/liquidity_detector.py::_base_origin`: родитель в состоянии `DOUBLE_TRAP` (наряду с `TRAP`) не маркируется как `PARENT_REACTED`.
+- `indicators/liquidity_detector.py::_record_bar` + `entry_fresh`: одиночный `squeeze` переводит зону в `MITIGATED` (не `DOUBLE_TRAP`); `DOUBLE_TRAP` и `entry_fresh` согласованы с `LevelHistory.pair == "TWO_PASSES"`.
+- `collector/service.py::_eval_chunk_sync`: снята внешняя обёртка `BEGIN IMMEDIATE` вокруг цикла по барам (атомарность остаётся побарной и в `CloseBatch.publish`). Удалён скрытый пол `max(25_000_000.0, cfg.min_short_volume_24h_usdt)`. `prune_terminal_structural_zones` сохраняет все зоны, на которые ссылается `signal_outcomes`.
+- `storage/market_store.py::write_spot_candles_1d`: добавлена проверка `_is_valid_candle`. `write_oi_funding` поддерживает `OiFundingPoint.is_mark_snapshot`.
+- `delivery/signal_stats.py::load_signal_stats` + `delivery/static/signal-stats.js`: добавлена парная статистика `oms_paired_static_net_r` / `oms_paired_static_profit_factor_r` по подмножеству `oms_result_r IS NOT NULL`; убран скрытый fallback `oms_total_net_r ?? total_net_r`.
+- `delivery/decision_trace.py`: поле `entry_mode` DTO приведено к `trade_plans.entry_mode`.
+- `delivery/static/styles.css` и `primitives.js`: исправлена обрезка `#macro-pill` на `390x844` и дублирующиеся наложенные бейджи зон; обновлены 12-символьные SHA-256 ключи в `index.html`.
+- `delivery/runtime.py::_request_kline` сохранён как узкое display-only исключение для незакрытого `forming_bar` в терминале. Дефекты замороженного контура `pt_platform/execution/**` вынесены в Issue #26; вопросы `SOURCE_UNKNOWN` для Dot — в Issue #27.

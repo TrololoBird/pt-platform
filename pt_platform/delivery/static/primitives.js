@@ -255,7 +255,7 @@ class LiquidityDetectorPrimitive {
           if (isPP) tag = z.structure === "PP_EARLY" ? "Ранний ПП (инфо)" : "ПП";
           else if (z.kind === "WICK_REJECTION") tag = "Фитиль";
           else if (z.state === "TRAP") tag = "Ловушка";
-          else if (z.state === "DOUBLE_TRAP") tag = "2x Ловушка";
+          else if (z.state === "DOUBLE_TRAP") tag = "Два прохода · отработан";
           else if (z.structure === "BASE_IN_BASE") tag = "БвБ";
           else if (z.structure === "BASE_ON_BASE") tag = "БнБ";
           else if (z.structure === "BASE_PLUS_BASE") tag = "Б+Б";
@@ -284,9 +284,13 @@ class LiquidityDetectorPrimitive {
       const { width: rightPx, height: hPx } = scope.bitmapSize;
       ctx.save();
       const placed = spreadLabels(this._tags.slice(-10), 16 * vpr, 14 * vpr, hPx - 14 * vpr);
+      const seenTags = new Set();
       ctx.setLineDash([]);
       ctx.font = `600 ${Math.round(9.5 * vpr)}px sans-serif`;
       for (const t of placed) {
+        const key = `${t.tag}|${Math.round(t.y / (8 * vpr))}`;
+        if (seenTags.has(key)) continue;
+        seenTags.add(key);
         const tw = ctx.measureText(t.tag).width + 8 * hpr;
         t.x = Math.max(6 * hpr, Math.min(t.x, rightPx - Math.min(rightPx * .22, 156 * hpr) - tw - 5 * hpr));
         const bh = 14 * vpr;
@@ -924,6 +928,8 @@ function selectActiveHeatmapPools(bands, refPrice = 0, limit = 12) {
 
 function originalPlanZone(plan) {
   const {zone_bottom:bottom, zone_top:top, zone_poc:poc} = plan?.meta || {};
+  if (plan?.meta?.setup_type === "SETUP2_RANGE" && Number.isFinite(bottom) &&
+      Number.isFinite(top) && bottom > 0 && top >= bottom) return {bottom, top, poc:null};
   if (![bottom, top, poc].every(Number.isFinite) || bottom <= 0 || top < bottom) return null;
   return {bottom, top, poc};
 }
@@ -1071,7 +1077,7 @@ class PlanOverlayPrimitive {
       ctx.setLineDash(source ? [] : [4*hp,3*hp]); ctx.lineWidth=hp;
       ctx.fillRect(left,top,bm.width-left,bottom-top);
       ctx.strokeRect(left,top,bm.width-left,bottom-top);
-      const yPoc=this.series.priceToCoordinate(z.poc);
+      const yPoc=Number.isFinite(z.poc) ? this.series.priceToCoordinate(z.poc) : null;
       if(Number.isFinite(yPoc)) {
         if (source) ctx.setLineDash([5*hp, 3*hp]);
         ctx.beginPath();ctx.moveTo(left,yPoc*vp);ctx.lineTo(bm.width,yPoc*vp);ctx.stroke();
@@ -1122,7 +1128,7 @@ class PlanOverlayPrimitive {
         const y=this.series.priceToCoordinate(source.top);
         if (Number.isFinite(y) && y>=0 && y*vp<=bm.height) {
           const range = mediaSize.width > 560 ? " · "+format(source.bottom)+"–"+format(source.top) : "";
-          label("Исходная зона плана"+range+" · POC "+format(source.poc),6*hp,(y-13)*vp,"#38bdf8");
+          label("Исходная зона плана"+range+(source.poc === null ? "" : " · POC "+format(source.poc)),6*hp,(y-13)*vp,"#38bdf8");
         }
       }
       if(this.zone) {

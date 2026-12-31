@@ -472,6 +472,7 @@ class BinanceRestBackfill:
                 mark_price=float(item.get("markPrice") or 0.0),
                 index_price=float(item.get("indexPrice") or 0.0),
                 next_funding_ts=next_ts,
+                is_mark_snapshot=True,
             )
         return points
 

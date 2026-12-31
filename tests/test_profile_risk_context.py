@@ -270,12 +270,14 @@ def test_traps_in_cached_map(tmp_path: Path) -> None:
             "4h",
             999,
             (
-                replace(zone, state="TRAP", poc=90),
-                replace(zone, state="DOUBLE_TRAP", poc=110),
+                replace(zone, state="ACTIVE", poc=90),
+                replace(zone, state="TRAP", poc=110),
+                replace(zone, state="DOUBLE_TRAP", poc=120),
             ),
         )
     )
     assert len(points) == 2
+    assert all(p[1] != 120 for p in points)
     with DBWriter(tmp_path / "market.db") as db:
         db.init_schema(MARKET_SCHEMA_SQL)
         db.execute(

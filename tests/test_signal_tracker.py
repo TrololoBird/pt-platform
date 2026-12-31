@@ -877,3 +877,28 @@ def test_native_prefix_gap_before_entry(db: DBWriter) -> None:
         db, 12 * M, bar(3, 101, 104, 102, "15m"), bar(9, 99, 102, 101, "15m"), catch_up=True
     )
     assert (row["status"], row["cancel_reason"]) == ("INCOMPLETE", "MISSING_PREFIX_BARS")
+
+
+@pytest.mark.parametrize("bottom", [100, None])
+def test_invalid_range_profile_is_terminal_without_fill(db: DBWriter, bottom: int | None) -> None:
+    from pt_platform.core.json_codec import dumps_str
+
+    meta = {
+        "setup_type": "RANGE", "zone_kind": "RANGE", "zone_id": "BTC:RANGE:1000000:1000001",
+        "zone_bottom": bottom, "zone_top": 110, "zone_poc": 105, "zone_val": 101, "zone_vah": 103,
+    }
+    db.execute(
+        "UPDATE trade_plans SET created_at_ms=?, expires_at_ms=0, meta_json=?",
+        (3 * M - 1, dumps_str(meta)),
+    )
+    first = check(
+        db, 6 * M, *(bar(i, 101, 103, 102) for i in range(3, 6)),
+        bar(3, 101, 103, 102, "15m"), catch_up=True,
+    )
+    second = check(db, 7 * M, bar(6, 99, 102, 101))
+    last = check(
+        db, 9 * M, bar(7, 101, 103, 102), bar(8, 101, 107, 106), bar(6, 99, 107, 106, "15m")
+    )
+    for row in (first, second, last):
+        assert (row["status"], row["cancel_reason"]) == ("INCOMPLETE", "INVALID_RANGE_PROFILE")
+        assert row["resolved_at_ms"] == 6 * M - 1 and row["filled_bar_ts"] is None

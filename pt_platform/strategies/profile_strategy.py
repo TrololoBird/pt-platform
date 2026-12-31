@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Container
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
 import numpy as np
@@ -51,6 +51,8 @@ class Target:
 
 
 def _untouched_target(z: LiquidityZone, sign: int) -> bool:
+    if z.state == "DOUBLE_TRAP" or (z.history and not z.history.fresh):
+        return False
     return z.first_touch_idx is None or (
         z.kind != "PP" and z.deepest_contact is not None and sign * (z.poc - z.deepest_contact) > 0
     )
@@ -164,7 +166,8 @@ def _local_obstacles(
             obstacles.append((edge, zone.state))
     if box is not None:
         edge = box.top if sign > 0 else box.bottom
-        obstacles.append((edge, "FORMING_RANGE"))
+        if sign * (edge - bars.close[t]) > 0:
+            obstacles.append((edge, "FORMING_RANGE"))
     return tuple(obstacles)
 
 
@@ -236,6 +239,8 @@ def _protected_zone(
     levels = [zone, *(level for _, level in parents)]
     return replace(
         zone,
+        enclosing_id=nearest.zone_id,
+        enclosing_tf=parent_tf,
         structure_low=min(
             min(
                 level.bottom,
@@ -403,19 +408,47 @@ def _evaluate_setup2_range(
             bars, zones, box, sign, include_pp_early=pol.enable_pp_early
         )
     )
-    all_obs = native_obs + _htf_obstacles(
-        ctx, tf, sign, bar_close_ts, include_pp_early=pol.enable_pp_early
-    )
-    obstacle_price, obstacle_source, obstacle_tf = min(
+    active_targets: list[Target] = []
+    for source_tf, z_list in ((tf, zones), *((f.tf, f.zones) for f in ctx.frames)):
+        for z_cand in z_list:
+            if (
+                z_cand.kind == "WICK_REJECTION"
+                or (z_cand.construct == "PP_EARLY" and not pol.enable_pp_early)
+                or z_cand.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+                or (z_cand.direction == "BEAR") != (sign == 1)
+                or not _untouched_target(z_cand, sign)
+            ):
+                continue
+            cand_raw = (
+                (z_cand.bottom if sign == 1 else z_cand.top) if z_cand.kind == "PP" else z_cand.poc
+            )
+            if math.isfinite(cand_raw) and cand_raw > 0:
+                cand_r = round_tick(cand_raw, tick_size)
+                step = (
+                    7 * TF_MS["1d"] if source_tf == "1w"
+                    else TF_MS[cast(Timeframe, source_tf)]
+                )
+                if z_cand.confirmed_ts + step - 1 > bar_close_ts:
+                    continue
+                source = "SAME_TF_POC" if source_tf == tf else "HTF_POC"
+                edge = z_cand.bottom if sign == 1 else z_cand.top
+                active_targets.append(Target(
+                    cand_r, edge, "PP" if z_cand.kind == "PP" else source, source_tf,
+                    z_cand.zone_id, z_cand.bottom, z_cand.top, z_cand.poc,
+                    z_cand.start_ts, z_cand.confirmed_ts,
+                ))
+    all_obs = tuple((item.price, item.source, item.tf, item.zone_id) for item in active_targets)
+    all_obs += tuple((p, source, native_tf, None) for p, source, native_tf in native_obs)
+    obstacle_price, obstacle_source, obstacle_tf, obstacle_id = min(
         (
-            (rounded, source, obs_tf)
-            for p, source, obs_tf in all_obs
+            (rounded, source, obs_tf, obs_id)
+            for p, source, obs_tf, obs_id in all_obs
             if math.isfinite(p) and p > 0
             for rounded in (round_tick(p, tick_size),)
-            if sign * (rounded - price) > 0 and sign * (target_price - rounded) > 0
+            if sign * (rounded - entry) > 0 and sign * (target_price - rounded) > 0
         ),
-        key=lambda item: abs(item[0] - price),
-        default=(target_price, "RANGE_BOUNDARY", tf),
+        key=lambda item: abs(item[0] - entry),
+        default=(target_price, "RANGE_BOUNDARY", tf, zone_id),
     )
     obs_ok, _, obs_rr = check_stop_and_net_rr(
         direction=direction, entry_price=entry, sl_price=sl, tp_price=obstacle_price,
@@ -428,6 +461,11 @@ def _evaluate_setup2_range(
             reason_code="NEAR_OBSTACLE",
             direction=direction,
             best_candidate_zone_id=zone_id,
+            observed={
+                "nearest_obstacle_zone_id": obstacle_id,
+                "nearest_obstacle_tf": obstacle_tf,
+                "nearest_obstacle_source": obstacle_source,
+            },
             trigger_type="RANGE_BOUNDARY",
             nearest_obstacle_price=obstacle_price,
             nearest_obstacle_r=obs_rr,
@@ -453,35 +491,10 @@ def _evaluate_setup2_range(
     tp1 = target_price
     tp1_rr = rr
     beyond_candidates = [
-        round_tick(p, tick_size)
-        for p, _source, _obs_tf in all_obs
-        if math.isfinite(p)
-        and p > 0
-        and sign * (round_tick(p, tick_size) - target_price) >= 0.5 * risk
+        item for item in active_targets if sign * (item.price - target_price) >= 0.5 * risk
     ]
-    for z_list in (zones, *(f.zones for f in ctx.frames)):
-        for z_cand in z_list:
-            if (
-                z_cand.kind == "WICK_REJECTION"
-                or (z_cand.construct == "PP_EARLY" and not pol.enable_pp_early)
-                or z_cand.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-                or (z_cand.direction == "BEAR") != (sign == 1)
-                or not _untouched_target(z_cand, sign)
-            ):
-                continue
-            cand_raw = (
-                (z_cand.bottom if sign == 1 else z_cand.top) if z_cand.kind == "PP" else z_cand.poc
-            )
-            if math.isfinite(cand_raw) and cand_raw > 0:
-                cand_r = round_tick(cand_raw, tick_size)
-                if sign * (cand_r - target_price) >= 0.5 * risk:
-                    beyond_candidates.append(cand_r)
-    final_tp = (
-        min(beyond_candidates, key=lambda p: abs(p - target_price))
-        if beyond_candidates
-        else target_price
-    )
-    tp_source = "NEXT_STRUCTURE" if final_tp != target_price else "RANGE_BOUNDARY"
+    final = min(beyond_candidates, key=lambda item: abs(item.price - target_price), default=None)
+    final_tp = final.price if final else target_price
     if final_tp != target_price:
         _, _, tp_rr = check_stop_and_net_rr(
             direction=direction, entry_price=entry, sl_price=sl, tp_price=final_tp,
@@ -503,6 +516,12 @@ def _evaluate_setup2_range(
         "setup_class": "AUTO_LIMIT",
         "entry_mode": "AUTO_LIMIT",
         "range_stage": box.stage,
+        "range_potential_ts": (
+            int(bars.open_ts[box.potential_idx]) if box.potential_idx is not None else None
+        ),
+        "range_formed_ts": (
+            int(bars.open_ts[box.formed_idx]) if box.formed_idx is not None else None
+        ),
         "range_status": box.range_status,
         "zone_id": zone_id,
         "zone_epoch": "",
@@ -510,15 +529,30 @@ def _evaluate_setup2_range(
         "zone_kind": "RANGE",
         "zone_bottom": box.bottom,
         "zone_top": box.top,
-        "zone_poc": 0.5 * (box.bottom + box.top),
+        "zone_midpoint": 0.5 * (box.bottom + box.top),
+        "zone_poc": None,
+        "tp1_source": "RANGE_BOUNDARY",
+        "tp1_zone_id": zone_id,
+        "tp1_tf": tf,
+        "nearest_obstacle_price": obstacle_price,
+        "nearest_obstacle_source": obstacle_source,
+        "nearest_obstacle_tf": obstacle_tf,
+        "nearest_obstacle_zone_id": obstacle_id,
         "structure": "SETUP2_RANGE",
         "structure_type": "SETUP2_RANGE",
         "state": "ACTIVE",
         "trigger_type": "RANGE_BOUNDARY",
-        "tp_source": tp_source,
-        "target_source": "RANGE_BOUNDARY",
-        "target_tf": tf,
-        "target_zone_id": zone_id,
+        "tp_source": final.source if final else "RANGE_BOUNDARY",
+        "target_source": final.source if final else "RANGE_BOUNDARY",
+        "target_tf": final.tf if final else tf,
+        "target_zone_id": final.zone_id if final else zone_id,
+        "target_bottom": final.bottom if final else box.bottom,
+        "target_top": final.top if final else box.top,
+        "target_poc": final.poc if final else None,
+        "target_start_ts": final.start_ts if final else start_ts,
+        "target_confirmed_ts": final.confirmed_ts if final else ts,
+        "nearest_obstacle_r": obs_rr,
+        "nearest_obstacle_gross_r": sign * (obstacle_price - entry) / risk,
         "tp1_price": tp1,
         "risk_scale": scale,
         "htf_trend": htf_trend,
@@ -644,9 +678,8 @@ def evaluate_profile_strategy_detailed(
     candidates = [
         z
         for z in reversed(liq.zones)
-        if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
+        if z.entry_fresh
         and z.kind != "WICK_REJECTION"
-        and z.first_touch_idx is None
         and (z.construct != "PP_EARLY" or pol.enable_pp_early)
     ]
     if pol.enable_mtf_retest_entry and mtf_pps:
@@ -656,7 +689,8 @@ def evaluate_profile_strategy_detailed(
         for z in reversed(liq.zones):
             if (
                 z.kind == "WICK_REJECTION"
-                or z.state not in ("ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP")
+                or z.state not in ("ACTIVE", "MITIGATED", "TRAP")
+                or (z.history is not None and z.history.rotation_ms is not None)
                 or (z.first_touch_idx is None and z.state != "MITIGATED")
                 or (z.construct == "PP_EARLY" and not pol.enable_pp_early)
                 or z.zone_id in existing_cand_ids
@@ -931,9 +965,9 @@ def evaluate_profile_strategy_detailed(
                 for p, source, obs_tf in obstacles[sign]
                 if math.isfinite(p) and p > 0
                 for rounded in (round_tick(p, tick_size),)
-                if sign * (rounded - price) > 0 and sign * (target.price - rounded) > 0
+                if sign * (rounded - entry) > 0 and sign * (target.price - rounded) > 0
             ),
-            key=lambda item: abs(item[0] - price),
+            key=lambda item: abs(item[0] - entry),
             default=(target.price, target.source, target.tf),
         )
         obstacle_ok, _, obstacle_rr = check_stop_and_net_rr(
@@ -985,8 +1019,7 @@ def evaluate_profile_strategy_detailed(
                 other.kind == "PP"
                 and other.construct == "PP_TRUE"
                 and other.direction == z.direction
-                and other.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-                and other.first_touch_idx is None
+                and other.entry_fresh
                 and (
                     abs(_entry(other) - entry) <= max(0.5 * atr_t, 0.01 * entry)
                 )
@@ -1042,6 +1075,17 @@ def evaluate_profile_strategy_detailed(
             zone_poc=z.poc,
             zone_val=z.val,
             zone_vah=z.vah,
+            level_history=z.life_facts,
+            base_origin=asdict(z.base_origin) if z.base_origin else None,
+            pp_origin=asdict(z.break_origin) if z.break_origin else None,
+            enclosing_zone_id=outer.enclosing_id,
+            enclosing_tf=outer.enclosing_tf,
+            protection_scope="ENCLOSING" if parent else "STRUCTURAL",
+            parent_stop_policy=(
+                "UNKNOWN_UNVERIFIED"
+                if z.base_origin is not None and z.base_origin.relation == "UNKNOWN"
+                else ("ENCLOSING_PARENT" if parent else "STRUCTURAL")
+            ),
             zone_structure_low=z.structure_low,
             zone_structure_high=z.structure_high,
             structure=z.construct,

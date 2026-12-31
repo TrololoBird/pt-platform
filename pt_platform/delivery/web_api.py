@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
@@ -211,10 +211,12 @@ def _compute_indicators_sync(
     liq_dtos: list[LiquidityZoneDto] = []
     if "liquidity" in enabled:
         for z in bundle.liq.zones:
-            if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+            if not z.entry_fresh and not z.certified_pair:
                 continue
             liq_dtos.append(
                 LiquidityZoneDto(
+                    entry_fresh=z.entry_fresh, level_history=z.life_facts,
+                    pp_origin=asdict(z.break_origin) if z.break_origin else None,
                     zone_id=z.zone_id, kind=z.kind, structure=z.construct,
                     direction=z.direction, state=z.state,
                     start_time=z.start_ts // 1000, end_time=z.end_ts // 1000,
@@ -234,13 +236,15 @@ def _compute_indicators_sync(
             )
             tf_1d_ms = TF_MS["1d"]
             for z in htf_bundle.liq.zones:
-                if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+                if not z.entry_fresh and not z.certified_pair:
                     continue
                 # Strictly causal: 1D zone is visible only once its confirmation 1D bar closed
                 confirmed_close_ms = z.confirmed_ts + tf_1d_ms - 1
                 if confirmed_close_ms <= bundle.bar_close_ts:
                     htf_liq_dtos.append(
                         LiquidityZoneDto(
+                            entry_fresh=z.entry_fresh, level_history=z.life_facts,
+                            pp_origin=asdict(z.break_origin) if z.break_origin else None,
                             zone_id=z.zone_id,
                             kind=z.kind,
                             structure=z.construct,

@@ -21,12 +21,12 @@ def _hourly(values: list[Bar], start: int = 0) -> OHLCVArrays:
     return replace(data, open_ts=opens, close_ts=opens + TF_MS["1h"] - 1)
 
 
-def test_double_trap_needs_actual_deeper_value_area_contact() -> None:
+def test_single_squeeze_consumes_only_on_real_deeper_value_area_contact() -> None:
     upper = [(o+4, h+4, low+4, c+4) for o,h,low,c in BASE]
     seq = [*BASE, BREAK, *upper, (104,108,104,107)]
     for low, expected in (
         (100.9, ("ACTIVE", "MITIGATED")),
-        (100, ("MITIGATED", "DOUBLE_TRAP")),
+        (100, ("MITIGATED", "MITIGATED")),
     ):
         result = compute_liquidity_detector(_hourly([*seq, (107,108,low,107)]), tf="1h")
         assert tuple(z.state for z in result.zones) == expected

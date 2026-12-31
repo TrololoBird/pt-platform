@@ -119,7 +119,7 @@
     ACTIVE: "Активна",
     MITIGATED: "Снята",
     TRAP: "Ловушка",
-    DOUBLE_TRAP: "Ловушка ×2",
+    DOUBLE_TRAP: "Два прохода · отработан",
     BULL: "Лонг",
     BEAR: "Шорт",
     FIRST_TOUCH: "Первое касание зоны",
@@ -1392,7 +1392,7 @@
       if (distPct === null) continue;
       const structMap = { BASE_IN_BASE: "БвБ", BASE_ON_BASE: "БнБ", BASE_PLUS_BASE: "Б+Б" };
       const structLbl = structMap[z.structure] ? ` · ${structMap[z.structure]}` : "";
-      const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · 2x Ловушка" : "";
+      const stateLbl = z.state === "TRAP" ? " · Ловушка" : z.state === "DOUBLE_TRAP" ? " · Два прохода · отработан" : "";
       const isEarlyPp = z.kind === "PP" && z.structure === "PP_EARLY";
       const baseKind = isEarlyPp ? "Ранний ПП (инфо)" : trEnum(z.kind);
       items.push({
@@ -2102,7 +2102,7 @@
     const showEarlyPp = Boolean(state.layers.early_pp);
     let rows = (state.tabData.zones || []).filter((z) => {
       if (z.structure === "PP_EARLY" && !showEarlyPp) return false;
-      if (f.activeOnly && !["ACTIVE", "TRAP", "DOUBLE_TRAP"].includes(z.state)) return false;
+      if (f.activeOnly && (z.entry_fresh === false || !["ACTIVE", "TRAP"].includes(z.state))) return false;
       if (f.side === "LONG" && z.direction !== "BULL") return false;
       if (f.side === "SHORT" && z.direction !== "BEAR") return false;
       return true;

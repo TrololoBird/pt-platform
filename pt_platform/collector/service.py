@@ -1050,29 +1050,28 @@ class CollectorService:
                     )
                     effective_blocked.add((c.symbol, c.tf))
                     failures.append((c, "snapshot_load", type(exc).__name__, str(exc)))
-        with self._writer.transaction():
-            for c in chunk:
-                if (c.symbol, c.tf) in effective_blocked:
-                    continue
-                before = len(self._batch.traces)
-                try:
-                    with self._writer.transaction():
-                        p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
-                    plans_written += p_w
-                    alerts_written += a_w
-                    ok_bars.append(c)
-                except recoverable_errors as exc:
-                    del self._batch.traces[before:]
-                    effective_blocked.add((c.symbol, c.tf))
-                    LOGGER.exception(
-                        "Isolated bar evaluation error for %s %s open_ts=%d",
-                        c.symbol,
-                        c.tf,
-                        c.open_ts,
-                    )
-                    failures.append((c, "signal_eval_bar", type(exc).__name__, str(exc)))
-            if ok_bars:
-                self._batch.publish(self._writer, ok_bars)
+        for c in chunk:
+            if (c.symbol, c.tf) in effective_blocked:
+                continue
+            before = len(self._batch.traces)
+            try:
+                with self._writer.transaction():
+                    p_w, a_w = self._evaluate_single_bar_sync(c, int(time.time() * 1000))
+                plans_written += p_w
+                alerts_written += a_w
+                ok_bars.append(c)
+            except recoverable_errors as exc:
+                del self._batch.traces[before:]
+                effective_blocked.add((c.symbol, c.tf))
+                LOGGER.exception(
+                    "Isolated bar evaluation error for %s %s open_ts=%d",
+                    c.symbol,
+                    c.tf,
+                    c.open_ts,
+                )
+                failures.append((c, "signal_eval_bar", type(exc).__name__, str(exc)))
+        if ok_bars:
+            self._batch.publish(self._writer, ok_bars)
         # Persist poison-pill failure counts strictly outside the publish transaction
         # so a publish rollback never erases recorded attempts or dead-letter rows.
         self._last_chunk_failures = len(failures)
@@ -1191,7 +1190,7 @@ class CollectorService:
             min_vol = (
                 self._cfg.execution.min_long_volume_24h_usdt
                 if chosen.direction == "LONG"
-                else max(25_000_000.0, self._cfg.execution.min_short_volume_24h_usdt)
+                else self._cfg.execution.min_short_volume_24h_usdt
             )
             if (
                 self._cfg.execution.delisting_filter_enabled
@@ -1589,18 +1588,21 @@ class CollectorService:
             await asyncio.sleep(0)
         now_ms = int(time.time() * 1000)
         aux_del, ckpt = await asyncio.to_thread(prune_auxiliary_tables, self._writer, now_ms)
+        cutoff_ms = now_ms - 30 * TF_MS["1d"]
         keep_rows = await asyncio.to_thread(
             self._writer.fetchall,
             """SELECT DISTINCT json_extract(p.meta_json, '$.zone_id')
                FROM signal_outcomes s
                JOIN trade_plans p ON p.plan_id = s.plan_id
-               WHERE s.status IN ('PENDING', 'ACTIVE')""",
+               WHERE s.status IN ('PENDING', 'ACTIVE')
+                  OR COALESCE(s.resolved_at_ms, s.created_at_ms) >= ?""",
+            (cutoff_ms,),
         )
         keep_ids = frozenset(str(r[0]) for r in keep_rows if r[0])
         zones_del = await asyncio.to_thread(
             prune_terminal_structural_zones,
             self._writer,
-            cutoff_ms=now_ms - 30 * TF_MS["1d"],
+            cutoff_ms=cutoff_ms,
             keep_zone_ids=keep_ids,
         )
         self._telemetry.wal_checkpoint = ckpt

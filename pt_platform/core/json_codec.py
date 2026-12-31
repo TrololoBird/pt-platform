@@ -16,6 +16,14 @@ _BASE_OPTIONS = (
 )
 
 
+def _default(obj: object) -> Any:
+    type_name = type(obj).__name__
+    asdict_fn = getattr(obj, "_asdict", None)
+    if isinstance(obj, tuple) and callable(asdict_fn):
+        return asdict_fn()
+    raise TypeError(f"Type is not JSON serializable: {type_name}")
+
+
 def dumps_bytes(
     obj: Any,
     *,
@@ -28,7 +36,7 @@ def dumps_bytes(
         option |= meteorjson.OPT_SORT_KEYS
     if indent:
         option |= meteorjson.OPT_INDENT_2
-    return meteorjson.dumps(obj, option=option)
+    return meteorjson.dumps(obj, option=option, default=_default)
 
 
 def dumps_str(

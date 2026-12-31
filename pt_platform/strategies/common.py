@@ -267,7 +267,7 @@ def build_indicator_facts_and_metrics(
         return [], {}
     prec = price_precision
     last_idx = len(ohlcv) - 1
-    active_zones = [z for z in liq.zones if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")]
+    active_zones = [z for z in liq.zones if z.entry_fresh]
     ft_last = [ft for ft in liq.first_touch_events if ft.bar_idx == last_idx]
     active_hm = [b for b in hm.bands if b.state == "ACTIVE"]
     disb_val = round(float(disb.score[last_idx]), 1)

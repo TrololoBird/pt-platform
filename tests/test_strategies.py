@@ -513,6 +513,9 @@ def test_setup2_range_boundary_requires_rr_3_and_rejects_middle() -> None:
     assert res_ok.plan is not None
     meta = loads(res_ok.plan.meta_json)
     assert meta["setup_type"] == "SETUP2_RANGE"
+    assert meta["zone_poc"] is None
+    assert meta["zone_midpoint"] == (meta["zone_bottom"] + meta["zone_top"]) / 2
+    assert meta["tp1_zone_id"] == meta["zone_id"]
     assert meta["entry_origin"] == "RANGE_BOUNDARY"
     assert meta["net_rr"] >= 3.0
 
@@ -606,6 +609,15 @@ def test_pp_early_configurable_split_and_ath_fibo_mtf_sl() -> None:
     )
     assert res.plan is not None
     meta = loads(res.plan.meta_json)
+    # V07 is an intent before native confirmation. No implicit early admission.
+    disabled = evaluate_profile_strategy_detailed(
+        symbol="BTC/USDT:USDT", tf="1h", ohlcv=full, volume_24h_usdt=5e8,
+        now_ms=int(full.close_ts[-1]) + 1, policy=StrategyPolicy(),
+        context=Context((Frame("4h", int(full.close_ts[-1]), (bear_target,)),)),
+        precomputed_liq=replace(dummy_liq, zones=(early_bull,)),
+        lower_zones=lambda: (ltf_base,),
+    )
+    assert disabled.plan is None
     assert meta["pp_split_with_true"] is True
     assert res.plan.risk_scale == pytest.approx(0.25)  # 0.5 (1h) * 0.5 (split near PP_TRUE)
     assert "fibo_confluence" in meta
@@ -778,7 +790,8 @@ def test_setup2_zone_id_is_invariant_under_window_shift() -> None:
     assert z1 == z2 == f"futures:BTC/USDT:USDT:1h:SETUP2:{int(ts[5])}"
 
 
-def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> None:
+@pytest.mark.parametrize("target_tf", ["1h", "4h"])
+def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr(target_tf: str) -> None:
     """first_touch_side filters Setup 2 direction; tp1_net_rr != tp_net_rr when extended."""
     from pt_platform.indicators.accumulation import Accumulation
     from pt_platform.strategies.profile_strategy import _evaluate_setup2_range
@@ -819,9 +832,12 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> No
         "4h-tgt", "BASE", "PURE_BASE", "BEAR", "ACTIVE", 0, 5, 6,
         int(ts[0]), int(ts[5]), int(ts[6]), 119.0, 117.0, 118.0, 2,
     )
-    ctx = Context((Frame("4h", int(ts[-1]) + TF_MS["1h"] - 1, (target_4h,)),))
+    ctx = Context(()) if target_tf == "1h" else Context((
+        Frame(target_tf, int(ts[-1]) + TF_MS["1h"] - 1, (target_4h,)),
+    ))
     ev = _evaluate_setup2_range(
-        symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_ok, zones=(),
+        symbol="BTC/USDT:USDT", tf="1h", bars=bars, box=box_ok,
+        zones=(target_4h,) if target_tf == "1h" else (),
         price=100.5, atr_val=2.0, volume_24h_usdt=5e8,
         bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(), ctx=ctx,
         tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
@@ -829,6 +845,17 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> No
     )
     assert ev is not None and ev.plan is not None
     meta = loads(ev.plan.meta_json)
+    assert meta["target_zone_id"] == "4h-tgt"
+    from pt_platform.delivery.decision_trace import _persisted_target
+    from pt_platform.execution.entry_policy import profile_rejection
+
+    expected = "HTF_POC" if target_tf == "4h" else "SAME_TF_POC"
+    assert (meta["target_source"], meta["target_tf"]) == (expected, target_tf)
+    assert profile_rejection(ev.plan) == ""
+    snapshot = _persisted_target(meta, int(ts[-1]))
+    assert snapshot and snapshot.zone_id == "4h-tgt" and snapshot.tf == target_tf
+    assert (meta["target_bottom"], meta["target_poc"], meta["target_top"]) == (117, 118, 119)
+    assert meta["nearest_obstacle_r"] == meta["tp1_net_rr"]
     assert meta["tp1_price"] == pytest.approx(110.0)
     assert ev.plan.tp_price == pytest.approx(118.0)
     assert meta["tp1_net_rr"] >= 3.0
@@ -836,6 +863,28 @@ def test_setup2_enforces_first_touch_side_and_separates_tp1_vs_tp_net_rr() -> No
     assert meta["net_rr"] == pytest.approx(meta["tp_net_rr"])
     assert ev.observed["tp1_net_rr"] == pytest.approx(meta["tp1_net_rr"])
     assert ev.observed["tp_net_rr"] == pytest.approx(meta["tp_net_rr"])
+
+    from dataclasses import replace
+
+    for side in (1, -1):
+        level = replace(
+            target_4h, direction="BEAR" if side > 0 else "BULL",
+            poc=100.5 if side > 0 else 109.5, bottom=100 if side > 0 else 109,
+            top=101 if side > 0 else 110,
+        )
+        blocked = _evaluate_setup2_range(
+            symbol="BTC/USDT:USDT", tf="1h", bars=bars,
+            box=replace(box_ok, first_touch_side=side),
+            zones=(level,) if target_tf == "1h" else (),
+            price=101 if side > 0 else 109, atr_val=2, volume_24h_usdt=5e8,
+            bar_close_ts=int(ts[-1]) + TF_MS["1h"] - 1, pol=StrategyPolicy(),
+            ctx=Context() if target_tf == "1h" else Context((Frame("4h", int(ts[-1]), (level,)),)),
+            tick_size=0.1, occupied=set(), registered=None, ticker_age_ms=100,
+            now_ms=int(ts[-1]) + TF_MS["1h"],
+        )
+        assert blocked and blocked.reason_code == "NEAR_OBSTACLE"
+        assert blocked.observed["nearest_obstacle_zone_id"] == level.zone_id
+        assert blocked.observed["nearest_obstacle_tf"] == target_tf
 
 
 def test_htf_structural_trend_ignores_invalidated_pp() -> None:

@@ -39,7 +39,11 @@ window.PTSignalStats = (() => {
       `<div class="stats-detail">Ожидают ${count(s.pending_count)} · Отменены до входа ${count(s.cancelled_before_fill_count)} · ` +
       `Не забраны ${count(s.expired_no_fill_count)} · Неполные данные ${count(s.incomplete_count)} · ` +
       `Закрыты ${count(s.closed_count)} (TP ${count(s.tp_count)} / SL ${count(s.sl_count)}) · ` +
-      `Охват OMS ${count(s.oms_covered_count)} · ` +
+      `Охват OMS ${count(s.oms_covered_count)}` +
+      (Number.isSafeInteger(s.oms_covered_count) && s.oms_covered_count < s.closed_count
+        ? ` (парный Static: ${escapeHtml(signed(s.oms_paired_static_net_r))}, ` +
+          `PF ${decimal(s.oms_paired_static_profit_factor_r)})`
+        : "") + " · " +
       `Проверка закрытых · 5m ${count(s.five_minute_count)} / родной ТФ ${count(s.native_count)} · ` +
       (Number.isSafeInteger(s.closed_count) && s.closed_count < 30 ? '<span class="tag-warn">Малая выборка · менее 30 закрытых</span> · ' : "") +
       (!Number.isSafeInteger(s.excursion_count)
@@ -50,9 +54,12 @@ window.PTSignalStats = (() => {
   }
 
   function groups(rows, title, trEnum, pf = true) {
-    const body = rows.map(r => `<tr><td>${escapeHtml(trEnum(r.key))}</td>
+    const body = rows.map(r => {
+      const omsCell = r.oms_covered === 0 ? "—" : signed(r.oms_total_net_r);
+      return `<tr><td>${escapeHtml(trEnum(r.key))}</td>
       <td>${count(r.filled)}</td><td>${count(r.closed)}</td><td>${pct(r.winrate_pct)}</td>
-      <td>${escapeHtml(signed(r.total_net_r))}</td><td>${escapeHtml(signed(r.oms_total_net_r ?? r.total_net_r))}</td>${pf ? `<td>${decimal(r.profit_factor_r)}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`).join("");
+      <td>${escapeHtml(signed(r.total_net_r))}</td><td>${escapeHtml(omsCell)}</td>${pf ? `<td>${decimal(r.profit_factor_r)}</td>` : ""}<td>${signed(r.avg_mfe_r)}</td></tr>`;
+    }).join("");
     return `<table><thead><tr><th>${escapeHtml(title)}</th><th>Взято</th><th>Закр.</th><th>WR</th>
       <th>Static R</th><th>OMS R</th>${pf ? "<th>PF</th>" : ""}<th>MFE</th></tr></thead><tbody>${body ||
       `<tr><td colspan="${pf ? 8 : 7}" class="empty-muted">Нет входов</td></tr>`}</tbody></table>`;

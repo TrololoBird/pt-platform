@@ -226,8 +226,7 @@ def render_chart_png_sync(req: ChartRenderRequest) -> bytes:
         if ld_res is not None:
             for z in ld_res.zones:
                 if (
-                    z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-                    or z.first_touch_idx is not None
+                    not z.entry_fresh
                     or z.construct == "PP_EARLY"
                 ):
                     continue

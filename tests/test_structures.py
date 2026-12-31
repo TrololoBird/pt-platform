@@ -7,7 +7,10 @@ import pytest
 
 from pt_platform.core.types import TF_MS
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.liquidity_detector import compute_liquidity_detector
+from pt_platform.indicators.liquidity_detector import (
+    LiquidityDetectorResult,
+    compute_liquidity_detector,
+)
 
 Bar = tuple[float, float, float, float]
 
@@ -44,10 +47,22 @@ def test_pp_requires_two_full_bodies_after_swing_sequence(early: bool, mirror: b
     if mirror:
         seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
     data = bars(seq)
-    result = compute_liquidity_detector(data)
+    result = compute_liquidity_detector(data, tf="4h")
     assert not result.pp_signal[:29].any()
     assert result.pp_signal[29] == (1 if mirror else -1)
     zone = next(z for z in result.zones if z.kind == "PP")
+    proof = zone.break_origin
+    assert proof and proof.tf == "4h"
+    assert proof.previous_extreme_ms == 15
+    assert (proof.protected_pivot_ms, proof.leg_extreme_ms) == (19, 23)
+    assert (proof.armed_ms, proof.first_body_ms, proof.final_body_ms) == (26, 28, 29)
+    assert proof.protected_pivot_ms == zone.start_ts and proof.final_body_ms == zone.confirmed_ts
+    closed = compute_liquidity_detector(data.slice_prefix(30), tf="4h")
+    assert closed.zones[-1].break_origin == proof
+    lost = compute_liquidity_detector(data.slice_prefix(33), tf="4h")
+    old = next(z for z in lost.zones if z.zone_id == zone.zone_id)
+    assert old.state == "INVALIDATED" and old.break_origin == proof
+    assert old.swept_ts == 32
     assert zone.start_idx == 19
     assert (zone.bottom, zone.top) == ((102, 104) if mirror else (96, 98))
     assert zone.construct == ("PP_EARLY" if early else "PP_TRUE")
@@ -79,15 +94,19 @@ def test_pierce_does_not_flip_or_refresh() -> None:
     assert result.zones[0].state == "MITIGATED"
 
 
-def test_two_crossings_without_deeper_level_are_independent_traps() -> None:
+def native_result(data: OHLCVArrays) -> LiquidityDetectorResult:
+    data.open_ts[:] = np.arange(len(data)) * TF_MS["1h"]
+    return compute_liquidity_detector(data, tf="1h")
+
+
+def test_two_crossings_without_deeper_level_restore_role_but_not_freshness() -> None:
     data = bars([*BASE, BREAK, (103, 104, 96, 97), (97, 104, 96, 103), (103, 104, 100, 102)])
-    result = compute_liquidity_detector(data)
+    result = native_result(data)
     assert result.trap_signal[21] == -1
-    assert result.double_trap_signal[22] == 0
-    assert result.trap_signal[22] == 1
-    assert result.first_touch_events[-1].zone.state == "TRAP"
-    assert result.first_touch_events[-1].zone.direction == "BULL"
-    assert result.first_touch_events[-1].bar_idx == 23
+    assert result.double_trap_signal[22] == 1 and result.trap_signal[22] == 0
+    assert result.zones[0].certified_pair and not result.zones[0].entry_fresh
+    assert result.zones[0].direction == "BULL" and result.zones[0].state == "DOUBLE_TRAP"
+    assert not result.first_touch_events
 
 
 def test_four_points_and_closed_exit_required() -> None:
@@ -164,12 +183,12 @@ def test_partial_cross_reclaimed_next_bar_is_not_a_trap() -> None:
     assert result.zones[0].state == "MITIGATED"
 
 
-def test_consolidation_after_trap_does_not_refresh() -> None:
+def test_outside_hold_does_not_expire_opposite_pass_evidence() -> None:
     data = bars([*BASE, BREAK, (103, 104, 96, 97), *[(97, 98, 96, 97)] * 3, (97, 104, 96, 103)])
-    result = compute_liquidity_detector(data)
-    assert not result.double_trap_signal.any()
-    assert result.trap_signal[21] == -1
-    assert result.trap_signal[-1] == 1
+    result = native_result(data)
+    assert result.double_trap_signal[-1] == 1
+    assert result.trap_signal[21] == -1 and result.trap_signal[-1] == 0
+    assert result.zones[0].certified_pair and not result.zones[0].entry_fresh
 
 
 def test_fresh_level_after_four_new_visits_at_chopped_base() -> None:
@@ -333,12 +352,13 @@ def test_squeeze_consumes_deeper_base_and_preserves_intermediate(single: bool) -
         [(107, 108, 100, 107)] if single else [(107, 108, 100, 102), (102, 108, 102, 107)]
     )
     data = bars([*BASE, BREAK, *upper, (104, 108, 104, 107), *squeeze])
-    result = compute_liquidity_detector(data)
+    result = native_result(data)
     deep, near = [z for z in result.zones if z.kind == "BASE"]
     assert deep.state == "MITIGATED"
     assert isinstance(deep.swept_ts, int) and deep.swept_ts == data.open_ts[-1]
-    assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
-    assert near.first_touch_idx is None and result.double_trap_signal[-1] == 1
+    assert near.direction == "BULL" and not near.entry_fresh
+    assert near.state == ("MITIGATED" if single else "DOUBLE_TRAP")
+    assert near.first_touch_idx is not None and result.double_trap_signal[-1] == int(not single)
 
 
 def test_squeeze_consumes_deep_zone_before_independent_reaction() -> None:
@@ -346,7 +366,8 @@ def test_squeeze_consumes_deep_zone_before_independent_reaction() -> None:
     data = bars([*BASE, BREAK, *narrow, (101.2, 110, 101.2, 107), (107, 108, 100, 101.31)])
     result = compute_liquidity_detector(data)
     deep, near = [z for z in result.zones if z.kind == "BASE"]
-    assert near.state == "DOUBLE_TRAP" and deep.state == "MITIGATED"
+    assert near.state == "MITIGATED" and deep.state == "MITIGATED"
+    assert not near.entry_fresh and not result.double_trap_signal.any()
     assert not result.first_touch_events and not result.trap_signal[-1]
     assert not result.wick_poke_signal[-1]
     assert isinstance(deep.swept_ts, int) and deep.swept_ts == data.open_ts[-1]
@@ -421,11 +442,12 @@ def test_two_bar_return_can_close_inside_l1_before_reclaim() -> None:
             (104, 108, 103, 107),
         ]
     )
-    result = compute_liquidity_detector(data)
+    result = native_result(data)
     deep, near = [z for z in result.zones if z.kind == "BASE"]
     assert deep.state == "MITIGATED"
-    assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
-    assert near.first_touch_idx is None and result.double_trap_signal[-1] == 1
+    assert near.state == "MITIGATED" and not near.entry_fresh
+    assert near.history and near.history.inner_close_ms is not None
+    assert near.first_touch_idx is not None and result.double_trap_signal[-1] == 0
 
 
 def test_macro_height_ceiling_and_min_width_inside_cluster() -> None:
@@ -510,7 +532,7 @@ def test_compact_hourly_exit_never_closes_inside_zone_bounds() -> None:
         assert actual_ids == expected_ids
 
 
-def test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap() -> None:
+def test_multi_bar_cross_flips_but_unproven_return_stays_spent() -> None:
     # Multi-bar crossing past far VA edge without reaction flips BULL -> BEAR TRAP.
     data = bars(
         [
@@ -521,7 +543,7 @@ def test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap() -> None:
             (98.6, 98.8, 97.5, 97.8),
         ]
     )
-    res = compute_liquidity_detector(data)
+    res = native_result(data)
     z = res.zones[0]
     assert z.state == "TRAP"
     assert z.direction == "BEAR"
@@ -529,10 +551,10 @@ def test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap() -> None:
     assert z.trap_idx == 23
     assert res.trap_signal[23] == -1
     for end in range(1, len(data) + 1):
-        pref = compute_liquidity_detector(data.slice_prefix(end))
+        pref = native_result(data.slice_prefix(end))
         assert np.array_equal(pref.trap_signal, res.trap_signal[:end])
 
-    # Multi-bar TRAP on upper base followed within 2 bars by squeeze into deep base -> DOUBLE_TRAP.
+    # The first move starts inside. L2 alone cannot prove the order of both passages.
     upper = [(o + 4, h + 4, low + 4, c + 4) for o, h, low, c in BASE]
     sq_data = bars(
         [
@@ -545,13 +567,14 @@ def test_multi_bar_full_cross_flips_to_trap_and_supports_double_trap() -> None:
             (102.0, 108.0, 100.0, 107.0),
         ]
     )
-    sq_res = compute_liquidity_detector(sq_data)
+    sq_res = native_result(sq_data)
     deep, near = [x for x in sq_res.zones if x.kind == "BASE"]
     assert deep.state == "MITIGATED"
-    assert near.state == "DOUBLE_TRAP" and near.direction == "BULL"
-    assert sq_res.double_trap_signal[-1] == 1
+    assert near.state == "MITIGATED" and near.direction == "BULL"
+    assert near.history and near.history.pair == "UNKNOWN" and not near.entry_fresh
+    assert sq_res.double_trap_signal[-1] == 0
     for end in range(1, len(sq_data) + 1):
-        sq_pref = compute_liquidity_detector(sq_data.slice_prefix(end))
+        sq_pref = native_result(sq_data.slice_prefix(end))
         assert np.array_equal(sq_pref.trap_signal, sq_res.trap_signal[:end])
         assert np.array_equal(sq_pref.double_trap_signal, sq_res.double_trap_signal[:end])
 
@@ -595,13 +618,13 @@ def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> 
     child_break: Bar = (102.8, 105.0, 102.7, 104.5)
     prefix: list[Bar] = [*deep_seq, deep_break, *parent_seq, parent_break, *child_seq, child_break]
 
-    # 1-bar DOUBLE_TRAP directly from ACTIVE BASE_PLUS_BASE
+    # A one-bar squeeze cannot certify an alternating pair.
     one_bar = bars([*prefix, (104.0, 105.5, 91.0, 104.5)])
-    res_1 = compute_liquidity_detector(one_bar)
+    res_1 = native_result(one_bar)
     dt_1 = next(
-        z for z in res_1.zones if z.state == "DOUBLE_TRAP" and z.construct == "BASE_PLUS_BASE"
+        z for z in res_1.zones if z.state == "MITIGATED" and z.construct == "BASE_PLUS_BASE"
     )
-    assert dt_1.direction == "BULL"
+    assert dt_1.direction == "BULL" and not res_1.double_trap_signal.any()
     assert (dt_1.structure_low, dt_1.structure_high) == (99.0, 103.0)
 
     # 2-bar TRAP -> DOUBLE_TRAP across two closed candles
@@ -612,11 +635,11 @@ def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> 
             (98.7, 105.5, 91.0, 104.5),
         ]
     )
-    mid_res = compute_liquidity_detector(two_bar.slice_prefix(len(prefix) + 1))
+    mid_res = native_result(two_bar.slice_prefix(len(prefix) + 1))
     mid_trap = next(z for z in mid_res.zones if z.construct == "BASE_PLUS_BASE")
     assert mid_trap.state == "TRAP" and mid_trap.structure_low is None
 
-    res_2 = compute_liquidity_detector(two_bar)
+    res_2 = native_result(two_bar)
     dt_2 = next(
         z for z in res_2.zones if z.state == "DOUBLE_TRAP" and z.construct == "BASE_PLUS_BASE"
     )
@@ -624,7 +647,7 @@ def test_two_bar_double_trap_preserves_base_plus_base_bounds_and_causality() -> 
     assert (dt_2.structure_low, dt_2.structure_high) == (dt_1.structure_low, dt_1.structure_high)
 
     for end in range(1, len(two_bar) + 1):
-        pref = compute_liquidity_detector(two_bar.slice_prefix(end))
+        pref = native_result(two_bar.slice_prefix(end))
         assert np.array_equal(pref.trap_signal, res_2.trap_signal[:end])
         assert np.array_equal(pref.double_trap_signal, res_2.double_trap_signal[:end])
 
@@ -910,6 +933,19 @@ def test_frvp_whole_tick_grid_and_lower_tf_source_with_fallback(tmp_path: Path) 
     assert p_ltf is not None
     assert p_ltf.volume_source_tf == "5m"
     assert 100.1 <= p_ltf.poc <= 100.45
+    # Regular omissions with matching endpoints and nearly equal volume.
+    from dataclasses import replace
+
+    native = replace(bars_1h.slice_prefix(5), open_ts=np.arange(5) * 900_000,
+                     close_ts=np.arange(1, 6) * 900_000 - 1, volume=np.full(5, 20.0))
+    sparse = replace(bars_5m.slice_prefix(8), open_ts=np.arange(8) * 600_000,
+                     close_ts=np.arange(8) * 600_000 + 299_999, volume=np.full(8, 99 / 8))
+    result = fixed_range_profile(
+        native, Accumulation(0, 4, 100, 102, 4), volume_bars=sparse,
+        volume_source_tf="5m", native_tf="15m",
+    )
+    assert result and result.volume_source_tf == "15m"
+
 
     # F17 counterexample: 1h volume 1110 vs 5m missing first bar (vol 1000) -> fallback to 1h.
     bars_1h_one = bars_1h_matched.slice_prefix(1)
@@ -1176,3 +1212,34 @@ def test_1h_compact_body_range_requires_four_touches() -> None:
     ]
     res = compute_liquidity_detector(bars(seq), tf="1h")
     assert not any(z.kind in ("BASE", "RANGE") and z.touches < 4 for z in res.zones)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("fault", ["equal", "wick", "inside", "no_leg", "reclaim"])
+def test_pp_rejects_unproven_early_break(fault: str, mirror: bool) -> None:
+    from pt_platform.indicators.swing_breaks import confirmed_breaks
+
+    # Synthetic uptrend with protected low 92, internal support 96 and failed high 106.
+    seq: list[Bar] = [(100, 101, 99, 100.5)] * 34
+    seq[3] = (96, 100, 90, 94)
+    seq[7] = (102, 105, 100, 104)
+    seq[11] = (97, 100, 92, 94)
+    seq[15] = (102, 108, 100, 104)
+    seq[19] = (99, 100, 96, 98)
+    seq[23] = (101, 106, 100, 102)
+    seq[27:29] = [(95, 96, 94, 94), (94, 95, 93, 93)]
+    if fault == "equal":
+        seq[23] = (101, 108, 100, 102)
+    elif fault == "wick":
+        seq[27] = (99, 100, 94, 99.5)
+    elif fault == "inside":
+        seq[27] = (97, 98, 94, 95)
+    elif fault == "no_leg":
+        seq[3] = seq[0]
+    else:
+        seq[28] = (94, 100, 93, 99)
+    if mirror:
+        seq = [(200 - o, 200 - low, 200 - h, 200 - c) for o, h, low, c in seq]
+    data = bars(seq)
+    assert not list(confirmed_breaks(data))
+    assert not compute_liquidity_detector(data, tf="4h").pp_signal.any()

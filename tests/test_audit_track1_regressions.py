@@ -186,6 +186,7 @@ def test_local_obstacles_keeps_inside_chopped_zone_and_close_at_obstacle() -> No
         direction="BULL",
         first_touch_idx=None,
         confirmed_idx=30,
+        history=None,
     )
     chopped_ahead = replace(
         chopped_bear,
@@ -269,8 +270,9 @@ def test_double_trap_in_new_direction_within_two_bars_of_trap() -> None:
     result = compute_liquidity_detector(series, tf="15m")
     traps = [z for z in result.zones if z.bottom < 106.0 and z.kind != "PP"]
     assert traps
-    assert traps[-1].state == "DOUBLE_TRAP"
-    assert traps[-1].direction == "BEAR"
+    assert traps[-1].state == "MITIGATED"
+    assert traps[-1].direction == "BULL"
+    assert not traps[-1].entry_fresh
 
 
 def test_consumed_trap_restores_original_direction_on_mitigation() -> None:
@@ -316,7 +318,8 @@ def test_consumed_trap_restores_original_direction_on_mitigation() -> None:
     series = bars([*BASE, BREAK, *upper, (104.0, 108.0, 104.0, 107.0), bar1, bar2])
     liq = compute_liquidity_detector(series, tf="15m")
     deep_zone, near_zone = liq.zones[0], liq.zones[1]
-    assert near_zone.state == "DOUBLE_TRAP"
+    assert near_zone.state == "MITIGATED"
+    assert not near_zone.entry_fresh
     assert deep_zone.state == "MITIGATED"
     assert deep_zone.direction == deep_zone.original_direction
 
@@ -479,7 +482,8 @@ def test_consumed_standing_bull_trap_keeps_bull_direction_on_bull_squeeze() -> N
     base_zones = [z for z in liq.zones if z.kind != "PP"]
     lower_zone = next(z for z in base_zones if z.bottom < 102.0)
     upper_zone = next(z for z in base_zones if z.bottom >= 104.0)
-    assert upper_zone.state == "DOUBLE_TRAP"
+    assert upper_zone.state == "MITIGATED"
+    assert not upper_zone.entry_fresh
     assert upper_zone.direction == "BULL"
     assert lower_zone.state == "MITIGATED"
     assert lower_zone.original_direction == "BEAR"
