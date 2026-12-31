@@ -1588,17 +1588,21 @@ class CollectorService:
             await asyncio.sleep(0)
         now_ms = int(time.time() * 1000)
         aux_del, ckpt = await asyncio.to_thread(prune_auxiliary_tables, self._writer, now_ms)
+        cutoff_ms = now_ms - 30 * TF_MS["1d"]
         keep_rows = await asyncio.to_thread(
             self._writer.fetchall,
             """SELECT DISTINCT json_extract(p.meta_json, '$.zone_id')
                FROM signal_outcomes s
-               JOIN trade_plans p ON p.plan_id = s.plan_id""",
+               JOIN trade_plans p ON p.plan_id = s.plan_id
+               WHERE s.status IN ('PENDING', 'ACTIVE')
+                  OR COALESCE(s.resolved_at_ms, s.created_at_ms) >= ?""",
+            (cutoff_ms,),
         )
         keep_ids = frozenset(str(r[0]) for r in keep_rows if r[0])
         zones_del = await asyncio.to_thread(
             prune_terminal_structural_zones,
             self._writer,
-            cutoff_ms=now_ms - 30 * TF_MS["1d"],
+            cutoff_ms=cutoff_ms,
             keep_zone_ids=keep_ids,
         )
         self._telemetry.wal_checkpoint = ckpt
