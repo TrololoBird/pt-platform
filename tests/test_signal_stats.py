@@ -255,3 +255,6 @@ def test_f26_oms_metrics_exclude_null_oms_result_r(tmp_path: Path) -> None:
         assert s.oms_covered_count == 1
         assert s.oms_total_net_r == pytest.approx(1.5)
         assert s.oms_avg_net_r == pytest.approx(1.5)
+        assert s.total_net_r == pytest.approx(1.0)
+        assert s.oms_paired_static_net_r == pytest.approx(2.0)
+        assert s.oms_paired_static_profit_factor_r is None

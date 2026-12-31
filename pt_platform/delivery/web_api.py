@@ -211,11 +211,11 @@ def _compute_indicators_sync(
     liq_dtos: list[LiquidityZoneDto] = []
     if "liquidity" in enabled:
         for z in bundle.liq.zones:
-            if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+            if not z.entry_fresh and not z.certified_pair:
                 continue
             liq_dtos.append(
                 LiquidityZoneDto(
-                    level_history=z.life_facts,
+                    entry_fresh=z.entry_fresh, level_history=z.life_facts,
                     pp_origin=asdict(z.break_origin) if z.break_origin else None,
                     zone_id=z.zone_id, kind=z.kind, structure=z.construct,
                     direction=z.direction, state=z.state,
@@ -236,14 +236,14 @@ def _compute_indicators_sync(
             )
             tf_1d_ms = TF_MS["1d"]
             for z in htf_bundle.liq.zones:
-                if z.state not in ("ACTIVE","TRAP","DOUBLE_TRAP") or z.first_touch_idx is not None:
+                if not z.entry_fresh and not z.certified_pair:
                     continue
                 # Strictly causal: 1D zone is visible only once its confirmation 1D bar closed
                 confirmed_close_ms = z.confirmed_ts + tf_1d_ms - 1
                 if confirmed_close_ms <= bundle.bar_close_ts:
                     htf_liq_dtos.append(
                         LiquidityZoneDto(
-                            level_history=z.life_facts,
+                            entry_fresh=z.entry_fresh, level_history=z.life_facts,
                             pp_origin=asdict(z.break_origin) if z.break_origin else None,
                             zone_id=z.zone_id,
                             kind=z.kind,

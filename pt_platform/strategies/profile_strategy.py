@@ -51,6 +51,8 @@ class Target:
 
 
 def _untouched_target(z: LiquidityZone, sign: int) -> bool:
+    if z.state == "DOUBLE_TRAP" or (z.history and not z.history.fresh):
+        return False
     return z.first_touch_idx is None or (
         z.kind != "PP" and z.deepest_contact is not None and sign * (z.poc - z.deepest_contact) > 0
     )
@@ -164,7 +166,8 @@ def _local_obstacles(
             obstacles.append((edge, zone.state))
     if box is not None:
         edge = box.top if sign > 0 else box.bottom
-        obstacles.append((edge, "FORMING_RANGE"))
+        if sign * (edge - bars.close[t]) > 0:
+            obstacles.append((edge, "FORMING_RANGE"))
     return tuple(obstacles)
 
 
@@ -675,10 +678,8 @@ def evaluate_profile_strategy_detailed(
     candidates = [
         z
         for z in reversed(liq.zones)
-        if z.state in ("ACTIVE", "DOUBLE_TRAP", "TRAP")
+        if z.entry_fresh
         and z.kind != "WICK_REJECTION"
-        and z.first_touch_idx is None
-        and (z.history is None or z.history.rotation_ms is None)
         and (z.construct != "PP_EARLY" or pol.enable_pp_early)
     ]
     if pol.enable_mtf_retest_entry and mtf_pps:
@@ -688,7 +689,8 @@ def evaluate_profile_strategy_detailed(
         for z in reversed(liq.zones):
             if (
                 z.kind == "WICK_REJECTION"
-                or z.state not in ("ACTIVE", "MITIGATED", "TRAP", "DOUBLE_TRAP")
+                or z.state not in ("ACTIVE", "MITIGATED", "TRAP")
+                or (z.history is not None and z.history.rotation_ms is not None)
                 or (z.first_touch_idx is None and z.state != "MITIGATED")
                 or (z.construct == "PP_EARLY" and not pol.enable_pp_early)
                 or z.zone_id in existing_cand_ids
@@ -963,9 +965,9 @@ def evaluate_profile_strategy_detailed(
                 for p, source, obs_tf in obstacles[sign]
                 if math.isfinite(p) and p > 0
                 for rounded in (round_tick(p, tick_size),)
-                if sign * (rounded - price) > 0 and sign * (target.price - rounded) > 0
+                if sign * (rounded - entry) > 0 and sign * (target.price - rounded) > 0
             ),
-            key=lambda item: abs(item[0] - price),
+            key=lambda item: abs(item[0] - entry),
             default=(target.price, target.source, target.tf),
         )
         obstacle_ok, _, obstacle_rr = check_stop_and_net_rr(
@@ -1017,8 +1019,7 @@ def evaluate_profile_strategy_detailed(
                 other.kind == "PP"
                 and other.construct == "PP_TRUE"
                 and other.direction == z.direction
-                and other.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-                and other.first_touch_idx is None
+                and other.entry_fresh
                 and (
                     abs(_entry(other) - entry) <= max(0.5 * atr_t, 0.01 * entry)
                 )
@@ -1080,6 +1081,11 @@ def evaluate_profile_strategy_detailed(
             enclosing_zone_id=outer.enclosing_id,
             enclosing_tf=outer.enclosing_tf,
             protection_scope="ENCLOSING" if parent else "STRUCTURAL",
+            parent_stop_policy=(
+                "UNKNOWN_UNVERIFIED"
+                if z.base_origin is not None and z.base_origin.relation == "UNKNOWN"
+                else ("ENCLOSING_PARENT" if parent else "STRUCTURAL")
+            ),
             zone_structure_low=z.structure_low,
             zone_structure_high=z.structure_high,
             structure=z.construct,

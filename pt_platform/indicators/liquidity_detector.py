@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -21,7 +22,7 @@ from pt_platform.indicators.common import (
     OHLCVArrays,
     atr_wilder,
 )
-from pt_platform.indicators.structure_evidence import LevelEvidence, LevelHistory
+from pt_platform.indicators.structure_evidence import LevelHistory
 from pt_platform.indicators.swing_breaks import BreakOrigin, confirmed_breaks
 
 ZoneKind = Literal["BASE", "MICRO_BASE", "RANGE", "PP", "WICK_REJECTION"]
@@ -104,10 +105,32 @@ class LiquidityZone:
     history: LevelHistory | None = None
 
     @property
+    def entry_fresh(self) -> bool:
+        """Only an unspent, unambiguous observation allows an untouched entry."""
+        if self.first_touch_idx is not None or self.state not in ("ACTIVE", "TRAP"):
+            return False
+        h = self.history
+        if h is None:
+            return True
+        if h.ambiguous_ms is not None or h.rotation_ms is not None or h.squeeze_ms is not None:
+            return False
+        if self.state == "TRAP":
+            # One confirmed reversal has its own unused retest, never a revived initial order.
+            return (
+                h.pass_ms is not None and h.return_ms is None and h.retest_ms is None
+                and h.reaction_ms is None and h.consumed_ms is None
+            )
+        return h.fresh
+
+    @property
+    def certified_pair(self) -> bool:
+        return self.history is not None and self.history.pair == "TWO_PASSES"
+
+    @property
     def life_facts(self) -> dict[str, str | int | None] | None:
         if self.history is None:
             return None
-        return self.history.snapshot()
+        return {**self.history.snapshot(), "entry_fresh": int(self.entry_fresh)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +228,11 @@ def _base_origin(
     relation = "UNKNOWN"
     touch = old.history.va_ms if old.history else None
     reaction = old.history.reaction_ms if old.history else None
-    if separate and old.original_direction == zone.direction and old.state != "TRAP":
+    if (
+        separate
+        and old.original_direction == zone.direction
+        and old.state not in ("TRAP", "DOUBLE_TRAP")
+    ):
         if shape == "BASE_PLUS_BASE" and old.state == "ACTIVE" and old.first_touch_idx is None:
             relation = "TWO_FRESH"
         elif shape == "BASE_ON_BASE" and touch is not None and touch <= zone.end_ts:
@@ -342,7 +369,7 @@ def _squeeze_target(
     low: float,
     c: float,
 ) -> tuple[int, bool] | None:
-    """R-15 requires an actual deeper level on the same excursion."""
+    """Find a deeper squeeze contact only. This does not certify two passes."""
     returning = (
         zone.state == "TRAP"
         and zone.impulsive_break
@@ -375,24 +402,102 @@ def _squeeze_target(
 
 
 def _record_bar(
-    old: LiquidityZone, updated: LiquidityZone, ts: int,
+    old: LiquidityZone, updated: LiquidityZone, t: int, ts: int,
     o: float, h: float, low: float, c: float, previous: float,
+    *, consumed: bool = False, squeeze: bool = False, contiguous_from: int | None = None,
 ) -> LiquidityZone:
     history = old.history
     if history is None or old.kind in ("PP", "WICK_REJECTION"):
         return updated
-    level = LevelEvidence(old.zone_id, ts, old.bottom, old.top, (), None)
-    contact = level.contact(
-        low, h, old.val if old.val is not None else old.bottom,
-        old.poc, old.vah if old.vah is not None else old.top,
-    )
-    facts = history.observe(
-        level, contact, o, h, low, c, previous,
+    if history.return_ms is not None:
+        return old
+    # Pure fast-path: no active traversal and bar stayed strictly outside both box and outer bounds.
+    if updated is old and not (consumed or squeeze):
+        b = old.bottom
+        tp = old.top
+        if (
+            history.pass_ms is None
+            and history.entered_ms is None
+            and history.box_ms is not None
+            and (low > tp or h < b)
+            and math.isfinite(o)
+            and math.isfinite(c)
+            and math.isfinite(previous)
+            and math.isfinite(low)
+            and math.isfinite(h)
+        ):
+            ol = old.structure_low if old.structure_low is not None else b
+            oh = old.structure_high if old.structure_high is not None else tp
+            outside_ok = (
+                (low >= ol or history.outer_breach_ms is not None)
+                and (h <= oh or history.outer_breach_ms is not None)
+            )
+            if outside_ok:
+                bull = history.role == "BULL"
+                no_cross = (
+                    (not (c < b and previous > tp)) if bull else (not (c > tp and previous < b))
+                )
+                if no_cross and (history.ambiguous_ms is not None or not (low <= b and h >= tp)):
+                    return old
+        if (
+            history.pass_ms is not None
+            and history.hold_ms is not None
+            and (h < b if history.role == "BULL" else low > tp)
+            and (
+                history.outer_breach_ms is not None
+                or (
+                    low >= (old.structure_low if old.structure_low is not None else b)
+                    if history.role == "BULL"
+                    else h <= (old.structure_high if old.structure_high is not None else tp)
+                )
+            )
+            and contiguous_from is not None
+            and (
+                history.ambiguous_ms is not None
+                or (history.path_end_ms is not None and history.path_end_ms >= contiguous_from)
+            )
+        ):
+            return old
+    facts = history.observe_bar(
+        old.zone_id,
+        ts,
+        old.bottom,
+        old.top,
+        contiguous_from,
+        old.val if old.val is not None else old.bottom,
+        old.poc,
+        old.vah if old.vah is not None else old.top,
+        o,
+        h,
+        low,
+        c,
+        previous,
         reaction=updated.state == "MITIGATED" and old.state != "MITIGATED",
         outer_low=old.structure_low if old.structure_low is not None else old.bottom,
         outer_high=old.structure_high if old.structure_high is not None else old.top,
+        consumed=consumed,
+        squeeze=squeeze,
     )
-    return replace(updated, history=facts) if facts != history else updated
+    if facts.pair == "TWO_PASSES" and history.return_ms is None:
+        return replace(
+            old, history=facts, state="DOUBLE_TRAP", direction=history.role,
+            flipped_direction=None, impulsive_break=False, double_trap_idx=t,
+            first_touch_idx=old.first_touch_idx if old.first_touch_idx is not None else t,
+            structure_low=(
+                old.original_structure_low if old.trap_idx is not None else old.structure_low
+            ),
+            structure_high=(
+                old.original_structure_high if old.trap_idx is not None else old.structure_high
+            ),
+        )
+    if squeeze or (facts.return_ms == ts and history.return_ms is None):
+        # Spend the old visit even when wick order or the intervening trade is unknown.
+        return replace(
+            old, history=facts, state="MITIGATED", swept_idx=t, swept_ts=ts,
+            direction=history.role, flipped_direction=None,
+            first_touch_idx=old.first_touch_idx if old.first_touch_idx is not None else t,
+        )
+    return updated if facts is history or facts == history else replace(updated, history=facts)
 
 
 def _advance(
@@ -404,11 +509,13 @@ def _advance(
     low: float,
     c: float,
     closes: list[float],
-    atr: float,
+    atr: float, *, contiguous_from: int | None = None,
 ) -> tuple[LiquidityZone, FirstTouchEvent | None]:
     updated, event = _transition(zone, t, ts, o, h, low, c, closes, atr)
     previous = closes[t - 1] if t > 0 else o
-    return _record_bar(zone, updated, ts, o, h, low, c, previous), event
+    return _record_bar(
+        zone, updated, t, ts, o, h, low, c, previous, contiguous_from=contiguous_from,
+    ), event
 
 
 def _transition(
@@ -487,17 +594,20 @@ def _transition(
 
     contact_bottom = zone.val if zone.val is not None and zone.vah is not None else bottom
     contact_top = zone.vah if zone.val is not None and zone.vah is not None else top
-    evidence = LevelEvidence(zone.zone_id, ts, bottom, top, (), None)
-    contact = evidence.contact(low, h, contact_bottom, zone.poc, contact_top)
-    contacted = contact in ("POC", "VALUE_AREA")
+    contacted = (
+        bottom <= contact_bottom <= zone.poc <= contact_top <= top
+        and low <= contact_top and h >= contact_bottom
+    )
     # A rejection must close clear of the tested value area (or full box for PP).
     poke = low < bottom <= min(o, c) if bull else h > top >= max(o, c)
     depth = zone.deepest_contact
+    new_depth: float | None = None
+    new_poke: int | None = None
     if contacted:
         price = max(low, contact_bottom) if bull else min(h, contact_top)
         if depth is None or (price < depth if bull else price > depth):
             depth = price
-            zone = replace(zone, deepest_contact=depth)
+            new_depth = price
         returned = (
             zone.first_touch_idx is not None
             and t <= zone.first_touch_idx + 2
@@ -508,7 +618,7 @@ def _transition(
             )
         )
         if poke or returned:
-            zone = replace(zone, wick_poke_idx=t)
+            new_poke = t
     # On a counter-directional first touch, the wick alone cannot establish
     # rejection. Count only the move clear of the edge until a later close.
     origin = depth
@@ -522,11 +632,38 @@ def _transition(
         and (c - origin if bull else origin - c) >= (min(atr, va_span) if va_span > 0 else atr)
     )
     event = None
+    new_first: int | None = None
     if contacted and zone.first_touch_idx is None:
-        event = FirstTouchEvent(zone, t, ts, reaction)
-        zone = replace(zone, first_touch_idx=t)
-    if reaction:
-        zone = replace(zone, state="MITIGATED", swept_idx=t, swept_ts=ts)
+        event_zone = zone if new_depth is None and new_poke is None else replace(
+            zone,
+            deepest_contact=new_depth if new_depth is not None else zone.deepest_contact,
+            wick_poke_idx=new_poke if new_poke is not None else zone.wick_poke_idx,
+        )
+        event = FirstTouchEvent(event_zone, t, ts, reaction)
+        new_first = t
+    if new_depth is not None or new_poke is not None or new_first is not None or reaction:
+        return (
+            LiquidityZone(
+                zone.zone_id, zone.kind, zone.construct, zone.direction,
+                "MITIGATED" if reaction else zone.state,
+                zone.start_idx, zone.end_idx, zone.confirmed_idx,
+                zone.start_ts, zone.end_ts, zone.confirmed_ts,
+                zone.top, zone.bottom, zone.poc, zone.touches,
+                t if reaction else zone.swept_idx,
+                ts if reaction else zone.swept_ts,
+                zone.trap_idx, zone.original_direction, zone.flipped_direction,
+                zone.structure_low, zone.structure_high,
+                new_first if new_first is not None else zone.first_touch_idx,
+                zone.impulsive_break, zone.val, zone.vah,
+                new_poke if new_poke is not None else zone.wick_poke_idx,
+                new_depth if new_depth is not None else zone.deepest_contact,
+                zone.double_trap_idx, zone.original_structure_low,
+                zone.original_structure_high, zone.volume_source_tf,
+                zone.base_origin, zone.enclosing_id, zone.enclosing_tf,
+                zone.break_origin, zone.history,
+            ),
+            event,
+        )
     return zone, event
 
 
@@ -557,6 +694,12 @@ def advance_zone_across_bars(
     orig_dir = zone.direction
     cur = replace(zone, confirmed_idx=confirmed_idx)
     for t in range(confirmed_idx + 1, n):
+        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED", "DOUBLE_TRAP"):
+            cur = _record_bar(
+                cur, cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t],
+                closes_l[t - 1],
+            )
+            continue
         if cur.first_touch_idx is None and (
             lows_l[t] > cur.top if cur.direction == "BULL" else highs_l[t] < cur.bottom
         ):
@@ -564,15 +707,17 @@ def advance_zone_across_bars(
                 cur.history and cur.history.pass_ms is not None and cur.history.return_ms is None
             ):
                 cur = _record_bar(
-                    cur, cur, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t],
+                    cur, cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t],
                     closes_l[t - 1],
                 )
             continue
         cur, _ = _advance(
             cur, t, ts_l[t], opens_l[t], highs_l[t], lows_l[t], closes_l[t], closes_l, atr[t]
         )
-        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED"):
-            break
+        if cur.state in ("MITIGATED", "CHOPPED", "INVALIDATED", "DOUBLE_TRAP"):
+            if cur.history is None or cur.history.return_ms is not None:
+                break
+            continue
         if stop_on_flip and cur.direction != orig_dir:
             break
     return cur
@@ -652,7 +797,7 @@ def compute_liquidity_detector(
         start_at = n - 1
         zones.extend(prior.zones)
         events.extend(prior.first_touch_events)
-        active = [i for i, z in enumerate(zones) if z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")]
+        active = [i for i, z in enumerate(zones) if z.state in ("ACTIVE", "TRAP")]
         floor = max((z.confirmed_idx + 1 for z in zones if z.kind != "PP"), default=0)
         active_bull[:-1] = prior.active_bull_count
         active_bear[:-1] = prior.active_bear_count
@@ -682,20 +827,200 @@ def compute_liquidity_detector(
                 native_closes = closes[zone.start_idx : zone.end_idx + 1]
                 min_close, max_close = min(native_closes), max(native_closes)
                 for i, parent in enumerate(zones):
-                    if parent.history is None or parent.confirmed_ts >= zone.start_ts:
+                    ph = watching_hist.get(i, parent.history)
+                    if (
+                        ph is None or ph.box_ms is None
+                        or parent.confirmed_ts >= zone.start_ts or ph.rotation_ms
+                    ):
                         continue
-                    linked = parent.history.formation(
+                    linked = ph.formation(
                         parent.bottom, parent.top, key, zone.start_ts, zone.confirmed_ts,
                         zone.bottom, zone.top, zone.val, zone.vah, zone.direction,
                         min_close, max_close,
                     )
-                    if linked is not parent.history:
+                    if linked is not ph:
+                        watching_hist.pop(i, None)
                         zones[i] = replace(parent, history=linked)
-        zones.append(replace(zone, zone_id=key, history=history))
+        zones.append(
+            LiquidityZone(
+                key, zone.kind, zone.construct, zone.direction, zone.state,
+                zone.start_idx, zone.end_idx, zone.confirmed_idx,
+                zone.start_ts, zone.end_ts, zone.confirmed_ts,
+                zone.top, zone.bottom, zone.poc, zone.touches,
+                zone.swept_idx, zone.swept_ts, zone.trap_idx,
+                zone.original_direction, zone.flipped_direction,
+                zone.structure_low, zone.structure_high,
+                zone.first_touch_idx, zone.impulsive_break,
+                zone.val, zone.vah, zone.wick_poke_idx,
+                zone.deepest_contact, zone.double_trap_idx,
+                zone.original_structure_low, zone.original_structure_high,
+                zone.volume_source_tf, zone.base_origin,
+                zone.enclosing_id, zone.enclosing_tf, zone.break_origin,
+                history,
+            )
+        )
 
+    watching_hist: dict[int, LevelHistory] = {}
+    watching_set: set[int] = {
+        i for i, z in enumerate(zones)
+        if z.history is not None and z.state not in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
+        and z.history.return_ms is None
+    }
+    watching: list[int] = sorted(watching_set)
+    step_ms = TF_MS[tf] if is_timeframe(tf) else None
+    # A contiguous segment certifies skipped outside bars without mutating immutable snapshots.
+    window_start = ts[0] if n else 0
+    if start_at and step_ms is not None:
+        for j in range(1, start_at):
+            if ts[j] - ts[j - 1] != step_ms:
+                window_start = ts[j]
     for t in range(start_at, n):
+        if t and ts[t] - ts[t - 1] != step_ms:
+            window_start = ts[t]
         o, h, low, c = opens[t], highs[t], lows[t], closes[t]
+        bar_finite = (
+            math.isfinite(o)
+            and math.isfinite(h)
+            and math.isfinite(low)
+            and math.isfinite(c)
+            and (t == 0 or math.isfinite(closes[t - 1]))
+        )
         remaining: list[int] = []
+        # Terminal IDs can supply facts, never a new first-touch or trade epoch.
+        if watching:
+            drop: list[int] | None = None
+            for i in watching:
+                old = zones[i]
+                hist = watching_hist.get(i, old.history)
+                if hist is None or hist.return_ms is not None:
+                    if drop is None:
+                        drop = [i]
+                    else:
+                        drop.append(i)
+                    continue
+                b = old.bottom
+                tp = old.top
+                if low > tp or h < b:
+                    if hist.pass_ms is None and hist.entered_ms is None:
+                        continue
+                    if hist.pass_ms is not None:
+                        bull = hist.role == "BULL"
+                        ol = old.structure_low if old.structure_low is not None else b
+                        oh = old.structure_high if old.structure_high is not None else tp
+                        if (
+                            bar_finite
+                            and (
+                                hist.ambiguous_ms is not None
+                                or (
+                                    hist.path_end_ms is not None
+                                    and hist.path_end_ms >= window_start
+                                )
+                            )
+                            and (
+                                hist.hold_ms is not None
+                                or not (max(o, c) < b if bull else min(o, c) > tp)
+                            )
+                            and (
+                                hist.outer_breach_ms is not None
+                                or not (low < ol if bull else h > oh)
+                            )
+                        ):
+                            continue
+                elif (
+                    bar_finite
+                    and hist.ambiguous_ms is not None
+                    and hist.pass_ms is not None
+                    and hist.hold_ms is not None
+                    and hist.outer_breach_ms is not None
+                    and hist.in_path_ms is not None
+                    and hist.box_ms is not None
+                    and hist.va_ms is not None
+                    and hist.poc_ms is not None
+                    and hist.inner_close_ms is not None
+                    and hist.retest_ms is not None
+                ):
+                    bull = hist.role == "BULL"
+                    can_return = (
+                        (c > tp and low <= b and h >= tp and closes[t - 1] < b and o <= b)
+                        if bull
+                        else (c < b and low <= b and h >= tp and closes[t - 1] > tp and o >= tp)
+                    )
+                    if not can_return:
+                        continue
+                facts = hist.observe_bar(
+                    old.zone_id,
+                    ts[t],
+                    b,
+                    tp,
+                    window_start,
+                    old.val if old.val is not None else b,
+                    old.poc,
+                    old.vah if old.vah is not None else tp,
+                    o,
+                    h,
+                    low,
+                    c,
+                    closes[t - 1],
+                    reaction=False,
+                    outer_low=old.structure_low if old.structure_low is not None else b,
+                    outer_high=old.structure_high if old.structure_high is not None else tp,
+                )
+                if facts is hist:
+                    continue
+                if facts.pair == "TWO_PASSES" and hist.return_ms is None:
+                    watching_hist.pop(i, None)
+                    observed = replace(
+                        old,
+                        history=facts,
+                        state="DOUBLE_TRAP",
+                        direction=hist.role,
+                        flipped_direction=None,
+                        impulsive_break=False,
+                        double_trap_idx=t,
+                        first_touch_idx=(
+                            old.first_touch_idx if old.first_touch_idx is not None else t
+                        ),
+                        structure_low=(
+                            old.original_structure_low
+                            if old.trap_idx is not None
+                            else old.structure_low
+                        ),
+                        structure_high=(
+                            old.original_structure_high
+                            if old.trap_idx is not None
+                            else old.structure_high
+                        ),
+                    )
+                    zones[i] = observed
+                    if drop is None:
+                        drop = [i]
+                    else:
+                        drop.append(i)
+                    double_trap_sig[t] = 1 if observed.direction == "BULL" else -1
+                elif facts.return_ms == ts[t] and hist.return_ms is None:
+                    watching_hist.pop(i, None)
+                    zones[i] = replace(
+                        old,
+                        history=facts,
+                        state="MITIGATED",
+                        swept_idx=t,
+                        swept_ts=ts[t],
+                        direction=hist.role,
+                        flipped_direction=None,
+                        first_touch_idx=(
+                            old.first_touch_idx if old.first_touch_idx is not None else t
+                        ),
+                    )
+                    if drop is None:
+                        drop = [i]
+                    else:
+                        drop.append(i)
+                else:
+                    watching_hist[i] = facts
+            if drop is not None:
+                drop_set = set(drop)
+                watching_set.difference_update(drop_set)
+                watching = [i for i in watching if i not in drop_set]
         consumed: dict[int, ZoneDirection] = {}
         # Resolve R-15 before an L2 can independently react or flip on this bar.
         squeezes: dict[int, bool] = {}
@@ -720,51 +1045,145 @@ def compute_liquidity_detector(
                 continue
             z = zones[idx]
             if idx in squeezes:
-                restored_direction = z.original_direction if squeezes[idx] else z.direction
-                updated = replace(
-                    z,
-                    state="DOUBLE_TRAP",
-                    direction=restored_direction or z.direction,
-                    flipped_direction=None,
-                    impulsive_break=False,
-                    trap_idx=None,
-                    double_trap_idx=t,
-                    first_touch_idx=None,
-                    deepest_contact=None,
-                    structure_low=z.original_structure_low if squeezes[idx] else z.structure_low,
-                    structure_high=z.original_structure_high if squeezes[idx] else z.structure_high,
-                    original_structure_low=None,
-                    original_structure_high=None,
+                zh = watching_hist.pop(idx, None)
+                if zh is not None and zh is not z.history:
+                    z = replace(z, history=zh)
+                updated = _record_bar(
+                    z, z, t, ts[t], o, h, low, c, closes[t - 1], squeeze=True,
+                    contiguous_from=window_start,
                 )
-                updated = _record_bar(z, updated, ts[t], o, h, low, c, closes[t - 1])
                 event = None
             elif z.first_touch_idx is None and (
                 low > z.top if z.direction == "BULL" else h < z.bottom
             ):
-                if z.history and z.history.pass_ms is not None and z.history.return_ms is None:
-                    zones[idx] = _record_bar(z, z, ts[t], o, h, low, c, closes[t - 1])
+                zh = watching_hist.get(idx, z.history)
+                if zh is not None and zh.pass_ms is not None and zh.return_ms is None:
+                    facts = zh.observe_bar(
+                        z.zone_id, ts[t], z.bottom, z.top, window_start,
+                        z.val if z.val is not None else z.bottom,
+                        z.poc, z.vah if z.vah is not None else z.top,
+                        o, h, low, c, closes[t - 1],
+                        reaction=False,
+                        outer_low=z.structure_low if z.structure_low is not None else z.bottom,
+                        outer_high=z.structure_high if z.structure_high is not None else z.top,
+                    )
+                    if facts is not zh:
+                        if facts.pair == "TWO_PASSES" and zh.return_ms is None:
+                            watching_hist.pop(idx, None)
+                            zones[idx] = replace(
+                                z, history=facts, state="DOUBLE_TRAP", direction=zh.role,
+                                flipped_direction=None, impulsive_break=False, double_trap_idx=t,
+                                first_touch_idx=(
+                                    z.first_touch_idx if z.first_touch_idx is not None else t
+                                ),
+                                structure_low=(
+                                    z.original_structure_low
+                                    if z.trap_idx is not None
+                                    else z.structure_low
+                                ),
+                                structure_high=(
+                                    z.original_structure_high
+                                    if z.trap_idx is not None
+                                    else z.structure_high
+                                ),
+                            )
+                        elif facts.return_ms == ts[t] and zh.return_ms is None:
+                            watching_hist.pop(idx, None)
+                            zones[idx] = replace(
+                                z, history=facts, state="MITIGATED", swept_idx=t, swept_ts=ts[t],
+                                direction=zh.role, flipped_direction=None,
+                                first_touch_idx=(
+                                    z.first_touch_idx if z.first_touch_idx is not None else t
+                                ),
+                            )
+                        else:
+                            watching_hist[idx] = facts
                 remaining.append(idx)
                 continue
             else:
-                updated, event = _advance(z, t, ts[t], o, h, low, c, closes, atr[t])
+                updated, event = _transition(z, t, ts[t], o, h, low, c, closes, atr[t])
+                zh = watching_hist.get(idx, z.history)
+                if (
+                    zh is not None
+                    and z.kind not in ("PP", "WICK_REJECTION")
+                    and zh.return_ms is None
+                ):
+                    facts = zh.observe_bar(
+                        z.zone_id, ts[t], z.bottom, z.top, window_start,
+                        z.val if z.val is not None else z.bottom,
+                        z.poc, z.vah if z.vah is not None else z.top,
+                        o, h, low, c, closes[t - 1],
+                        reaction=updated.state == "MITIGATED" and z.state != "MITIGATED",
+                        outer_low=z.structure_low if z.structure_low is not None else z.bottom,
+                        outer_high=z.structure_high if z.structure_high is not None else z.top,
+                    )
+                    if facts.pair == "TWO_PASSES" and zh.return_ms is None:
+                        watching_hist.pop(idx, None)
+                        updated = replace(
+                            z, history=facts, state="DOUBLE_TRAP", direction=zh.role,
+                            flipped_direction=None, impulsive_break=False, double_trap_idx=t,
+                            first_touch_idx=(
+                                z.first_touch_idx if z.first_touch_idx is not None else t
+                            ),
+                            structure_low=(
+                                z.original_structure_low
+                                if z.trap_idx is not None
+                                else z.structure_low
+                            ),
+                            structure_high=(
+                                z.original_structure_high
+                                if z.trap_idx is not None
+                                else z.structure_high
+                            ),
+                        )
+                    elif facts.return_ms == ts[t] and zh.return_ms is None:
+                        watching_hist.pop(idx, None)
+                        updated = replace(
+                            z, history=facts, state="MITIGATED", swept_idx=t, swept_ts=ts[t],
+                            direction=zh.role, flipped_direction=None,
+                            first_touch_idx=(
+                                z.first_touch_idx if z.first_touch_idx is not None else t
+                            ),
+                        )
+                    elif facts is not zh:
+                        watching_hist[idx] = facts
+                        if event is not None:
+                            event = FirstTouchEvent(
+                                replace(event.zone, history=zh),
+                                event.bar_idx,
+                                event.bar_ts,
+                                event.reaction_ok,
+                            )
             zones[idx] = updated
             if updated.wick_poke_idx == t:
                 poke_sig[t] = 1 if z.direction == "BULL" else -1
             if event is not None:
                 events.append(event)
             if updated.state == "MITIGATED":
+                cur_h = watching_hist.get(idx, updated.history)
+                if cur_h and cur_h.return_ms is None and idx not in watching_set:
+                    watching_set.add(idx)
+                    watching.append(idx)
                 mitigated_sig[t] = True
                 continue
             if updated.state in ("CHOPPED", "INVALIDATED"):
+                cur_h = watching_hist.get(idx, updated.history)
+                if cur_h and cur_h.return_ms is None and idx not in watching_set:
+                    watching_set.add(idx)
+                    watching.append(idx)
+                continue
+            if updated.double_trap_idx == t:
+                double_trap_sig[t] = 1 if updated.direction == "BULL" else -1
                 continue
             if updated.trap_idx == t:
                 trap_sig[t] = 1 if updated.direction == "BULL" else -1
-            if updated.double_trap_idx == t:
-                double_trap_sig[t] = 1 if updated.direction == "BULL" else -1
             remaining.append(idx)
         for idx, squeeze_dir in consumed.items():
             if zones[idx].state != "MITIGATED":
                 target_zone = zones[idx]
+                zh = watching_hist.pop(idx, None)
+                if zh is not None and zh is not target_zone.history:
+                    target_zone = replace(target_zone, history=zh)
                 restored = (
                     target_zone.original_direction
                     if target_zone.state == "TRAP"
@@ -773,7 +1192,8 @@ def compute_liquidity_detector(
                     else target_zone.direction
                 )
                 observed = _record_bar(
-                    target_zone, target_zone, ts[t], o, h, low, c, closes[t - 1],
+                    target_zone, target_zone, t, ts[t], o, h, low, c, closes[t - 1],
+                    consumed=True, contiguous_from=window_start,
                 )
                 zones[idx] = replace(
                     observed,
@@ -782,6 +1202,13 @@ def compute_liquidity_detector(
                     swept_idx=t,
                     swept_ts=ts[t],
                 )
+                if (
+                    observed.history
+                    and observed.history.return_ms is None
+                    and idx not in watching_set
+                ):
+                    watching_set.add(idx)
+                    watching.append(idx)
                 mitigated_sig[t] = True
         active = remaining
 
@@ -884,6 +1311,11 @@ def compute_liquidity_detector(
                     volume_source_tf=profile.volume_source_tf,
                     base_origin=BaseOrigin(tf, confirmed.bottom, confirmed.top),
                 )
+                if watching_hist:
+                    for wi, wf in watching_hist.items():
+                        if zones[wi].history is not wf:
+                            zones[wi] = replace(zones[wi], history=wf)
+                    watching_hist.clear()
                 zone = _combine(zone, zones, atr[t])
                 add(zone)
                 floor = t + 1
@@ -966,6 +1398,9 @@ def compute_liquidity_detector(
 
         bulls = sum(zones[i].direction == "BULL" for i in active)
         active_bull[t], active_bear[t] = bulls, len(active) - bulls
+    for i, facts in watching_hist.items():
+        if zones[i].history is not facts:
+            zones[i] = replace(zones[i], history=facts)
     return LiquidityDetectorResult(
         tuple(zones),
         active_bull,

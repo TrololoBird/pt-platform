@@ -125,7 +125,12 @@ def test_l2_squeeze_does_not_prove_two_passes_in_one_bar() -> None:
     upper = [(o + 4, h + 4, low + 4, c + 4) for o, h, low, c in BASE]
     seq = [*BASE, BREAK, *upper, (104, 108, 104, 107), (107, 108, 100, 107)]
     detector = compute_liquidity_detector(bars(seq), tf="1h")
-    near = next(z for z in detector.zones if z.state == "DOUBLE_TRAP")
+    near = detector.zones[1]
+    assert not detector.double_trap_signal.any() and not near.entry_fresh
+    assert near.state == "MITIGATED" and near.double_trap_idx is None
+    assert near.first_touch_idx == 42 and near.history and near.history.squeeze_ms == 42
+    assert near.history.reaction_ms is None and near.history.poc_ms == 42
+    assert detector.zones[0].history and not detector.zones[0].history.fresh
     assert near.history and near.history.pass_ms is None and near.history.pair == "UNKNOWN"
     assert near.history.ambiguous_ms == 42
 

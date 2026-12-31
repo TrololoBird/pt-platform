@@ -142,3 +142,13 @@ liquidity_detector.py::compute_liquidity_detector регистрирует ис�
 LevelHistory.formation связывает с исходным ID отдельно подтверждённый профиль, сформированный позже. ORIGINAL_SIDE и OTHER_SIDE описывают расположение относительно прежней геометрии. ACROSS требует охвата обеих границ новым диапазоном и пересечения старой рамки с новой VA. Для both_sides_ms дополнительно нужны закрытия по обе стороны внутри окна нового профиля до выхода. Это наблюдаемые признаки, точная мера авторской проторговки неизвестна. Подтверждённая ротация исключает повторный слепой вход от старого ID в profile_strategy.py::evaluate_profile_strategy_detailed. Новый профиль оценивается отдельно. Эвристика прежнего CHOPPED остаётся диагностикой платформы.
 
 В Strategy и LiquidityZoneDto факты доступны как level_history. Момент события определяется доступностью закрытого бара. При повторном расчёте сохраняется прежний снимок префикса. Статус заявки и позиции в этом канале UNKNOWN. Их собственные записи имеют отдельную историю. При восстановлении уровня только из существующих столбцов SQLite дополнительные факты недоступны (null). Нативные архивные события вне окна сохраняются лишь там, где они уже записаны в метаданных плана. Новых записей в OMS или схемы хранения эти признаки не требуют.
+
+## Уточнения этапа 2 (аудит 2026-12-31)
+
+- `strategies/profile_strategy.py::evaluate_profile_strategy_detailed`: встречные препятствия фильтруются от `entry` (не от `close`), `parent_stop_policy` явно маркирует `UNKNOWN_UNVERIFIED` / `ENCLOSING_PARENT` / `STRUCTURAL`.
+- `indicators/accumulation.py::fixed_range_profile`: неконечные объёмы обнуляются; плоские свечи вне `[bottom, top]` игнорируются.
+- `indicators/liquidity_detector.py::_base_origin` / `_record_bar`: `DOUBLE_TRAP` исключён из `PARENT_REACTED`; одиночный `squeeze` переводит зону в `MITIGATED` (`entry_fresh=False`), а `DOUBLE_TRAP` требует `LevelHistory.pair == "TWO_PASSES"`.
+- `collector/service.py::_eval_chunk_sync`: снята внешняя `BEGIN IMMEDIATE` вокруг CPU-цикла; убран скрытый пол `max(25_000_000.0, cfg.min_short_volume_24h_usdt)`; pruning `structural_zones` сохраняет все зоны, на которые ссылается `signal_outcomes`.
+- `storage/market_store.py::write_spot_candles_1d`: проверка `_is_valid_candle`; `core/types.py::OiFundingPoint.is_mark_snapshot`.
+- `delivery/signal_stats.py::load_signal_stats` и `delivery/static/signal-stats.js`: парные показатели `oms_paired_static_net_r` / `oms_paired_static_profit_factor_r` по подмножеству `oms_result_r IS NOT NULL`.
+- `delivery/decision_trace.py::plan_row_to_dto`: `entry_mode` берётся из `trade_plans.entry_mode`.

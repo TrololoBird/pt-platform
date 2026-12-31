@@ -70,7 +70,7 @@ def test_all_enclosing_htf_parents_protect_stop() -> None:
 
 
 @pytest.mark.parametrize("single", [True, False])
-def test_squeeze_reopens_zone_and_rejects_only_post_squeeze_wick(single: bool) -> None:
+def test_squeeze_cannot_rearm_a_consumed_structure(single: bool) -> None:
     upper = [(o + 4, h + 4, low + 4, c + 4) for o, h, low, c in BASE]
     squeeze: list[Bar] = (
         [(107, 108, 100, 107)]
@@ -81,10 +81,11 @@ def test_squeeze_reopens_zone_and_rejects_only_post_squeeze_wick(single: bool) -
     step = TF_MS["15m"]
     data.open_ts[:] = 1_700_000_000_000 + np.arange(len(data)) * step
     liq = compute_liquidity_detector(data, tf="15m")
-    near = next(z for z in liq.zones if z.state == "DOUBLE_TRAP")
+    near = liq.zones[1]
     # Two-bar return can still be inside a current range; wait for a real
     # breakout, without waiving the independent RANGE_MIDDLE guard.
-    assert near.double_trap_idx == len(data) - (1 if single else 2)
+    assert near.double_trap_idx == (None if single else len(data) - 2)
+    assert not near.entry_fresh and near.first_touch_idx is not None
     target = replace(
         _context().frames[0].zones[0],
         bottom=119,
@@ -101,7 +102,7 @@ def test_squeeze_reopens_zone_and_rejects_only_post_squeeze_wick(single: bool) -
         context=Context((Frame("1h", int(data.open_ts[-1]), (target,)),)),
         precomputed_liq=replace(liq, zones=(near,)),
     )
-    assert result.plan and result.reason_code == "PLAN_FORMED"
+    assert result.plan is None and result.reason_code != "PLAN_FORMED"
 
 
 def test_target_age_distance_and_metadata() -> None:
@@ -182,11 +183,13 @@ def test_three_level_squeeze_consumes_only_deepest(single: bool) -> None:
     series = bars(
         [*BASE, BREAK, *upper, (104, 108, 104, 107), *highest, (108, 112, 108, 111), *squeeze]
     )
+    series.open_ts[:] *= TF_MS["15m"]
     result = compute_liquidity_detector(series, tf="15m")
     deep, middle, near = result.zones
     assert deep.state == "MITIGATED"
-    assert middle.state == near.state == "DOUBLE_TRAP"
-    assert middle.double_trap_idx == near.double_trap_idx == len(series) - 1
+    assert middle.state == near.state == ("MITIGATED" if single else "DOUBLE_TRAP")
+    assert middle.double_trap_idx == near.double_trap_idx == (None if single else len(series) - 1)
+    assert not middle.entry_fresh and not near.entry_fresh
 
 
 def test_future_confirmed_target_rejected_even_native_and_weekly() -> None:
@@ -305,3 +308,83 @@ def test_parent_contact_and_reaction_use_distinct_native_bars(inside: bool) -> N
     assert (level.start_idx, level.end_idx, level.confirmed_idx) == (21, 28, 29)
     assert parent.state == "MITIGATED" and structural_stop(level) < parent.bottom
     assert (level.structure_low, level.structure_high) == (99, 102)
+
+
+def test_frvp_nan_volume_and_flat_out_of_range_bar_safe() -> None:
+    data = bars(
+        [(100.0, 105.0, 100.0, 104.0), (105.0, 110.0, 105.0, 108.0), (95.0, 95.0, 95.0, 95.0)]
+    )
+    data.volume[:] = [float("nan"), 10.0, 50.0]
+    profile = fixed_range_profile(data, Accumulation(0, 2, 100.0, 110.0, 4), rows=16)
+    assert profile is not None
+    assert 105.0 <= profile.poc <= 110.0
+
+    only_out = bars([(90.0, 90.0, 90.0, 90.0)])
+    only_out.volume[:] = [50.0]
+    assert fixed_range_profile(only_out, Accumulation(0, 0, 100.0, 110.0, 4), rows=16) is None
+
+
+@pytest.mark.parametrize("bull", [True, False])
+def test_main_path_filters_obstacles_from_entry_not_close(bull: bool) -> None:
+    data = _make_base_breakout_and_retest().slice_prefix(31)
+    assert data.close_ts is not None
+    ts = int(data.close_ts[-1])
+    liq = compute_liquidity_detector(data)
+    if bull:
+        data.close[-1] = 112.0
+        entry_zone = replace(
+            liq.zones[0], bottom=99.0, top=101.0, poc=100.1, val=99.5, vah=100.5,
+            state="ACTIVE", direction="BULL", first_touch_idx=None, confirmed_idx=30,
+            structure_low=98.0, structure_high=101.0, history=None,
+        )
+        obs = replace(
+            entry_zone, zone_id="obs_1d", direction="BEAR",
+            bottom=103.5, top=104.5, poc=104.0, confirmed_ts=ts - TF_MS["1d"],
+        )
+        tgt = replace(
+            entry_zone, zone_id="tgt_4h", direction="BEAR",
+            bottom=119.5, top=120.5, poc=120.0, confirmed_ts=ts - TF_MS["4h"],
+        )
+        ctx = Context((Frame("4h", ts, (tgt,)), Frame("1d", ts, (obs,))))
+    else:
+        data.close[-1] = 88.0
+        entry_zone = replace(
+            liq.zones[0], bottom=99.0, top=101.0, poc=99.9, val=99.5, vah=100.5,
+            state="ACTIVE", direction="BEAR", first_touch_idx=None, confirmed_idx=30,
+            structure_low=99.0, structure_high=102.0, history=None,
+        )
+        obs = replace(
+            entry_zone, zone_id="obs_1d", direction="BULL",
+            bottom=95.5, top=96.5, poc=96.0, confirmed_ts=ts - TF_MS["1d"],
+        )
+        tgt = replace(
+            entry_zone, zone_id="tgt_4h", direction="BULL",
+            bottom=79.5, top=80.5, poc=80.0, confirmed_ts=ts - TF_MS["4h"],
+        )
+        ctx = Context((Frame("4h", ts, (tgt,)), Frame("1d", ts, (obs,))))
+    res = evaluate_profile_strategy_detailed(
+        symbol="X", tf="1h", ohlcv=data, volume_24h_usdt=1e8, now_ms=ts,
+        context=ctx, precomputed_liq=replace(liq, zones=(entry_zone,)),
+    )
+    assert res.reason_code == "NEAR_OBSTACLE"
+    assert res.nearest_obstacle_price == (104.0 if bull else 96.0)
+
+
+def test_double_trap_parent_never_marked_parent_reacted() -> None:
+    from pt_platform.indicators.liquidity_detector import BaseOrigin, _base_origin
+    from pt_platform.indicators.structure_evidence import LevelHistory
+
+    base_z = _context().frames[0].zones[0]
+    hist = LevelHistory("BULL", 1, va_ms=15, reaction_ms=22)
+    parent = replace(
+        base_z, zone_id="p", state="DOUBLE_TRAP", original_direction="BULL",
+        direction="BULL", end_idx=10, confirmed_idx=11, start_ts=1, end_ts=10,
+        history=hist,
+    )
+    child = replace(
+        base_z, zone_id="c", start_idx=20, end_idx=28, start_ts=20, end_ts=28,
+        direction="BULL",
+        base_origin=BaseOrigin(tf="15m", native_low=99.0, native_high=101.0, relation="UNKNOWN"),
+    )
+    origin = _base_origin(child, parent, "BASE_ON_BASE")
+    assert origin is not None and origin.relation == "UNKNOWN"

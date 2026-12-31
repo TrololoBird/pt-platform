@@ -226,3 +226,16 @@ liquidity_detector.py::_advance, advance_zone_across_bars и ветка squeeze 
 ### C04 · уточнение после d8d6753
 
 liquidity_detector.py::_base_origin различает тест VA и последующую реакцию. test_parent_contact_and_reaction_use_distinct_native_bars: касание 22, реакция 22 либо 29 при окне 21–28. Внешняя защита 99–102 сохраняется в обоих случаях. Сила и независимость объёма UNKNOWN.
+
+### Сверка и закрытие находок независимого аудита (2026-12-31)
+
+- `strategies/profile_strategy.py::evaluate_profile_strategy_detailed`: фильтр встречных препятствий переведён с последней цены закрытия `price` на цену входа `entry` (зеркально `LONG`/`SHORT`); добавлено поле `parent_stop_policy` (`UNKNOWN_UNVERIFIED` / `ENCLOSING_PARENT` / `STRUCTURAL`).
+- `indicators/accumulation.py::fixed_range_profile`: неконечные объёмы (`NaN`/`Inf`) обнуляются до расчёта, а плоские свечи строго вне `[bottom, top]` не сбрасываются в нулевой бин.
+- `indicators/liquidity_detector.py::_base_origin`: родитель в состоянии `DOUBLE_TRAP` (наряду с `TRAP`) не маркируется как `PARENT_REACTED`.
+- `indicators/liquidity_detector.py::_record_bar` + `entry_fresh`: одиночный `squeeze` переводит зону в `MITIGATED` (не `DOUBLE_TRAP`); `DOUBLE_TRAP` и `entry_fresh` согласованы с `LevelHistory.pair == "TWO_PASSES"`.
+- `collector/service.py::_eval_chunk_sync`: снята внешняя обёртка `BEGIN IMMEDIATE` вокруг цикла по барам (атомарность остаётся побарной и в `CloseBatch.publish`). Удалён скрытый пол `max(25_000_000.0, cfg.min_short_volume_24h_usdt)`. `prune_terminal_structural_zones` сохраняет все зоны, на которые ссылается `signal_outcomes`.
+- `storage/market_store.py::write_spot_candles_1d`: добавлена проверка `_is_valid_candle`. `write_oi_funding` поддерживает `OiFundingPoint.is_mark_snapshot`.
+- `delivery/signal_stats.py::load_signal_stats` + `delivery/static/signal-stats.js`: добавлена парная статистика `oms_paired_static_net_r` / `oms_paired_static_profit_factor_r` по подмножеству `oms_result_r IS NOT NULL`; убран скрытый fallback `oms_total_net_r ?? total_net_r`.
+- `delivery/decision_trace.py`: поле `entry_mode` DTO приведено к `trade_plans.entry_mode`.
+- `delivery/static/styles.css` и `primitives.js`: исправлена обрезка `#macro-pill` на `390x844` и дублирующиеся наложенные бейджи зон; обновлены 12-символьные SHA-256 ключи в `index.html`.
+- `delivery/runtime.py::_request_kline` сохранён как узкое display-only исключение для незакрытого `forming_bar` в терминале. Дефекты замороженного контура `pt_platform/execution/**` вынесены в Issue #26; вопросы `SOURCE_UNKNOWN` для Dot — в Issue #27.

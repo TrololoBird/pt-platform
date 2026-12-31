@@ -27,8 +27,7 @@ def _spot_support_candidates(
     for z in liq_1d.zones:
         if (
             z.direction == "BULL"
-            and z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-            and z.first_touch_idx is None
+            and z.entry_fresh
             and z.kind != "WICK_REJECTION"
             and z.construct != "PP_EARLY"
         ):
@@ -41,8 +40,7 @@ def _spot_support_candidates(
         for z in liq_1w.zones:
             if (
                 z.direction == "BULL"
-                and z.state in ("ACTIVE", "TRAP", "DOUBLE_TRAP")
-                and z.first_touch_idx is None
+                and z.entry_fresh
                 and z.kind != "WICK_REJECTION"
                 and z.construct != "PP_EARLY"
             ):

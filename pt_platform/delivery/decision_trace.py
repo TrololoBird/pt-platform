@@ -226,7 +226,7 @@ def plan_row_to_dto(
         strategy=str(row["strategy"]),
         strategy_bar_ts=int(row["strategy_bar_ts"]),
         direction=str(row["direction"]),
-        entry_mode=meta_dict.get("entry_mode", str(row["entry_mode"])),
+        entry_mode=str(row["entry_mode"]),
         entry_price=entry,
         sl_price=sl,
         tp_price=float(row["tp_price"]),

@@ -180,6 +180,13 @@ def test_load_config_reads_all_collector_execution_fields_and_max_stop_sync(
     assert default_cfg.execution.liquidation_safety_margin == 0.02
     assert default_cfg.execution.enable_setup2_range is False
     assert default_cfg.execution.setup2_enforce_first_touch_side is True
+    assert default_cfg.delivery.host == "127.0.0.1"
+    assert default_cfg.collector.ws_market_url.startswith("wss://")
+    assert default_cfg.collector.ws_public_url.startswith("wss://")
+    assert default_cfg.collector.backfill_concurrency >= 1
+    assert default_cfg.collector.oi_poll_interval_s > 0
+    assert default_cfg.collector.oi_requests_per_sec > 0
+    assert default_cfg.collector.health_log_interval_s > 0
 
     toml_file = tmp_path / "config.local.toml"
     toml_file.write_text(

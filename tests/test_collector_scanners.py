@@ -99,7 +99,7 @@ def test_oi_poll_does_not_refresh_cached_mark(tmp_path: Path) -> None:
     svc = _service(tmp_path)
     try:
         write_oi_funding(svc._writer, [
-            OiFundingPoint("X", 1000, 0, 0, 0.01, 10, 10, 2000),
+            OiFundingPoint("X", 1000, 0, 0, 0.01, 10, 10, 2000, is_mark_snapshot=True),
             OiFundingPoint("X", 1500, 12, 120, 0.01, 10, 10, 2000),
         ])
         row = svc._writer.fetchone("SELECT * FROM latest_quotes")

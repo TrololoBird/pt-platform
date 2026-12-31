@@ -8,7 +8,6 @@ import numpy as np
 
 from pt_platform.core.types import TF_MS, is_timeframe
 from pt_platform.indicators.common import OHLCVArrays
-from pt_platform.indicators.structure_evidence import Visit, range_evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +146,8 @@ def fixed_range_profile(
         volume_source_tf=volume_source_tf,
         native_tf=native_tf,
     )
+    if not np.all(np.isfinite(volume)):
+        volume = np.where(np.isfinite(volume) & (volume > 0), volume, 0.0)
     if not np.any(volume > 0):
         return None
     high, low = hi_arr[:, None], lo_arr[:, None]
@@ -157,10 +158,16 @@ def fixed_range_profile(
     weight = np.maximum(overlap, 0.0) / np.where(extent > 0, extent, 1.0)
     flat = np.flatnonzero(extent == 0)
     if flat.size:
-        pos = np.searchsorted(edges[1:-1], low[flat, 0], side="right")
-        bin_idx = np.clip(pos, 0, actual_rows - 1)
-        weight[flat, bin_idx] = 1.0
+        flat_px = low[flat, 0]
+        in_box = (flat_px >= edges[0]) & (flat_px <= edges[-1])
+        flat_in = flat[in_box]
+        if flat_in.size:
+            pos = np.searchsorted(edges[1:-1], flat_px[in_box], side="right")
+            bin_idx = np.clip(pos, 0, actual_rows - 1)
+            weight[flat_in, bin_idx] = 1.0
     profile = volume @ weight
+    if not np.any(profile > 0):
+        return None
     # Floating row-width noise must not choose an arbitrary end of a flat maximum.
     modes = np.flatnonzero(np.isclose(profile, profile.max(), rtol=1e-10, atol=0))
     row = modes[np.argmin(np.abs(modes - (actual_rows - 1) / 2))]
@@ -198,8 +205,8 @@ def _is_horizontal_range(
     if span < 5 or edge_span <= 0.0:
         return True
     mid = first + span // 2
-    left_mids = sorted(0.5 * (highs[i] + lows[i]) for i in range(first, mid))
-    right_mids = sorted(0.5 * (highs[i] + lows[i]) for i in range(mid, end))
+    left_mids = sorted([0.5 * (highs[i] + lows[i]) for i in range(first, mid)])
+    right_mids = sorted([0.5 * (highs[i] + lows[i]) for i in range(mid, end)])
     med_l = left_mids[len(left_mids) // 2]
     med_r = right_mids[len(right_mids) // 2]
     if abs(med_r - med_l) <= 0.30 * edge_span:
@@ -336,33 +343,56 @@ def find_accumulation(
         first_side = 0
         last = touches = 0
         third = -1
-        visits: list[Visit] = []
+        v1_p = v2_p = v3_p = v4_p = 0.0
+        v4_i = -1
         for i in range(start, end):
             up, down = upper - highs[i], lows[i] - lower
-            if min(up, down) > tol:
+            if up > tol and down > tol:
                 continue
             side = 1 if up <= down else -1
             if first < 0:
                 first = i
                 first_side = side
             if side != last:
-                if touches < 4:
-                    visits.append(Visit(i, highs[i] if side > 0 else lows[i], side > 0))
+                if touches == 0:
+                    v1_p = highs[i] if side > 0 else lows[i]
+                elif touches == 1:
+                    v2_p = highs[i] if side > 0 else lows[i]
+                elif touches == 2:
+                    v3_p = highs[i] if side > 0 else lows[i]
+                    third = i
+                elif touches == 3:
+                    v4_p = highs[i] if side > 0 else lows[i]
+                    v4_i = i
                 touches += 1
                 last = side
-                if touches == 3:
-                    third = i
         if touches < min_touches or third < 0 or third + 1 >= end:
             continue
         if not _is_horizontal_range(highs, lows, first, end, upper - lower):
             continue
         # The exit and the third visit cannot confirm their own pullback.
-        extrema = lows if visits[2].upper else highs
-        evidence = range_evidence(
-            tuple(visits), cutoff=end - 1,
-            pullbacks=tuple((j, extrema[j]) for j in range(third + 1, end)),
-        )
-        if evidence is None or (min_touches >= 4 and evidence.formed_ts is None):
+        if not (
+            math.isfinite(v1_p)
+            and math.isfinite(v2_p)
+            and math.isfinite(v3_p)
+            and (v4_i < 0 or math.isfinite(v4_p))
+        ):
+            continue
+        sign = 1 if first_side > 0 else -1
+        impulse = sign * (v3_p - v2_p)
+        if impulse <= 0 or sign * (v1_p - v2_p) <= 0:
+            continue
+        extrema = lows if sign > 0 else highs
+        potential_idx: int | None = None
+        for j in range(third + 1, end):
+            pj = extrema[j]
+            if math.isfinite(pj) and 2 * sign * (v3_p - pj) >= impulse:
+                potential_idx = j
+                break
+        if potential_idx is None:
+            continue
+        formed_idx = v4_i if (v4_i >= 0 and v4_i >= potential_idx) else None
+        if min_touches >= 4 and formed_idx is None:
             continue
         full_lo = min(lows[first:end])
         full_hi = max(highs[first:end])
@@ -375,7 +405,7 @@ def find_accumulation(
                 touches,
                 expanded=(full_hi > upper or full_lo < lower),
                 first_touch_side=first_side,
-                potential_idx=evidence.potential_ts,
-                formed_idx=evidence.formed_ts,
+                potential_idx=potential_idx,
+                formed_idx=formed_idx,
             )
     return None

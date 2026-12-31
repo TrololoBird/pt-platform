@@ -977,7 +977,8 @@ tr.clickable:hover td { background: var(--accent-dim); }
 @media (max-width: 640px) {
   .status-bar { padding: 6px 8px; flex-wrap: wrap; }
   .status-metrics { order: 3; width: 100%; gap: 5px; }
-  .status-chip { font-size: 10.5px; padding: 2px 6px; }
+  .status-chip { font-size: 10.5px; padding: 2px 6px; max-width: 100%; }
+  #macro-pill { overflow-x: auto; display: inline-block; max-width: 100%; text-overflow: ellipsis; }
 
   .toolbar { padding: 6px 8px; gap: 6px; }
   .search-wrap { width: 100%; }

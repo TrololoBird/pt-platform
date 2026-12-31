@@ -1,7 +1,8 @@
 """Closed observations on the native bar index or a consistent timestamp axis."""
 
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
+from typing import NamedTuple
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,7 @@ class LevelEvidence:
     top: float
     passes: tuple[int, ...]
     traded_between: bool | None
+    contiguous_from: int | None = None
 
     def double_trap(self) -> bool | None:
         """The flag describes the first certified alternating pair, never later passes."""
@@ -88,13 +90,14 @@ class LevelEvidence:
         return "OUTSIDE"
 
 
-@dataclass(frozen=True, slots=True)
-class LevelHistory:
+class LevelHistory(NamedTuple):
     """First facts in native bar-open milliseconds. No order or fill state."""
 
     role: str
     native_step_ms: int | None = None
     path_end_ms: int | None = None
+    squeeze_ms: int | None = None
+    consumed_ms: int | None = None
     box_ms: int | None = None
     va_ms: int | None = None
     poc_ms: int | None = None
@@ -119,11 +122,14 @@ class LevelHistory:
 
     @property
     def fresh(self) -> bool:
-        return self.reaction_ms is None and self.rotation_ms is None and self.pass_ms is None
+        return (
+            self.va_ms is None and self.reaction_ms is None and self.rotation_ms is None
+            and self.pass_ms is None and self.consumed_ms is None and self.squeeze_ms is None
+        )
 
     def snapshot(self) -> dict[str, str | int | None]:
         return {
-            **asdict(self),
+            **self._asdict(),
             "original_freshness": (
                 "SPENT" if not self.fresh
                 else "UNKNOWN" if self.ambiguous_ms is not None else "UNSPENT"
@@ -135,20 +141,110 @@ class LevelHistory:
             "position_outcome": "UNKNOWN",
         }
 
+    def observe_bar(
+        self,
+        zone_id: str,
+        ts: int,
+        bottom: float,
+        top: float,
+        contiguous_from: int | None,
+        val: float,
+        poc: float,
+        vah: float,
+        o: float,
+        high: float,
+        low: float,
+        c: float,
+        prev: float,
+        *,
+        reaction: bool,
+        outer_low: float,
+        outer_high: float,
+        consumed: bool = False,
+        squeeze: bool = False,
+    ) -> LevelHistory:
+        """Fast inline equivalent of LevelEvidence + contact + observe without allocation."""
+        if not (
+            math.isfinite(low)
+            and math.isfinite(high)
+            and math.isfinite(bottom)
+            and math.isfinite(top)
+            and math.isfinite(val)
+            and math.isfinite(poc)
+            and math.isfinite(vah)
+            and bottom <= val <= poc <= vah <= top
+            and low <= high
+            and math.isfinite(o)
+            and math.isfinite(c)
+            and math.isfinite(prev)
+        ):
+            return self._replace(
+                ambiguous_ms=ts if self.ambiguous_ms is None else self.ambiguous_ms,
+            )
+        if low <= poc <= high:
+            contact = "POC"
+            edge = True
+            area = True
+        elif low <= vah and high >= val:
+            contact = "VALUE_AREA"
+            edge = True
+            area = True
+        elif low <= top and high >= bottom:
+            contact = "BOX"
+            edge = True
+            area = False
+        else:
+            contact = "OUTSIDE"
+            edge = False
+            area = False
+        return self._observe_core(
+            zone_id, ts, bottom, top, contiguous_from, contact, edge, area,
+            o, high, low, c, prev,
+            reaction=reaction, outer_low=outer_low, outer_high=outer_high,
+            consumed=consumed, squeeze=squeeze,
+        )
+
     def observe(
         self, level: LevelEvidence, contact: str, o: float, high: float, low: float, c: float,
         prev: float, *, reaction: bool, outer_low: float, outer_high: float,
+        consumed: bool = False, squeeze: bool = False,
     ) -> LevelHistory:
         """Use the last known outside side and closed price. No assumed wick sequence."""
         if contact == "UNKNOWN" or not all(map(math.isfinite, (o, c, prev))):
-            return replace(
-                self, ambiguous_ms=level.cutoff if self.ambiguous_ms is None else self.ambiguous_ms,
+            return self._replace(
+                ambiguous_ms=level.cutoff if self.ambiguous_ms is None else self.ambiguous_ms,
             )
-        ts = level.cutoff
-        bottom, top = level.bottom, level.top
+        return self._observe_core(
+            level.version, level.cutoff, level.bottom, level.top, level.contiguous_from,
+            contact, contact != "OUTSIDE", contact in ("POC", "VALUE_AREA"),
+            o, high, low, c, prev,
+            reaction=reaction, outer_low=outer_low, outer_high=outer_high,
+            consumed=consumed, squeeze=squeeze,
+        )
+
+    def _observe_core(
+        self,
+        zone_id: str,
+        ts: int,
+        bottom: float,
+        top: float,
+        contiguous_from: int | None,
+        contact: str,
+        edge: bool,
+        area: bool,
+        o: float,
+        high: float,
+        low: float,
+        c: float,
+        prev: float,
+        *,
+        reaction: bool,
+        outer_low: float,
+        outer_high: float,
+        consumed: bool = False,
+        squeeze: bool = False,
+    ) -> LevelHistory:
         bull = self.role == "BULL"
-        edge = contact != "OUTSIDE"
-        area = contact in ("POC", "VALUE_AREA")
         crossed = c < bottom if bull else c > top
         back = c > top if bull else c < bottom
         full = low <= bottom and high >= top
@@ -160,7 +256,10 @@ class LevelHistory:
         ambiguous = self.ambiguous_ms
         if (first is not None or self.entered_ms is not None) and returned is None and (
             self.native_step_ms is None or self.path_end_ms is None
-            or ts - self.path_end_ms != self.native_step_ms
+            or (
+                self.path_end_ms < contiguous_from if contiguous_from is not None
+                else ts - self.path_end_ms != self.native_step_ms
+            )
         ):
             ambiguous = ts if ambiguous is None else ambiguous
         opened_near = o >= top if bull else o <= bottom
@@ -188,38 +287,84 @@ class LevelHistory:
         role = self.resolved_role
         if retest and reaction and area:
             role = "BEAR" if bull else "BULL"
-        facts = replace(
-            self, resolved_role=role,
-            box_ms=ts if edge and self.box_ms is None else self.box_ms,
-            va_ms=ts if area and self.va_ms is None else self.va_ms,
-            poc_ms=ts if contact == "POC" and self.poc_ms is None else self.poc_ms,
-            reaction_ms=ts if reaction and self.reaction_ms is None else self.reaction_ms,
-            pass_ms=first, return_ms=returned, ambiguous_ms=ambiguous,
-            entered_ms=entered,
-            path_end_ms=(
-                ts if (first is not None or entered is not None) and self.return_ms is None
-                else self.path_end_ms
-            ),
-            outer_breach_ms=ts if beyond and self.outer_breach_ms is None else self.outer_breach_ms,
-            in_path_ms=ts if in_path and self.in_path_ms is None else self.in_path_ms,
-            hold_ms=ts if later and held and not edge and self.hold_ms is None else self.hold_ms,
-            retest_ms=ts if retest and self.retest_ms is None else self.retest_ms,
-            inner_close_ms=ts if inside and self.inner_close_ms is None else self.inner_close_ms,
+        inside_between = (
+            ts if inside and self.inner_close_ms is None else self.inner_close_ms
         )
+        new_squeeze = ts if squeeze and self.squeeze_ms is None else self.squeeze_ms
+        new_consumed = ts if consumed and self.consumed_ms is None else self.consumed_ms
+        new_box = ts if edge and self.box_ms is None else self.box_ms
+        new_va = ts if area and self.va_ms is None else self.va_ms
+        new_poc = ts if contact == "POC" and self.poc_ms is None else self.poc_ms
+        new_react = ts if reaction and self.reaction_ms is None else self.reaction_ms
+        new_outer = ts if beyond and self.outer_breach_ms is None else self.outer_breach_ms
+        new_in_path = ts if in_path and self.in_path_ms is None else self.in_path_ms
+        new_hold = ts if later and held and not edge and self.hold_ms is None else self.hold_ms
+        new_retest = ts if retest and self.retest_ms is None else self.retest_ms
+        changed = (
+            role != self.resolved_role
+            or new_squeeze != self.squeeze_ms
+            or new_consumed != self.consumed_ms
+            or new_box != self.box_ms
+            or new_va != self.va_ms
+            or new_poc != self.poc_ms
+            or new_react != self.reaction_ms
+            or first != self.pass_ms
+            or returned != self.return_ms
+            or ambiguous != self.ambiguous_ms
+            or entered != self.entered_ms
+            or new_outer != self.outer_breach_ms
+            or new_in_path != self.in_path_ms
+            or new_hold != self.hold_ms
+            or new_retest != self.retest_ms
+            or inside_between != self.inner_close_ms
+        )
+        if not changed:
+            if (
+                contiguous_from is not None
+                or ((first is None and entered is None) or self.return_ms is not None)
+                or self.path_end_ms == ts
+            ):
+                return self
+            facts = self._replace(path_end_ms=ts)
+            if first is None or returned is None or self.return_ms is not None:
+                return facts
+        else:
+            facts = self._replace(
+                resolved_role=role,
+                squeeze_ms=new_squeeze,
+                consumed_ms=new_consumed,
+                box_ms=new_box,
+                va_ms=new_va,
+                poc_ms=new_poc,
+                reaction_ms=new_react,
+                pass_ms=first,
+                return_ms=returned,
+                ambiguous_ms=ambiguous,
+                entered_ms=entered,
+                outer_breach_ms=new_outer,
+                in_path_ms=new_in_path,
+                hold_ms=new_hold,
+                retest_ms=new_retest,
+                inner_close_ms=inside_between,
+            )
+            if (first is not None or entered is not None) and self.return_ms is None:
+                facts = facts._replace(path_end_ms=ts)
         if first is None or returned is None or self.return_ms is not None:
             return facts
         overlap = self.rotation_ms is not None
         unknown = (
             ambiguous is not None or self.inner_close_ms is not None
-            or self.in_path_ms is not None or self.reaction_ms is not None
+            or self.in_path_ms is not None
+            or (self.reaction_ms is not None and first <= self.reaction_ms < returned)
         )
-        pair = replace(
-            level, passes=(first, returned),
-            traded_between=True if overlap else None if unknown else False,
+        pair = LevelEvidence(
+            zone_id, ts, bottom, top, (first, returned),
+            True if overlap else None if unknown else False,
+            contiguous_from,
         ).double_trap()
         if pair is True:
-            return replace(facts, pair="TWO_PASSES", resolved_role=self.role)
-        return replace(facts, pair="TRADED" if pair is False else "UNKNOWN")
+            return facts._replace(pair="TWO_PASSES", resolved_role=self.role)
+        return facts._replace(pair="TRADED" if pair is False else "UNKNOWN")
 
     def formation(
         self, bottom: float, top: float, child_id: str, start: int, confirmed: int,
@@ -245,8 +390,8 @@ class LevelHistory:
             return self
         if self.child_id is not None and (self.rotation_ms is not None or side != "ACROSS"):
             return self
-        return replace(
-            self, child_id=child_id, child_side=side, child_exit_ms=confirmed,
+        return self._replace(
+            child_id=child_id, child_side=side, child_exit_ms=confirmed,
             child_direction=direction, rotation_ms=confirmed if side == "ACROSS" else None,
             both_sides_ms=(
                 confirmed if side == "ACROSS" and min_close < bottom and max_close > top else None

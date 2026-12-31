@@ -40,6 +40,8 @@ class _Totals:
     oms_losses: float = 0
     oms_be_saved: int = 0
     oms_covered: int = 0
+    oms_paired_gains: float = 0
+    oms_paired_losses: float = 0
     mfe: float = 0
     mae: float = 0
     excursion_count: int = 0
@@ -81,6 +83,8 @@ class _Totals:
             self.oms_losses += float(vals["oms_losses"])
             self.oms_be_saved += int(vals["oms_be_saved"])
             self.oms_covered += int(vals["oms_covered"])
+            self.oms_paired_gains += float(vals["oms_paired_gains"])
+            self.oms_paired_losses += float(vals["oms_paired_losses"])
             self.mfe += float(vals["mfe"])
             self.mae += float(vals["mae"])
             self.excursion_count += int(vals["excursion_count"])
@@ -101,6 +105,11 @@ class _Totals:
             avg_mfe_r=_ratio(self.mfe, self.excursion_count),
             oms_total_net_r=self.oms_gains - self.oms_losses,
             oms_profit_factor_r=_ratio(self.oms_gains, self.oms_losses),
+            oms_covered=self.oms_covered,
+            oms_paired_static_net_r=self.oms_paired_gains - self.oms_paired_losses,
+            oms_paired_static_profit_factor_r=_ratio(
+                self.oms_paired_gains, self.oms_paired_losses
+            ),
         )
 
     def summary(self) -> SignalSummaryDto:
@@ -136,6 +145,10 @@ class _Totals:
             oms_profit_factor_r=_ratio(self.oms_gains, self.oms_losses),
             oms_be_saved_count=self.oms_be_saved,
             oms_covered_count=self.oms_covered,
+            oms_paired_static_net_r=self.oms_paired_gains - self.oms_paired_losses,
+            oms_paired_static_profit_factor_r=_ratio(
+                self.oms_paired_gains, self.oms_paired_losses
+            ),
         )
 
 
@@ -207,6 +220,12 @@ def load_signal_stats(
                            SUM(MAX(-o.oms_result_r, 0)) FILTER(WHERE o.oms_result_r IS NOT NULL), 0
                        ) AS oms_losses,
                        COUNT(*) FILTER(WHERE o.oms_result_r IS NOT NULL) AS oms_covered,
+                       COALESCE(
+                           SUM(MAX(o.result_r, 0)) FILTER(WHERE o.oms_result_r IS NOT NULL), 0
+                       ) AS oms_paired_gains,
+                       COALESCE(
+                           SUM(MAX(-o.result_r, 0)) FILTER(WHERE o.oms_result_r IS NOT NULL), 0
+                       ) AS oms_paired_losses,
                        COALESCE(SUM(COALESCE(o.oms_be_hit, 0)),0) AS oms_be_saved,
                        COUNT(*) FILTER(WHERE o.excursion_formula='price_risk'
                            AND o.mfe_r IS NOT NULL AND o.mae_r IS NOT NULL) AS excursion_count,

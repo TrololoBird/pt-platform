@@ -137,6 +137,7 @@ class OiFundingPoint:
     mark_price: float
     index_price: float
     next_funding_ts: int
+    is_mark_snapshot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
